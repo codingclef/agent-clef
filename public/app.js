@@ -50,13 +50,52 @@ function formatElapsed(startMs, endMs) {
   return `${hr}시간 ${min % 60}분`;
 }
 
-function showToast(msg) {
+function showToast(msg, { undo } = {}) {
   const container = document.getElementById('toast-container');
   const el = document.createElement('div');
-  el.className = 'toast';
-  el.textContent = msg;
+  el.className = undo ? 'toast toast-with-action' : 'toast';
+
+  const textSpan = document.createElement('span');
+  textSpan.className = 'toast-msg';
+  textSpan.textContent = msg;
+  el.appendChild(textSpan);
+
+  const durationMs = undo ? 6500 : 3200;
+  let timer = null;
+
+  const dismiss = () => {
+    clearTimeout(timer);
+    el.remove();
+  };
+
+  const startTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(dismiss, durationMs);
+  };
+
+  if (typeof undo === 'function') {
+    const undoBtn = document.createElement('button');
+    undoBtn.type = 'button';
+    undoBtn.className = 'toast-undo-btn';
+    undoBtn.textContent = '되돌리기';
+    undoBtn.addEventListener('click', async () => {
+      undoBtn.disabled = true;
+      dismiss();
+      try {
+        await undo();
+        showToast('변경사항을 되돌렸습니다.');
+      } catch (err) {
+        showToast(`되돌리기 실패: ${err.message}`);
+      }
+    });
+    el.appendChild(undoBtn);
+  }
+
+  el.addEventListener('mouseenter', () => clearTimeout(timer));
+  el.addEventListener('mouseleave', startTimer);
+
   container.appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  startTimer();
 }
 
 async function api(path, options = {}) {
@@ -423,6 +462,10 @@ function bindCardClicks() {
       const taskId = btn.dataset.ackId;
       const task = state.tasks.find((t) => t.id === taskId);
       if (!task) return;
+      const prev = {
+        acknowledgedAt: task.acknowledgedAt ?? null,
+        statusOverride: task.statusOverride ?? null,
+      };
       btn.disabled = true;
       await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -431,7 +474,13 @@ function bindCardClicks() {
           statusOverride: null,
         }),
       });
-      showToast('확인 완료 처리했습니다.');
+      showToast('확인 완료 처리했습니다.', {
+        undo: () =>
+          api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(prev),
+          }),
+      });
     });
   });
 }
@@ -451,6 +500,14 @@ function renderDrawerDynamic(task) {
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
+
+  // Show "확인 완료" only when the task actually needs attention or is blocked
+  const doneBtn = document.getElementById('btn-drawer-done');
+  const needsAck = !task.archived && (task.status === 'attention' || task.status === 'blocked');
+  doneBtn.classList.toggle('hidden', !needsAck);
+
+  const archiveBtn = document.getElementById('btn-drawer-archive');
+  archiveBtn.textContent = task.archived ? '보드로 복원' : '아카이브';
 
   // Follow-up prompt UI
   const canPrompt = task.agent === 'Codex' || task.agent === 'Claude';
@@ -645,21 +702,50 @@ document.getElementById('drawer-backdrop').addEventListener('click', closeDrawer
 
 document.getElementById('drawer-epic-select').addEventListener('change', async (e) => {
   if (!state.selectedTaskId) return;
-  await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}`, {
+  const taskId = state.selectedTaskId;
+  const task = state.tasks.find((t) => t.id === taskId);
+  const prevEpicId = task?.epicId || null;
+  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({ epicId: e.target.value || null }),
   });
-  showToast('Epic 분류를 업데이트했습니다.');
+  showToast('Epic 분류를 업데이트했습니다.', {
+    undo: async () => {
+      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ epicId: prevEpicId }),
+      });
+      if (state.selectedTaskId === taskId) {
+        document.getElementById('drawer-epic-select').value = prevEpicId || '';
+      }
+    },
+  });
 });
 
 document.getElementById('drawer-status-select').addEventListener('change', async (e) => {
   if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
+  const task = state.tasks.find((t) => t.id === taskId);
+  const prev = {
+    statusOverride: task?.statusOverride ?? null,
+    acknowledgedAt: task?.acknowledgedAt ?? null,
+  };
   const val = e.target.value || null;
-  await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}`, {
+  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify(val ? { statusOverride: val } : { statusOverride: null, acknowledgedAt: null }),
   });
-  showToast(val ? '상태를 변경했습니다.' : '자동 감지 상태로 복원했습니다.');
+  showToast(val ? '상태를 변경했습니다.' : '자동 감지 상태로 복원했습니다.', {
+    undo: async () => {
+      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(prev),
+      });
+      if (state.selectedTaskId === taskId) {
+        document.getElementById('drawer-status-select').value = prev.statusOverride || '';
+      }
+    },
+  });
 });
 
 let noteTimer = null;
@@ -678,8 +764,13 @@ document.getElementById('drawer-note').addEventListener('input', (e) => {
 
 document.getElementById('btn-drawer-done').addEventListener('click', async () => {
   if (!state.selectedTaskId) return;
-  const task = state.tasks.find((t) => t.id === state.selectedTaskId);
-  await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}`, {
+  const taskId = state.selectedTaskId;
+  const task = state.tasks.find((t) => t.id === taskId);
+  const prev = {
+    acknowledgedAt: task?.acknowledgedAt ?? null,
+    statusOverride: task?.statusOverride ?? null,
+  };
+  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({
       acknowledgedAt: task?.updatedAt || Date.now(),
@@ -687,7 +778,13 @@ document.getElementById('btn-drawer-done').addEventListener('click', async () =>
     }),
   });
   closeDrawer();
-  showToast('확인 완료 처리했습니다. 새 활동이 생기면 자동으로 다시 올라옵니다.');
+  showToast('확인 완료 처리했습니다.', {
+    undo: () =>
+      api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(prev),
+      }),
+  });
 });
 
 async function triggerQuickOpen(target) {
@@ -765,14 +862,22 @@ document.getElementById('btn-stop-run').addEventListener('click', async () => {
 
 document.getElementById('btn-drawer-archive').addEventListener('click', async () => {
   if (!state.selectedTaskId) return;
-  const task = state.tasks.find((t) => t.id === state.selectedTaskId);
+  const taskId = state.selectedTaskId;
+  const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return;
-  await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}`, {
+  const prevArchived = Boolean(task.archived);
+  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ archived: !task.archived }),
+    body: JSON.stringify({ archived: !prevArchived }),
   });
   closeDrawer();
-  showToast(task.archived ? '보드로 복원했습니다.' : '아카이브로 이동했습니다.');
+  showToast(prevArchived ? '보드로 복원했습니다.' : '아카이브로 이동했습니다.', {
+    undo: () =>
+      api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ archived: prevArchived }),
+      }),
+  });
 });
 
 document.getElementById('btn-new-epic').addEventListener('click', openEpicModal);
