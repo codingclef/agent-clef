@@ -84,7 +84,18 @@
     <div class="drawer-header">
       <div class="drawer-title-wrap">
         <div id="drawer-badges" class="badge-row"></div>
-        <h2 id="drawer-title" class="drawer-title"></h2>
+        <div id="drawer-title-view" class="drawer-title-row">
+          <h2 id="drawer-title" class="drawer-title"></h2>
+          <button type="button" id="btn-edit-title" class="btn-icon" title="제목 별칭 수정">✏️</button>
+        </div>
+        <form id="drawer-title-form" class="drawer-title-form hidden">
+          <input id="drawer-title-input" type="text" class="text-input" maxlength="120" placeholder="카드에 표시할 짧은 제목 입력..." />
+          <div class="drawer-title-form-actions">
+            <button type="submit" class="btn btn-primary">저장</button>
+            <button type="button" id="btn-reset-title" class="btn btn-ghost hidden">원래 제목</button>
+            <button type="button" id="btn-cancel-title" class="btn btn-ghost">취소</button>
+          </div>
+        </form>
         <div id="drawer-repo-branch" class="drawer-sub mono"></div>
       </div>
       <button id="btn-close-drawer" class="btn btn-ghost">닫기</button>

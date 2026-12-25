@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import {
   getGitInfo,
   normalizeTimestampMs,
@@ -95,11 +96,80 @@ function safeJsonParse(val) {
   }
 }
 
+const PY_SUMMARIES_SCRIPT = `
+import json, sqlite3, sys
+
+db_path = sys.argv[1]
+conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+conn.row_factory = sqlite3.Row
+cur = conn.cursor()
+
+tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+if "conversation_summaries" not in tables:
+    print("{}")
+    sys.exit(0)
+
+cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+wanted = [
+    "conversation_id", "title", "workspace_uris", "status",
+    "parent_conversation_id", "nesting_depth"
+]
+select_cols = [c for c in wanted if c in cols]
+rows = cur.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries").fetchall()
+conn.close()
+
+out = {}
+for r in rows:
+    d = dict(r)
+    cid = d.get("conversation_id")
+    if cid:
+        out[cid] = d
+print(json.dumps(out, default=str))
+`;
+
+function loadConversationSummaries() {
+  const dbPath = path.join(ANTIGRAVITY_HOME, 'conversation_summaries.db');
+  if (!fs.existsSync(dbPath)) return Promise.resolve({});
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', PY_SUMMARIES_SCRIPT, dbPath],
+      { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve({});
+        try {
+          resolve(JSON.parse(stdout));
+        } catch {
+          resolve({});
+        }
+      }
+    );
+  });
+}
+
+function workspaceFromUris(rawUris) {
+  if (!rawUris) return '';
+  try {
+    const arr = typeof rawUris === 'string' ? JSON.parse(rawUris) : rawUris;
+    if (!Array.isArray(arr)) return '';
+    for (const uri of arr) {
+      if (typeof uri !== 'string') continue;
+      let p = uri.startsWith('file://') ? decodeURIComponent(uri.slice('file://'.length)) : uri;
+      if (p && fs.existsSync(p)) return p;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
   const brainDir = path.join(ANTIGRAVITY_HOME, 'brain');
   if (!fs.existsSync(brainDir)) {
     return { available: false, reason: '~/.gemini/antigravity/brain not found', tasks: [] };
   }
+
+  const summariesMap = await loadConversationSummaries();
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
@@ -140,6 +210,14 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
   for (const item of entries) {
     if (tasks.length >= 40) break;
 
+    const summaryMeta = summariesMap[item.id] || null;
+    if (
+      summaryMeta &&
+      (Number(summaryMeta.nesting_depth || 0) > 0 || summaryMeta.parent_conversation_id)
+    ) {
+      continue;
+    }
+
     const headLines = readHeadLines(item.path, 32768, 15);
     if (headLines.length === 0) continue;
 
@@ -155,8 +233,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
 
     const tailLines = readTailLines(item.path, 65536, 30);
 
-    let title = '';
-    let cwd = '';
+    let title = summaryMeta?.title ? String(summaryMeta.title).trim() : '';
+    let cwd = workspaceFromUris(summaryMeta?.workspace_uris);
     let createdAt = item.birthtimeMs || item.mtimeMs;
 
     for (const line of headLines) {
@@ -210,12 +288,19 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
         if (!cwd && obj.tool_calls) cwd = guessWorkspaceFromToolCalls(obj.tool_calls);
 
         if (obj.status === 'RUNNING') {
-          hasRunningStep = true;
+          const isBackgroundTask =
+            obj.type === 'GENERIC' &&
+            typeof obj.content === 'string' &&
+            obj.content.includes('Tool is running as a background task');
+          if (!isBackgroundTask) {
+            hasRunningStep = true;
+          }
         }
 
         if (obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT') {
           lastRole = 'user';
           lastPlannerHasTools = false;
+          hasRunningStep = false;
           hasError = false;
           pendingQuestion = '';
           const cleaned = cleanUserText(txt);
@@ -225,7 +310,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
           }
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
           if (obj.type === 'GENERIC') {
-            if (obj.status === 'RUNNING') {
+            if (
+              obj.status === 'RUNNING' &&
+              !(typeof obj.content === 'string' && obj.content.includes('Tool is running as a background task'))
+            ) {
               logs.push(`${timeTag} ⏳ 도구 실행 중...`.trim());
             }
             continue;
@@ -234,6 +322,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
           lastRole = 'assistant';
           const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
           lastPlannerHasTools = toolCalls.length > 0;
+          if (obj.status === 'DONE' && toolCalls.length === 0) {
+            hasRunningStep = false;
+          }
 
           if (typeof obj.input_tokens === 'number' || typeof obj.output_tokens === 'number') {
             tokensUsed =

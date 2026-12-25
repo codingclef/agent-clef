@@ -27,6 +27,9 @@ export async function collectAllTasks(store) {
 
     return {
       ...task,
+      title: meta.customTitle || task.title,
+      originalTitle: task.title,
+      customTitle: meta.customTitle || null,
       status: effectiveStatus,
       statusOverride: meta.statusOverride || null,
       acknowledgedAt,

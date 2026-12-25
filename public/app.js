@@ -584,6 +584,7 @@ function openDrawer(taskId) {
   document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
   document.getElementById('drawer-cwd').textContent = task.cwd || '-';
   document.getElementById('drawer-cwd').title = task.cwd || '';
+  closeTitleEdit();
 
   renderDrawerDynamic(task);
 
@@ -627,7 +628,25 @@ function openDrawer(taskId) {
   drawerEl.setAttribute('aria-hidden', 'false');
 }
 
+function openTitleEdit() {
+  const task = state.tasks.find((t) => t.id === state.selectedTaskId);
+  if (!task) return;
+  document.getElementById('drawer-title-view').classList.add('hidden');
+  document.getElementById('drawer-title-form').classList.remove('hidden');
+  const input = document.getElementById('drawer-title-input');
+  input.value = task.title || '';
+  document.getElementById('btn-reset-title').classList.toggle('hidden', !task.customTitle);
+  input.focus();
+  input.select();
+}
+
+function closeTitleEdit() {
+  document.getElementById('drawer-title-view').classList.remove('hidden');
+  document.getElementById('drawer-title-form').classList.add('hidden');
+}
+
 function closeDrawer() {
+  closeTitleEdit();
   state.selectedTaskId = null;
   document.getElementById('drawer-backdrop').classList.add('hidden');
   const drawerEl = document.getElementById('detail-drawer');
@@ -699,6 +718,53 @@ document.getElementById('btn-clear-filters').addEventListener('click', () => {
 
 document.getElementById('btn-close-drawer').addEventListener('click', closeDrawer);
 document.getElementById('drawer-backdrop').addEventListener('click', closeDrawer);
+
+document.getElementById('btn-edit-title').addEventListener('click', openTitleEdit);
+document.getElementById('btn-cancel-title').addEventListener('click', closeTitleEdit);
+
+document.getElementById('drawer-title-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
+  const task = state.tasks.find((t) => t.id === taskId);
+  const prevCustomTitle = task?.customTitle ?? null;
+  const nextTitle = document.getElementById('drawer-title-input').value.trim();
+  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ customTitle: nextTitle || null }),
+  });
+  document.getElementById('drawer-title').textContent = nextTitle || task?.originalTitle || '';
+  closeTitleEdit();
+  showToast('카드 제목을 수정했습니다.', {
+    undo: async () => {
+      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ customTitle: prevCustomTitle }),
+      });
+    },
+  });
+});
+
+document.getElementById('btn-reset-title').addEventListener('click', async () => {
+  if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
+  const task = state.tasks.find((t) => t.id === taskId);
+  const prevCustomTitle = task?.customTitle ?? null;
+  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ customTitle: null }),
+  });
+  document.getElementById('drawer-title').textContent = task?.originalTitle || '';
+  closeTitleEdit();
+  showToast('원래 제목으로 복원했습니다.', {
+    undo: async () => {
+      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ customTitle: prevCustomTitle }),
+      });
+    },
+  });
+});
 
 document.getElementById('drawer-epic-select').addEventListener('change', async (e) => {
   if (!state.selectedTaskId) return;
@@ -941,6 +1007,7 @@ function connectStream() {
       if (state.selectedTaskId) {
         const current = state.tasks.find((t) => t.id === state.selectedTaskId);
         if (current) {
+          document.getElementById('drawer-title').textContent = current.title;
           renderDrawerDynamic(current);
         }
       }

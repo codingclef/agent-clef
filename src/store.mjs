@@ -95,6 +95,10 @@ export function updateTaskMeta(taskId, patch) {
   if ('acknowledgedAt' in patch) {
     next.acknowledgedAt = typeof patch.acknowledgedAt === 'number' ? patch.acknowledgedAt : null;
   }
+  if ('customTitle' in patch) {
+    const t = String(patch.customTitle || '').trim().slice(0, 120);
+    next.customTitle = t || null;
+  }
   if ('note' in patch) {
     next.note = String(patch.note || '').slice(0, 1000);
   }
