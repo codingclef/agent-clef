@@ -7,7 +7,9 @@ import {
   analyzeAssistantMessage,
   extractPrLinks,
   formatToolActivity,
+  parseClefTag,
   pickRunningDetail,
+  stripClefTags,
   stripMarkdown,
   truncate,
 } from '../src/adapters/utils.mjs';
@@ -71,6 +73,29 @@ test('analyzeAssistantMessage detects real user questions and approval requests 
 
   const askApproval = analyzeAssistantMessage('배포 준비가 끝났습니다.\n운영 배포 승인해 주시겠어요?');
   assert.equal(askApproval.actionType, 'decision');
+});
+
+test('parseClefTag and analyzeAssistantMessage prioritize explicit inline clef tags and strip them from display', () => {
+  const decisionMsg =
+    '작업을 마쳤고 선택이 필요합니다.\n\n<!-- clef:status=decision | action=A안과 B안 중 적용할 시안 선택 -->';
+  const parsed = parseClefTag(decisionMsg);
+  assert.deepEqual(parsed, {
+    status: 'decision',
+    actionType: 'decision',
+    actionHighlight: 'A안과 B안 중 적용할 시안 선택',
+  });
+
+  const res = analyzeAssistantMessage(decisionMsg);
+  assert.equal(res.actionType, 'decision');
+  assert.equal(res.actionHighlight, 'A안과 B안 중 적용할 시안 선택');
+  assert.equal(stripClefTags(decisionMsg), '작업을 마쳤고 선택이 필요합니다.');
+
+  // Explicit review tag overrides even a question-like body sentence
+  const reviewMsg =
+    '원하시면 확인해 볼까요?\n<!-- clef:status=review | summary=BebeStat Public 전환 완료 -->';
+  const resReview = analyzeAssistantMessage(reviewMsg);
+  assert.equal(resReview.actionType, 'review');
+  assert.equal(resReview.actionHighlight, 'BebeStat Public 전환 완료');
 });
 
 test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {

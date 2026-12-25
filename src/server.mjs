@@ -51,6 +51,51 @@ let latestSnapshot = {
 
 const prevStatuses = new Map();
 const sseClients = new Set();
+const hookSignals = new Map(); // taskId -> { status, actionType, actionHighlight, receivedAt }
+
+function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }) {
+  const prefix =
+    String(agent).toLowerCase() === 'codex'
+      ? 'codex'
+      : String(agent).toLowerCase() === 'claude'
+        ? 'claude'
+        : '';
+  if (!prefix || !sessionId) return null;
+
+  const taskId = `${prefix}:${sessionId}`;
+  const ev = String(event || '').toLowerCase();
+  const now = Date.now();
+
+  if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approve|허용|승인/i.test(message))) {
+    const signal = {
+      status: 'attention',
+      actionType: 'decision',
+      actionHighlight: `실행 승인 대기 중: ${toolName || message || '도구 실행'}`,
+      receivedAt: now,
+    };
+    hookSignals.set(taskId, signal);
+    return { taskId, signal };
+  }
+
+  if (ev === 'userpromptsubmit' || ev === 'pretooluse' || ev === 'pre_tool_use') {
+    const signal = {
+      status: 'running',
+      actionType: null,
+      actionHighlight: toolName ? `도구 실행 중 (${toolName})` : '',
+      receivedAt: now,
+    };
+    hookSignals.set(taskId, signal);
+    return { taskId, signal };
+  }
+
+  if (ev === 'stop' || ev === 'agent-turn-complete' || ev === 'turn_complete' || ev === 'notification') {
+    // Clear any stale running/permission signal so adapter immediately evaluates the finished turn
+    hookSignals.delete(taskId);
+    return { taskId, cleared: true };
+  }
+
+  return null;
+}
 
 function collectKnownRepos(tasks) {
   const byCwd = new Map();
@@ -86,10 +131,25 @@ async function refreshState({ notifyTransitions = false } = {}) {
 
   const mergedCollected = collectedTasks.map((task) => {
     const liveRun = getRunState(task.id);
-    if (!liveRun) return task;
+    const hook = hookSignals.get(task.id);
+    let next = task;
+
+    // Apply fresh hook signal until the transcript updates noticeably after the hook
+    if (hook && Date.now() - hook.receivedAt < 10 * 60 * 1000 && (task.updatedAt || 0) <= hook.receivedAt + 3000) {
+      next = {
+        ...next,
+        status: hook.status || next.status,
+        actionType: hook.actionType ?? next.actionType,
+        actionHighlight: hook.actionHighlight || next.actionHighlight,
+      };
+    } else if (hook) {
+      hookSignals.delete(task.id);
+    }
+
+    if (!liveRun) return next;
     return {
-      ...task,
-      status: liveRun.status === 'running' ? 'running' : task.status,
+      ...next,
+      status: liveRun.status === 'running' ? 'running' : next.status,
       liveRun,
     };
   });
@@ -325,6 +385,13 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const git = await getTaskGitSummary(task.cwd);
       return sendJson(res, 200, git);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hook') {
+      const body = await readJsonBody(req);
+      const applied = applyHookEvent(body);
+      await refreshState({ notifyTransitions: true });
+      return sendJson(res, 200, { ok: true, applied });
     }
 
     if (req.method === 'POST' && pathname === '/api/uploads') {

@@ -139,8 +139,53 @@ export function truncate(str, maxLen = 140) {
   return `${clean.slice(0, maxLen - 1)}…`;
 }
 
+const CLEF_TAG_RE = /<!--\s*clef:([\s\S]*?)-->/gi;
+
+export function parseClefTag(rawText) {
+  if (!rawText || typeof rawText !== 'string') return null;
+  let lastBody = null;
+  let match;
+  CLEF_TAG_RE.lastIndex = 0;
+  while ((match = CLEF_TAG_RE.exec(rawText)) !== null) {
+    lastBody = match[1];
+  }
+  if (!lastBody) return null;
+
+  const fields = {};
+  for (const part of lastBody.split('|')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim().toLowerCase();
+    const val = part.slice(idx + 1).trim();
+    if (key && val) fields[key] = val;
+  }
+
+  const rawStatus = (fields.status || '').toLowerCase();
+  let actionType = null;
+  if (rawStatus === 'decision' || rawStatus === 'needs_user' || rawStatus === 'question') {
+    actionType = 'decision';
+  } else if (rawStatus === 'review' || rawStatus === 'done' || rawStatus === 'info') {
+    actionType = 'review';
+  } else if (rawStatus === 'blocked' || rawStatus === 'error') {
+    actionType = 'blocked';
+  }
+
+  const highlight = fields.action || fields.question || fields.summary || '';
+  if (!actionType && !highlight) return null;
+
+  return {
+    status: rawStatus || null,
+    actionType: actionType || 'review',
+    actionHighlight: highlight ? truncate(highlight, 220) : '',
+  };
+}
+
+export function stripClefTags(str) {
+  return String(str ?? '').replace(CLEF_TAG_RE, '').trim();
+}
+
 export function truncatePreserveLines(str, maxLen = 2000) {
-  const clean = decodeBasicEntities(String(str ?? ''))
+  const clean = decodeBasicEntities(stripClefTags(str))
     .replace(/\r\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -149,7 +194,7 @@ export function truncatePreserveLines(str, maxLen = 2000) {
 }
 
 export function stripMarkdown(str) {
-  return decodeBasicEntities(String(str ?? ''))
+  return decodeBasicEntities(stripClefTags(str))
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
@@ -238,6 +283,24 @@ export function analyzeAssistantMessage(rawText, { forcedQuestion = '' } = {}) {
       actionType: 'decision',
       actionHighlight: truncate(stripMarkdown(forcedQuestion), 200),
       prLinks,
+      source: 'forced',
+    };
+  }
+
+  // Prefer explicit inline agent declaration (`<!-- clef:status=... | action=... -->`)
+  const explicit = parseClefTag(rawText);
+  if (explicit) {
+    const plainFallback = stripMarkdown(rawText || '')
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(' ');
+    return {
+      actionType: explicit.actionType,
+      actionHighlight: explicit.actionHighlight || truncate(plainFallback, 220),
+      prLinks,
+      source: 'clef_tag',
     };
   }
 

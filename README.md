@@ -36,3 +36,33 @@ PORT=4200 npm start
 - `CLAUDE_HOME`: Claude 홈 경로 재정의 (기본값 `~/.claude`)
 - `ANTIGRAVITY_HOME`: Antigravity 홈 경로 재정의 (기본값 `~/.gemini/antigravity`)
 - `AGENTCLEF_LOOKBACK_DAYS`: 최근 며칠 이내 세션을 불러올지 (기본값 `14`)
+
+## 정확도 극대화 (선택 설정)
+
+### 1. 글로벌 에이전트 규칙 (인라인 숨김 상태 태그)
+`~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`에 아래 내용을 추가하면 오탐 없이 100% 정확한 상태/액션이 표시됩니다:
+
+```markdown
+## AgentClef 상태 보고
+
+- 진행 상태(`update_focus`, `update_steps`, `update_plan`, `TodoWrite`)는 한국어로 작성한다.
+- 답변 맨 마지막 줄에 AgentClef 대시보드용 숨김 상태 태그를 1줄 남긴다:
+  - 사용자의 결정·선택·승인·답변이 필요할 때: `<!-- clef:status=decision | action=사용자가 결정/확인할 핵심 1줄 -->`
+  - 작업 완료 보고나 단순 안내일 때: `<!-- clef:status=review | summary=완료된 핵심 결과 1줄 -->`
+```
+
+### 2. Claude Code / Codex 네이티브 Hook 연동 (즉시 감지)
+- **Claude Code** (`~/.claude/settings.json`의 `hooks`에 `PermissionRequest`, `Stop`, `Notification` 연결):
+  ```bash
+  node /path/to/agent-clef/scripts/clef-hook.mjs claude
+  ```
+- **Codex** (`~/.codex/config.toml`):
+  ```toml
+  notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
+  ```
+
+## 테스트
+
+```bash
+npm test
+```
