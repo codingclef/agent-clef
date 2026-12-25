@@ -106,13 +106,15 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
   });
 }
 
-function extractCodexRolloutSummary(rolloutPath) {
+export function extractCodexRolloutSummary(rolloutPath) {
   const result = {
     logs: [],
     lastActivityMs: 0,
     hasError: false,
     lastRole: null,
     turnCompleted: false,
+    lastEntryIsPendingTool: false,
+    pendingToolLabel: '',
     summary: '',
     fullSummary: '',
     rawLastAssistant: '',
@@ -142,6 +144,8 @@ function extractCodexRolloutSummary(rolloutPath) {
         const p = obj.payload;
         if (p.type === 'error' || p.type === 'turn_aborted') {
           result.hasError = true;
+          result.lastEntryIsPendingTool = false;
+          result.pendingToolLabel = '';
           const rawMsg = p.message || p.reason || p.type;
           result.rawLastAssistant = rawMsg;
           const msg = truncate(stripMarkdown(rawMsg), 160);
@@ -151,6 +155,8 @@ function extractCodexRolloutSummary(rolloutPath) {
         } else if (p.type === 'agent_message' && p.message && p.message.trim()) {
           result.lastRole = 'assistant';
           result.hasError = false;
+          result.lastEntryIsPendingTool = false;
+          result.pendingToolLabel = '';
           result.rawLastAssistant = p.message;
           const msg = truncate(stripMarkdown(p.message), 160);
           if (msg) {
@@ -162,6 +168,8 @@ function extractCodexRolloutSummary(rolloutPath) {
           result.lastRole = 'user';
           result.turnCompleted = false;
           result.hasError = false;
+          result.lastEntryIsPendingTool = false;
+          result.pendingToolLabel = '';
           result.progress = null;
           result.lastToolName = '';
           result.lastUserPrompt = truncate(stripMarkdown(p.message), 100);
@@ -170,12 +178,16 @@ function extractCodexRolloutSummary(rolloutPath) {
           result.lastRole = 'assistant';
           result.turnCompleted = true;
           result.hasError = false;
+          result.lastEntryIsPendingTool = false;
+          result.pendingToolLabel = '';
           parsedLogs.push(`${timeTag} ✅ 작업 턴 완료`.trim());
         }
       } else if (obj.type === 'response_item' && obj.payload) {
         const p = obj.payload;
         if (p.type === 'message' && p.role === 'assistant') {
           result.lastRole = 'assistant';
+          result.lastEntryIsPendingTool = false;
+          result.pendingToolLabel = '';
           const textPart = Array.isArray(p.content)
             ? p.content.find((c) => c.type === 'output_text' || c.type === 'text')?.text
             : '';
@@ -188,12 +200,17 @@ function extractCodexRolloutSummary(rolloutPath) {
               result.fullSummary = truncatePreserveLines(textPart, 2000);
             }
           }
+        } else if (p.type === 'function_call_output') {
+          result.lastEntryIsPendingTool = false;
+          result.pendingToolLabel = '';
         } else if (p.type === 'function_call' && p.name) {
           result.lastToolName = p.name;
-          if (p.name === 'update_plan' && p.arguments) {
+          result.lastEntryIsPendingTool = p.name !== 'update_plan';
+          result.pendingToolLabel = p.name;
+          if (p.arguments) {
             try {
               const args = typeof p.arguments === 'string' ? JSON.parse(p.arguments) : p.arguments;
-              if (Array.isArray(args?.plan) && args.plan.length > 0) {
+              if (p.name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
                 const doneCount = args.plan.filter((s) => s.status === 'completed').length;
                 const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
                 result.progress = {
@@ -201,6 +218,9 @@ function extractCodexRolloutSummary(rolloutPath) {
                   total: args.plan.length,
                   currentStep: active?.step ? truncate(active.step, 100) : '',
                 };
+              } else if (args?.cmd || args?.command) {
+                const cmdText = Array.isArray(args.command) ? args.command.join(' ') : String(args.cmd || args.command);
+                result.pendingToolLabel = truncate(cmdText, 100);
               }
             } catch {
               // ignore
@@ -253,9 +273,18 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     const sourceArchived = Boolean(row.archived);
 
+    const isAwaitingApproval =
+      !sourceArchived &&
+      rollout.lastEntryIsPendingTool &&
+      !rollout.turnCompleted &&
+      ageMs >= 15 * 1000 &&
+      ageMs < 24 * 60 * 60 * 1000;
+
     let status = 'done';
     if (sourceArchived) {
       status = 'done';
+    } else if (isAwaitingApproval) {
+      status = 'attention';
     } else if (ageMs < 45 * 1000 && !rollout.turnCompleted) {
       status = 'running';
     } else if (rollout.hasError) {
@@ -268,7 +297,12 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
       status = 'done';
     }
 
-    const analysis = analyzeAssistantMessage(rollout.rawLastAssistant);
+    const approvalQuestion = isAwaitingApproval
+      ? `실행 승인 대기 중: ${rollout.pendingToolLabel || rollout.lastToolName || '도구 실행'}`
+      : '';
+    const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
+      forcedQuestion: approvalQuestion,
+    });
     const runningDetail = pickRunningDetail({
       currentStep: rollout.progress?.currentStep || '',
       summary: rollout.lastRole === 'user' ? '' : rollout.summary,

@@ -95,6 +95,8 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     const logs = [];
     let lastRole = null;
     let lastAssistantHasToolUse = false;
+    let lastEntryIsPendingTool = false;
+    let pendingToolLabel = '';
     let hasError = false;
     let summary = '';
     let fullSummary = '';
@@ -114,12 +116,19 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         if (obj.type === 'assistant') {
           lastRole = 'assistant';
           lastAssistantHasToolUse = false;
+          lastEntryIsPendingTool = false;
+          pendingToolLabel = '';
           const content = obj.message?.content ?? obj.content;
           if (Array.isArray(content)) {
             for (const block of content) {
               if (block?.type === 'tool_use' && block.name) {
                 lastAssistantHasToolUse = true;
                 lastToolName = block.name;
+                if (block.name !== 'TodoWrite') {
+                  lastEntryIsPendingTool = true;
+                  const label = block.input?.description || block.input?.command || block.name;
+                  pendingToolLabel = truncate(String(label), 100);
+                }
                 if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
                   const todos = block.input.todos;
                   const doneCount = todos.filter((t) => t.status === 'completed').length;
@@ -152,6 +161,8 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
             }
           }
         } else if (obj.type === 'user') {
+          lastEntryIsPendingTool = false;
+          pendingToolLabel = '';
           const txt = extractTextContent(obj.message?.content ?? obj.content);
           if (txt && txt.trim() && !txt.trim().startsWith('<local-command-') && !txt.trim().startsWith('<command-name>')) {
             lastRole = 'user';
@@ -163,6 +174,8 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
             logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
           }
         } else if (obj.type === 'system' && obj.isApiErrorMessage) {
+          lastEntryIsPendingTool = false;
+          pendingToolLabel = '';
           hasError = true;
           const rawErr = obj.content || 'Claude API 오류';
           rawLastAssistant = rawErr;
@@ -179,8 +192,15 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     if (!title && !summary && logs.length === 0) continue;
 
     const ageMs = now - file.mtimeMs;
+    const isAwaitingApproval =
+      lastEntryIsPendingTool &&
+      ageMs >= 15 * 1000 &&
+      ageMs < 24 * 60 * 60 * 1000;
+
     let status = 'done';
-    if (ageMs < 45 * 1000 && (lastRole === 'user' || lastAssistantHasToolUse)) {
+    if (isAwaitingApproval) {
+      status = 'attention';
+    } else if (ageMs < 45 * 1000 && (lastRole === 'user' || lastAssistantHasToolUse)) {
       status = 'running';
     } else if (hasError) {
       status = 'blocked';
@@ -190,8 +210,13 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
 
     const gitInfo = getGitInfo(cwd);
     const sessionId = path.basename(file.path, '.jsonl');
+    const approvalQuestion = isAwaitingApproval
+      ? `실행 승인 대기 중: ${pendingToolLabel || lastToolName || '도구 실행'}`
+      : '';
 
-    const analysis = analyzeAssistantMessage(rawLastAssistant);
+    const analysis = analyzeAssistantMessage(rawLastAssistant, {
+      forcedQuestion: approvalQuestion,
+    });
     const runningDetail = pickRunningDetail({
       currentStep: progress?.currentStep || '',
       summary: lastRole === 'user' ? '' : summary,

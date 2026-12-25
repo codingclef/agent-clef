@@ -13,6 +13,7 @@ import {
 } from '../src/adapters/utils.mjs';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
 import { getSystemMetrics, parseGitPorcelain } from '../src/system.mjs';
 
 function makeTempDir(prefix) {
@@ -302,5 +303,73 @@ test('Antigravity adapter marks stalled pending tool_call as attention/decision 
     assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push yoribook README update/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('Claude adapter marks stalled pending tool_use as attention/decision (awaiting approval)', async () => {
+  const tmpHome = makeTempDir('agentclef-claude-approval-');
+  try {
+    const pastIso = new Date(Date.now() - 60 * 1000).toISOString();
+    const fp = path.join(tmpHome, 'projects', 'demo', 'approval.jsonl');
+    writeJsonl(fp, [
+      { type: 'user', timestamp: pastIso, cwd: tmpHome, message: { content: '배포 스크립트 실행해줘' } },
+      {
+        type: 'assistant',
+        timestamp: pastIso,
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'Bash',
+              input: { command: 'git push origin main', description: 'Push commits to origin main' },
+            },
+          ],
+        },
+      },
+    ]);
+    const pastDate = new Date(Date.now() - 60 * 1000);
+    fs.utimesSync(fp, pastDate, pastDate);
+
+    const res = await fetchClaudeTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(res.tasks.length, 1);
+    assert.equal(res.tasks[0].status, 'attention');
+    assert.equal(res.tasks[0].actionType, 'decision');
+    assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push commits to origin main/);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('Codex rollout summary detects pending function_call and clears it on function_call_output', () => {
+  const tmpDir = makeTempDir('agentclef-codex-approval-');
+  try {
+    const fp = path.join(tmpDir, 'rollout.jsonl');
+    const nowIso = new Date().toISOString();
+    writeJsonl(fp, [
+      { type: 'event_msg', timestamp: nowIso, payload: { type: 'user_message', message: '테스트 돌려줘' } },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'function_call',
+          name: 'exec_command',
+          arguments: JSON.stringify({ cmd: 'npm run deploy' }),
+        },
+      },
+    ]);
+
+    const pending = extractCodexRolloutSummary(fp);
+    assert.equal(pending.lastEntryIsPendingTool, true);
+    assert.equal(pending.pendingToolLabel, 'npm run deploy');
+
+    // Append function_call_output -> no longer pending approval
+    fs.appendFileSync(
+      fp,
+      JSON.stringify({ type: 'response_item', timestamp: nowIso, payload: { type: 'function_call_output', output: 'ok' } }) + '\n'
+    );
+    const cleared = extractCodexRolloutSummary(fp);
+    assert.equal(cleared.lastEntryIsPendingTool, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
