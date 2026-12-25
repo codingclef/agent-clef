@@ -266,7 +266,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const logs = [];
     let lastRole = null;
     let lastPlannerHasTools = false;
-    let lastEntryIsPendingTool = false;
+    let pendingToolCount = 0;
     let pendingToolLabel = '';
     let hasRunningStep = false;
     let hasError = false;
@@ -303,7 +303,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         if (obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT') {
           lastRole = 'user';
           lastPlannerHasTools = false;
-          lastEntryIsPendingTool = false;
+          pendingToolCount = 0;
           pendingToolLabel = '';
           hasRunningStep = false;
           hasError = false;
@@ -318,8 +318,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           }
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
           if (obj.type === 'GENERIC') {
-            lastEntryIsPendingTool = false;
-            pendingToolLabel = '';
+            pendingToolCount = Math.max(0, pendingToolCount - 1);
+            if (pendingToolCount === 0) pendingToolLabel = '';
             if (
               obj.status === 'RUNNING' &&
               !(typeof obj.content === 'string' && obj.content.includes('Tool is running as a background task'))
@@ -332,7 +332,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastRole = 'assistant';
           const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
           lastPlannerHasTools = toolCalls.length > 0;
-          lastEntryIsPendingTool = toolCalls.length > 0;
+          pendingToolCount = toolCalls.length;
           pendingToolLabel = '';
           if (obj.status === 'DONE' && toolCalls.length === 0) {
             hasRunningStep = false;
@@ -407,7 +407,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const ageMs = now - item.mtimeMs;
     const isDbRunning = summaryMeta?.status === 'CASCADE_RUN_STATUS_RUNNING';
     const isAwaitingApproval =
-      lastEntryIsPendingTool &&
+      pendingToolCount > 0 &&
       ageMs >= 15 * 1000 &&
       ageMs < 24 * 60 * 60 * 1000 &&
       (isDbRunning || !summaryMeta);

@@ -319,8 +319,17 @@ test('Antigravity adapter marks stalled pending tool_call as attention/decision 
         created_at: pastIso,
         content: '',
         tool_calls: [
+          { name: 'update_focus', args: { focus: '"진행 중"' } },
           { name: 'run_command', args: { toolSummary: '"Push yoribook README update"' } },
         ],
+      },
+      // Sibling parallel tool (update_focus) already completed, while run_command is still waiting for approval
+      {
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: pastIso,
+        content: 'OK',
       },
     ]);
     // Backdate mtime by 60 seconds to simulate waiting on user approval prompt
