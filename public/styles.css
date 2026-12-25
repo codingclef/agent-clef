@@ -215,6 +215,15 @@ body {
   flex-wrap: wrap;
 }
 
+.select-input.lang-select {
+  width: auto;
+  padding: 5px 8px;
+  font-size: 12px;
+  background: var(--surface);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
 .btn {
   border: 1px solid var(--border);
   background: var(--surface);

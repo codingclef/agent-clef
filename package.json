@@ -8,6 +8,9 @@
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "setup": "node scripts/setup.mjs",
+    "autostart:install": "node scripts/autostart.mjs install",
+    "autostart:uninstall": "node scripts/autostart.mjs uninstall",
+    "autostart:status": "node scripts/autostart.mjs status",
     "test": "node --test tests/*.test.mjs"
   },
   "engines": {

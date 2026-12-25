@@ -23,6 +23,7 @@ import {
   parseGitPorcelain,
 } from '../src/system.mjs';
 import { applyGlobalRules, getSetupStatus, RULE_MARKER } from '../src/setup.mjs';
+import { buildLaunchAgentPlist } from '../scripts/autostart.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -467,4 +468,29 @@ test('isManagedWorktree allows only ~/.agentclef/worktrees paths and git diff re
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test('buildLaunchAgentPlist generates valid macOS launchd plist with node path and KeepAlive', () => {
+  const plist = buildLaunchAgentPlist({
+    nodePath: '/opt/homebrew/bin/node',
+    projectRoot: '/tmp/agent-clef',
+    port: 4173,
+    envPath: '/opt/homebrew/bin:/usr/bin:/bin',
+    logPath: '/tmp/agentclef.log',
+  });
+  assert.match(plist, /com\.agentclef\.dashboard/);
+  assert.match(plist, /\/opt\/homebrew\/bin\/node/);
+  assert.match(plist, /\/tmp\/agent-clef\/src\/server\.mjs/);
+  assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
+});
+
+test('i18n dictionary has matching keys across ko, ja, and en', () => {
+  const src = fs.readFileSync(new URL('../public/i18n.js', import.meta.url), 'utf8');
+  const win = {};
+  new Function('window', src)(win);
+  const { ko, ja, en } = win.AGENTCLEF_I18N;
+  const koKeys = Object.keys(ko).sort();
+  assert.deepEqual(Object.keys(ja).sort(), koKeys);
+  assert.deepEqual(Object.keys(en).sort(), koKeys);
 });

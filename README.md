@@ -28,9 +28,10 @@ PORT=4200 npm start
 1. 이 폴더를 개인 Git(Private repo)에 push
 2. 회사 맥북에서 `git clone` 후:
    ```bash
-   npm run setup   # 설치된 에이전트 글로벌 규칙에 상태 태그 자동 등록 (선택)
-   npm start
+   npm run setup              # 설치된 에이전트 글로벌 규칙에 상태 태그 자동 등록
+   npm run autostart:install  # macOS 로그인 시 백그라운드 자동 실행 등록 (선택)
    ```
+   *(수동 실행만 원하면 `npm start`, 자동 실행 해제는 `npm run autostart:uninstall`, 상태 확인은 `npm run autostart:status`)*
 3. `npm run setup`을 잊고 바로 `npm start`를 실행해도, 대시보드 상단에 **1클릭 자동 등록** 배너가 자동으로 뜹니다.
 4. 회사 맥북의 `~/.codex`, `~/.claude`, `~/.gemini/antigravity`가 자동으로 감지됩니다.
 

@@ -1,13 +1,41 @@
-const STATUS_META = {
-  attention: { label: '내 차례', order: 0, title: '내 차례 — 확인 · 결정 필요', desc: '에이전트가 응답을 마쳤거나 내 확인을 기다립니다.' },
-  blocked:   { label: '막힘',    order: 1, title: '막힘 / 오류', desc: '오류나 중단이 감지된 세션입니다.' },
-  running:   { label: '진행 중', order: 2, title: '진행 중', desc: '현재 활발하게 작업 중인 세션입니다.' },
-  done:      { label: '완료',    order: 3, title: '최근 완료', desc: '작업이 끝났거나 마무리된 세션입니다.' },
-};
+const I18N = window.AGENTCLEF_I18N || { ko: {} };
+
+function t(key, vars = {}) {
+  const dict = I18N[state.lang] || I18N.ko || {};
+  let text = dict[key] ?? I18N.ko?.[key] ?? key;
+  for (const [k, v] of Object.entries(vars)) {
+    text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+  }
+  return text;
+}
+
+function getStatusMeta(key) {
+  const orderMap = { attention: 0, blocked: 1, running: 2, done: 3 };
+  const k = key in orderMap ? key : 'done';
+  return {
+    order: orderMap[k],
+    label: t(`status_${k}_label`),
+    title: t(`status_${k}_title`),
+    desc: t(`status_${k}_desc`),
+  };
+}
+
+function applyStaticTranslations() {
+  document.documentElement.lang = state.lang;
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    const key = el.dataset.i18n;
+    if (key) el.textContent = t(key);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+    const key = el.dataset.i18nPlaceholder;
+    if (key) el.placeholder = t(key);
+  });
+}
 
 const EPIC_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#a855f7', '#ec4899'];
 
 const state = {
+  lang: localStorage.getItem('agentclef_lang') || 'ko',
   tasks: [],
   epics: [],
   knownRepos: [],
@@ -139,18 +167,32 @@ function escapeHtml(str) {
 function formatRelativeTime(tsMs) {
   if (!tsMs) return '-';
   const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
-  if (diffSec < 30) return '방금 전';
-  if (diffSec < 60) return `${diffSec}초 전`;
+  if (diffSec < 30) return t('just_now');
+  if (diffSec < 60) return t('sec_ago', { n: diffSec });
   const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min}분 전`;
+  if (min < 60) return t('min_ago', { n: min });
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}시간 전`;
-  return `${Math.floor(hr / 24)}일 전`;
+  if (hr < 24) return t('hr_ago', { n: hr });
+  return t('day_ago', { n: Math.floor(hr / 24) });
 }
 
 function formatElapsed(startMs, endMs) {
   if (!startMs || !endMs || endMs < startMs) return '-';
   const sec = Math.floor((endMs - startMs) / 1000);
+  if (state.lang === 'en') {
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m ${sec % 60}s`;
+    const hr = Math.floor(min / 60);
+    return `${hr}h ${min % 60}m`;
+  }
+  if (state.lang === 'ja') {
+    if (sec < 60) return `${sec}秒`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}分 ${sec % 60}秒`;
+    const hr = Math.floor(min / 60);
+    return `${hr}時間 ${min % 60}分`;
+  }
   if (sec < 60) return `${sec}초`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}분 ${sec % 60}초`;
@@ -185,15 +227,15 @@ function showToast(msg, { undo } = {}) {
     const undoBtn = document.createElement('button');
     undoBtn.type = 'button';
     undoBtn.className = 'toast-undo-btn';
-    undoBtn.textContent = '되돌리기';
+    undoBtn.textContent = t('btn_undo');
     undoBtn.addEventListener('click', async () => {
       undoBtn.disabled = true;
       dismiss();
       try {
         await undo();
-        showToast('변경사항을 되돌렸습니다.');
+        showToast(t('toast_undone'));
       } catch (err) {
-        showToast(`되돌리기 실패: ${err.message}`);
+        showToast(`${err.message}`);
       }
     });
     el.appendChild(undoBtn);
@@ -263,7 +305,7 @@ function updateHeaderAndKpis() {
   pillsEl.innerHTML = Object.entries(state.adapters || {})
     .map(([name, info]) => {
       const cls = info.available ? 'adapter-pill' : 'adapter-pill off';
-      const label = info.available ? `${name} ${info.count}` : `${name} 미설치`;
+      const label = info.available ? `${name} ${info.count}` : t('adapter_off', { name });
       return `<span class="${cls}" title="${escapeHtml(info.source || '')}">${label}</span>`;
     })
     .join('');
@@ -286,7 +328,7 @@ function updateHeaderAndKpis() {
 
   // Notify button label
   const notifyBtn = document.getElementById('btn-toggle-notify');
-  notifyBtn.textContent = state.settings?.notifyMacOS ? '알림 ON' : '알림 OFF';
+  notifyBtn.textContent = state.settings?.notifyMacOS ? t('notify_on') : t('notify_off');
 
   // View tabs active state
   document.querySelectorAll('.view-tab').forEach((btn) => {
@@ -308,7 +350,7 @@ function updateHeaderAndKpis() {
   const missingAgents = state.setup?.missing || [];
   if (missingAgents.length > 0 && !state.setupBannerDismissed) {
     document.getElementById('setup-banner-text').textContent =
-      `💡 이 맥북의 ${missingAgents.join(' · ')} 글로벌 규칙에 AgentClef 상태 태그가 아직 등록되지 않았습니다.`;
+      t('setup_banner_msg', { agents: missingAgents.join(' · ') });
     setupBanner.classList.remove('hidden');
   } else {
     setupBanner.classList.add('hidden');
@@ -317,12 +359,12 @@ function updateHeaderAndKpis() {
   // Filter banner
   const banner = document.getElementById('filter-banner');
   const activeFilters = [];
-  if (state.statusFilter) activeFilters.push(`상태: ${STATUS_META[state.statusFilter].label}`);
-  if (state.agentFilter !== 'all') activeFilters.push(`에이전트: ${state.agentFilter}`);
-  if (state.search.trim()) activeFilters.push(`검색: "${state.search.trim()}"`);
+  if (state.statusFilter) activeFilters.push(getStatusMeta(state.statusFilter).label);
+  if (state.agentFilter !== 'all') activeFilters.push(state.agentFilter);
+  if (state.search.trim()) activeFilters.push(`"${state.search.trim()}"`);
 
   if (activeFilters.length > 0) {
-    document.getElementById('filter-banner-text').textContent = `적용된 필터 — ${activeFilters.join(' · ')}`;
+    document.getElementById('filter-banner-text').textContent = activeFilters.join(' · ');
     banner.classList.remove('hidden');
   } else {
     banner.classList.add('hidden');
@@ -330,7 +372,7 @@ function updateHeaderAndKpis() {
 }
 
 function renderTaskCard(task, { showRepo = true } = {}) {
-  const st = STATUS_META[task.status] || STATUS_META.done;
+  const st = getStatusMeta(task.status);
   const epic = state.epics.find((e) => e.id === task.epicId);
   const prLinks = Array.isArray(task.prLinks) ? task.prLinks : [];
 
@@ -338,33 +380,33 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   let actionBadgeHtml = '';
   if (task.status === 'attention') {
     if (task.actionType === 'decision') {
-      actionBadgeHtml = `<span class="badge badge-decision">💬 답변 · 결정 필요</span>`;
+      actionBadgeHtml = `<span class="badge badge-decision">${t('badge_decision')}</span>`;
     } else {
-      actionBadgeHtml = `<span class="badge badge-review">✅ 결과 확인</span>`;
+      actionBadgeHtml = `<span class="badge badge-review">${t('badge_review')}</span>`;
     }
   }
 
   // Status-specific at-a-glance callout
-  let calloutLabel = '요약';
+  let calloutLabel = t('callout_done');
   let calloutVariant = 'done';
   let calloutText = task.actionHighlight || task.summary || '-';
 
   if (task.status === 'attention') {
     if (task.actionType === 'decision') {
-      calloutLabel = '필요한 액션';
+      calloutLabel = t('callout_decision');
       calloutVariant = 'decision';
     } else {
-      calloutLabel = '완료 보고';
+      calloutLabel = t('callout_review');
       calloutVariant = 'review';
     }
   } else if (task.status === 'running') {
-    calloutLabel = '현재 작업';
+    calloutLabel = t('callout_running');
     calloutVariant = 'running';
   } else if (task.status === 'blocked') {
-    calloutLabel = '중단 / 오류';
+    calloutLabel = t('callout_blocked');
     calloutVariant = 'blocked';
   } else {
-    calloutLabel = '완료 결과';
+    calloutLabel = t('callout_done');
     calloutVariant = 'done';
   }
 
@@ -372,7 +414,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   let progressHtml = '';
   if (task.progress && task.progress.total > 0) {
     const pct = Math.min(100, Math.round((task.progress.done / task.progress.total) * 100));
-    const stepText = `${task.progress.done}/${task.progress.total} 단계`;
+    const stepText = t('step_progress', { done: task.progress.done, total: task.progress.total });
     progressHtml = `
       <div class="card-progress">
         <div class="progress-track"><div class="progress-fill is-${calloutVariant}" style="width:${pct}%"></div></div>
@@ -395,7 +437,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
 
   const quickAckHtml =
     task.status === 'attention' && !task.archived
-      ? `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}" title="확인 완료 처리 (새 활동 시 자동 재활성화)">✓ 확인</button>`
+      ? `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}">${t('btn_ack')}</button>`
       : '';
 
   return `
@@ -409,7 +451,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             </span>
             ${actionBadgeHtml}
             <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
-            ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">⚡ 웹 실행 중</span>` : ''}
+            ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
           </div>
           <span class="mono muted" style="font-size:11px;flex-shrink:0;">${formatRelativeTime(task.updatedAt)}</span>
@@ -435,8 +477,8 @@ function renderTaskCard(task, { showRepo = true } = {}) {
       <div class="card-footer">
         <span class="truncate" style="flex:1;min-width:0;">
           ${showRecentPrompt
-            ? `<span class="muted">최근 지시:</span> ${escapeHtml(task.lastUserPrompt)}`
-            : `<span class="mono">소요 ${formatElapsed(task.createdAt, task.updatedAt)}</span>`}
+            ? `<span class="muted">${t('recent_prompt_prefix')}</span> ${escapeHtml(task.lastUserPrompt)}`
+            : `<span class="mono">${t('elapsed_prefix')} ${formatElapsed(task.createdAt, task.updatedAt)}</span>`}
         </span>
         ${quickAckHtml}
       </div>
@@ -451,19 +493,19 @@ function renderBoard() {
   if (state.view === 'archive') {
     const items = filterTasks(getArchivedTasks());
     if (items.length === 0) {
-      root.innerHTML = `<div class="empty-state">아카이브된 Task가 없습니다.</div>`;
+      root.innerHTML = `<div class="empty-state">${t('empty_archive')}</div>`;
       return;
     }
     root.innerHTML = `
       <div class="section-group">
         <div class="section-header">
           <div class="section-title-wrap">
-            <h2 class="section-title">완료 · 아카이브된 Task</h2>
+            <h2 class="section-title">${t('archive_title')}</h2>
             <span class="count-badge">${items.length}</span>
           </div>
-          <span class="muted" style="font-size:12px;">카드를 클릭해 상세 로그를 보거나 보드로 복원할 수 있습니다.</span>
+          <span class="muted" style="font-size:12px;">${t('archive_desc')}</span>
         </div>
-        <div class="card-grid">${items.map((t) => renderTaskCard(t)).join('')}</div>
+        <div class="card-grid">${items.map((tItem) => renderTaskCard(tItem)).join('')}</div>
       </div>
     `;
     bindCardClicks();
@@ -474,8 +516,8 @@ function renderBoard() {
   if (items.length === 0) {
     root.innerHTML = `
       <div class="empty-state">
-        표시할 활성 Task가 없습니다.<br/>
-        <span style="font-size:12px;">Codex · Claude · Antigravity에서 작업을 시작하면 자동으로 감지됩니다.</span>
+        ${t('empty_active')}<br/>
+        <span style="font-size:12px;">${t('empty_active_sub')}</span>
       </div>
     `;
     return;
@@ -485,7 +527,7 @@ function renderBoard() {
     const order = ['attention', 'blocked', 'running', 'done'];
     root.innerHTML = order
       .map((key) => {
-        const groupItems = items.filter((t) => t.status === key);
+        const groupItems = items.filter((item) => item.status === key);
         if (groupItems.length === 0) return '';
         if (key === 'attention') {
           groupItems.sort((a, b) => {
@@ -495,7 +537,7 @@ function renderBoard() {
             return (b.updatedAt || 0) - (a.updatedAt || 0);
           });
         }
-        const meta = STATUS_META[key];
+        const meta = getStatusMeta(key);
         const gridClass = key === 'attention' || key === 'blocked' ? 'card-grid wide' : 'card-grid';
         return `
           <div class="section-group">
@@ -507,29 +549,29 @@ function renderBoard() {
               </div>
               <span class="muted" style="font-size:12px;">${meta.desc}</span>
             </div>
-            <div class="${gridClass}">${groupItems.map((t) => renderTaskCard(t)).join('')}</div>
+            <div class="${gridClass}">${groupItems.map((item) => renderTaskCard(item)).join('')}</div>
           </div>
         `;
       })
       .join('');
   } else if (state.view === 'repo') {
-    const repoNames = [...new Set(items.map((t) => t.repo))];
+    const repoNames = [...new Set(items.map((item) => item.repo))];
     root.innerHTML = repoNames
       .map((repo) => {
         const groupItems = items
-          .filter((t) => t.repo === repo)
-          .sort((a, b) => STATUS_META[a.status].order - STATUS_META[b.status].order);
-        const needCount = groupItems.filter((t) => t.status === 'attention' || t.status === 'blocked').length;
+          .filter((item) => item.repo === repo)
+          .sort((a, b) => getStatusMeta(a.status).order - getStatusMeta(b.status).order);
+        const needCount = groupItems.filter((item) => item.status === 'attention' || item.status === 'blocked').length;
         return `
           <div class="section-group group-box">
             <div class="section-header">
               <div class="section-title-wrap">
                 <h2 class="section-title mono">${escapeHtml(repo)}</h2>
-                <span class="count-badge">${groupItems.length}개 세션</span>
+                <span class="count-badge">${t('repo_sessions', { n: groupItems.length })}</span>
               </div>
-              ${needCount > 0 ? `<span style="font-size:12px;color:var(--attention);font-weight:600;">확인 필요 ${needCount}건</span>` : `<span class="muted" style="font-size:12px;">정상</span>`}
+              ${needCount > 0 ? `<span style="font-size:12px;color:var(--attention);font-weight:600;">${t('repo_need_check', { n: needCount })}</span>` : `<span class="muted" style="font-size:12px;">${t('repo_ok')}</span>`}
             </div>
-            <div class="card-grid">${groupItems.map((t) => renderTaskCard(t, { showRepo: false })).join('')}</div>
+            <div class="card-grid">${groupItems.map((item) => renderTaskCard(item, { showRepo: false })).join('')}</div>
           </div>
         `;
       })
@@ -537,8 +579,8 @@ function renderBoard() {
   } else if (state.view === 'epic') {
     const sections = state.epics.map((epic) => {
       const groupItems = items
-        .filter((t) => t.epicId === epic.id)
-        .sort((a, b) => STATUS_META[a.status].order - STATUS_META[b.status].order);
+        .filter((item) => item.epicId === epic.id)
+        .sort((a, b) => getStatusMeta(a.status).order - getStatusMeta(b.status).order);
       return `
         <div class="section-group group-box">
           <div class="section-header">
@@ -548,27 +590,27 @@ function renderBoard() {
               <span class="count-badge">${groupItems.length}</span>
               ${epic.description ? `<span class="muted" style="font-size:12px;">— ${escapeHtml(epic.description)}</span>` : ''}
             </div>
-            <button class="btn btn-ghost btn-delete-epic" data-epic-id="${escapeHtml(epic.id)}">Epic 삭제</button>
+            <button class="btn btn-ghost btn-delete-epic" data-epic-id="${escapeHtml(epic.id)}">${t('btn_delete_epic')}</button>
           </div>
           ${groupItems.length > 0
-            ? `<div class="card-grid">${groupItems.map((t) => renderTaskCard(t)).join('')}</div>`
-            : `<div class="muted" style="font-size:12px;padding:10px 4px;">아직 배정된 Task가 없습니다. Task 카드를 클릭해 이 Epic으로 지정해보세요.</div>`
+            ? `<div class="card-grid">${groupItems.map((item) => renderTaskCard(item)).join('')}</div>`
+            : `<div class="muted" style="font-size:12px;padding:10px 4px;">${t('no_epic_tasks')}</div>`
           }
         </div>
       `;
     });
 
-    const unassigned = items.filter((t) => !t.epicId || !state.epics.some((e) => e.id === t.epicId));
+    const unassigned = items.filter((item) => !item.epicId || !state.epics.some((e) => e.id === item.epicId));
     sections.push(`
       <div class="section-group group-box">
         <div class="section-header">
           <div class="section-title-wrap">
-            <h2 class="section-title">미분류 Task</h2>
+            <h2 class="section-title">${t('unassigned_epic')}</h2>
             <span class="count-badge">${unassigned.length}</span>
           </div>
-          <span class="muted" style="font-size:12px;">카드를 클릭해 원하는 Epic에 묶을 수 있습니다.</span>
+          <span class="muted" style="font-size:12px;">${t('unassigned_epic_desc')}</span>
         </div>
-        <div class="card-grid">${unassigned.map((t) => renderTaskCard(t)).join('')}</div>
+        <div class="card-grid">${unassigned.map((item) => renderTaskCard(item)).join('')}</div>
       </div>
     `);
 
@@ -621,12 +663,12 @@ function bindCardClicks() {
 }
 
 function renderDrawerDynamic(task) {
-  const st = STATUS_META[task.status] || STATUS_META.done;
+  const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
     <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
-    ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">⚡ 웹 실행 중</span>` : ''}
-    ${task.archived ? `<span class="badge">아카이브됨</span>` : ''}
+    ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
+    ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
@@ -642,7 +684,7 @@ function renderDrawerDynamic(task) {
   doneBtn.classList.toggle('hidden', !needsAck);
 
   const archiveBtn = document.getElementById('btn-drawer-archive');
-  archiveBtn.textContent = task.archived ? '보드로 복원' : '아카이브';
+  archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
 
   // Approval waiting banner
   const approvalBanner = document.getElementById('drawer-approval-banner');
@@ -654,7 +696,7 @@ function renderDrawerDynamic(task) {
   if (isApprovalWait) {
     document.getElementById('drawer-approval-detail').textContent = task.actionHighlight;
     document.getElementById('btn-approval-jump').textContent =
-      task.agent === 'Gemini' ? '▶ Antigravity로 이동' : `▶ ${task.agent} 터미널 열기`;
+      task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
   }
 
   // Managed Worktree cleanup button
@@ -666,13 +708,13 @@ function renderDrawerDynamic(task) {
   const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
   timelineSec.classList.toggle('hidden', turns.length === 0);
   if (turns.length > 0) {
-    document.getElementById('drawer-timeline-count').textContent = `최근 ${turns.length}개 메시지`;
+    document.getElementById('drawer-timeline-count').textContent = t('timeline_count', { n: turns.length });
     timelineEl.innerHTML = turns
       .map(
         (turn) => `
         <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
           <div class="timeline-turn-meta">
-            <strong>${turn.role === 'user' ? '👤 나' : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
             <span class="mono">${escapeHtml(turn.time || '')}</span>
           </div>
           <div>${escapeHtml(turn.text)}</div>
@@ -879,11 +921,11 @@ function openDrawer(taskId) {
   // Quick action buttons
   const resumeBtn = document.getElementById('btn-open-resume');
   if (task.agent === 'Codex') {
-    resumeBtn.textContent = '▶ 터미널에서 Codex 이어하기';
+    resumeBtn.textContent = t('open_codex_resume');
   } else if (task.agent === 'Claude') {
-    resumeBtn.textContent = '▶ 터미널에서 Claude 이어하기';
+    resumeBtn.textContent = t('open_claude_resume');
   } else {
-    resumeBtn.textContent = '▶ Antigravity 열기';
+    resumeBtn.textContent = t('open_antigravity');
   }
   const hasCwd = Boolean(task.cwd);
   document.getElementById('btn-open-finder').disabled = !hasCwd;
@@ -892,7 +934,7 @@ function openDrawer(taskId) {
 
   // Footer buttons
   const archiveBtn = document.getElementById('btn-drawer-archive');
-  archiveBtn.textContent = task.archived ? '보드로 복원' : '아카이브';
+  archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
 
   // Approval waiting banner
   const approvalBanner = document.getElementById('drawer-approval-banner');
@@ -904,7 +946,7 @@ function openDrawer(taskId) {
   if (isApprovalWait) {
     document.getElementById('drawer-approval-detail').textContent = task.actionHighlight;
     document.getElementById('btn-approval-jump').textContent =
-      task.agent === 'Gemini' ? '▶ Antigravity로 이동' : `▶ ${task.agent} 터미널 열기`;
+      task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
   }
 
   // Managed Worktree cleanup button
@@ -916,13 +958,13 @@ function openDrawer(taskId) {
   const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
   timelineSec.classList.toggle('hidden', turns.length === 0);
   if (turns.length > 0) {
-    document.getElementById('drawer-timeline-count').textContent = `최근 ${turns.length}개 메시지`;
+    document.getElementById('drawer-timeline-count').textContent = t('timeline_count', { n: turns.length });
     timelineEl.innerHTML = turns
       .map(
         (turn) => `
         <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
           <div class="timeline-turn-meta">
-            <strong>${turn.role === 'user' ? '👤 나' : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
             <span class="mono">${escapeHtml(turn.time || '')}</span>
           </div>
           <div>${escapeHtml(turn.text)}</div>
@@ -1535,6 +1577,21 @@ bindImageInputHandlers({
   listKey: 'newTaskImages',
   containerId: 'new-task-image-list',
 });
+
+const langSelect = document.getElementById('lang-select');
+langSelect.value = state.lang;
+langSelect.addEventListener('change', (e) => {
+  state.lang = e.target.value || 'ko';
+  localStorage.setItem('agentclef_lang', state.lang);
+  applyStaticTranslations();
+  renderBoard();
+  if (state.selectedTaskId) {
+    const cur = state.tasks.find((item) => item.id === state.selectedTaskId);
+    if (cur) renderDrawerDynamic(cur);
+  }
+});
+
+applyStaticTranslations();
 
 // Restore saved theme
 const savedTheme = localStorage.getItem('agentclef_theme');

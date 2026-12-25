@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const LABEL = 'com.agentclef.dashboard';
+const PLIST_PATH = path.join(os.homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
+const LOG_PATH = path.join(os.homedir(), 'Library', 'Logs', 'agentclef.log');
+
+function xmlEscape(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function buildLaunchAgentPlist({
+  nodePath = process.execPath,
+  projectRoot = PROJECT_ROOT,
+  port = Number(process.env.PORT || 4173),
+  envPath = process.env.PATH || '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+  logPath = LOG_PATH,
+} = {}) {
+  const serverScript = path.join(projectRoot, 'src', 'server.mjs');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(nodePath)}</string>
+    <string>${xmlEscape(serverScript)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(projectRoot)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PORT</key>
+    <string>${port}</string>
+    <key>PATH</key>
+    <string>${xmlEscape(envPath)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(logPath)}</string>
+</dict>
+</plist>
+`;
+}
+
+function runLaunchctl(args) {
+  try {
+    return execFileSync('launchctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    return String(err.stderr || err.message || '');
+  }
+}
+
+function main() {
+  if (process.platform !== 'darwin') {
+    console.error('macOS(darwin) 환경에서만 launchd 자동 실행을 지원합니다.');
+    process.exit(1);
+  }
+
+  const action = (process.argv[2] || 'status').toLowerCase();
+
+  if (action === 'install') {
+    fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
+    fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
+    // Unload existing if present
+    if (fs.existsSync(PLIST_PATH)) {
+      runLaunchctl(['unload', PLIST_PATH]);
+    }
+    fs.writeFileSync(PLIST_PATH, buildLaunchAgentPlist(), 'utf8');
+    runLaunchctl(['load', '-w', PLIST_PATH]);
+    console.log(`\n  ✅ AgentClef 로그인 시 자동 실행이 등록되었습니다.`);
+    console.log(`     - Plist: ${PLIST_PATH}`);
+    console.log(`     - Log:   ${LOG_PATH}`);
+    console.log(`     - URL:   http://localhost:${process.env.PORT || 4173}\n`);
+    return;
+  }
+
+  if (action === 'uninstall') {
+    if (fs.existsSync(PLIST_PATH)) {
+      runLaunchctl(['unload', '-w', PLIST_PATH]);
+      fs.unlinkSync(PLIST_PATH);
+      console.log(`\n  🗑️ AgentClef 자동 실행 등록을 해제했습니다 (${PLIST_PATH}).\n`);
+    } else {
+      console.log('\n  ℹ️ 등록된 AgentClef 자동 실행 설정이 없습니다.\n');
+    }
+    return;
+  }
+
+  // status
+  const installed = fs.existsSync(PLIST_PATH);
+  const loaded = runLaunchctl(['list']).includes(LABEL);
+  console.log(`\n  🎼 AgentClef 자동 실행 상태`);
+  console.log(`     - 등록 파일: ${installed ? `있음 (${PLIST_PATH})` : '없음'}`);
+  console.log(`     - 실행 상태: ${loaded ? '활성 (launchd 로드됨)' : '비활성'}\n`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

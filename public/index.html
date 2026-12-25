@@ -16,7 +16,7 @@
         <div>
           <div class="brand-title-row">
             <h1 class="brand-title">AgentClef</h1>
-            <span id="live-pill" class="live-pill"><span class="dot"></span>실시간</span>
+            <span id="live-pill" class="live-pill"><span class="dot"></span><span data-i18n="live">실시간</span></span>
           </div>
           <div class="brand-sub-row">
             <div id="adapter-pills" class="adapter-pills"></div>
@@ -26,17 +26,22 @@
       </div>
 
       <nav class="view-tabs" role="tablist" aria-label="보드 보기 전환">
-        <button data-view="status" class="view-tab active">상태별</button>
-        <button data-view="repo" class="view-tab">리포별</button>
-        <button data-view="epic" class="view-tab">Epic별</button>
-        <button data-view="archive" class="view-tab">아카이브 <span id="archive-count" class="tab-count">0</span></button>
+        <button data-view="status" class="view-tab active" data-i18n="tab_status">상태별</button>
+        <button data-view="repo" class="view-tab" data-i18n="tab_repo">리포별</button>
+        <button data-view="epic" class="view-tab" data-i18n="tab_epic">Epic별</button>
+        <button data-view="archive" class="view-tab"><span data-i18n="tab_archive">아카이브</span> <span id="archive-count" class="tab-count">0</span></button>
       </nav>
 
       <div class="topbar-actions">
-        <button id="btn-new-task" class="btn btn-primary">+ 새 Task</button>
-        <button id="btn-new-epic" class="btn btn-ghost">+ 새 Epic</button>
-        <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트">🔔 알림 테스트</button>
+        <button id="btn-new-task" class="btn btn-primary" data-i18n="btn_new_task">+ 새 Task</button>
+        <button id="btn-new-epic" class="btn btn-ghost" data-i18n="btn_new_epic">+ 새 Epic</button>
+        <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트" data-i18n="btn_test_notify">🔔 알림 테스트</button>
         <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
+        <select id="lang-select" class="select-input lang-select" aria-label="Language">
+          <option value="ko">한국어</option>
+          <option value="ja">日本語</option>
+          <option value="en">EN</option>
+        </select>
         <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
       </div>
     </div>
@@ -46,27 +51,27 @@
     <section class="controls-row">
       <div class="kpi-grid">
         <button class="kpi-card" data-status="attention">
-          <div class="kpi-label"><span>내 차례 (확인 필요)</span><span class="status-dot dot-attention"></span></div>
+          <div class="kpi-label"><span data-i18n="kpi_attention">내 차례 (확인 필요)</span><span class="status-dot dot-attention"></span></div>
           <div id="kpi-attention" class="kpi-value">0</div>
         </button>
         <button class="kpi-card" data-status="running">
-          <div class="kpi-label"><span>진행 중</span><span class="status-dot dot-running"></span></div>
+          <div class="kpi-label"><span data-i18n="kpi_running">진행 중</span><span class="status-dot dot-running"></span></div>
           <div id="kpi-running" class="kpi-value">0</div>
         </button>
         <button class="kpi-card" data-status="blocked">
-          <div class="kpi-label"><span>막힘 / 오류</span><span class="status-dot dot-blocked"></span></div>
+          <div class="kpi-label"><span data-i18n="kpi_blocked">막힘 / 오류</span><span class="status-dot dot-blocked"></span></div>
           <div id="kpi-blocked" class="kpi-value">0</div>
         </button>
         <button class="kpi-card" data-status="done">
-          <div class="kpi-label"><span>완료</span><span class="status-dot dot-done"></span></div>
+          <div class="kpi-label"><span data-i18n="kpi_done">완료</span><span class="status-dot dot-done"></span></div>
           <div id="kpi-done" class="kpi-value">0</div>
         </button>
       </div>
 
       <div class="filter-bar">
-        <input id="search-input" type="search" class="search-input" placeholder="제목, 리포, 브랜치, 메모 검색..." />
+        <input id="search-input" type="search" class="search-input" data-i18n-placeholder="search_placeholder" placeholder="제목, 리포, 브랜치, 메모 검색..." />
         <div class="agent-filter" role="group" aria-label="에이전트 필터">
-          <button data-agent="all" class="chip active">전체</button>
+          <button data-agent="all" class="chip active" data-i18n="filter_all">전체</button>
           <button data-agent="Codex" class="chip">Codex</button>
           <button data-agent="Claude" class="chip">Claude</button>
           <button data-agent="Gemini" class="chip">Gemini</button>
@@ -77,14 +82,14 @@
     <div id="setup-banner" class="setup-banner hidden">
       <span id="setup-banner-text"></span>
       <div class="setup-banner-actions">
-        <button id="btn-apply-setup-rules" class="btn btn-primary btn-sm">1클릭 자동 등록</button>
-        <button id="btn-dismiss-setup-banner" class="btn btn-ghost btn-sm">나중에</button>
+        <button id="btn-apply-setup-rules" class="btn btn-primary btn-sm" data-i18n="btn_setup_apply">1클릭 자동 등록</button>
+        <button id="btn-dismiss-setup-banner" class="btn btn-ghost btn-sm" data-i18n="btn_setup_later">나중에</button>
       </div>
     </div>
 
     <div id="filter-banner" class="filter-banner hidden">
       <span id="filter-banner-text"></span>
-      <button id="btn-clear-filters" class="link-btn">필터 초기화</button>
+      <button id="btn-clear-filters" class="link-btn" data-i18n="btn_clear_filters">필터 초기화</button>
     </div>
 
     <section id="board-root" class="board-root"></section>
@@ -110,13 +115,13 @@
         </form>
         <div id="drawer-repo-branch" class="drawer-sub mono"></div>
       </div>
-      <button id="btn-close-drawer" class="btn btn-ghost">닫기</button>
+      <button id="btn-close-drawer" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
     </div>
 
     <div class="drawer-body">
       <div id="drawer-approval-banner" class="approval-banner hidden">
         <div class="approval-banner-text">
-          <strong>⚠️ 실행 승인 대기 중</strong>
+          <strong data-i18n="approval_banner_title">⚠️ 실행 승인 대기 중</strong>
           <div id="drawer-approval-detail" class="mono" style="font-size:11.5px;margin-top:2px;"></div>
         </div>
         <button type="button" id="btn-approval-jump" class="btn btn-primary btn-sm">▶ 이동해 승인</button>
@@ -124,63 +129,63 @@
 
       <div class="meta-grid">
         <div class="meta-box">
-          <div class="meta-label">소요 시간</div>
+          <div class="meta-label" data-i18n="meta_elapsed">소요 시간</div>
           <div id="drawer-elapsed" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
-          <div class="meta-label">마지막 활동</div>
+          <div class="meta-label" data-i18n="meta_updated">마지막 활동</div>
           <div id="drawer-updated" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
-          <div class="meta-label">토큰 사용량</div>
+          <div class="meta-label" data-i18n="meta_tokens">토큰 사용량</div>
           <div id="drawer-tokens" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
-          <div class="meta-label">작업 폴더</div>
+          <div class="meta-label" data-i18n="meta_cwd">작업 폴더</div>
           <div id="drawer-cwd" class="meta-value mono truncate">-</div>
         </div>
       </div>
 
       <div class="drawer-section">
-        <div class="field-label">바로가기</div>
+        <div class="field-label" data-i18n="label_quick_actions">바로가기</div>
         <div class="quick-actions">
           <button type="button" id="btn-open-resume" class="btn btn-primary">▶ 세션 이어하기</button>
-          <button type="button" id="btn-open-finder" class="btn btn-ghost">폴더 열기</button>
-          <button type="button" id="btn-open-terminal" class="btn btn-ghost">터미널</button>
-          <button type="button" id="btn-copy-cwd" class="btn btn-ghost">경로 복사</button>
-          <button type="button" id="btn-remove-worktree" class="btn btn-danger hidden" title="AgentClef가 만든 격리 Worktree 삭제">🌿 Worktree 정리</button>
+          <button type="button" id="btn-open-finder" class="btn btn-ghost" data-i18n="btn_open_finder">폴더 열기</button>
+          <button type="button" id="btn-open-terminal" class="btn btn-ghost" data-i18n="btn_open_terminal">터미널</button>
+          <button type="button" id="btn-copy-cwd" class="btn btn-ghost" data-i18n="btn_copy_cwd">경로 복사</button>
+          <button type="button" id="btn-remove-worktree" class="btn btn-danger hidden" title="AgentClef가 만든 격리 Worktree 삭제" data-i18n="btn_remove_worktree">🌿 Worktree 정리</button>
         </div>
       </div>
 
       <div class="drawer-section">
-        <label class="field-label" for="drawer-epic-select">Epic (내 그룹) 지정</label>
+        <label class="field-label" for="drawer-epic-select" data-i18n="label_epic">Epic (내 그룹) 지정</label>
         <select id="drawer-epic-select" class="select-input"></select>
       </div>
 
       <div class="drawer-section">
-        <label class="field-label" for="drawer-status-select">상태 수동 조정</label>
+        <label class="field-label" for="drawer-status-select" data-i18n="label_status_override">상태 수동 조정</label>
         <select id="drawer-status-select" class="select-input">
-          <option value="">자동 감지 사용</option>
-          <option value="attention">내 차례 (확인 필요)</option>
-          <option value="running">진행 중</option>
-          <option value="blocked">막힘 / 오류</option>
-          <option value="done">완료</option>
+          <option value="" data-i18n="opt_auto_detect">자동 감지 사용</option>
+          <option value="attention" data-i18n="kpi_attention">내 차례 (확인 필요)</option>
+          <option value="running" data-i18n="kpi_running">진행 중</option>
+          <option value="blocked" data-i18n="kpi_blocked">막힘 / 오류</option>
+          <option value="done" data-i18n="kpi_done">완료</option>
         </select>
       </div>
 
       <div class="drawer-section">
-        <label class="field-label" for="drawer-note">개인 메모 / Jira · PR 링크</label>
-        <textarea id="drawer-note" class="textarea-input" rows="2" placeholder="메모나 링크를 적어두면 이 맥북에만 저장됩니다..."></textarea>
+        <label class="field-label" for="drawer-note" data-i18n="label_note">개인 메모 / Jira · PR 링크</label>
+        <textarea id="drawer-note" class="textarea-input" rows="2" data-i18n-placeholder="note_placeholder" placeholder="메모나 링크를 적어두면 이 맥북에만 저장됩니다..."></textarea>
       </div>
 
       <div class="drawer-section">
-        <div class="field-label">현재 요약</div>
+        <div class="field-label" data-i18n="label_summary">현재 요약</div>
         <div id="drawer-summary" class="summary-box"></div>
       </div>
 
       <div id="drawer-git-section" class="drawer-section">
         <div class="field-label-row">
-          <span class="field-label">Git 변경 파일 <span class="muted" style="font-weight:400;">(클릭해 Diff 보기)</span></span>
+          <span class="field-label"><span data-i18n="label_git_files">Git 변경 파일</span> <span class="muted" style="font-weight:400;" data-i18n="label_git_hint">(클릭해 Diff 보기)</span></span>
           <div style="display:flex;align-items:center;gap:6px;">
             <span id="drawer-git-stat" class="mono muted" style="font-size:11px;"></span>
             <button type="button" id="btn-refresh-git" class="btn-icon" style="margin-top:0;" title="Git 상태 새로고침">↻</button>
@@ -190,7 +195,7 @@
         <div id="drawer-git-diff-wrap" class="git-diff-wrap hidden">
           <div class="git-diff-header">
             <span id="drawer-git-diff-title" class="mono truncate" style="font-size:11px;"></span>
-            <button type="button" id="btn-close-diff" class="btn btn-ghost btn-sm">닫기</button>
+            <button type="button" id="btn-close-diff" class="btn btn-ghost btn-sm" data-i18n="btn_close">닫기</button>
           </div>
           <pre id="drawer-git-diff-body" class="git-diff-body mono"></pre>
         </div>
@@ -198,7 +203,7 @@
 
       <div id="drawer-timeline-section" class="drawer-section">
         <div class="field-label-row">
-          <span class="field-label">최근 대화</span>
+          <span class="field-label" data-i18n="label_recent_turns">최근 대화</span>
           <span id="drawer-timeline-count" class="mono muted" style="font-size:11px;"></span>
         </div>
         <div id="drawer-timeline" class="timeline-box"></div>
@@ -206,7 +211,7 @@
 
       <div class="drawer-section">
         <div class="field-label-row">
-          <span class="field-label">최근 로그</span>
+          <span class="field-label" data-i18n="label_recent_logs">최근 로그</span>
           <span class="mono muted">read-only tail</span>
         </div>
         <div id="drawer-logs" class="log-box mono"></div>
@@ -214,45 +219,45 @@
 
       <div id="drawer-followup-section" class="drawer-section followup-section">
         <div class="field-label-row">
-          <span class="field-label">후속 지시 전송</span>
+          <span class="field-label" data-i18n="label_followup">후속 지시 전송</span>
           <span id="drawer-live-status" class="live-run-status hidden"></span>
         </div>
 
         <div id="drawer-live-run" class="live-run-box hidden">
           <div class="live-run-header">
             <span id="drawer-live-prompt" class="truncate muted" style="font-size:11.5px;"></span>
-            <button type="button" id="btn-stop-run" class="btn btn-danger hidden">⏹ 중단</button>
+            <button type="button" id="btn-stop-run" class="btn btn-danger hidden" data-i18n="btn_stop">⏹ 중단</button>
           </div>
           <div id="drawer-live-logs" class="log-box live-log-box mono"></div>
         </div>
 
         <form id="drawer-prompt-form" class="prompt-form">
           <div id="drawer-image-list" class="image-chip-list hidden"></div>
-          <textarea id="drawer-prompt-input" class="textarea-input" rows="2" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
+          <textarea id="drawer-prompt-input" class="textarea-input" rows="2" data-i18n-placeholder="followup_placeholder" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
           <input id="drawer-image-file" type="file" accept="image/*" multiple class="hidden" />
           <div class="prompt-actions">
             <div class="prompt-tools">
-              <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)">📎 이미지</button>
+              <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image_short">📎 이미지</button>
               <select id="drawer-permission-mode" class="select-input select-sm" title="CLI 실행 권한 모드">
-                <option value="default">권한: 기본</option>
-                <option value="workspace_auto">권한: 작업공간 자동 승인</option>
-                <option value="readonly">권한: 읽기 전용</option>
+                <option value="default" data-i18n="perm_short_default">권한: 기본</option>
+                <option value="workspace_auto" data-i18n="perm_short_auto">권한: 작업공간 자동 승인</option>
+                <option value="readonly" data-i18n="perm_short_readonly">권한: 읽기 전용</option>
               </select>
             </div>
-            <button type="submit" id="btn-send-prompt" class="btn btn-primary">전송</button>
+            <button type="submit" id="btn-send-prompt" class="btn btn-primary" data-i18n="btn_send">전송</button>
           </div>
           <div id="drawer-prompt-hint" class="muted" style="font-size:11px;">로컬 CLI로 세션에 직접 전송됩니다</div>
         </form>
 
-        <div id="drawer-prompt-unsupported" class="muted hidden" style="font-size:12px;">
-          Gemini(Antigravity) 세션은 상단 <strong>Antigravity 열기</strong>로 앱에서 이어서 작업할 수 있습니다.
+        <div id="drawer-prompt-unsupported" class="muted hidden" style="font-size:12px;" data-i18n="gemini_followup_hint">
+          Gemini(Antigravity) 세션은 상단 Antigravity 열기로 앱에서 이어서 작업할 수 있습니다.
         </div>
       </div>
     </div>
 
     <div class="drawer-footer">
-      <button id="btn-drawer-done" class="btn btn-primary">확인 완료</button>
-      <button id="btn-drawer-archive" class="btn btn-ghost">아카이브</button>
+      <button id="btn-drawer-done" class="btn btn-primary" data-i18n="btn_done">확인 완료</button>
+      <button id="btn-drawer-archive" class="btn btn-ghost" data-i18n="btn_archive">아카이브</button>
     </div>
   </aside>
 
@@ -260,12 +265,12 @@
   <div id="new-task-backdrop" class="backdrop hidden"></div>
   <div id="new-task-modal" class="modal modal-lg hidden" role="dialog" aria-modal="true" aria-labelledby="new-task-modal-title">
     <div class="modal-header">
-      <h2 id="new-task-modal-title">새 Task 시작</h2>
-      <button id="btn-close-new-task" class="btn btn-ghost">닫기</button>
+      <h2 id="new-task-modal-title" data-i18n="modal_new_task_title">새 Task 시작</h2>
+      <button id="btn-close-new-task" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
     </div>
     <form id="new-task-form" class="modal-body">
       <div class="drawer-section">
-        <span class="field-label">에이전트</span>
+        <span class="field-label" data-i18n="label_agent">에이전트</span>
         <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택">
           <button type="button" class="agent-toggle-btn active" data-new-agent="Codex">Codex CLI</button>
           <button type="button" class="agent-toggle-btn" data-new-agent="Claude">Claude CLI</button>
@@ -273,7 +278,7 @@
       </div>
 
       <div class="drawer-section">
-        <label class="field-label" for="new-task-repo-select">작업 폴더 (리포지토리)</label>
+        <label class="field-label" for="new-task-repo-select" data-i18n="label_repo_cwd">작업 폴더 (리포지토리)</label>
         <select id="new-task-repo-select" class="select-input"></select>
         <input id="new-task-cwd-custom" type="text" class="text-input mono hidden" placeholder="예: ~/workspace/my-repo" />
       </div>
@@ -281,46 +286,46 @@
       <div class="drawer-section worktree-box">
         <label class="checkbox-row">
           <input id="new-task-worktree" type="checkbox" />
-          <span>새 Git Worktree로 격리 실행 <span class="muted">(현재 브랜치를 건드리지 않고 병렬 작업)</span></span>
+          <span><span data-i18n="label_worktree">새 Git Worktree로 격리 실행</span> <span class="muted" data-i18n="label_worktree_desc">(현재 브랜치를 건드리지 않고 병렬 작업)</span></span>
         </label>
         <div id="new-task-branch-row" class="hidden">
-          <input id="new-task-branch" type="text" class="text-input mono" placeholder="새 브랜치명 (예: feat/payment-retry)" />
+          <input id="new-task-branch" type="text" class="text-input mono" data-i18n-placeholder="branch_placeholder" placeholder="새 브랜치명 (예: feat/payment-retry)" />
         </div>
       </div>
 
       <div class="modal-two-col">
         <div class="drawer-section">
-          <label class="field-label" for="new-task-title">짧은 제목 (선택)</label>
-          <input id="new-task-title" type="text" class="text-input" maxlength="120" placeholder="비우면 프롬프트 앞부분 사용" />
+          <label class="field-label" for="new-task-title" data-i18n="label_short_title">짧은 제목 (선택)</label>
+          <input id="new-task-title" type="text" class="text-input" maxlength="120" data-i18n-placeholder="title_placeholder" placeholder="비우면 프롬프트 앞부분 사용" />
         </div>
         <div class="drawer-section">
-          <label class="field-label" for="new-task-epic">Epic 지정 (선택)</label>
+          <label class="field-label" for="new-task-epic" data-i18n="label_epic_opt">Epic 지정 (선택)</label>
           <select id="new-task-epic" class="select-input"></select>
         </div>
       </div>
 
       <div class="drawer-section">
-        <label class="field-label" for="new-task-permission">실행 권한 모드</label>
+        <label class="field-label" for="new-task-permission" data-i18n="label_perm_mode">실행 권한 모드</label>
         <select id="new-task-permission" class="select-input">
-          <option value="default">기본 (CLI 기본 승인 정책)</option>
-          <option value="workspace_auto">작업공간 자동 승인 (편집·안전 명령 자동 허용)</option>
-          <option value="readonly">읽기 전용 분석 (파일 수정 없이 조사·계획만)</option>
+          <option value="default" data-i18n="perm_default">기본 (CLI 기본 승인 정책)</option>
+          <option value="workspace_auto" data-i18n="perm_workspace_auto">작업공간 자동 승인 (편집·안전 명령 자동 허용)</option>
+          <option value="readonly" data-i18n="perm_readonly">읽기 전용 분석 (파일 수정 없이 조사·계획만)</option>
         </select>
       </div>
 
       <div class="drawer-section">
         <div class="field-label-row">
-          <label class="field-label" for="new-task-prompt">작업 지시 프롬프트</label>
-          <button type="button" id="btn-new-task-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)">📎 이미지 첨부</button>
+          <label class="field-label" for="new-task-prompt" data-i18n="label_prompt">작업 지시 프롬프트</label>
+          <button type="button" id="btn-new-task-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image">📎 이미지 첨부</button>
         </div>
         <div id="new-task-image-list" class="image-chip-list hidden"></div>
-        <textarea id="new-task-prompt" required class="textarea-input" rows="4" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 실행)"></textarea>
+        <textarea id="new-task-prompt" required class="textarea-input" rows="4" data-i18n-placeholder="new_task_prompt_placeholder" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 실행)"></textarea>
         <input id="new-task-image-file" type="file" accept="image/*" multiple class="hidden" />
       </div>
 
       <div class="modal-footer">
-        <button type="button" id="btn-cancel-new-task" class="btn btn-ghost">취소</button>
-        <button type="submit" id="btn-submit-new-task" class="btn btn-primary">▶ Task 시작</button>
+        <button type="button" id="btn-cancel-new-task" class="btn btn-ghost" data-i18n="btn_cancel">취소</button>
+        <button type="submit" id="btn-submit-new-task" class="btn btn-primary" data-i18n="btn_start_task">▶ Task 시작</button>
       </div>
     </form>
   </div>
@@ -329,29 +334,30 @@
   <div id="epic-modal-backdrop" class="backdrop hidden"></div>
   <div id="epic-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="epic-modal-title">
     <div class="modal-header">
-      <h2 id="epic-modal-title">새 Epic 만들기</h2>
-      <button id="btn-close-epic-modal" class="btn btn-ghost">닫기</button>
+      <h2 id="epic-modal-title" data-i18n="modal_epic_title">새 Epic 만들기</h2>
+      <button id="btn-close-epic-modal" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
     </div>
     <form id="epic-form" class="modal-body">
       <div class="drawer-section">
-        <label class="field-label" for="epic-name">Epic 이름</label>
-        <input id="epic-name" type="text" required class="text-input" placeholder="예: Q4 정산 개편, 환불 API 오픈" />
+        <label class="field-label" for="epic-name" data-i18n="label_epic_name">Epic 이름</label>
+        <input id="epic-name" type="text" required class="text-input" data-i18n-placeholder="epic_name_placeholder" placeholder="예: Q4 정산 개편, 환불 API 오픈" />
       </div>
       <div class="drawer-section">
-        <label class="field-label" for="epic-desc">설명 (선택)</label>
-        <input id="epic-desc" type="text" class="text-input" placeholder="관련 리포지토리나 목표 간단 메모" />
+        <label class="field-label" for="epic-desc" data-i18n="label_epic_desc">설명 (선택)</label>
+        <input id="epic-desc" type="text" class="text-input" data-i18n-placeholder="epic_desc_placeholder" placeholder="관련 리포지토리나 목표 간단 메모" />
       </div>
       <div class="drawer-section">
-        <label class="field-label">색상</label>
+        <label class="field-label" data-i18n="label_color">색상</label>
         <div id="epic-colors" class="color-row"></div>
       </div>
       <div class="modal-footer">
-        <button type="button" id="btn-cancel-epic" class="btn btn-ghost">취소</button>
-        <button type="submit" class="btn btn-primary">Epic 생성</button>
+        <button type="button" id="btn-cancel-epic" class="btn btn-ghost" data-i18n="btn_cancel">취소</button>
+        <button type="submit" class="btn btn-primary" data-i18n="btn_create_epic">Epic 생성</button>
       </div>
     </form>
   </div>
 
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
