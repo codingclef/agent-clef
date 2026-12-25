@@ -11,6 +11,7 @@ import {
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
 
@@ -303,6 +304,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
           hasRunningStep = false;
           hasError = false;
           pendingQuestion = '';
+          currentFocus = '';
+          progress = null;
+          lastToolName = '';
           const cleaned = cleanUserText(txt);
           if (cleaned) {
             lastUserPrompt = truncate(stripMarkdown(cleaned), 100);
@@ -362,13 +366,15 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
             }
           }
 
-          if (txt) {
+          if (txt && txt.trim()) {
             hasError = false;
             rawLastAssistant = txt;
             const msg = truncate(stripMarkdown(txt), 160);
-            logs.push(`${timeTag} ${msg}`.trim());
-            summary = msg;
-            fullSummary = truncatePreserveLines(txt, 2000);
+            if (msg) {
+              logs.push(`${timeTag} ${msg}`.trim());
+              summary = msg;
+              fullSummary = truncatePreserveLines(txt, 2000);
+            }
           }
         } else if (obj.error || String(obj.type || '').toLowerCase().includes('error')) {
           hasError = true;
@@ -401,11 +407,12 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
 
     const gitInfo = cwd ? getGitInfo(cwd) : { repo: 'antigravity', branch: '-' };
     const analysis = analyzeAssistantMessage(rawLastAssistant, { forcedQuestion: pendingQuestion });
-    const runningDetail =
-      currentFocus ||
-      progress?.currentStep ||
-      (lastToolName ? `도구 실행 중 (${lastToolName})` : '') ||
-      summary;
+    const runningDetail = pickRunningDetail({
+      currentFocus,
+      currentStep: progress?.currentStep || '',
+      summary: lastRole === 'user' ? '' : summary,
+      lastToolName,
+    });
 
     tasks.push({
       id: `antigravity:${item.id}`,

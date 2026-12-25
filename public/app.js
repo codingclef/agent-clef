@@ -10,6 +10,7 @@ const EPIC_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#a8
 const state = {
   tasks: [],
   epics: [],
+  knownRepos: [],
   adapters: {},
   settings: { notifyMacOS: true },
   view: localStorage.getItem('agentclef_view') || 'status',
@@ -18,6 +19,7 @@ const state = {
   search: '',
   selectedTaskId: null,
   selectedEpicColor: EPIC_COLORS[0],
+  newTaskAgent: 'Codex',
 };
 
 function escapeHtml(str) {
@@ -678,6 +680,53 @@ function closeEpicModal() {
   document.getElementById('epic-modal').classList.add('hidden');
 }
 
+function openNewTaskModal() {
+  const repoSelect = document.getElementById('new-task-repo-select');
+  const customInput = document.getElementById('new-task-cwd-custom');
+  const repos = state.knownRepos || [];
+
+  repoSelect.innerHTML = [
+    ...repos.map(
+      (r) => `<option value="${escapeHtml(r.cwd)}">${escapeHtml(r.repo)} (${escapeHtml(r.branch)}) — ${escapeHtml(r.cwd)}</option>`
+    ),
+    `<option value="__custom__">+ 직접 경로 입력...</option>`,
+  ].join('');
+
+  if (repos.length === 0) {
+    repoSelect.value = '__custom__';
+    customInput.classList.remove('hidden');
+  } else {
+    repoSelect.value = repos[0].cwd;
+    customInput.classList.add('hidden');
+  }
+  customInput.value = '';
+
+  const epicSelect = document.getElementById('new-task-epic');
+  epicSelect.innerHTML = [
+    `<option value="">미분류 (Epic 없음)</option>`,
+    ...state.epics.map((e) => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}</option>`),
+  ].join('');
+
+  document.getElementById('new-task-worktree').checked = false;
+  document.getElementById('new-task-branch-row').classList.add('hidden');
+  document.getElementById('new-task-branch').value = '';
+  document.getElementById('new-task-title').value = '';
+  document.getElementById('new-task-prompt').value = '';
+
+  document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.newAgent === state.newTaskAgent);
+  });
+
+  document.getElementById('new-task-backdrop').classList.remove('hidden');
+  document.getElementById('new-task-modal').classList.remove('hidden');
+  document.getElementById('new-task-prompt').focus();
+}
+
+function closeNewTaskModal() {
+  document.getElementById('new-task-backdrop').classList.add('hidden');
+  document.getElementById('new-task-modal').classList.add('hidden');
+}
+
 // Event Listeners
 document.querySelectorAll('.view-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -946,6 +995,108 @@ document.getElementById('btn-drawer-archive').addEventListener('click', async ()
   });
 });
 
+document.getElementById('btn-new-task').addEventListener('click', openNewTaskModal);
+document.getElementById('btn-close-new-task').addEventListener('click', closeNewTaskModal);
+document.getElementById('btn-cancel-new-task').addEventListener('click', closeNewTaskModal);
+document.getElementById('new-task-backdrop').addEventListener('click', closeNewTaskModal);
+
+document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.newTaskAgent = btn.dataset.newAgent;
+    document.querySelectorAll('.agent-toggle-btn').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+    });
+  });
+});
+
+document.getElementById('new-task-repo-select').addEventListener('change', (e) => {
+  const customInput = document.getElementById('new-task-cwd-custom');
+  const isCustom = e.target.value === '__custom__';
+  customInput.classList.toggle('hidden', !isCustom);
+  if (isCustom) customInput.focus();
+});
+
+document.getElementById('new-task-worktree').addEventListener('change', (e) => {
+  const row = document.getElementById('new-task-branch-row');
+  row.classList.toggle('hidden', !e.target.checked);
+  if (e.target.checked) document.getElementById('new-task-branch').focus();
+});
+
+async function submitNewTaskForm() {
+  const repoSel = document.getElementById('new-task-repo-select').value;
+  const cwd =
+    repoSel === '__custom__'
+      ? document.getElementById('new-task-cwd-custom').value.trim()
+      : repoSel;
+  const useWorktree = document.getElementById('new-task-worktree').checked;
+  const branchName = document.getElementById('new-task-branch').value.trim();
+  const title = document.getElementById('new-task-title').value.trim();
+  const epicId = document.getElementById('new-task-epic').value || null;
+  const prompt = document.getElementById('new-task-prompt').value.trim();
+
+  if (!cwd) {
+    showToast('작업 폴더 경로를 입력해 주세요.');
+    return;
+  }
+  if (useWorktree && !branchName) {
+    showToast('새 Worktree 브랜치 이름을 입력해 주세요.');
+    return;
+  }
+  if (!prompt) return;
+
+  const submitBtn = document.getElementById('btn-submit-new-task');
+  submitBtn.disabled = true;
+  submitBtn.textContent = '시작 중...';
+
+  try {
+    const res = await api('/api/tasks/new', {
+      method: 'POST',
+      body: JSON.stringify({
+        agent: state.newTaskAgent,
+        cwd,
+        useWorktree,
+        branchName,
+        title,
+        epicId,
+        prompt,
+      }),
+    });
+    closeNewTaskModal();
+    if (state.view === 'archive') {
+      state.view = 'status';
+      localStorage.setItem('agentclef_view', 'status');
+    }
+    showToast(`${state.newTaskAgent} 새 Task를 시작했습니다.`);
+    if (res.run?.taskId) {
+      const snap = await api('/api/state');
+      state.tasks = snap.tasks || [];
+      state.epics = snap.epics || [];
+      state.knownRepos = snap.knownRepos || [];
+      state.adapters = snap.adapters || {};
+      state.settings = snap.settings || { notifyMacOS: true };
+      renderBoard();
+      openDrawer(res.run.taskId);
+    }
+  } catch (err) {
+    showToast(`Task 시작 실패: ${err.message}`);
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = '▶ Task 시작';
+  }
+}
+
+document.getElementById('new-task-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  submitNewTaskForm();
+});
+
+document.getElementById('new-task-prompt').addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    submitNewTaskForm();
+  }
+});
+
 document.getElementById('btn-new-epic').addEventListener('click', openEpicModal);
 document.getElementById('btn-close-epic-modal').addEventListener('click', closeEpicModal);
 document.getElementById('btn-cancel-epic').addEventListener('click', closeEpicModal);
@@ -1001,6 +1152,7 @@ function connectStream() {
       const snap = JSON.parse(event.data);
       state.tasks = snap.tasks || [];
       state.epics = snap.epics || [];
+      state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
@@ -1026,6 +1178,7 @@ api('/api/state')
   .then((snap) => {
     state.tasks = snap.tasks || [];
     state.epics = snap.epics || [];
+    state.knownRepos = snap.knownRepos || [];
     state.adapters = snap.adapters || {};
     state.settings = snap.settings || { notifyMacOS: true };
     renderBoard();

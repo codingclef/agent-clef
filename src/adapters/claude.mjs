@@ -10,6 +10,7 @@ import {
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
 
@@ -93,6 +94,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
 
     const logs = [];
     let lastRole = null;
+    let lastAssistantHasToolUse = false;
     let hasError = false;
     let summary = '';
     let fullSummary = '';
@@ -111,10 +113,12 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
 
         if (obj.type === 'assistant') {
           lastRole = 'assistant';
+          lastAssistantHasToolUse = false;
           const content = obj.message?.content ?? obj.content;
           if (Array.isArray(content)) {
             for (const block of content) {
               if (block?.type === 'tool_use' && block.name) {
+                lastAssistantHasToolUse = true;
                 lastToolName = block.name;
                 if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
                   const todos = block.input.todos;
@@ -127,12 +131,14 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
                   };
                 }
                 logs.push(`${timeTag} 🔧 ${block.name}`.trim());
-              } else if (block?.type === 'text' && block.text) {
+              } else if (block?.type === 'text' && block.text && block.text.trim()) {
                 rawLastAssistant = block.text;
                 const msg = truncate(stripMarkdown(block.text), 160);
-                logs.push(`${timeTag} ${msg}`.trim());
-                summary = msg;
-                fullSummary = truncatePreserveLines(block.text, 2000);
+                if (msg) {
+                  logs.push(`${timeTag} ${msg}`.trim());
+                  summary = msg;
+                  fullSummary = truncatePreserveLines(block.text, 2000);
+                }
               }
             }
           } else {
@@ -147,8 +153,12 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
           }
         } else if (obj.type === 'user') {
           const txt = extractTextContent(obj.message?.content ?? obj.content);
-          if (txt && !txt.trim().startsWith('<local-command-') && !txt.trim().startsWith('<command-name>')) {
+          if (txt && txt.trim() && !txt.trim().startsWith('<local-command-') && !txt.trim().startsWith('<command-name>')) {
             lastRole = 'user';
+            lastAssistantHasToolUse = false;
+            hasError = false;
+            progress = null;
+            lastToolName = '';
             lastUserPrompt = truncate(stripMarkdown(txt), 100);
             logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
           }
@@ -170,7 +180,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
 
     const ageMs = now - file.mtimeMs;
     let status = 'done';
-    if (ageMs < 45 * 1000) {
+    if (ageMs < 45 * 1000 && (lastRole === 'user' || lastAssistantHasToolUse)) {
       status = 'running';
     } else if (hasError) {
       status = 'blocked';
@@ -182,10 +192,11 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
     const sessionId = path.basename(file.path, '.jsonl');
 
     const analysis = analyzeAssistantMessage(rawLastAssistant);
-    const runningDetail =
-      progress?.currentStep ||
-      (lastToolName ? `도구 실행 중 (${lastToolName})` : '') ||
-      summary;
+    const runningDetail = pickRunningDetail({
+      currentStep: progress?.currentStep || '',
+      summary: lastRole === 'user' ? '' : summary,
+      lastToolName,
+    });
 
     tasks.push({
       id: `claude:${sessionId}`,

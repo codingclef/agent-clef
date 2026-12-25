@@ -30,7 +30,8 @@
       </nav>
 
       <div class="topbar-actions">
-        <button id="btn-new-epic" class="btn btn-primary">+ 새 Epic</button>
+        <button id="btn-new-task" class="btn btn-primary">+ 새 Task</button>
+        <button id="btn-new-epic" class="btn btn-ghost">+ 새 Epic</button>
         <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트">🔔 알림 테스트</button>
         <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
         <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
@@ -198,6 +199,61 @@
       <button id="btn-drawer-archive" class="btn btn-ghost">아카이브</button>
     </div>
   </aside>
+
+  <!-- New Task Modal -->
+  <div id="new-task-backdrop" class="backdrop hidden"></div>
+  <div id="new-task-modal" class="modal modal-lg hidden" role="dialog" aria-modal="true" aria-labelledby="new-task-modal-title">
+    <div class="modal-header">
+      <h2 id="new-task-modal-title">새 Task 시작</h2>
+      <button id="btn-close-new-task" class="btn btn-ghost">닫기</button>
+    </div>
+    <form id="new-task-form" class="modal-body">
+      <div class="drawer-section">
+        <span class="field-label">에이전트</span>
+        <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택">
+          <button type="button" class="agent-toggle-btn active" data-new-agent="Codex">Codex CLI</button>
+          <button type="button" class="agent-toggle-btn" data-new-agent="Claude">Claude CLI</button>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="new-task-repo-select">작업 폴더 (리포지토리)</label>
+        <select id="new-task-repo-select" class="select-input"></select>
+        <input id="new-task-cwd-custom" type="text" class="text-input mono hidden" placeholder="예: ~/workspace/my-repo" />
+      </div>
+
+      <div class="drawer-section worktree-box">
+        <label class="checkbox-row">
+          <input id="new-task-worktree" type="checkbox" />
+          <span>새 Git Worktree로 격리 실행 <span class="muted">(현재 브랜치를 건드리지 않고 병렬 작업)</span></span>
+        </label>
+        <div id="new-task-branch-row" class="hidden">
+          <input id="new-task-branch" type="text" class="text-input mono" placeholder="새 브랜치명 (예: feat/payment-retry)" />
+        </div>
+      </div>
+
+      <div class="modal-two-col">
+        <div class="drawer-section">
+          <label class="field-label" for="new-task-title">짧은 제목 (선택)</label>
+          <input id="new-task-title" type="text" class="text-input" maxlength="120" placeholder="비우면 프롬프트 앞부분 사용" />
+        </div>
+        <div class="drawer-section">
+          <label class="field-label" for="new-task-epic">Epic 지정 (선택)</label>
+          <select id="new-task-epic" class="select-input"></select>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="new-task-prompt">작업 지시 프롬프트</label>
+        <textarea id="new-task-prompt" required class="textarea-input" rows="4" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+Enter 실행)"></textarea>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-new-task" class="btn btn-ghost">취소</button>
+        <button type="submit" id="btn-submit-new-task" class="btn btn-primary">▶ Task 시작</button>
+      </div>
+    </form>
+  </div>
 
   <!-- Create Epic Modal -->
   <div id="epic-modal-backdrop" class="backdrop hidden"></div>

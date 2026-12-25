@@ -13,7 +13,13 @@ import {
 } from './store.mjs';
 import { collectAllTasks } from './adapters/index.mjs';
 import { sendMacNotification } from './notify.mjs';
-import { getRunState, startFollowUp, stopFollowUp } from './runner.mjs';
+import {
+  getPendingNewTasks,
+  getRunState,
+  startFollowUp,
+  startNewTask,
+  stopFollowUp,
+} from './runner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -32,6 +38,7 @@ const MIME_TYPES = {
 let latestSnapshot = {
   tasks: [],
   epics: [],
+  knownRepos: [],
   adapters: {},
   settings: {},
   host: os.hostname(),
@@ -41,11 +48,36 @@ let latestSnapshot = {
 const prevStatuses = new Map();
 const sseClients = new Set();
 
+function collectKnownRepos(tasks) {
+  const byCwd = new Map();
+  for (const t of tasks) {
+    if (!t.cwd || byCwd.has(t.cwd)) continue;
+    // Skip ephemeral worktree paths so users start from main repo roots when choosing a repo
+    if (t.cwd.includes('/.gemini/antigravity/worktrees/') || t.cwd.includes('/.agentclef/worktrees/')) {
+      continue;
+    }
+    try {
+      if (!fs.existsSync(t.cwd) || !fs.statSync(t.cwd).isDirectory()) continue;
+      byCwd.set(t.cwd, {
+        repo: t.repo || path.basename(t.cwd),
+        cwd: t.cwd,
+        branch: t.branch || '-',
+        updatedAt: t.updatedAt || 0,
+      });
+    } catch {
+      // ignore
+    }
+  }
+  return [...byCwd.values()]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 15);
+}
+
 async function refreshState({ notifyTransitions = false } = {}) {
   const store = loadStore();
   const { tasks: collectedTasks, adapters } = await collectAllTasks(store);
 
-  const tasks = collectedTasks.map((task) => {
+  const mergedCollected = collectedTasks.map((task) => {
     const liveRun = getRunState(task.id);
     if (!liveRun) return task;
     return {
@@ -54,6 +86,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
       liveRun,
     };
   });
+
+  const existingIds = new Set(mergedCollected.map((t) => t.id));
+  const pendingNew = getPendingNewTasks(existingIds);
+  const tasks = [...pendingNew, ...mergedCollected];
+  tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
@@ -84,6 +121,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   latestSnapshot = {
     tasks,
     epics: store.epics,
+    knownRepos: collectKnownRepos(tasks),
     adapters,
     settings: store.settings,
     host: os.hostname(),
@@ -240,6 +278,30 @@ const server = http.createServer(async (req, res) => {
       deleteEpic(epicId);
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/tasks/new') {
+      const body = await readJsonBody(req);
+      const run = await startNewTask(body, {
+        onSessionBound: (realTaskId, record) => {
+          const patch = {};
+          if (record.customTitle) patch.customTitle = record.customTitle;
+          if (record.epicId) patch.epicId = record.epicId;
+          if (Object.keys(patch).length > 0) {
+            updateTaskMeta(realTaskId, patch);
+          }
+          refreshState({ notifyTransitions: false }).catch(() => {});
+        },
+        onUpdate: () => {
+          refreshState({ notifyTransitions: false }).catch(() => {});
+        },
+        onComplete: () => {
+          refreshState({ notifyTransitions: true }).catch(() => {});
+        },
+      });
+
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 202, { run });
     }
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/prompt')) {

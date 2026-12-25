@@ -192,6 +192,45 @@ const QUESTION_CUE_RE =
 const COMPLETION_CUE_RE =
   /(완료했습니다|완료됐습니다|완료되었|머지.*완료|정리.*완료|적용했습니다|수정했습니다|생성했습니다|배포.*완료|반영했습니다|completed|merged|finished|pushed)/i;
 
+const TOOL_LABELS = {
+  run_command: '터미널 명령 실행 중',
+  Bash: '터미널 명령 실행 중',
+  exec_command: '터미널 명령 실행 중',
+  shell: '터미널 명령 실행 중',
+  edit_file: '파일 수정 중',
+  Edit: '파일 수정 중',
+  apply_patch: '코드 패치 적용 중',
+  write_file: '파일 작성 중',
+  Write: '파일 작성 중',
+  read_file: '파일 확인 중',
+  Read: '파일 확인 중',
+  grep_search: '코드 검색 중',
+  Grep: '코드 검색 중',
+  find_by_name: '파일 탐색 중',
+  Glob: '파일 탐색 중',
+  search_web: '웹 검색 중',
+  WebSearch: '웹 검색 중',
+  invoke_subagent: '서브에이전트 작업 중',
+  send_message: '에이전트 결과 확인 중',
+  Task: '서브에이전트 작업 중',
+};
+
+const HAS_CJK_RE = /[\u3131-\uD79D\u3040-\u30FF\u4E00-\u9FFF]/;
+
+export function formatToolActivity(toolName) {
+  if (!toolName) return '';
+  return TOOL_LABELS[toolName] || `도구 실행 중 (${toolName})`;
+}
+
+export function pickRunningDetail({ currentFocus = '', currentStep = '', summary = '', lastToolName = '' }) {
+  const primary = currentFocus || currentStep;
+  if (primary && HAS_CJK_RE.test(primary)) return primary;
+  if (summary && HAS_CJK_RE.test(summary)) return summary;
+  if (primary) return primary;
+  if (lastToolName) return formatToolActivity(lastToolName);
+  return summary || '작업 진행 중...';
+}
+
 export function analyzeAssistantMessage(rawText, { forcedQuestion = '' } = {}) {
   const prLinks = extractPrLinks(rawText);
   if (forcedQuestion) {

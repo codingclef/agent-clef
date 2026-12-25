@@ -10,6 +10,7 @@ import {
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
 
@@ -111,6 +112,7 @@ function extractCodexRolloutSummary(rolloutPath) {
     lastActivityMs: 0,
     hasError: false,
     lastRole: null,
+    turnCompleted: false,
     summary: '',
     fullSummary: '',
     rawLastAssistant: '',
@@ -146,20 +148,27 @@ function extractCodexRolloutSummary(rolloutPath) {
           parsedLogs.push(`${timeTag} ❌ ${msg}`.trim());
           result.summary = msg;
           result.fullSummary = truncatePreserveLines(rawMsg, 2000);
-        } else if (p.type === 'agent_message' && p.message) {
+        } else if (p.type === 'agent_message' && p.message && p.message.trim()) {
           result.lastRole = 'assistant';
           result.hasError = false;
           result.rawLastAssistant = p.message;
           const msg = truncate(stripMarkdown(p.message), 160);
-          parsedLogs.push(`${timeTag} ${msg}`.trim());
-          result.summary = msg;
-          result.fullSummary = truncatePreserveLines(p.message, 2000);
-        } else if (p.type === 'user_message' && p.message) {
+          if (msg) {
+            parsedLogs.push(`${timeTag} ${msg}`.trim());
+            result.summary = msg;
+            result.fullSummary = truncatePreserveLines(p.message, 2000);
+          }
+        } else if (p.type === 'user_message' && p.message && p.message.trim()) {
           result.lastRole = 'user';
+          result.turnCompleted = false;
+          result.hasError = false;
+          result.progress = null;
+          result.lastToolName = '';
           result.lastUserPrompt = truncate(stripMarkdown(p.message), 100);
           parsedLogs.push(`${timeTag} 👤 ${truncate(p.message, 110)}`.trim());
         } else if (p.type === 'task_complete') {
           result.lastRole = 'assistant';
+          result.turnCompleted = true;
           result.hasError = false;
           parsedLogs.push(`${timeTag} ✅ 작업 턴 완료`.trim());
         }
@@ -170,12 +179,14 @@ function extractCodexRolloutSummary(rolloutPath) {
           const textPart = Array.isArray(p.content)
             ? p.content.find((c) => c.type === 'output_text' || c.type === 'text')?.text
             : '';
-          if (textPart) {
+          if (textPart && textPart.trim()) {
             result.rawLastAssistant = textPart;
             const msg = truncate(stripMarkdown(textPart), 160);
-            parsedLogs.push(`${timeTag} ${msg}`.trim());
-            result.summary = msg;
-            result.fullSummary = truncatePreserveLines(textPart, 2000);
+            if (msg) {
+              parsedLogs.push(`${timeTag} ${msg}`.trim());
+              result.summary = msg;
+              result.fullSummary = truncatePreserveLines(textPart, 2000);
+            }
           }
         } else if (p.type === 'function_call' && p.name) {
           result.lastToolName = p.name;
@@ -245,7 +256,7 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     let status = 'done';
     if (sourceArchived) {
       status = 'done';
-    } else if (ageMs < 45 * 1000) {
+    } else if (ageMs < 45 * 1000 && !rollout.turnCompleted) {
       status = 'running';
     } else if (rollout.hasError) {
       status = 'blocked';
@@ -258,10 +269,11 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     }
 
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant);
-    const runningDetail =
-      rollout.progress?.currentStep ||
-      (rollout.lastToolName ? `도구 실행 중 (${rollout.lastToolName})` : '') ||
-      rollout.summary;
+    const runningDetail = pickRunningDetail({
+      currentStep: rollout.progress?.currentStep || '',
+      summary: rollout.lastRole === 'user' ? '' : rollout.summary,
+      lastToolName: rollout.lastToolName,
+    });
 
     tasks.push({
       id: `codex:${row.id}`,
