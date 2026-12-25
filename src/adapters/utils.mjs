@@ -187,7 +187,7 @@ export function extractPrLinks(text) {
 }
 
 const QUESTION_CUE_RE =
-  /(\?\s*$|할까요|하실까요|볼까요|될까요|어떨까요|어느\s*쪽|선택해\s*주|선택하시|알려\s*주|확인\s*부탁|검토\s*부탁|승인해\s*주|승인\s*부탁|승인이\s*필요|승인\s*요청|승인하시|진행할지|원하시|맞는지|괜찮으신|please confirm|would you like|which option|let me know|do you want)/i;
+  /(\?\s*$|할까요|하실까요|볼까요|될까요|어떨까요|선택해\s*주|알려\s*주|확인\s*부탁|검토\s*부탁|승인해\s*주|승인\s*부탁|승인이\s*필요|승인\s*요청|말씀해\s*주|please confirm|would you like|which option|let me know|do you want)/i;
 
 const COMPLETION_CUE_RE =
   /(완료했습니다|완료됐습니다|완료되었|머지.*완료|정리.*완료|적용했습니다|수정했습니다|생성했습니다|배포.*완료|반영했습니다|completed|merged|finished|pushed)/i;

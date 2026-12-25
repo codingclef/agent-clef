@@ -57,6 +57,10 @@ test('analyzeAssistantMessage does not misclassify 승인(Approved) report as de
   assert.equal(res.prLinks.length, 1);
   assert.equal(res.prLinks[0].label, 'PR #117');
   assert.match(res.actionHighlight, /시안 #3 기준으로 반영/);
+
+  const optionalTip =
+    'codingclef/BebeStat 리포지토리를 Public으로 전환 완료했습니다.\n\n이제 원하시면 main 브랜치에 Branch Protection도 설정하실 수 있습니다.';
+  assert.equal(analyzeAssistantMessage(optionalTip).actionType, 'review');
 });
 
 test('analyzeAssistantMessage detects real user questions and approval requests at end', () => {
