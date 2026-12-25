@@ -554,3 +554,74 @@ test('running detail ignores stale previous-turn assistant summary and shows act
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('subagent waiting stays running across Antigravity, Claude, and Codex (not misclassified as attention)', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const tmpHome = makeTempDir('agentclef-subagent-wait-');
+  try {
+    // 1) Antigravity: parent IDLE + not_fully_idle=1 + active child subagent
+    const dbPath = path.join(tmpHome, 'conversation_summaries.db');
+    execFileSync('python3', [
+      '-c',
+      `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("""
+CREATE TABLE conversation_summaries (
+  conversation_id TEXT, title TEXT, workspace_uris TEXT, status TEXT,
+  parent_conversation_id TEXT, nesting_depth INTEGER, not_fully_idle INTEGER
+)
+""")
+conn.execute("INSERT INTO conversation_summaries VALUES ('parent-1', '소개 페이지 구현', '[]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 1)")
+conn.execute("INSERT INTO conversation_summaries VALUES ('child-1', 'Diff Reviewer', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'parent-1', 1, 1)")
+conn.commit()
+conn.close()
+`,
+      dbPath,
+    ]);
+
+    const agDir = path.join(tmpHome, 'brain', 'parent-1', '.system_generated', 'logs');
+    const agTranscript = path.join(agDir, 'transcript.jsonl');
+    const oldTime = new Date(Date.now() - 120 * 1000);
+    writeJsonl(agTranscript, [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', timestamp: oldTime.toISOString(), content: '<USER_REQUEST>구현해줘</USER_REQUEST>' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', timestamp: oldTime.toISOString(), content: '리뷰 결과를 기다리는 중입니다.' },
+    ]);
+    fs.utimesSync(agTranscript, oldTime, oldTime);
+
+    const agRes = await fetchAntigravityTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(agRes.tasks.length, 1);
+    assert.equal(agRes.tasks[0].status, 'running');
+    assert.match(agRes.tasks[0].actionHighlight, /하위 에이전트 대기 중 · Diff Reviewer/);
+
+    // 2) Claude: Task subagent running for 60s stays running (not awaiting approval)
+    const claudeDir = path.join(tmpHome, 'claude', 'projects', 'demo');
+    const claudeFile = path.join(claudeDir, 'sess-sub.jsonl');
+    writeJsonl(claudeFile, [
+      { type: 'user', timestamp: oldTime.toISOString(), cwd: '/tmp', message: { content: '리뷰 돌려줘' } },
+      {
+        type: 'assistant',
+        timestamp: oldTime.toISOString(),
+        message: { content: [{ type: 'tool_use', name: 'Task', input: { description: 'Diff review subagent' } }] },
+      },
+    ]);
+    fs.utimesSync(claudeFile, oldTime, oldTime);
+
+    const clRes = await fetchClaudeTasks({ lookbackDays: 14, homeDir: path.join(tmpHome, 'claude') });
+    assert.equal(clRes.tasks.length, 1);
+    assert.equal(clRes.tasks[0].status, 'running');
+    assert.match(clRes.tasks[0].actionHighlight, /하위 에이전트 작업 대기 중/);
+
+    // 3) Codex: wait_agent marks subagent wait, not approval wait
+    const codexRollout = path.join(tmpHome, 'codex-wait.jsonl');
+    writeJsonl(codexRollout, [
+      { type: 'event_msg', timestamp: oldTime.toISOString(), payload: { type: 'user_message', message: '병렬 리뷰해줘' } },
+      { type: 'response_item', timestamp: oldTime.toISOString(), payload: { type: 'function_call', name: 'wait_agent', arguments: '{}' } },
+    ]);
+    const cx = extractCodexRolloutSummary(codexRollout);
+    assert.equal(cx.lastEntryIsSubagentWait, true);
+    assert.equal(cx.lastEntryIsPendingTool, false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

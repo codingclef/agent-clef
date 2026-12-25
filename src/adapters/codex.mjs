@@ -15,6 +15,17 @@ import {
 } from './utils.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
+const CODEX_NON_APPROVAL_TOOLS = new Set([
+  'update_plan',
+  'spawn_agent',
+  'wait',
+  'wait_agent',
+  'send_input',
+  'read_file',
+  'list_dir',
+  'grep_files',
+]);
 
 function findLatestStateDb() {
   if (!fs.existsSync(CODEX_HOME)) return null;
@@ -115,6 +126,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
     lastRole: null,
     turnCompleted: false,
     lastEntryIsPendingTool: false,
+    lastEntryIsSubagentWait: false,
     pendingToolLabel: '',
     summary: '',
     currentTurnSummary: '',
@@ -148,6 +160,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
         if (p.type === 'error' || p.type === 'turn_aborted') {
           result.hasError = true;
           result.lastEntryIsPendingTool = false;
+          result.lastEntryIsSubagentWait = false;
           result.pendingToolLabel = '';
           const rawMsg = p.message || p.reason || p.type;
           result.rawLastAssistant = rawMsg;
@@ -159,6 +172,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
           result.lastRole = 'assistant';
           result.hasError = false;
           result.lastEntryIsPendingTool = false;
+          result.lastEntryIsSubagentWait = false;
           result.pendingToolLabel = '';
           result.rawLastAssistant = p.message;
           const plainModel = stripMarkdown(p.message);
@@ -179,6 +193,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
           result.turnCompleted = false;
           result.hasError = false;
           result.lastEntryIsPendingTool = false;
+          result.lastEntryIsSubagentWait = false;
           result.pendingToolLabel = '';
           result.progress = null;
           result.lastToolName = '';
@@ -199,6 +214,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
           result.turnCompleted = true;
           result.hasError = false;
           result.lastEntryIsPendingTool = false;
+          result.lastEntryIsSubagentWait = false;
           result.pendingToolLabel = '';
           parsedLogs.push(`${timeTag} ✅ 작업 턴 완료`.trim());
         }
@@ -233,10 +249,12 @@ export function extractCodexRolloutSummary(rolloutPath) {
           }
         } else if (p.type === 'function_call_output') {
           result.lastEntryIsPendingTool = false;
+          result.lastEntryIsSubagentWait = false;
           result.pendingToolLabel = '';
         } else if (p.type === 'function_call' && p.name) {
           result.lastToolName = p.name;
-          result.lastEntryIsPendingTool = p.name !== 'update_plan';
+          result.lastEntryIsSubagentWait = CODEX_SUBAGENT_TOOLS.has(p.name);
+          result.lastEntryIsPendingTool = !CODEX_NON_APPROVAL_TOOLS.has(p.name);
           result.pendingToolLabel = p.name;
           if (p.arguments) {
             try {
@@ -308,8 +326,15 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     const sourceArchived = Boolean(row.archived);
 
+    const isSubagentRunning =
+      !sourceArchived &&
+      rollout.lastEntryIsSubagentWait &&
+      !rollout.turnCompleted &&
+      ageMs < 30 * 60 * 1000;
+
     const isAwaitingApproval =
       !sourceArchived &&
+      !isSubagentRunning &&
       rollout.lastEntryIsPendingTool &&
       !rollout.turnCompleted &&
       ageMs >= 15 * 1000 &&
@@ -320,7 +345,7 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
       status = 'done';
     } else if (isAwaitingApproval) {
       status = 'attention';
-    } else if (ageMs < 45 * 1000 && !rollout.turnCompleted) {
+    } else if (isSubagentRunning || (ageMs < 45 * 1000 && !rollout.turnCompleted)) {
       status = 'running';
     } else if (rollout.hasError) {
       status = 'attention';

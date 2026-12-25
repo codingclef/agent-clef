@@ -113,7 +113,7 @@ if "conversation_summaries" not in tables:
 cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
 wanted = [
     "conversation_id", "title", "workspace_uris", "status",
-    "parent_conversation_id", "nesting_depth"
+    "parent_conversation_id", "nesting_depth", "not_fully_idle"
 ]
 select_cols = [c for c in wanted if c in cols]
 rows = cur.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries").fetchall()
@@ -171,6 +171,16 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   }
 
   const summariesMap = await loadConversationSummaries(homeDir);
+  const activeChildByParent = new Map();
+  for (const meta of Object.values(summariesMap)) {
+    const parentId = meta?.parent_conversation_id;
+    if (!parentId) continue;
+    const childRunning =
+      meta.status === 'CASCADE_RUN_STATUS_RUNNING' || Boolean(meta.not_fully_idle);
+    if (childRunning) {
+      activeChildByParent.set(parentId, meta.title || '하위 에이전트');
+    }
+  }
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
@@ -432,6 +442,11 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
 
     const ageMs = now - item.mtimeMs;
     const isDbRunning = summaryMeta?.status === 'CASCADE_RUN_STATUS_RUNNING';
+    const activeSubagentTitle = activeChildByParent.get(item.id) || '';
+    const isWaitingSubagent =
+      !isDbRunning &&
+      (Boolean(summaryMeta?.not_fully_idle) || Boolean(activeSubagentTitle)) &&
+      ageMs < 30 * 60 * 1000;
     const isAwaitingApproval =
       pendingToolCount > 0 &&
       ageMs >= 15 * 1000 &&
@@ -444,6 +459,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     } else if (isAwaitingApproval) {
       status = 'attention';
     } else if (
+      isWaitingSubagent ||
       (hasRunningStep && ageMs < 5 * 60 * 1000) ||
       (isDbRunning && ageMs < 15 * 60 * 1000) ||
       (ageMs < 45 * 1000 && (lastRole === 'user' || lastPlannerHasTools))
@@ -465,13 +481,17 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     if (status === 'attention' && !hasError && analysis.actionType === 'waiting') {
       status = 'waiting';
     }
-    const runningDetail = pickRunningDetail({
-      currentFocus,
-      currentStep: progress?.currentStep || '',
-      summary: currentTurnSummary,
-      lastToolName,
-      lastToolDetail,
-    });
+    const runningDetail = isWaitingSubagent
+      ? activeSubagentTitle && activeSubagentTitle !== '하위 에이전트'
+        ? `하위 에이전트 대기 중 · ${truncate(activeSubagentTitle, 60)}`
+        : '하위 에이전트 작업 대기 중'
+      : pickRunningDetail({
+          currentFocus,
+          currentStep: progress?.currentStep || '',
+          summary: currentTurnSummary,
+          lastToolName,
+          lastToolDetail,
+        });
 
     tasks.push({
       id: `antigravity:${item.id}`,

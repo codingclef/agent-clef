@@ -259,7 +259,11 @@ const TOOL_LABELS = {
   WebSearch: '웹 검색 중',
   invoke_subagent: '서브에이전트 작업 중',
   send_message: '에이전트 결과 확인 중',
-  Task: '서브에이전트 작업 중',
+  Task: '하위 에이전트 작업 대기 중',
+  Agent: '하위 에이전트 작업 대기 중',
+  spawn_agent: '하위 에이전트 작업 중',
+  wait: '하위 에이전트 작업 대기 중',
+  wait_agent: '하위 에이전트 작업 대기 중',
 };
 
 const HAS_CJK_RE = /[\u3131-\uD79D\u3040-\u30FF\u4E00-\u9FFF]/;
