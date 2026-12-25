@@ -17,6 +17,7 @@ import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
 import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
 import { getSystemMetrics, parseGitPorcelain } from '../src/system.mjs';
+import { applyGlobalRules, getSetupStatus, RULE_MARKER } from '../src/setup.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -411,5 +412,35 @@ test('Codex rollout summary detects pending function_call and clears it on funct
     assert.equal(cleared.lastEntryIsPendingTool, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('setup detects missing global rules for installed agents and applies them idempotently', () => {
+  const tmpHome = makeTempDir('agentclef-setup-');
+  try {
+    // Simulate only Codex and Claude installed (Antigravity not installed)
+    fs.mkdirSync(path.join(tmpHome, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, '.codex', 'AGENTS.md'), '# Existing rule\n', 'utf8');
+
+    const before = getSetupStatus({ homeDir: tmpHome });
+    assert.equal(before.allConfigured, false);
+    assert.deepEqual(before.missing, ['Codex', 'Claude']);
+
+    const applied = applyGlobalRules({ homeDir: tmpHome });
+    assert.equal(applied.updated.length, 2);
+    assert.equal(applied.setup.allConfigured, true);
+    assert.deepEqual(applied.setup.missing, []);
+
+    const codexRules = fs.readFileSync(path.join(tmpHome, '.codex', 'AGENTS.md'), 'utf8');
+    assert.match(codexRules, /# Existing rule/);
+    assert.ok(codexRules.includes(RULE_MARKER));
+
+    // Running again should be a no-op (idempotent)
+    const second = applyGlobalRules({ homeDir: tmpHome });
+    assert.equal(second.updated.length, 0);
+    assert.equal(second.skipped.length, 2);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

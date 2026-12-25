@@ -22,6 +22,7 @@ import {
   stopFollowUp,
 } from './runner.mjs';
 import { getSystemMetrics, getTaskGitSummary } from './system.mjs';
+import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -44,6 +45,7 @@ let latestSnapshot = {
   knownRepos: [],
   adapters: {},
   system: null,
+  setup: null,
   settings: {},
   host: os.hostname(),
   updatedAt: Date.now(),
@@ -191,6 +193,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     knownRepos: collectKnownRepos(tasks),
     adapters,
     system,
+    setup: getSetupStatus(),
     settings: store.settings,
     host: os.hostname(),
     updatedAt: Date.now(),
@@ -385,6 +388,12 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const git = await getTaskGitSummary(task.cwd);
       return sendJson(res, 200, git);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/setup/rules') {
+      const result = applyGlobalRules();
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, result);
     }
 
     if (req.method === 'POST' && pathname === '/api/hook') {

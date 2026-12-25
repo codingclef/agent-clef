@@ -26,8 +26,13 @@ PORT=4200 npm start
 ## 회사 맥북으로 옮기기
 
 1. 이 폴더를 개인 Git(Private repo)에 push
-2. 회사 맥북에서 `git clone` 후 바로 `npm start` 실행
-3. 회사 맥북의 `~/.codex`, `~/.claude`, `~/.gemini/antigravity`가 자동으로 감지됩니다.
+2. 회사 맥북에서 `git clone` 후:
+   ```bash
+   npm run setup   # 설치된 에이전트 글로벌 규칙에 상태 태그 자동 등록 (선택)
+   npm start
+   ```
+3. `npm run setup`을 잊고 바로 `npm start`를 실행해도, 대시보드 상단에 **1클릭 자동 등록** 배너가 자동으로 뜹니다.
+4. 회사 맥북의 `~/.codex`, `~/.claude`, `~/.gemini/antigravity`가 자동으로 감지됩니다.
 
 ### 선택 환경변수
 

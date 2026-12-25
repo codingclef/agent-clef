@@ -13,6 +13,8 @@ const state = {
   knownRepos: [],
   adapters: {},
   system: null,
+  setup: null,
+  setupBannerDismissed: sessionStorage.getItem('agentclef_setup_dismissed') === '1',
   settings: { notifyMacOS: true },
   view: localStorage.getItem('agentclef_view') || 'status',
   agentFilter: 'all',
@@ -300,6 +302,17 @@ function updateHeaderAndKpis() {
   document.querySelectorAll('.chip').forEach((chip) => {
     chip.classList.toggle('active', chip.dataset.agent === state.agentFilter);
   });
+
+  // Setup banner (auto-detect missing global rules on a new MacBook)
+  const setupBanner = document.getElementById('setup-banner');
+  const missingAgents = state.setup?.missing || [];
+  if (missingAgents.length > 0 && !state.setupBannerDismissed) {
+    document.getElementById('setup-banner-text').textContent =
+      `💡 이 맥북의 ${missingAgents.join(' · ')} 글로벌 규칙에 AgentClef 상태 태그가 아직 등록되지 않았습니다.`;
+    setupBanner.classList.remove('hidden');
+  } else {
+    setupBanner.classList.add('hidden');
+  }
 
   // Filter banner
   const banner = document.getElementById('filter-banner');
@@ -931,6 +944,28 @@ document.getElementById('search-input').addEventListener('input', (e) => {
   renderBoard();
 });
 
+document.getElementById('btn-apply-setup-rules').addEventListener('click', async () => {
+  const btn = document.getElementById('btn-apply-setup-rules');
+  btn.disabled = true;
+  btn.textContent = '등록 중...';
+  try {
+    const res = await api('/api/setup/rules', { method: 'POST' });
+    const names = (res.updated || []).map((u) => u.agent).join(' · ');
+    showToast(names ? `${names} 글로벌 규칙을 자동 등록했습니다.` : '이미 모든 에이전트 규칙이 등록되어 있습니다.');
+  } catch (err) {
+    showToast(`자동 등록 실패: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '1클릭 자동 등록';
+  }
+});
+
+document.getElementById('btn-dismiss-setup-banner').addEventListener('click', () => {
+  state.setupBannerDismissed = true;
+  sessionStorage.setItem('agentclef_setup_dismissed', '1');
+  document.getElementById('setup-banner').classList.add('hidden');
+});
+
 document.getElementById('btn-clear-filters').addEventListener('click', () => {
   state.statusFilter = null;
   state.agentFilter = 'all';
@@ -1259,6 +1294,7 @@ async function submitNewTaskForm() {
       state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
       state.system = snap.system || null;
+      state.setup = snap.setup || null;
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
       openDrawer(res.run.taskId);
@@ -1357,6 +1393,7 @@ function connectStream() {
       state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
       state.system = snap.system || null;
+      state.setup = snap.setup || null;
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
       if (state.selectedTaskId) {
@@ -1384,6 +1421,7 @@ api('/api/state')
     state.knownRepos = snap.knownRepos || [];
     state.adapters = snap.adapters || {};
     state.system = snap.system || null;
+    state.setup = snap.setup || null;
     state.settings = snap.settings || { notifyMacOS: true };
     renderBoard();
     connectStream();
