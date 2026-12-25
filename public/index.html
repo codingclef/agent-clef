@@ -114,6 +114,14 @@
     </div>
 
     <div class="drawer-body">
+      <div id="drawer-approval-banner" class="approval-banner hidden">
+        <div class="approval-banner-text">
+          <strong>⚠️ 실행 승인 대기 중</strong>
+          <div id="drawer-approval-detail" class="mono" style="font-size:11.5px;margin-top:2px;"></div>
+        </div>
+        <button type="button" id="btn-approval-jump" class="btn btn-primary btn-sm">▶ 이동해 승인</button>
+      </div>
+
       <div class="meta-grid">
         <div class="meta-box">
           <div class="meta-label">소요 시간</div>
@@ -140,6 +148,7 @@
           <button type="button" id="btn-open-finder" class="btn btn-ghost">폴더 열기</button>
           <button type="button" id="btn-open-terminal" class="btn btn-ghost">터미널</button>
           <button type="button" id="btn-copy-cwd" class="btn btn-ghost">경로 복사</button>
+          <button type="button" id="btn-remove-worktree" class="btn btn-danger hidden" title="AgentClef가 만든 격리 Worktree 삭제">🌿 Worktree 정리</button>
         </div>
       </div>
 
@@ -171,13 +180,28 @@
 
       <div id="drawer-git-section" class="drawer-section">
         <div class="field-label-row">
-          <span class="field-label">Git 변경 파일</span>
+          <span class="field-label">Git 변경 파일 <span class="muted" style="font-weight:400;">(클릭해 Diff 보기)</span></span>
           <div style="display:flex;align-items:center;gap:6px;">
             <span id="drawer-git-stat" class="mono muted" style="font-size:11px;"></span>
             <button type="button" id="btn-refresh-git" class="btn-icon" style="margin-top:0;" title="Git 상태 새로고침">↻</button>
           </div>
         </div>
         <div id="drawer-git-files" class="git-file-box mono"></div>
+        <div id="drawer-git-diff-wrap" class="git-diff-wrap hidden">
+          <div class="git-diff-header">
+            <span id="drawer-git-diff-title" class="mono truncate" style="font-size:11px;"></span>
+            <button type="button" id="btn-close-diff" class="btn btn-ghost btn-sm">닫기</button>
+          </div>
+          <pre id="drawer-git-diff-body" class="git-diff-body mono"></pre>
+        </div>
+      </div>
+
+      <div id="drawer-timeline-section" class="drawer-section">
+        <div class="field-label-row">
+          <span class="field-label">최근 대화</span>
+          <span id="drawer-timeline-count" class="mono muted" style="font-size:11px;"></span>
+        </div>
+        <div id="drawer-timeline" class="timeline-box"></div>
       </div>
 
       <div class="drawer-section">
@@ -209,10 +233,15 @@
           <div class="prompt-actions">
             <div class="prompt-tools">
               <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)">📎 이미지</button>
-              <span id="drawer-prompt-hint" class="muted" style="font-size:11px;">로컬 CLI로 세션에 직접 전송됩니다</span>
+              <select id="drawer-permission-mode" class="select-input select-sm" title="CLI 실행 권한 모드">
+                <option value="default">권한: 기본</option>
+                <option value="workspace_auto">권한: 작업공간 자동 승인</option>
+                <option value="readonly">권한: 읽기 전용</option>
+              </select>
             </div>
             <button type="submit" id="btn-send-prompt" class="btn btn-primary">전송</button>
           </div>
+          <div id="drawer-prompt-hint" class="muted" style="font-size:11px;">로컬 CLI로 세션에 직접 전송됩니다</div>
         </form>
 
         <div id="drawer-prompt-unsupported" class="muted hidden" style="font-size:12px;">
@@ -268,6 +297,15 @@
           <label class="field-label" for="new-task-epic">Epic 지정 (선택)</label>
           <select id="new-task-epic" class="select-input"></select>
         </div>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="new-task-permission">실행 권한 모드</label>
+        <select id="new-task-permission" class="select-input">
+          <option value="default">기본 (CLI 기본 승인 정책)</option>
+          <option value="workspace_auto">작업공간 자동 승인 (편집·안전 명령 자동 허용)</option>
+          <option value="readonly">읽기 전용 분석 (파일 수정 없이 조사·계획만)</option>
+        </select>
       </div>
 
       <div class="drawer-section">

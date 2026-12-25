@@ -392,7 +392,21 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 }
 
-export function startFollowUp(task, prompt, { images = [], onUpdate, onComplete } = {}) {
+function buildPermissionArgs(agent, permissionMode = 'default') {
+  if (permissionMode === 'workspace_auto') {
+    return agent === 'Codex'
+      ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"']
+      : ['--permission-mode', 'acceptEdits'];
+  }
+  if (permissionMode === 'readonly') {
+    return agent === 'Codex'
+      ? ['-c', 'sandbox_mode="read-only"']
+      : ['--permission-mode', 'plan'];
+  }
+  return [];
+}
+
+export function startFollowUp(task, prompt, { images = [], permissionMode = 'default', onUpdate, onComplete } = {}) {
   const existing = runs.get(task.id);
   if (existing && existing.status === 'running') {
     const err = new Error('이미 이 세션에서 후속 작업이 실행 중입니다.');
@@ -424,10 +438,11 @@ export function startFollowUp(task, prompt, { images = [], onUpdate, onComplete 
   const cwd = task.cwd && fs.existsSync(task.cwd) ? task.cwd : process.cwd();
   const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
+  const permArgs = buildPermissionArgs(task.agent, permissionMode);
   const args =
     task.agent === 'Codex'
-      ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...codexImgArgs, safeId, '-']
-      : ['-p', '--resume', safeId, '--output-format', 'stream-json', '--verbose'];
+      ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...permArgs, ...codexImgArgs, safeId, '-']
+      : ['-p', '--resume', safeId, '--output-format', 'stream-json', '--verbose', ...permArgs];
 
   const record = {
     taskId: task.id,
@@ -473,7 +488,17 @@ export function startFollowUp(task, prompt, { images = [], onUpdate, onComplete 
 }
 
 export async function startNewTask(
-  { agent, cwd, prompt, title = '', epicId = null, useWorktree = false, branchName = '', images = [] },
+  {
+    agent,
+    cwd,
+    prompt,
+    title = '',
+    epicId = null,
+    useWorktree = false,
+    branchName = '',
+    images = [],
+    permissionMode = 'default',
+  },
   { onSessionBound, onUpdate, onComplete } = {}
 ) {
   if (agent !== 'Codex' && agent !== 'Claude') {
@@ -505,10 +530,11 @@ export async function startNewTask(
   const gitInfo = getGitInfo(execCwd);
   const cmd = agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
+  const permArgs = buildPermissionArgs(agent, permissionMode);
   const args =
     agent === 'Codex'
-      ? ['exec', '--json', '--skip-git-repo-check', ...codexImgArgs, '-']
-      : ['-p', '--output-format', 'stream-json', '--verbose'];
+      ? ['exec', '--json', '--skip-git-repo-check', ...permArgs, ...codexImgArgs, '-']
+      : ['-p', '--output-format', 'stream-json', '--verbose', ...permArgs];
 
   const tempId = `new:${crypto.randomBytes(6).toString('hex')}`;
   const cleanTitle = String(title || '').trim() || truncate(stripMarkdown(trimmedPrompt), 90);

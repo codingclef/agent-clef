@@ -644,6 +644,45 @@ function renderDrawerDynamic(task) {
   const archiveBtn = document.getElementById('btn-drawer-archive');
   archiveBtn.textContent = task.archived ? '보드로 복원' : '아카이브';
 
+  // Approval waiting banner
+  const approvalBanner = document.getElementById('drawer-approval-banner');
+  const isApprovalWait =
+    task.status === 'attention' &&
+    typeof task.actionHighlight === 'string' &&
+    task.actionHighlight.startsWith('실행 승인 대기 중');
+  approvalBanner.classList.toggle('hidden', !isApprovalWait);
+  if (isApprovalWait) {
+    document.getElementById('drawer-approval-detail').textContent = task.actionHighlight;
+    document.getElementById('btn-approval-jump').textContent =
+      task.agent === 'Gemini' ? '▶ Antigravity로 이동' : `▶ ${task.agent} 터미널 열기`;
+  }
+
+  // Managed Worktree cleanup button
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
+
+  // Recent conversation mini-timeline (last 3~5 turns)
+  const timelineSec = document.getElementById('drawer-timeline-section');
+  const timelineEl = document.getElementById('drawer-timeline');
+  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
+  timelineSec.classList.toggle('hidden', turns.length === 0);
+  if (turns.length > 0) {
+    document.getElementById('drawer-timeline-count').textContent = `최근 ${turns.length}개 메시지`;
+    timelineEl.innerHTML = turns
+      .map(
+        (turn) => `
+        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+          <div class="timeline-turn-meta">
+            <strong>${turn.role === 'user' ? '👤 나' : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <span class="mono">${escapeHtml(turn.time || '')}</span>
+          </div>
+          <div>${escapeHtml(turn.text)}</div>
+        </div>
+      `
+      )
+      .join('');
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+  }
+
   // Follow-up prompt UI
   const canPrompt = task.agent === 'Codex' || task.agent === 'Claude';
   const formEl = document.getElementById('drawer-prompt-form');
@@ -709,10 +748,50 @@ function renderDrawerDynamic(task) {
   }
 }
 
+function formatDiffHtml(diffText) {
+  return String(diffText || '')
+    .split('\n')
+    .map((line) => {
+      const safe = escapeHtml(line);
+      if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-line-add">${safe}</span>`;
+      if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-line-del">${safe}</span>`;
+      if (line.startsWith('@@')) return `<span class="diff-line-hunk">${safe}</span>`;
+      return `<span>${safe}</span>\n`;
+    })
+    .join('');
+}
+
+async function loadDrawerGitFileDiff(taskId, filePath, rowEl) {
+  const wrap = document.getElementById('drawer-git-diff-wrap');
+  const titleEl = document.getElementById('drawer-git-diff-title');
+  const bodyEl = document.getElementById('drawer-git-diff-body');
+
+  document.querySelectorAll('.git-file-row.active').forEach((el) => el.classList.remove('active'));
+  if (rowEl) rowEl.classList.add('active');
+
+  titleEl.textContent = `${filePath} (불러오는 중...)`;
+  bodyEl.textContent = 'Diff를 불러오는 중...';
+  wrap.classList.remove('hidden');
+
+  try {
+    const res = await api(
+      `/api/tasks/${encodeURIComponent(taskId)}/git/diff?file=${encodeURIComponent(filePath)}`
+    );
+    if (state.selectedTaskId !== taskId) return;
+    titleEl.textContent = `${res.path}${res.truncated ? ' (일부 생략)' : ''}`;
+    bodyEl.innerHTML = formatDiffHtml(res.diff);
+  } catch (err) {
+    if (state.selectedTaskId !== taskId) return;
+    titleEl.textContent = filePath;
+    bodyEl.textContent = `Diff 조회 실패: ${err.message}`;
+  }
+}
+
 async function loadDrawerGitSummary(taskId) {
   const section = document.getElementById('drawer-git-section');
   const statEl = document.getElementById('drawer-git-stat');
   const boxEl = document.getElementById('drawer-git-files');
+  document.getElementById('drawer-git-diff-wrap').classList.add('hidden');
 
   statEl.textContent = '불러오는 중...';
   boxEl.innerHTML = `<span class="muted">Git 상태 확인 중...</span>`;
@@ -744,13 +823,19 @@ async function loadDrawerGitSummary(taskId) {
     const rows = git.files
       .map((f) => {
         const cls = f.code === '?' ? 'is-Q' : `is-${f.code}`;
-        return `<div class="git-file-row"><span class="git-code ${cls}">${escapeHtml(f.code)}</span><span class="truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span></div>`;
+        return `<div class="git-file-row" data-diff-file="${escapeHtml(f.path)}"><span class="git-code ${cls}">${escapeHtml(f.code)}</span><span class="truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span></div>`;
       })
       .join('');
     const more = git.truncated
       ? `<div class="muted" style="margin-top:2px;">... 외 ${git.totalFiles - git.files.length}개 파일 더 있음</div>`
       : '';
     boxEl.innerHTML = rows + more;
+
+    boxEl.querySelectorAll('.git-file-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        loadDrawerGitFileDiff(taskId, row.dataset.diffFile, row);
+      });
+    });
   } catch {
     if (state.selectedTaskId !== taskId) return;
     statEl.textContent = '조회 실패';
@@ -808,6 +893,45 @@ function openDrawer(taskId) {
   // Footer buttons
   const archiveBtn = document.getElementById('btn-drawer-archive');
   archiveBtn.textContent = task.archived ? '보드로 복원' : '아카이브';
+
+  // Approval waiting banner
+  const approvalBanner = document.getElementById('drawer-approval-banner');
+  const isApprovalWait =
+    task.status === 'attention' &&
+    typeof task.actionHighlight === 'string' &&
+    task.actionHighlight.startsWith('실행 승인 대기 중');
+  approvalBanner.classList.toggle('hidden', !isApprovalWait);
+  if (isApprovalWait) {
+    document.getElementById('drawer-approval-detail').textContent = task.actionHighlight;
+    document.getElementById('btn-approval-jump').textContent =
+      task.agent === 'Gemini' ? '▶ Antigravity로 이동' : `▶ ${task.agent} 터미널 열기`;
+  }
+
+  // Managed Worktree cleanup button
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
+
+  // Recent conversation mini-timeline (last 3~5 turns)
+  const timelineSec = document.getElementById('drawer-timeline-section');
+  const timelineEl = document.getElementById('drawer-timeline');
+  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
+  timelineSec.classList.toggle('hidden', turns.length === 0);
+  if (turns.length > 0) {
+    document.getElementById('drawer-timeline-count').textContent = `최근 ${turns.length}개 메시지`;
+    timelineEl.innerHTML = turns
+      .map(
+        (turn) => `
+        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+          <div class="timeline-turn-meta">
+            <strong>${turn.role === 'user' ? '👤 나' : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <span class="mono">${escapeHtml(turn.time || '')}</span>
+          </div>
+          <div>${escapeHtml(turn.text)}</div>
+        </div>
+      `
+      )
+      .join('');
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+  }
 
   document.getElementById('drawer-backdrop').classList.remove('hidden');
   const drawerEl = document.getElementById('detail-drawer');
@@ -978,6 +1102,39 @@ document.getElementById('btn-close-drawer').addEventListener('click', closeDrawe
 document.getElementById('drawer-backdrop').addEventListener('click', closeDrawer);
 document.getElementById('btn-refresh-git').addEventListener('click', () => {
   if (state.selectedTaskId) loadDrawerGitSummary(state.selectedTaskId);
+});
+document.getElementById('btn-close-diff').addEventListener('click', () => {
+  document.getElementById('drawer-git-diff-wrap').classList.add('hidden');
+  document.querySelectorAll('.git-file-row.active').forEach((el) => el.classList.remove('active'));
+});
+document.getElementById('btn-approval-jump').addEventListener('click', () => triggerQuickOpen('resume'));
+document.getElementById('btn-remove-worktree').addEventListener('click', async () => {
+  if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
+  if (!confirm('이 격리 Worktree 폴더를 정리(삭제)할까요?')) return;
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/worktree/remove`, {
+      method: 'POST',
+      body: JSON.stringify({ force: false }),
+    });
+    showToast(res.message || 'Worktree를 정리했습니다.');
+  } catch (err) {
+    if (err.message.includes('커밋되지 않은 변경')) {
+      if (confirm(`${err.message}\n\n강제로 삭제할까요? (커밋되지 않은 변경이 사라집니다)`)) {
+        try {
+          const res2 = await api(`/api/tasks/${encodeURIComponent(taskId)}/worktree/remove`, {
+            method: 'POST',
+            body: JSON.stringify({ force: true }),
+          });
+          showToast(res2.message || 'Worktree를 강제 정리했습니다.');
+        } catch (err2) {
+          showToast(`정리 실패: ${err2.message}`);
+        }
+      }
+    } else {
+      showToast(`정리 실패: ${err.message}`);
+    }
+  }
 });
 
 document.getElementById('btn-edit-title').addEventListener('click', openTitleEdit);
@@ -1156,6 +1313,7 @@ async function submitFollowUpPrompt() {
       method: 'POST',
       body: JSON.stringify({
         prompt,
+        permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
         images: state.drawerImages.map((img) => img.path),
       }),
     });
@@ -1249,6 +1407,7 @@ async function submitNewTaskForm() {
   const branchName = document.getElementById('new-task-branch').value.trim();
   const title = document.getElementById('new-task-title').value.trim();
   const epicId = document.getElementById('new-task-epic').value || null;
+  const permissionMode = document.getElementById('new-task-permission').value || 'default';
   const prompt = document.getElementById('new-task-prompt').value.trim();
 
   if (!cwd) {
@@ -1275,6 +1434,7 @@ async function submitNewTaskForm() {
         branchName,
         title,
         epicId,
+        permissionMode,
         prompt,
         images: state.newTaskImages.map((img) => img.path),
       }),

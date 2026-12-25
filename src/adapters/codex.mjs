@@ -109,6 +109,7 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
 export function extractCodexRolloutSummary(rolloutPath) {
   const result = {
     logs: [],
+    recentTurns: [],
     lastActivityMs: 0,
     hasError: false,
     lastRole: null,
@@ -158,11 +159,17 @@ export function extractCodexRolloutSummary(rolloutPath) {
           result.lastEntryIsPendingTool = false;
           result.pendingToolLabel = '';
           result.rawLastAssistant = p.message;
-          const msg = truncate(stripMarkdown(p.message), 160);
+          const plainModel = stripMarkdown(p.message);
+          const msg = truncate(plainModel, 160);
           if (msg) {
             parsedLogs.push(`${timeTag} ${msg}`.trim());
             result.summary = msg;
             result.fullSummary = truncatePreserveLines(p.message, 2000);
+            result.recentTurns.push({
+              role: 'assistant',
+              text: truncate(plainModel, 280),
+              time: ts ? formatLogTime(ts) : '',
+            });
           }
         } else if (p.type === 'user_message' && p.message && p.message.trim()) {
           result.lastRole = 'user';
@@ -172,7 +179,15 @@ export function extractCodexRolloutSummary(rolloutPath) {
           result.pendingToolLabel = '';
           result.progress = null;
           result.lastToolName = '';
-          result.lastUserPrompt = truncate(stripMarkdown(p.message), 100);
+          const plainUser = truncate(stripMarkdown(p.message), 260);
+          result.lastUserPrompt = truncate(plainUser, 100);
+          if (plainUser) {
+            result.recentTurns.push({
+              role: 'user',
+              text: plainUser,
+              time: ts ? formatLogTime(ts) : '',
+            });
+          }
           parsedLogs.push(`${timeTag} 👤 ${truncate(p.message, 110)}`.trim());
         } else if (p.type === 'task_complete') {
           result.lastRole = 'assistant';
@@ -193,11 +208,21 @@ export function extractCodexRolloutSummary(rolloutPath) {
             : '';
           if (textPart && textPart.trim()) {
             result.rawLastAssistant = textPart;
-            const msg = truncate(stripMarkdown(textPart), 160);
+            const plainModel = stripMarkdown(textPart);
+            const msg = truncate(plainModel, 160);
             if (msg) {
               parsedLogs.push(`${timeTag} ${msg}`.trim());
               result.summary = msg;
               result.fullSummary = truncatePreserveLines(textPart, 2000);
+              const lastTurn = result.recentTurns[result.recentTurns.length - 1];
+              const turnText = truncate(plainModel, 280);
+              if (!lastTurn || lastTurn.role !== 'assistant' || lastTurn.text !== turnText) {
+                result.recentTurns.push({
+                  role: 'assistant',
+                  text: turnText,
+                  time: ts ? formatLogTime(ts) : '',
+                });
+              }
             }
           }
         } else if (p.type === 'function_call_output') {
@@ -235,6 +260,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
   }
 
   result.logs = parsedLogs.slice(-8);
+  result.recentTurns = result.recentTurns.slice(-6);
   return result;
 }
 
@@ -331,6 +357,7 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
       progress: rollout.progress,
       prLinks: analysis.prLinks,
       lastUserPrompt: rollout.lastUserPrompt,
+      recentTurns: rollout.recentTurns,
       status,
       repo: gitInfo.repo,
       branch,

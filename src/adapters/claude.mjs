@@ -97,6 +97,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     }
 
     const logs = [];
+    const recentTurns = [];
     let lastRole = null;
     let lastAssistantHasToolUse = false;
     let lastEntryIsPendingTool = false;
@@ -150,22 +151,34 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
                 logs.push(`${timeTag} 🔧 ${block.name}`.trim());
               } else if (block?.type === 'text' && block.text && block.text.trim()) {
                 rawLastAssistant = block.text;
-                const msg = truncate(stripMarkdown(block.text), 160);
+                const plainModel = stripMarkdown(block.text);
+                const msg = truncate(plainModel, 160);
                 if (msg) {
                   logs.push(`${timeTag} ${msg}`.trim());
                   summary = msg;
                   fullSummary = truncatePreserveLines(block.text, 2000);
+                  recentTurns.push({
+                    role: 'assistant',
+                    text: truncate(plainModel, 280),
+                    time: ts ? formatLogTime(ts) : '',
+                  });
                 }
               }
             }
           } else {
             const rawText = extractTextContent(content);
-            const msg = truncate(stripMarkdown(rawText), 160);
+            const plainModel = stripMarkdown(rawText);
+            const msg = truncate(plainModel, 160);
             if (msg) {
               rawLastAssistant = rawText;
               logs.push(`${timeTag} ${msg}`.trim());
               summary = msg;
               fullSummary = truncatePreserveLines(rawText, 2000);
+              recentTurns.push({
+                role: 'assistant',
+                text: truncate(plainModel, 280),
+                time: ts ? formatLogTime(ts) : '',
+              });
             }
           }
         } else if (obj.type === 'user') {
@@ -178,7 +191,15 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
             hasError = false;
             progress = null;
             lastToolName = '';
-            lastUserPrompt = truncate(stripMarkdown(txt), 100);
+            const plainUser = truncate(stripMarkdown(txt), 260);
+            lastUserPrompt = truncate(plainUser, 100);
+            if (plainUser) {
+              recentTurns.push({
+                role: 'user',
+                text: plainUser,
+                time: ts ? formatLogTime(ts) : '',
+              });
+            }
             logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
           }
         } else if (obj.type === 'system' && obj.isApiErrorMessage) {
@@ -248,6 +269,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       progress,
       prLinks: analysis.prLinks,
       lastUserPrompt,
+      recentTurns: recentTurns.slice(-6),
       status,
       repo: gitInfo.repo !== 'unknown' ? gitInfo.repo : path.basename(path.dirname(file.path)),
       branch: gitBranch || gitInfo.branch || '-',

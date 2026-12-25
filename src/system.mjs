@@ -1,6 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
+
+const MANAGED_WORKTREES_DIR = path.resolve(os.homedir(), '.agentclef', 'worktrees');
+
+export function isManagedWorktree(cwd, baseDir = MANAGED_WORKTREES_DIR) {
+  if (!cwd || typeof cwd !== 'string') return false;
+  const resolved = path.resolve(cwd);
+  return resolved.startsWith(path.resolve(baseDir) + path.sep);
+}
 
 let prevCpuTimes = null;
 let cachedCpuPct = 0;
@@ -156,4 +165,122 @@ export async function getTaskGitSummary(cwd) {
     ...parsed,
     diffStat: (diffStatOut || '').trim(),
   };
+}
+
+export async function getTaskGitFileDiff(cwd, relPath) {
+  if (!cwd || !fs.existsSync(cwd)) {
+    const err = new Error('유효한 작업 폴더가 아닙니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanRel = String(relPath || '').trim();
+  if (!cleanRel || cleanRel.includes('\0')) {
+    const err = new Error('유효한 파일 경로가 아닙니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const rootResolved = path.resolve(cwd);
+  const targetResolved = path.resolve(rootResolved, cleanRel);
+  if (targetResolved !== rootResolved && !targetResolved.startsWith(rootResolved + path.sep)) {
+    const err = new Error('작업 폴더 외부 파일은 조회할 수 없습니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let diff = await execGit(['diff', '--no-color', '--', cleanRel], cwd);
+  let source = 'unstaged';
+
+  if (!diff || !diff.trim()) {
+    diff = await execGit(['diff', '--cached', '--no-color', '--', cleanRel], cwd);
+    source = 'staged';
+  }
+
+  if (!diff || !diff.trim()) {
+    // Untracked or newly added file preview
+    if (fs.existsSync(targetResolved) && fs.statSync(targetResolved).isFile()) {
+      const buf = fs.readFileSync(targetResolved);
+      if (buf.includes(0)) {
+        return { path: cleanRel, source: 'binary', diff: '(바이너리 파일은 미리보기를 지원하지 않습니다.)', truncated: false };
+      }
+      const text = buf.subarray(0, 12288).toString('utf8');
+      const lines = text.split(/\r?\n/).slice(0, 220);
+      diff = lines.map((l) => `+${l}`).join('\n');
+      source = 'untracked';
+      return {
+        path: cleanRel,
+        source,
+        diff,
+        truncated: buf.length > 12288 || text.split(/\r?\n/).length > 220,
+      };
+    }
+    return { path: cleanRel, source: 'empty', diff: '(표시할 변경 내용이 없습니다.)', truncated: false };
+  }
+
+  const lines = diff.split(/\r?\n/);
+  const maxLines = 280;
+  const truncated = lines.length > maxLines;
+  return {
+    path: cleanRel,
+    source,
+    diff: lines.slice(0, maxLines).join('\n'),
+    truncated,
+  };
+}
+
+export async function removeManagedWorktree(worktreeCwd, { force = false, baseDir = MANAGED_WORKTREES_DIR } = {}) {
+  if (!isManagedWorktree(worktreeCwd, baseDir)) {
+    const err = new Error('AgentClef가 생성한 Worktree(~/.agentclef/worktrees/)만 정리할 수 있습니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const resolved = path.resolve(worktreeCwd);
+  if (!fs.existsSync(resolved)) {
+    return { ok: true, removed: false, message: '이미 정리된 Worktree입니다.' };
+  }
+
+  // Locate main repository via .git file -> commondir
+  let mainRepoCwd = null;
+  try {
+    const dotGit = path.join(resolved, '.git');
+    if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const match = content.match(/gitdir:\s*(.+)/i);
+      if (match) {
+        const gitDir = path.resolve(resolved, match[1].trim());
+        const commonDirFile = path.join(gitDir, 'commondir');
+        if (fs.existsSync(commonDirFile)) {
+          const relCommon = fs.readFileSync(commonDirFile, 'utf8').trim();
+          const commonGitDir = path.resolve(gitDir, relCommon);
+          mainRepoCwd = path.dirname(commonGitDir);
+        }
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  if (!mainRepoCwd || !fs.existsSync(mainRepoCwd)) {
+    const err = new Error('원본 Git 리포지토리를 찾을 수 없습니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const args = force ? ['worktree', 'remove', '--force', resolved] : ['worktree', 'remove', resolved];
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd: mainRepoCwd, timeout: 10000 }, (err, _stdout, stderr) => {
+      if (err) {
+        const msg = String(stderr || err.message || '').trim();
+        const e = new Error(
+          msg.includes('modified or untracked')
+            ? '커밋되지 않은 변경 파일이 있어 안전상 중단했습니다. 강제 정리가 필요하면 확인 후 다시 시도하세요.'
+            : `Worktree 정리 실패: ${msg}`
+        );
+        e.statusCode = msg.includes('modified or untracked') ? 409 : 400;
+        e.needsForce = msg.includes('modified or untracked');
+        return reject(e);
+      }
+      resolve({ ok: true, removed: true, message: 'Worktree를 깔끔하게 정리했습니다.' });
+    });
+  });
 }

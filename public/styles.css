@@ -895,6 +895,14 @@ body {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  padding: 3px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.git-file-row:hover,
+.git-file-row.active {
+  background: var(--surface-2);
 }
 
 .git-code {
@@ -914,6 +922,108 @@ body {
 .git-code.is-A, .git-code.is-U { color: var(--done); background: color-mix(in srgb, var(--done) 16%, transparent); }
 .git-code.is-D { color: var(--blocked); background: color-mix(in srgb, var(--blocked) 16%, transparent); }
 .git-code.is-Q { color: var(--running); background: color-mix(in srgb, var(--running) 16%, transparent); }
+
+.git-diff-wrap {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.git-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.git-diff-body {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.diff-line-add { color: #34d399; background: rgba(16, 185, 129, 0.12); display: block; }
+.diff-line-del { color: #fb7185; background: rgba(244, 63, 94, 0.12); display: block; }
+.diff-line-hunk { color: #60a5fa; display: block; }
+:root[data-theme="light"] .diff-line-add { color: #047857; background: rgba(16, 185, 129, 0.14); }
+:root[data-theme="light"] .diff-line-del { color: #be123c; background: rgba(244, 63, 94, 0.12); }
+:root[data-theme="light"] .diff-line-hunk { color: #1d4ed8; }
+
+.approval-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--attention) 14%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--attention) 55%, var(--border));
+  font-size: 12px;
+}
+
+.approval-banner-text {
+  min-width: 0;
+  flex: 1;
+  color: var(--text);
+}
+
+.timeline-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.timeline-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.timeline-turn.is-user {
+  background: color-mix(in srgb, var(--primary) 13%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--border));
+  margin-left: 16px;
+}
+
+.timeline-turn.is-assistant {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  margin-right: 16px;
+}
+
+.timeline-turn-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.select-sm {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 11px;
+}
 
 .drawer-footer {
   padding: 14px 18px;

@@ -21,7 +21,13 @@ import {
   startNewTask,
   stopFollowUp,
 } from './runner.mjs';
-import { getSystemMetrics, getTaskGitSummary } from './system.mjs';
+import {
+  getSystemMetrics,
+  getTaskGitFileDiff,
+  getTaskGitSummary,
+  isManagedWorktree,
+  removeManagedWorktree,
+} from './system.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -148,9 +154,10 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
-    if (!liveRun) return next;
+    if (!liveRun) return { ...next, isManagedWorktree: isManagedWorktree(next.cwd) };
     return {
       ...next,
+      isManagedWorktree: isManagedWorktree(next.cwd),
       status: liveRun.status === 'running' ? 'running' : next.status,
       liveRun,
     };
@@ -380,6 +387,29 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (req.method === 'GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/git/diff')) {
+      const taskId = decodeURIComponent(
+        pathname.slice('/api/tasks/'.length, -'/git/diff'.length)
+      );
+      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      const file = url.searchParams.get('file') || '';
+      const diff = await getTaskGitFileDiff(task.cwd, file);
+      return sendJson(res, 200, diff);
+    }
+
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/worktree/remove')) {
+      const taskId = decodeURIComponent(
+        pathname.slice('/api/tasks/'.length, -'/worktree/remove'.length)
+      );
+      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      const body = await readJsonBody(req);
+      const result = await removeManagedWorktree(task.cwd, { force: Boolean(body.force) });
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, result);
+    }
+
     if (req.method === 'GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/git')) {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/git'.length)
@@ -446,6 +476,7 @@ const server = http.createServer(async (req, res) => {
 
       const run = startFollowUp(task, body.prompt, {
         images: body.images || [],
+        permissionMode: body.permissionMode || 'default',
         onUpdate: () => {
           // Fast live broadcast without re-polling every adapter
           latestSnapshot = {
@@ -516,7 +547,10 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 405, { error: 'Method Not Allowed' });
   } catch (err) {
-    sendJson(res, err.statusCode || 500, { error: err.message || 'Internal Server Error' });
+    sendJson(res, err.statusCode || 500, {
+      error: err.message || 'Internal Server Error',
+      needsForce: Boolean(err.needsForce),
+    });
   }
 });
 

@@ -264,6 +264,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const logs = [];
+    const recentTurns = [];
     let lastRole = null;
     let lastPlannerHasTools = false;
     let pendingToolCount = 0;
@@ -313,7 +314,11 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastToolName = '';
           const cleaned = cleanUserText(txt);
           if (cleaned) {
-            lastUserPrompt = truncate(stripMarkdown(cleaned), 100);
+            const plainUser = truncate(stripMarkdown(cleaned), 260);
+            lastUserPrompt = truncate(plainUser, 100);
+            if (plainUser) {
+              recentTurns.push({ role: 'user', text: plainUser, time: ts ? formatLogTime(ts) : '' });
+            }
             logs.push(`${timeTag} 👤 ${truncate(cleaned, 110)}`.trim());
           }
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
@@ -383,11 +388,17 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           if (txt && txt.trim()) {
             hasError = false;
             rawLastAssistant = txt;
-            const msg = truncate(stripMarkdown(txt), 160);
+            const plainModel = stripMarkdown(txt);
+            const msg = truncate(plainModel, 160);
             if (msg) {
               logs.push(`${timeTag} ${msg}`.trim());
               summary = msg;
               fullSummary = truncatePreserveLines(txt, 2000);
+              recentTurns.push({
+                role: 'assistant',
+                text: truncate(plainModel, 280),
+                time: ts ? formatLogTime(ts) : '',
+              });
             }
           }
         } else if (obj.error || String(obj.type || '').toLowerCase().includes('error')) {
@@ -458,6 +469,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       progress,
       prLinks: analysis.prLinks,
       lastUserPrompt,
+      recentTurns: recentTurns.slice(-6),
       status,
       repo: gitInfo.repo,
       branch: gitInfo.branch,

@@ -16,7 +16,12 @@ import {
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
 import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
-import { getSystemMetrics, parseGitPorcelain } from '../src/system.mjs';
+import {
+  getSystemMetrics,
+  getTaskGitFileDiff,
+  isManagedWorktree,
+  parseGitPorcelain,
+} from '../src/system.mjs';
 import { applyGlobalRules, getSetupStatus, RULE_MARKER } from '../src/setup.mjs';
 
 function makeTempDir(prefix) {
@@ -442,5 +447,24 @@ test('setup detects missing global rules for installed agents and applies them i
     assert.equal(second.skipped.length, 2);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('isManagedWorktree allows only ~/.agentclef/worktrees paths and git diff rejects traversal', async () => {
+  const base = path.join(os.tmpdir(), 'fake-agentclef-wt');
+  assert.equal(isManagedWorktree(path.join(base, 'repo', 'feat-1'), base), true);
+  assert.equal(isManagedWorktree(base, base), false);
+  assert.equal(isManagedWorktree('/tmp/other-repo', base), false);
+
+  const tmpRepo = makeTempDir('agentclef-diff-');
+  try {
+    fs.writeFileSync(path.join(tmpRepo, 'hello.txt'), 'line1\nline2\n', 'utf8');
+    const preview = await getTaskGitFileDiff(tmpRepo, 'hello.txt');
+    assert.equal(preview.source, 'untracked');
+    assert.match(preview.diff, /\+line1/);
+
+    await assert.rejects(() => getTaskGitFileDiff(tmpRepo, '../etc/passwd'), /작업 폴더 외부/);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });
