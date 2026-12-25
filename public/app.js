@@ -1115,7 +1115,10 @@ document.getElementById('btn-apply-setup-rules').addEventListener('click', async
   btn.disabled = true;
   btn.textContent = '등록 중...';
   try {
-    const res = await api('/api/setup/rules', { method: 'POST' });
+    const res = await api('/api/setup/rules', {
+      method: 'POST',
+      body: JSON.stringify({ lang: state.lang }),
+    });
     const names = (res.updated || []).map((u) => u.agent).join(' · ');
     showToast(names ? `${names} 글로벌 규칙을 자동 등록했습니다.` : '이미 모든 에이전트 규칙이 등록되어 있습니다.');
   } catch (err) {

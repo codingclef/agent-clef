@@ -421,7 +421,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && pathname === '/api/setup/rules') {
-      const result = applyGlobalRules();
+      const body = await readJsonBody(req);
+      const lang = ['en', 'ko', 'ja'].includes(body.lang) ? body.lang : 'en';
+      const result = applyGlobalRules({ lang });
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
     }

@@ -6,12 +6,12 @@ A local web dashboard for monitoring and steering **Codex · Claude · Gemini (A
 
 ## Key Features
 
-- **Zero external npm dependencies**: Runs directly on Node.js (`>=18`) with no `npm install` or build step — ideal for moving cleanly between personal and work MacBooks.
+- **Zero external npm dependencies**: Runs directly on Node.js (`>=18`) with no `npm install` or build step — portable across any macOS environment.
 - **Auto-detecting adapters**: Automatically connects read-only to installed local agents under `~` (`~/.codex`, `~/.claude`, `~/.gemini/antigravity`) with no hardcoded paths.
 - **At-a-glance status & actions**: Separates **Your Turn (Decision Needed vs. Review Result)**, **Blocked**, **Running** (with step progress bars), and **Done**, plus clickable GitHub PR chips, 1-click acknowledge with Undo toast, and macOS native notifications.
 - **Direct CLI steering (Codex & Claude)**: Launch new tasks in isolated Git worktrees, send follow-up prompts with live streaming output and stop control, attach screenshots (`⌘+V` paste / upload / drag-and-drop), and choose execution permission modes (`default`, `workspace_auto`, `readonly`).
-- **Drawer insights**: Inspect full summaries, recent conversation mini-timeline, on-demand `git status` + inline file diffs, 1-click managed worktree cleanup, and live MacBook CPU/RAM usage.
-- **Privacy & portability**: Personal metadata (`data/store.json`, `data/uploads/`) is `.gitignore`d and stays 100% local on `http://localhost:4173`.
+- **Drawer insights**: Inspect full summaries, recent conversation mini-timeline, on-demand `git status` + inline file diffs, 1-click managed worktree cleanup, and live system CPU/RAM usage.
+- **Privacy & portability**: Local metadata (`data/store.json`, `data/uploads/`) is `.gitignore`d and stays 100% local on `http://localhost:4173`.
 - **UI customization**: Instant **KO / JP / EN** language switcher, Light/Dark mode, and 5 accent color themes.
 
 ## Quick Start
@@ -26,7 +26,7 @@ Open `http://localhost:4173` in your browser. To use a custom port:
 PORT=4200 npm start
 ```
 
-## One-Command Install (New MacBook)
+## One-Command Install (macOS)
 
 Clone, register global agent rules, enable macOS login autostart, and open the dashboard in one command:
 
@@ -34,15 +34,15 @@ Clone, register global agent rules, enable macOS login autostart, and open the d
 gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
 ```
 
-*(If using HTTPS/SSH without `gh`: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
-*(If the repository is public, you can also run `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash`.)*
+*(Without `gh`: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
+*(When public, you can also run `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash`.)*
 
-## Moving to Another MacBook (Manual)
+## Manual Setup (macOS)
 
-1. Clone this repository on your target MacBook.
-2. Run the optional one-command setup and login autostart:
+1. Clone this repository to your Mac.
+2. Run the optional setup and login autostart scripts:
    ```bash
-   npm run setup              # Adds AgentClef status tag rule to installed agents
+   npm run setup              # Adds AgentClef status tag rule (supports --lang=en|ko|ja)
    npm run autostart:install  # Registers macOS launchd background autostart (optional)
    ```
    *(To check or remove autostart: `npm run autostart:status`, `npm run autostart:uninstall`)*
@@ -63,12 +63,12 @@ gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/sc
 Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the following rule to installed agents (`~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`):
 
 ```markdown
-## AgentClef 상태 보고
+## AgentClef Status Reporting
 
-- 진행 상태(`update_focus`, `update_steps`, `update_plan`, `TodoWrite`)는 한국어로 작성한다.
-- 답변 맨 마지막 줄에 AgentClef 대시보드용 숨김 상태 태그를 1줄 남긴다:
-  - 사용자의 결정·선택·승인·답변이 필요할 때: `<!-- clef:status=decision | action=사용자가 결정/확인할 핵심 1줄 -->`
-  - 작업 완료 보고나 단순 안내일 때: `<!-- clef:status=review | summary=완료된 핵심 결과 1줄 -->`
+- Write progress updates (`update_focus`, `update_steps`, `update_plan`, `TodoWrite`) in the user's preferred language.
+- Append one hidden status tag at the very end of every response for the AgentClef dashboard:
+  - When user decision, choice, approval, or reply is required: `<!-- clef:status=decision | action=One-line action or question for the user -->`
+  - When reporting completed work or general info: `<!-- clef:status=review | summary=One-line summary of the completed result -->`
 ```
 
 ### 2. Claude Code / Codex Native Hooks (Instant Updates)

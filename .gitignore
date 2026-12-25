@@ -1,4 +1,4 @@
-# Local user data (Epics, archives, memos — never commit company project info)
+# Local user data (Epics, archives, memos, uploads — kept local only)
 data/
 
 # OS & Editor
