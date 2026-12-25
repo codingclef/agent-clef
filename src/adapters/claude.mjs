@@ -7,6 +7,9 @@ import {
   readHeadLines,
   readTailLines,
   truncate,
+  truncatePreserveLines,
+  stripMarkdown,
+  analyzeAssistantMessage,
   formatLogTime,
 } from './utils.mjs';
 
@@ -92,6 +95,11 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
     let lastRole = null;
     let hasError = false;
     let summary = '';
+    let fullSummary = '';
+    let rawLastAssistant = '';
+    let lastUserPrompt = '';
+    let lastToolName = '';
+    let progress = null;
 
     for (const line of tailLines) {
       try {
@@ -107,31 +115,51 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
           if (Array.isArray(content)) {
             for (const block of content) {
               if (block?.type === 'tool_use' && block.name) {
+                lastToolName = block.name;
+                if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
+                  const todos = block.input.todos;
+                  const doneCount = todos.filter((t) => t.status === 'completed').length;
+                  const active = todos.find((t) => t.status === 'in_progress') || todos.find((t) => t.status === 'pending');
+                  progress = {
+                    done: doneCount,
+                    total: todos.length,
+                    currentStep: active?.content ? truncate(active.content, 100) : '',
+                  };
+                }
                 logs.push(`${timeTag} 🔧 ${block.name}`.trim());
               } else if (block?.type === 'text' && block.text) {
-                const msg = truncate(block.text, 130);
+                rawLastAssistant = block.text;
+                const msg = truncate(stripMarkdown(block.text), 160);
                 logs.push(`${timeTag} ${msg}`.trim());
                 summary = msg;
+                fullSummary = truncatePreserveLines(block.text, 2000);
               }
             }
           } else {
-            const msg = truncate(extractTextContent(content), 130);
+            const rawText = extractTextContent(content);
+            const msg = truncate(stripMarkdown(rawText), 160);
             if (msg) {
+              rawLastAssistant = rawText;
               logs.push(`${timeTag} ${msg}`.trim());
               summary = msg;
+              fullSummary = truncatePreserveLines(rawText, 2000);
             }
           }
         } else if (obj.type === 'user') {
           const txt = extractTextContent(obj.message?.content ?? obj.content);
           if (txt && !txt.trim().startsWith('<local-command-') && !txt.trim().startsWith('<command-name>')) {
             lastRole = 'user';
+            lastUserPrompt = truncate(stripMarkdown(txt), 100);
             logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
           }
         } else if (obj.type === 'system' && obj.isApiErrorMessage) {
           hasError = true;
-          const msg = truncate(obj.content || 'Claude API 오류', 130);
+          const rawErr = obj.content || 'Claude API 오류';
+          rawLastAssistant = rawErr;
+          const msg = truncate(stripMarkdown(rawErr), 160);
           logs.push(`${timeTag} ❌ ${msg}`.trim());
           summary = msg;
+          fullSummary = truncatePreserveLines(rawErr, 2000);
         }
       } catch {
         // ignore
@@ -153,12 +181,27 @@ export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
     const gitInfo = getGitInfo(cwd);
     const sessionId = path.basename(file.path, '.jsonl');
 
+    const analysis = analyzeAssistantMessage(rawLastAssistant);
+    const runningDetail =
+      progress?.currentStep ||
+      (lastToolName ? `도구 실행 중 (${lastToolName})` : '') ||
+      summary;
+
     tasks.push({
       id: `claude:${sessionId}`,
       rawId: sessionId,
       agent: 'Claude',
-      title: title || `Claude 세션 (${sessionId.slice(0, 8)})`,
+      title: truncate(stripMarkdown(title), 100) || `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
+      fullSummary: fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
+      actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,
+      actionHighlight:
+        status === 'running'
+          ? runningDetail || '작업 진행 중...'
+          : analysis.actionHighlight || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
+      progress,
+      prLinks: analysis.prLinks,
+      lastUserPrompt,
       status,
       repo: gitInfo.repo !== 'unknown' ? gitInfo.repo : path.basename(path.dirname(file.path)),
       branch: gitBranch || gitInfo.branch || '-',

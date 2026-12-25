@@ -7,6 +7,9 @@ import {
   readHeadLines,
   readTailLines,
   truncate,
+  truncatePreserveLines,
+  stripMarkdown,
+  analyzeAssistantMessage,
   formatLogTime,
 } from './utils.mjs';
 
@@ -81,6 +84,15 @@ function guessWorkspaceFromToolCalls(toolCalls) {
     }
   }
   return '';
+}
+
+function safeJsonParse(val) {
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return val;
+  }
 }
 
 export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
@@ -178,6 +190,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
     let hasRunningStep = false;
     let hasError = false;
     let summary = '';
+    let fullSummary = '';
+    let rawLastAssistant = '';
+    let lastUserPrompt = '';
+    let currentFocus = '';
+    let progress = null;
+    let pendingQuestion = '';
+    let lastToolName = '';
     let tokensUsed = 0;
 
     for (const line of tailLines) {
@@ -198,8 +217,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
           lastRole = 'user';
           lastPlannerHasTools = false;
           hasError = false;
+          pendingQuestion = '';
           const cleaned = cleanUserText(txt);
           if (cleaned) {
+            lastUserPrompt = truncate(stripMarkdown(cleaned), 100);
             logs.push(`${timeTag} 👤 ${truncate(cleaned, 110)}`.trim());
           }
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
@@ -220,22 +241,52 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
           }
 
           for (const tc of toolCalls) {
-            if (tc?.name && tc.name !== 'update_focus' && tc.name !== 'update_steps') {
+            if (!tc?.name) continue;
+            if (tc.name === 'update_focus' && tc.args?.focus) {
+              const parsedFocus = safeJsonParse(tc.args.focus);
+              if (typeof parsedFocus === 'string' && parsedFocus.trim()) {
+                currentFocus = truncate(parsedFocus, 140);
+              }
+            } else if (tc.name === 'update_steps' && tc.args?.steps) {
+              const parsedSteps = safeJsonParse(tc.args.steps);
+              if (Array.isArray(parsedSteps) && parsedSteps.length > 0) {
+                const doneCount = parsedSteps.filter((s) => s.status === 'done').length;
+                const activeStep =
+                  parsedSteps.find((s) => s.status === 'in_progress') ||
+                  parsedSteps.find((s) => s.status === 'pending');
+                progress = {
+                  done: doneCount,
+                  total: parsedSteps.length,
+                  currentStep: activeStep?.title ? truncate(activeStep.title, 100) : '',
+                };
+              }
+            } else if (tc.name === 'ask_question' && tc.args?.questions) {
+              const parsedQs = safeJsonParse(tc.args.questions);
+              if (Array.isArray(parsedQs) && parsedQs[0]?.question) {
+                pendingQuestion = String(parsedQs[0].question);
+              }
+            } else {
+              lastToolName = tc.name;
               logs.push(`${timeTag} 🔧 ${tc.name}`.trim());
             }
           }
 
           if (txt) {
             hasError = false;
-            const msg = truncate(txt, 130);
+            rawLastAssistant = txt;
+            const msg = truncate(stripMarkdown(txt), 160);
             logs.push(`${timeTag} ${msg}`.trim());
             summary = msg;
+            fullSummary = truncatePreserveLines(txt, 2000);
           }
         } else if (obj.error || String(obj.type || '').toLowerCase().includes('error')) {
           hasError = true;
-          const msg = truncate(obj.error || txt || '실행 오류', 130);
+          const rawErr = obj.error || txt || '실행 오류';
+          rawLastAssistant = rawErr;
+          const msg = truncate(stripMarkdown(rawErr), 160);
           logs.push(`${timeTag} ❌ ${msg}`.trim());
           summary = msg;
+          fullSummary = truncatePreserveLines(rawErr, 2000);
         }
       } catch {
         // ignore
@@ -244,7 +295,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
 
     const ageMs = now - item.mtimeMs;
     let status = 'done';
-    if (
+    if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
+      status = 'attention';
+    } else if (
       (hasRunningStep && ageMs < 5 * 60 * 1000) ||
       (ageMs < 45 * 1000 && (lastRole === 'user' || lastPlannerHasTools))
     ) {
@@ -256,13 +309,28 @@ export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
     }
 
     const gitInfo = cwd ? getGitInfo(cwd) : { repo: 'antigravity', branch: '-' };
+    const analysis = analyzeAssistantMessage(rawLastAssistant, { forcedQuestion: pendingQuestion });
+    const runningDetail =
+      currentFocus ||
+      progress?.currentStep ||
+      (lastToolName ? `도구 실행 중 (${lastToolName})` : '') ||
+      summary;
 
     tasks.push({
       id: `antigravity:${item.id}`,
       rawId: item.id,
       agent: 'Gemini',
-      title: title || `Antigravity 대화 (${item.id.slice(0, 8)})`,
+      title: truncate(stripMarkdown(title), 100) || `Antigravity 대화 (${item.id.slice(0, 8)})`,
       summary: summary || 'Antigravity 로컬 대화 세션',
+      fullSummary: fullSummary || summary || 'Antigravity 로컬 대화 세션',
+      actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,
+      actionHighlight:
+        status === 'running'
+          ? runningDetail || '작업 진행 중...'
+          : analysis.actionHighlight || summary || 'Antigravity 로컬 대화 세션',
+      progress,
+      prLinks: analysis.prLinks,
+      lastUserPrompt,
       status,
       repo: gitInfo.repo,
       branch: gitInfo.branch,

@@ -7,6 +7,9 @@ import {
   normalizeTimestampMs,
   readTailLines,
   truncate,
+  truncatePreserveLines,
+  stripMarkdown,
+  analyzeAssistantMessage,
   formatLogTime,
 } from './utils.mjs';
 
@@ -109,6 +112,11 @@ function extractCodexRolloutSummary(rolloutPath) {
     hasError: false,
     lastRole: null,
     summary: '',
+    fullSummary: '',
+    rawLastAssistant: '',
+    lastUserPrompt: '',
+    lastToolName: '',
+    progress: null,
   };
   if (!rolloutPath || !fs.existsSync(rolloutPath)) return result;
 
@@ -132,17 +140,23 @@ function extractCodexRolloutSummary(rolloutPath) {
         const p = obj.payload;
         if (p.type === 'error' || p.type === 'turn_aborted') {
           result.hasError = true;
-          const msg = truncate(p.message || p.reason || p.type, 130);
+          const rawMsg = p.message || p.reason || p.type;
+          result.rawLastAssistant = rawMsg;
+          const msg = truncate(stripMarkdown(rawMsg), 160);
           parsedLogs.push(`${timeTag} ❌ ${msg}`.trim());
           result.summary = msg;
+          result.fullSummary = truncatePreserveLines(rawMsg, 2000);
         } else if (p.type === 'agent_message' && p.message) {
           result.lastRole = 'assistant';
           result.hasError = false;
-          const msg = truncate(p.message, 130);
+          result.rawLastAssistant = p.message;
+          const msg = truncate(stripMarkdown(p.message), 160);
           parsedLogs.push(`${timeTag} ${msg}`.trim());
           result.summary = msg;
+          result.fullSummary = truncatePreserveLines(p.message, 2000);
         } else if (p.type === 'user_message' && p.message) {
           result.lastRole = 'user';
+          result.lastUserPrompt = truncate(stripMarkdown(p.message), 100);
           parsedLogs.push(`${timeTag} 👤 ${truncate(p.message, 110)}`.trim());
         } else if (p.type === 'task_complete') {
           result.lastRole = 'assistant';
@@ -157,11 +171,30 @@ function extractCodexRolloutSummary(rolloutPath) {
             ? p.content.find((c) => c.type === 'output_text' || c.type === 'text')?.text
             : '';
           if (textPart) {
-            const msg = truncate(textPart, 130);
+            result.rawLastAssistant = textPart;
+            const msg = truncate(stripMarkdown(textPart), 160);
             parsedLogs.push(`${timeTag} ${msg}`.trim());
             result.summary = msg;
+            result.fullSummary = truncatePreserveLines(textPart, 2000);
           }
         } else if (p.type === 'function_call' && p.name) {
+          result.lastToolName = p.name;
+          if (p.name === 'update_plan' && p.arguments) {
+            try {
+              const args = typeof p.arguments === 'string' ? JSON.parse(p.arguments) : p.arguments;
+              if (Array.isArray(args?.plan) && args.plan.length > 0) {
+                const doneCount = args.plan.filter((s) => s.status === 'completed').length;
+                const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
+                result.progress = {
+                  done: doneCount,
+                  total: args.plan.length,
+                  currentStep: active?.step ? truncate(active.step, 100) : '',
+                };
+              }
+            } catch {
+              // ignore
+            }
+          }
           parsedLogs.push(`${timeTag} 🔧 ${p.name}`.trim());
         }
       }
@@ -224,14 +257,34 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
       status = 'done';
     }
 
+    const analysis = analyzeAssistantMessage(rollout.rawLastAssistant);
+    const runningDetail =
+      rollout.progress?.currentStep ||
+      (rollout.lastToolName ? `도구 실행 중 (${rollout.lastToolName})` : '') ||
+      rollout.summary;
+
     tasks.push({
       id: `codex:${row.id}`,
       rawId: row.id,
       agent: 'Codex',
-      title: truncate(row.title || '제목 없는 Codex 세션', 100),
+      title: truncate(stripMarkdown(row.title || '제목 없는 Codex 세션'), 100),
       summary:
         rollout.summary ||
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
+      fullSummary:
+        rollout.fullSummary ||
+        rollout.summary ||
+        (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
+      actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,
+      actionHighlight:
+        status === 'running'
+          ? runningDetail || '작업 진행 중...'
+          : analysis.actionHighlight ||
+            rollout.summary ||
+            (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
+      progress: rollout.progress,
+      prLinks: analysis.prLinks,
+      lastUserPrompt: rollout.lastUserPrompt,
       status,
       repo: gitInfo.repo,
       branch,

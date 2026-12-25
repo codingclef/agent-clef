@@ -139,6 +139,114 @@ export function truncate(str, maxLen = 140) {
   return `${clean.slice(0, maxLen - 1)}…`;
 }
 
+export function truncatePreserveLines(str, maxLen = 2000) {
+  const clean = decodeBasicEntities(String(str ?? ''))
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+export function stripMarkdown(str) {
+  return decodeBasicEntities(String(str ?? ''))
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/^\s*[-*]\s+/gm, '· ')
+    .replace(/@\[Quote\]\s*/g, '')
+    .replace(/https?:\/\/\S+/g, (url) => {
+      const pr = url.match(/\/pull\/(\d+)/);
+      return pr ? `PR #${pr[1]}` : url;
+    })
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function extractPrLinks(text) {
+  if (!text || typeof text !== 'string') return [];
+  const matches = text.match(/https?:\/\/github\.com\/[^\s)\]>'"]+\/pull\/\d+/g);
+  if (!matches) return [];
+  const seen = new Set();
+  const links = [];
+  for (const raw of matches) {
+    const url = raw.replace(/[.,;:]+$/, '');
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const num = url.match(/\/pull\/(\d+)/)?.[1];
+    links.push({ label: num ? `PR #${num}` : 'PR', url });
+    if (links.length >= 2) break;
+  }
+  return links;
+}
+
+const QUESTION_CUE_RE =
+  /(\?\s*$|할까요|하실까요|볼까요|될까요|어떨까요|어느\s*쪽|선택해|알려\s*주|확인\s*부탁|검토\s*부탁|승인|진행할지|원하시|맞는지|괜찮으신|please confirm|would you like|which option|let me know|do you want)/i;
+
+const COMPLETION_CUE_RE =
+  /(완료했습니다|완료됐습니다|완료되었|머지.*완료|정리.*완료|적용했습니다|수정했습니다|생성했습니다|배포.*완료|반영했습니다|completed|merged|finished|pushed)/i;
+
+export function analyzeAssistantMessage(rawText, { forcedQuestion = '' } = {}) {
+  const prLinks = extractPrLinks(rawText);
+  if (forcedQuestion) {
+    return {
+      actionType: 'decision',
+      actionHighlight: truncate(stripMarkdown(forcedQuestion), 200),
+      prLinks,
+    };
+  }
+
+  const plain = stripMarkdown(rawText || '');
+  if (!plain) {
+    return { actionType: 'review', actionHighlight: '', prLinks };
+  }
+
+  const lines = plain
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Inspect the last 3 non-empty lines/paragraphs where agents typically place questions or next-step asks
+  const tailLines = lines.slice(-3);
+  const questionLines = tailLines.filter((l) => QUESTION_CUE_RE.test(l));
+
+  if (questionLines.length > 0) {
+    const highlight = questionLines.join(' ');
+    return {
+      actionType: 'decision',
+      actionHighlight: truncate(highlight, 220),
+      prLinks,
+    };
+  }
+
+  // Otherwise check if any sentence in the last paragraph ends with '?'
+  const lastParagraph = lines[lines.length - 1] || '';
+  const sentences = lastParagraph.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const qSentence = sentences.reverse().find((s) => QUESTION_CUE_RE.test(s));
+  if (qSentence) {
+    return {
+      actionType: 'decision',
+      actionHighlight: truncate(qSentence, 220),
+      prLinks,
+    };
+  }
+
+  // No explicit question -> completion/review report
+  const firstTwo = lines.slice(0, 2).join(' ');
+  const isCompletion = COMPLETION_CUE_RE.test(plain);
+  return {
+    actionType: isCompletion ? 'review' : 'review',
+    actionHighlight: truncate(firstTwo, 220),
+    prLinks,
+  };
+}
+
 export function formatLogTime(tsMs) {
   if (!tsMs) return '--:--:--';
   const d = new Date(tsMs);

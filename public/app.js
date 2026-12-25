@@ -158,22 +158,87 @@ function updateHeaderAndKpis() {
 function renderTaskCard(task, { showRepo = true } = {}) {
   const st = STATUS_META[task.status] || STATUS_META.done;
   const epic = state.epics.find((e) => e.id === task.epicId);
-  const latestLog = task.logs?.[task.logs.length - 1] || '';
+  const prLinks = Array.isArray(task.prLinks) ? task.prLinks : [];
+
+  // Action sub-badge for attention tasks
+  let actionBadgeHtml = '';
+  if (task.status === 'attention') {
+    if (task.actionType === 'decision') {
+      actionBadgeHtml = `<span class="badge badge-decision">💬 답변 · 결정 필요</span>`;
+    } else {
+      actionBadgeHtml = `<span class="badge badge-review">✅ 결과 확인</span>`;
+    }
+  }
+
+  // Status-specific at-a-glance callout
+  let calloutLabel = '요약';
+  let calloutVariant = 'done';
+  let calloutText = task.actionHighlight || task.summary || '-';
+
+  if (task.status === 'attention') {
+    if (task.actionType === 'decision') {
+      calloutLabel = '필요한 액션';
+      calloutVariant = 'decision';
+    } else {
+      calloutLabel = '완료 보고';
+      calloutVariant = 'review';
+    }
+  } else if (task.status === 'running') {
+    calloutLabel = '현재 작업';
+    calloutVariant = 'running';
+  } else if (task.status === 'blocked') {
+    calloutLabel = '중단 / 오류';
+    calloutVariant = 'blocked';
+  } else {
+    calloutLabel = '완료 결과';
+    calloutVariant = 'done';
+  }
+
+  // Progress bar (if structured steps exist from update_steps / update_plan / TodoWrite)
+  let progressHtml = '';
+  if (task.progress && task.progress.total > 0) {
+    const pct = Math.min(100, Math.round((task.progress.done / task.progress.total) * 100));
+    const stepText = `${task.progress.done}/${task.progress.total} 단계`;
+    progressHtml = `
+      <div class="card-progress">
+        <div class="progress-track"><div class="progress-fill is-${calloutVariant}" style="width:${pct}%"></div></div>
+        <span class="mono progress-label">${stepText}</span>
+      </div>
+    `;
+  }
+
+  const prChipsHtml = prLinks
+    .map(
+      (pr) =>
+        `<a class="pr-chip mono" href="${escapeHtml(pr.url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${escapeHtml(pr.label)} ↗</a>`
+    )
+    .join('');
+
+  const showRecentPrompt =
+    task.lastUserPrompt &&
+    task.lastUserPrompt.length > 4 &&
+    !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
+
+  const quickAckHtml =
+    task.status === 'attention' && !task.archived
+      ? `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}" title="확인 완료 처리 (새 활동 시 자동 재활성화)">✓ 확인</button>`
+      : '';
 
   return `
-    <article class="task-card is-${task.status}" data-task-id="${escapeHtml(task.id)}">
-      <div style="display:flex;flex-direction:column;gap:8px;">
+    <article class="task-card is-${task.status} ${task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
+      <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
         <div class="card-top">
           <div class="badge-row">
             <span class="badge badge-${task.status}">
               <span class="status-dot dot-${task.status}"></span>
               ${st.label}
             </span>
+            ${actionBadgeHtml}
             <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
             ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">⚡ 웹 실행 중</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
           </div>
-          <span class="mono muted" style="font-size:11px;">${formatElapsed(task.createdAt, task.updatedAt)}</span>
+          <span class="mono muted" style="font-size:11px;flex-shrink:0;">${formatRelativeTime(task.updatedAt)}</span>
         </div>
 
         <h3 class="card-title">${escapeHtml(task.title)}</h3>
@@ -181,14 +246,25 @@ function renderTaskCard(task, { showRepo = true } = {}) {
         <div class="card-repo mono">
           ${showRepo ? `<span class="repo-tag">${escapeHtml(task.repo)}</span><span>/</span>` : ''}
           <span class="truncate">${escapeHtml(task.branch)}</span>
+          ${prChipsHtml}
         </div>
 
-        <p class="card-summary">${escapeHtml(task.summary)}</p>
+        <div class="card-callout is-${calloutVariant}">
+          <div class="callout-header">
+            <span class="callout-label">${calloutLabel}</span>
+            ${progressHtml}
+          </div>
+          <p class="callout-text">${escapeHtml(calloutText)}</p>
+        </div>
       </div>
 
       <div class="card-footer">
-        <span class="mono truncate" style="flex:1;">${escapeHtml(latestLog)}</span>
-        <span style="flex-shrink:0;">${formatRelativeTime(task.updatedAt)}</span>
+        <span class="truncate" style="flex:1;min-width:0;">
+          ${showRecentPrompt
+            ? `<span class="muted">최근 지시:</span> ${escapeHtml(task.lastUserPrompt)}`
+            : `<span class="mono">소요 ${formatElapsed(task.createdAt, task.updatedAt)}</span>`}
+        </span>
+        ${quickAckHtml}
       </div>
     </article>
   `;
@@ -237,6 +313,14 @@ function renderBoard() {
       .map((key) => {
         const groupItems = items.filter((t) => t.status === key);
         if (groupItems.length === 0) return '';
+        if (key === 'attention') {
+          groupItems.sort((a, b) => {
+            const aPri = a.actionType === 'decision' ? 0 : 1;
+            const bPri = b.actionType === 'decision' ? 0 : 1;
+            if (aPri !== bPri) return aPri - bPri;
+            return (b.updatedAt || 0) - (a.updatedAt || 0);
+          });
+        }
         const meta = STATUS_META[key];
         const gridClass = key === 'attention' || key === 'blocked' ? 'card-grid wide' : 'card-grid';
         return `
@@ -333,6 +417,23 @@ function bindCardClicks() {
   document.querySelectorAll('.task-card').forEach((el) => {
     el.addEventListener('click', () => openDrawer(el.dataset.taskId));
   });
+  document.querySelectorAll('.btn-ack').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const taskId = btn.dataset.ackId;
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (!task) return;
+      btn.disabled = true;
+      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          acknowledgedAt: task.updatedAt || Date.now(),
+          statusOverride: null,
+        }),
+      });
+      showToast('확인 완료 처리했습니다.');
+    });
+  });
 }
 
 function renderDrawerDynamic(task) {
@@ -346,7 +447,7 @@ function renderDrawerDynamic(task) {
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
   document.getElementById('drawer-tokens').textContent = task.tokensUsed ? task.tokensUsed.toLocaleString() : '-';
-  document.getElementById('drawer-summary').textContent = task.summary || '-';
+  document.getElementById('drawer-summary').textContent = task.fullSummary || task.summary || '-';
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');

@@ -444,7 +444,8 @@ body {
   transform: translateY(-1px);
 }
 
-.task-card.is-attention { border-color: color-mix(in srgb, var(--attention) 55%, var(--border)); }
+.task-card.is-attention { border-color: color-mix(in srgb, var(--attention) 45%, var(--border)); }
+.task-card.is-decision { border-color: var(--attention); box-shadow: 0 0 0 1px color-mix(in srgb, var(--attention) 30%, transparent); }
 .task-card.is-blocked { border-color: color-mix(in srgb, var(--blocked) 55%, var(--border)); }
 
 .card-top {
@@ -478,6 +479,10 @@ body {
 .badge-blocked { color: var(--blocked); background: color-mix(in srgb, var(--blocked) 12%, transparent); border-color: color-mix(in srgb, var(--blocked) 35%, transparent); }
 .badge-done { color: var(--done); background: color-mix(in srgb, var(--done) 12%, transparent); border-color: color-mix(in srgb, var(--done) 35%, transparent); }
 
+.badge-decision { color: #fbbf24; background: color-mix(in srgb, var(--attention) 20%, transparent); border-color: color-mix(in srgb, var(--attention) 55%, transparent); }
+:root[data-theme="light"] .badge-decision { color: #b45309; }
+.badge-review { color: var(--done); background: color-mix(in srgb, var(--done) 10%, transparent); border-color: color-mix(in srgb, var(--done) 30%, transparent); }
+
 .badge-Codex { color: var(--codex); background: color-mix(in srgb, var(--codex) 12%, transparent); border-color: color-mix(in srgb, var(--codex) 30%, transparent); }
 .badge-Claude { color: var(--claude); background: color-mix(in srgb, var(--claude) 12%, transparent); border-color: color-mix(in srgb, var(--claude) 30%, transparent); }
 .badge-Gemini { color: var(--gemini); background: color-mix(in srgb, var(--gemini) 12%, transparent); border-color: color-mix(in srgb, var(--gemini) 30%, transparent); }
@@ -506,9 +511,136 @@ body {
 .card-repo {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 12px;
   color: var(--muted);
+}
+
+.pr-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, transparent);
+  text-decoration: none;
+  flex-shrink: 0;
+}
+.pr-chip:hover {
+  background: color-mix(in srgb, var(--primary) 22%, transparent);
+}
+
+.card-callout {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.card-callout.is-decision {
+  border-left-color: var(--attention);
+  background: color-mix(in srgb, var(--attention) 7%, var(--bg));
+}
+
+.card-callout.is-review {
+  border-left-color: var(--done);
+}
+
+.card-callout.is-running {
+  border-left-color: var(--running);
+  background: color-mix(in srgb, var(--running) 6%, var(--bg));
+}
+
+.card-callout.is-blocked {
+  border-left-color: var(--blocked);
+  background: color-mix(in srgb, var(--blocked) 7%, var(--bg));
+}
+
+.callout-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.callout-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.card-callout.is-decision .callout-label { color: var(--attention); }
+.card-callout.is-running .callout-label { color: var(--running); }
+.card-callout.is-blocked .callout-label { color: var(--blocked); }
+.card-callout.is-review .callout-label { color: var(--done); }
+
+.callout-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.card-callout.is-done .callout-text {
+  color: var(--muted);
+  -webkit-line-clamp: 2;
+}
+
+.card-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.progress-track {
+  width: 64px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+  transition: width 0.25s ease;
+}
+
+.progress-fill.is-running { background: var(--running); }
+.progress-fill.is-done, .progress-fill.is-review { background: var(--done); }
+.progress-fill.is-decision { background: var(--attention); }
+
+.progress-label {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.btn-ack {
+  padding: 3px 9px;
+  font-size: 11px;
+  border-radius: 6px;
+  color: var(--done);
+  border-color: color-mix(in srgb, var(--done) 40%, var(--border));
+  background: color-mix(in srgb, var(--done) 10%, transparent);
+}
+.btn-ack:hover {
+  background: color-mix(in srgb, var(--done) 20%, transparent);
 }
 
 .repo-tag {
@@ -645,6 +777,10 @@ body {
   border-radius: 9px;
   padding: 10px;
   font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
