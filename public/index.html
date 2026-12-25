@@ -18,7 +18,10 @@
             <h1 class="brand-title">AgentClef</h1>
             <span id="live-pill" class="live-pill"><span class="dot"></span>실시간</span>
           </div>
-          <div id="adapter-pills" class="adapter-pills"></div>
+          <div class="brand-sub-row">
+            <div id="adapter-pills" class="adapter-pills"></div>
+            <div id="system-pill" class="system-pill mono hidden" title="로컬 맥북 실시간 CPU / RAM 사용량"></div>
+          </div>
         </div>
       </div>
 
@@ -156,6 +159,17 @@
       <div class="drawer-section">
         <div class="field-label">현재 요약</div>
         <div id="drawer-summary" class="summary-box"></div>
+      </div>
+
+      <div id="drawer-git-section" class="drawer-section">
+        <div class="field-label-row">
+          <span class="field-label">Git 변경 파일</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span id="drawer-git-stat" class="mono muted" style="font-size:11px;"></span>
+            <button type="button" id="btn-refresh-git" class="btn-icon" style="margin-top:0;" title="Git 상태 새로고침">↻</button>
+          </div>
+        </div>
+        <div id="drawer-git-files" class="git-file-box mono"></div>
       </div>
 
       <div class="drawer-section">

@@ -12,6 +12,7 @@ const state = {
   epics: [],
   knownRepos: [],
   adapters: {},
+  system: null,
   settings: { notifyMacOS: true },
   view: localStorage.getItem('agentclef_view') || 'status',
   agentFilter: 'all',
@@ -264,6 +265,22 @@ function updateHeaderAndKpis() {
       return `<span class="${cls}" title="${escapeHtml(info.source || '')}">${label}</span>`;
     })
     .join('');
+
+  // Local PC CPU / RAM pill
+  const sysEl = document.getElementById('system-pill');
+  if (state.system) {
+    const { cpuPct, memPct, memUsedGb, memTotalGb, load1m } = state.system;
+    sysEl.textContent = `CPU ${cpuPct}% · RAM ${memUsedGb}/${memTotalGb}GB (${memPct}%)`;
+    sysEl.title = `1분 평균 로드: ${load1m} · 메모리 사용률 ${memPct}%`;
+    sysEl.classList.remove('hidden', 'is-warn', 'is-high');
+    if (cpuPct >= 85 || memPct >= 88) {
+      sysEl.classList.add('is-high');
+    } else if (cpuPct >= 65 || memPct >= 75) {
+      sysEl.classList.add('is-warn');
+    }
+  } else {
+    sysEl.classList.add('hidden');
+  }
 
   // Notify button label
   const notifyBtn = document.getElementById('btn-toggle-notify');
@@ -679,6 +696,55 @@ function renderDrawerDynamic(task) {
   }
 }
 
+async function loadDrawerGitSummary(taskId) {
+  const section = document.getElementById('drawer-git-section');
+  const statEl = document.getElementById('drawer-git-stat');
+  const boxEl = document.getElementById('drawer-git-files');
+
+  statEl.textContent = '불러오는 중...';
+  boxEl.innerHTML = `<span class="muted">Git 상태 확인 중...</span>`;
+  section.classList.remove('hidden');
+
+  try {
+    const git = await api(`/api/tasks/${encodeURIComponent(taskId)}/git`);
+    if (state.selectedTaskId !== taskId) return;
+
+    if (!git.isGitRepo) {
+      statEl.textContent = git.reason || 'Git 아님';
+      boxEl.innerHTML = `<span class="muted">${escapeHtml(git.reason || 'Git 리포지토리가 아닙니다.')}</span>`;
+      return;
+    }
+
+    if (git.totalFiles === 0) {
+      statEl.textContent = 'clean';
+      boxEl.innerHTML = `<span class="muted">변경된 파일 없음 (작업 트리 깨끗함)</span>`;
+      return;
+    }
+
+    const parts = [];
+    if (git.counts.modified) parts.push(`수정 ${git.counts.modified}`);
+    if (git.counts.added) parts.push(`추가 ${git.counts.added}`);
+    if (git.counts.deleted) parts.push(`삭제 ${git.counts.deleted}`);
+    if (git.counts.untracked) parts.push(`미추적 ${git.counts.untracked}`);
+    statEl.textContent = parts.join(' · ') || `${git.totalFiles}개 파일`;
+
+    const rows = git.files
+      .map((f) => {
+        const cls = f.code === '?' ? 'is-Q' : `is-${f.code}`;
+        return `<div class="git-file-row"><span class="git-code ${cls}">${escapeHtml(f.code)}</span><span class="truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span></div>`;
+      })
+      .join('');
+    const more = git.truncated
+      ? `<div class="muted" style="margin-top:2px;">... 외 ${git.totalFiles - git.files.length}개 파일 더 있음</div>`
+      : '';
+    boxEl.innerHTML = rows + more;
+  } catch {
+    if (state.selectedTaskId !== taskId) return;
+    statEl.textContent = '조회 실패';
+    boxEl.innerHTML = `<span class="muted">Git 상태를 불러오지 못했습니다.</span>`;
+  }
+}
+
 function openDrawer(taskId) {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return;
@@ -692,6 +758,7 @@ function openDrawer(taskId) {
   closeTitleEdit();
 
   renderDrawerDynamic(task);
+  loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
     document.getElementById('drawer-prompt-input').value = '';
@@ -874,6 +941,9 @@ document.getElementById('btn-clear-filters').addEventListener('click', () => {
 
 document.getElementById('btn-close-drawer').addEventListener('click', closeDrawer);
 document.getElementById('drawer-backdrop').addEventListener('click', closeDrawer);
+document.getElementById('btn-refresh-git').addEventListener('click', () => {
+  if (state.selectedTaskId) loadDrawerGitSummary(state.selectedTaskId);
+});
 
 document.getElementById('btn-edit-title').addEventListener('click', openTitleEdit);
 document.getElementById('btn-cancel-title').addEventListener('click', closeTitleEdit);
@@ -1188,6 +1258,7 @@ async function submitNewTaskForm() {
       state.epics = snap.epics || [];
       state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
+      state.system = snap.system || null;
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
       openDrawer(res.run.taskId);
@@ -1285,6 +1356,7 @@ function connectStream() {
       state.epics = snap.epics || [];
       state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
+      state.system = snap.system || null;
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
       if (state.selectedTaskId) {
@@ -1311,6 +1383,7 @@ api('/api/state')
     state.epics = snap.epics || [];
     state.knownRepos = snap.knownRepos || [];
     state.adapters = snap.adapters || {};
+    state.system = snap.system || null;
     state.settings = snap.settings || { notifyMacOS: true };
     renderBoard();
     connectStream();

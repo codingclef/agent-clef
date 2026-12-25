@@ -21,6 +21,7 @@ import {
   startNewTask,
   stopFollowUp,
 } from './runner.mjs';
+import { getSystemMetrics, getTaskGitSummary } from './system.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -42,6 +43,7 @@ let latestSnapshot = {
   epics: [],
   knownRepos: [],
   adapters: {},
+  system: null,
   settings: {},
   host: os.hostname(),
   updatedAt: Date.now(),
@@ -77,7 +79,10 @@ function collectKnownRepos(tasks) {
 
 async function refreshState({ notifyTransitions = false } = {}) {
   const store = loadStore();
-  const { tasks: collectedTasks, adapters } = await collectAllTasks(store);
+  const [{ tasks: collectedTasks, adapters }, system] = await Promise.all([
+    collectAllTasks(store),
+    getSystemMetrics(),
+  ]);
 
   const mergedCollected = collectedTasks.map((task) => {
     const liveRun = getRunState(task.id);
@@ -125,6 +130,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     epics: store.epics,
     knownRepos: collectKnownRepos(tasks),
     adapters,
+    system,
     settings: store.settings,
     host: os.hostname(),
     updatedAt: Date.now(),
@@ -309,6 +315,16 @@ const server = http.createServer(async (req, res) => {
       deleteEpic(epicId);
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/git')) {
+      const taskId = decodeURIComponent(
+        pathname.slice('/api/tasks/'.length, -'/git'.length)
+      );
+      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      const git = await getTaskGitSummary(task.cwd);
+      return sendJson(res, 200, git);
     }
 
     if (req.method === 'POST' && pathname === '/api/uploads') {

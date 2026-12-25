@@ -13,6 +13,7 @@ import {
 } from '../src/adapters/utils.mjs';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+import { getSystemMetrics, parseGitPorcelain } from '../src/system.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -234,6 +235,71 @@ test('Claude adapter skips /clear-only sessions and parses TodoWrite progress', 
     assert.equal(res.tasks[0].status, 'attention');
     assert.equal(res.tasks[0].actionType, 'review');
     assert.deepEqual(res.tasks[0].progress, { done: 2, total: 2, currentStep: '' });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('parseGitPorcelain parses branch, counts, and status codes accurately', () => {
+  const sample = [
+    '## main...origin/main',
+    ' M public/app.js',
+    'A  src/system.mjs',
+    ' D old.txt',
+    '?? notes.md',
+  ].join('\n');
+
+  const parsed = parseGitPorcelain(sample);
+  assert.equal(parsed.branch, 'main');
+  assert.equal(parsed.totalFiles, 4);
+  assert.deepEqual(parsed.counts, { modified: 1, added: 1, deleted: 1, untracked: 1 });
+  assert.deepEqual(
+    parsed.files.map((f) => f.code),
+    ['M', 'A', 'D', '?']
+  );
+});
+
+test('getSystemMetrics returns valid CPU and RAM numbers', async () => {
+  const m = await getSystemMetrics();
+  assert.equal(typeof m.cpuPct, 'number');
+  assert.ok(m.cpuPct >= 0 && m.cpuPct <= 100);
+  assert.ok(m.memTotalGb > 0);
+  assert.ok(m.memPct >= 0 && m.memPct <= 100);
+});
+
+test('Antigravity adapter marks stalled pending tool_call as attention/decision (awaiting approval)', async () => {
+  const tmpHome = makeTempDir('agentclef-ag-approval-');
+  try {
+    const pastIso = new Date(Date.now() - 60 * 1000).toISOString();
+    const tp = path.join(tmpHome, 'brain', 'conv-approval', '.system_generated', 'logs', 'transcript.jsonl');
+    writeJsonl(tp, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: pastIso,
+        content: '<USER_REQUEST>\npush 해줘\n</USER_REQUEST>',
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: pastIso,
+        content: '',
+        tool_calls: [
+          { name: 'run_command', args: { toolSummary: '"Push yoribook README update"' } },
+        ],
+      },
+    ]);
+    // Backdate mtime by 60 seconds to simulate waiting on user approval prompt
+    const pastDate = new Date(Date.now() - 60 * 1000);
+    fs.utimesSync(tp, pastDate, pastDate);
+
+    const res = await fetchAntigravityTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(res.tasks.length, 1);
+    assert.equal(res.tasks[0].status, 'attention');
+    assert.equal(res.tasks[0].actionType, 'decision');
+    assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push yoribook README update/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

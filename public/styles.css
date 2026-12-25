@@ -128,12 +128,38 @@ body {
   animation: pulse 1.8s infinite;
 }
 
+.brand-sub-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 .adapter-pills {
   display: flex;
   gap: 6px;
-  margin-top: 2px;
   font-size: 11px;
   color: var(--muted);
+}
+
+.system-pill {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.system-pill.is-warn {
+  color: var(--attention);
+  border-color: color-mix(in srgb, var(--attention) 45%, var(--border));
+}
+
+.system-pill.is-high {
+  color: var(--blocked);
+  border-color: color-mix(in srgb, var(--blocked) 50%, var(--border));
 }
 
 .adapter-pill {
@@ -830,6 +856,44 @@ body {
   flex-direction: column;
   gap: 4px;
 }
+
+.git-file-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  max-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.git-file-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.git-code {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.git-code.is-M { color: var(--attention); background: color-mix(in srgb, var(--attention) 16%, transparent); }
+.git-code.is-A, .git-code.is-U { color: var(--done); background: color-mix(in srgb, var(--done) 16%, transparent); }
+.git-code.is-D { color: var(--blocked); background: color-mix(in srgb, var(--blocked) 16%, transparent); }
+.git-code.is-Q { color: var(--running); background: color-mix(in srgb, var(--running) 16%, transparent); }
 
 .drawer-footer {
   padding: 14px 18px;

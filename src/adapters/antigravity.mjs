@@ -266,6 +266,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const logs = [];
     let lastRole = null;
     let lastPlannerHasTools = false;
+    let lastEntryIsPendingTool = false;
+    let pendingToolLabel = '';
     let hasRunningStep = false;
     let hasError = false;
     let summary = '';
@@ -301,6 +303,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         if (obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT') {
           lastRole = 'user';
           lastPlannerHasTools = false;
+          lastEntryIsPendingTool = false;
+          pendingToolLabel = '';
           hasRunningStep = false;
           hasError = false;
           pendingQuestion = '';
@@ -314,6 +318,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           }
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
           if (obj.type === 'GENERIC') {
+            lastEntryIsPendingTool = false;
+            pendingToolLabel = '';
             if (
               obj.status === 'RUNNING' &&
               !(typeof obj.content === 'string' && obj.content.includes('Tool is running as a background task'))
@@ -326,6 +332,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastRole = 'assistant';
           const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
           lastPlannerHasTools = toolCalls.length > 0;
+          lastEntryIsPendingTool = toolCalls.length > 0;
+          pendingToolLabel = '';
           if (obj.status === 'DONE' && toolCalls.length === 0) {
             hasRunningStep = false;
           }
@@ -362,6 +370,12 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
               }
             } else {
               lastToolName = tc.name;
+              if (!pendingToolLabel && tc.args) {
+                const summaryArg = safeJsonParse(tc.args.toolSummary || tc.args.CommandLine || '');
+                if (typeof summaryArg === 'string' && summaryArg.trim()) {
+                  pendingToolLabel = truncate(summaryArg, 100);
+                }
+              }
               logs.push(`${timeTag} 🔧 ${tc.name}`.trim());
             }
           }
@@ -391,11 +405,21 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const ageMs = now - item.mtimeMs;
+    const isDbRunning = summaryMeta?.status === 'CASCADE_RUN_STATUS_RUNNING';
+    const isAwaitingApproval =
+      lastEntryIsPendingTool &&
+      ageMs >= 15 * 1000 &&
+      ageMs < 24 * 60 * 60 * 1000 &&
+      (isDbRunning || !summaryMeta);
+
     let status = 'done';
     if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
+    } else if (isAwaitingApproval) {
+      status = 'attention';
     } else if (
       (hasRunningStep && ageMs < 5 * 60 * 1000) ||
+      (isDbRunning && ageMs < 15 * 60 * 1000) ||
       (ageMs < 45 * 1000 && (lastRole === 'user' || lastPlannerHasTools))
     ) {
       status = 'running';
@@ -406,7 +430,12 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const gitInfo = cwd ? getGitInfo(cwd) : { repo: 'antigravity', branch: '-' };
-    const analysis = analyzeAssistantMessage(rawLastAssistant, { forcedQuestion: pendingQuestion });
+    const approvalQuestion = isAwaitingApproval
+      ? `실행 승인 대기 중: ${pendingToolLabel || lastToolName || '도구 실행'}`
+      : '';
+    const analysis = analyzeAssistantMessage(rawLastAssistant, {
+      forcedQuestion: pendingQuestion || approvalQuestion,
+    });
     const runningDetail = pickRunningDetail({
       currentFocus,
       currentStep: progress?.currentStep || '',
