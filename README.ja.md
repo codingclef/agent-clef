@@ -31,11 +31,10 @@ PORT=4200 npm start
 クローン・グローバルルール登録・macOSログイン自動起動・ブラウザ起動までを1コマンドで完了します:
 
 ```bash
-gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
 ```
 
-*(`gh` を使わない場合: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
-*(Publicリポジトリの場合は `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash` でも実行できます。)*
+*(手動クローンして実行する場合: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
 ## 手動セットアップ (macOS)
 

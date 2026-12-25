@@ -31,11 +31,10 @@ PORT=4200 npm start
 클론 + 글로벌 규칙 자동 등록 + macOS 로그인 시 자동 실행 + 브라우저 오픈을 명령어 1줄로 끝냅니다:
 
 ```bash
-gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
 ```
 
-*(`gh` 없이 일반 git 사용 시: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
-*(Public 리포지토리인 경우 `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash`로도 실행 가능합니다.)*
+*(수동 클론 후 실행: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
 ## 수동 설치 (macOS)
 

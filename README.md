@@ -31,11 +31,10 @@ PORT=4200 npm start
 Clone, register global agent rules, enable macOS login autostart, and open the dashboard in one command:
 
 ```bash
-gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
 ```
 
-*(Without `gh`: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
-*(When public, you can also run `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash`.)*
+*(Or clone manually: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
 ## Manual Setup (macOS)
 
