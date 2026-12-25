@@ -153,6 +153,33 @@
         </div>
         <div id="drawer-logs" class="log-box mono"></div>
       </div>
+
+      <div id="drawer-followup-section" class="drawer-section followup-section">
+        <div class="field-label-row">
+          <span class="field-label">후속 지시 전송</span>
+          <span id="drawer-live-status" class="live-run-status hidden"></span>
+        </div>
+
+        <div id="drawer-live-run" class="live-run-box hidden">
+          <div class="live-run-header">
+            <span id="drawer-live-prompt" class="truncate muted" style="font-size:11.5px;"></span>
+            <button type="button" id="btn-stop-run" class="btn btn-danger hidden">⏹ 중단</button>
+          </div>
+          <div id="drawer-live-logs" class="log-box live-log-box mono"></div>
+        </div>
+
+        <form id="drawer-prompt-form" class="prompt-form">
+          <textarea id="drawer-prompt-input" class="textarea-input" rows="2" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+Enter 전송)"></textarea>
+          <div class="prompt-actions">
+            <span id="drawer-prompt-hint" class="muted" style="font-size:11px;">로컬 CLI로 세션에 직접 전송됩니다</span>
+            <button type="submit" id="btn-send-prompt" class="btn btn-primary">전송</button>
+          </div>
+        </form>
+
+        <div id="drawer-prompt-unsupported" class="muted hidden" style="font-size:12px;">
+          Gemini(Antigravity) 세션은 상단 <strong>Antigravity 열기</strong>로 앱에서 이어서 작업할 수 있습니다.
+        </div>
+      </div>
     </div>
 
     <div class="drawer-footer">

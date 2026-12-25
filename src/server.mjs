@@ -13,6 +13,7 @@ import {
 } from './store.mjs';
 import { collectAllTasks } from './adapters/index.mjs';
 import { sendMacNotification } from './notify.mjs';
+import { getRunState, startFollowUp, stopFollowUp } from './runner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -42,7 +43,17 @@ const sseClients = new Set();
 
 async function refreshState({ notifyTransitions = false } = {}) {
   const store = loadStore();
-  const { tasks, adapters } = await collectAllTasks(store);
+  const { tasks: collectedTasks, adapters } = await collectAllTasks(store);
+
+  const tasks = collectedTasks.map((task) => {
+    const liveRun = getRunState(task.id);
+    if (!liveRun) return task;
+    return {
+      ...task,
+      status: liveRun.status === 'running' ? 'running' : task.status,
+      liveRun,
+    };
+  });
 
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
@@ -228,6 +239,47 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/prompt')) {
+      const taskId = decodeURIComponent(
+        pathname.slice('/api/tasks/'.length, -'/prompt'.length)
+      );
+      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      const body = await readJsonBody(req);
+
+      // Wake task up from acknowledged/override state when sending a new turn
+      updateTaskMeta(taskId, { acknowledgedAt: null, statusOverride: null });
+
+      const run = startFollowUp(task, body.prompt, {
+        onUpdate: () => {
+          // Fast live broadcast without re-polling every adapter
+          latestSnapshot = {
+            ...latestSnapshot,
+            tasks: latestSnapshot.tasks.map((t) =>
+              t.id === taskId ? { ...t, status: 'running', liveRun: getRunState(taskId) } : t
+            ),
+            updatedAt: Date.now(),
+          };
+          broadcastSse(latestSnapshot);
+        },
+        onComplete: () => {
+          refreshState({ notifyTransitions: true }).catch(() => {});
+        },
+      });
+
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 202, { run });
+    }
+
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/stop')) {
+      const taskId = decodeURIComponent(
+        pathname.slice('/api/tasks/'.length, -'/stop'.length)
+      );
+      const result = stopFollowUp(taskId);
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, result);
+    }
+
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/open')) {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/open'.length)
@@ -269,7 +321,7 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 405, { error: 'Method Not Allowed' });
   } catch (err) {
-    sendJson(res, 500, { error: err.message || 'Internal Server Error' });
+    sendJson(res, err.statusCode || 500, { error: err.message || 'Internal Server Error' });
   }
 });
 

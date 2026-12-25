@@ -170,6 +170,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
               ${st.label}
             </span>
             <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
+            ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">⚡ 웹 실행 중</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
           </div>
           <span class="mono muted" style="font-size:11px;">${formatElapsed(task.createdAt, task.updatedAt)}</span>
@@ -334,28 +335,103 @@ function bindCardClicks() {
   });
 }
 
-function openDrawer(taskId) {
-  const task = state.tasks.find((t) => t.id === taskId);
-  if (!task) return;
-  state.selectedTaskId = taskId;
-
+function renderDrawerDynamic(task) {
   const st = STATUS_META[task.status] || STATUS_META.done;
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
     <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
+    ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">⚡ 웹 실행 중</span>` : ''}
     ${task.archived ? `<span class="badge">아카이브됨</span>` : ''}
   `;
-  document.getElementById('drawer-title').textContent = task.title;
-  document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
   document.getElementById('drawer-tokens').textContent = task.tokensUsed ? task.tokensUsed.toLocaleString() : '-';
-  document.getElementById('drawer-cwd').textContent = task.cwd || '-';
-  document.getElementById('drawer-cwd').title = task.cwd || '';
   document.getElementById('drawer-summary').textContent = task.summary || '-';
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
+
+  // Follow-up prompt UI
+  const canPrompt = task.agent === 'Codex' || task.agent === 'Claude';
+  const formEl = document.getElementById('drawer-prompt-form');
+  const unsupportedEl = document.getElementById('drawer-prompt-unsupported');
+  const liveBox = document.getElementById('drawer-live-run');
+  const liveStatus = document.getElementById('drawer-live-status');
+  const stopBtn = document.getElementById('btn-stop-run');
+  const sendBtn = document.getElementById('btn-send-prompt');
+  const promptInput = document.getElementById('drawer-prompt-input');
+  const promptHint = document.getElementById('drawer-prompt-hint');
+
+  formEl.classList.toggle('hidden', !canPrompt);
+  unsupportedEl.classList.toggle('hidden', canPrompt);
+
+  if (canPrompt) {
+    promptHint.textContent =
+      task.agent === 'Codex'
+        ? 'codex exec resume으로 이 세션에 직접 전송됩니다 (⌘+Enter)'
+        : 'claude -p --resume으로 이 세션에 직접 전송됩니다 (⌘+Enter)';
+  }
+
+  const run = task.liveRun;
+  if (run) {
+    liveBox.classList.remove('hidden');
+    liveStatus.classList.remove('hidden');
+
+    const statusLabel = {
+      running: '⚡ 실행 중...',
+      done: '✅ 전송 완료',
+      error: '❌ 오류',
+      stopped: '⏹ 중단됨',
+    }[run.status] || run.status;
+    liveStatus.textContent = statusLabel;
+    liveStatus.style.color =
+      run.status === 'running'
+        ? 'var(--running)'
+        : run.status === 'done'
+          ? 'var(--done)'
+          : run.status === 'error'
+            ? 'var(--blocked)'
+            : 'var(--muted)';
+
+    document.getElementById('drawer-live-prompt').textContent = `지시: ${run.prompt}`;
+    stopBtn.classList.toggle('hidden', run.status !== 'running');
+
+    const liveLogsEl = document.getElementById('drawer-live-logs');
+    liveLogsEl.innerHTML = (run.logs || [])
+      .map((line) => `<div>${escapeHtml(line)}</div>`)
+      .join('');
+    liveLogsEl.scrollTop = liveLogsEl.scrollHeight;
+
+    const isRunning = run.status === 'running';
+    sendBtn.disabled = isRunning;
+    promptInput.disabled = isRunning;
+    sendBtn.textContent = isRunning ? '실행 중...' : '전송';
+  } else {
+    liveBox.classList.add('hidden');
+    liveStatus.classList.add('hidden');
+    stopBtn.classList.add('hidden');
+    sendBtn.disabled = false;
+    promptInput.disabled = false;
+    sendBtn.textContent = '전송';
+  }
+}
+
+function openDrawer(taskId) {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  const isDifferentTask = state.selectedTaskId !== taskId;
+  state.selectedTaskId = taskId;
+
+  document.getElementById('drawer-title').textContent = task.title;
+  document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
+  document.getElementById('drawer-cwd').textContent = task.cwd || '-';
+  document.getElementById('drawer-cwd').title = task.cwd || '';
+
+  renderDrawerDynamic(task);
+
+  if (isDifferentTask) {
+    document.getElementById('drawer-prompt-input').value = '';
+  }
 
   // Epic select
   const epicSelect = document.getElementById('drawer-epic-select');
@@ -540,6 +616,52 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
+async function submitFollowUpPrompt() {
+  if (!state.selectedTaskId) return;
+  const input = document.getElementById('drawer-prompt-input');
+  const prompt = input.value.trim();
+  if (!prompt) return;
+
+  const sendBtn = document.getElementById('btn-send-prompt');
+  sendBtn.disabled = true;
+  sendBtn.textContent = '전송 중...';
+
+  try {
+    await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    });
+    input.value = '';
+    showToast('후속 지시를 전송했습니다.');
+  } catch (err) {
+    showToast(`전송 실패: ${err.message}`);
+    sendBtn.disabled = false;
+    sendBtn.textContent = '전송';
+  }
+}
+
+document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  submitFollowUpPrompt();
+});
+
+document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    submitFollowUpPrompt();
+  }
+});
+
+document.getElementById('btn-stop-run').addEventListener('click', async () => {
+  if (!state.selectedTaskId) return;
+  try {
+    await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST' });
+    showToast('실행 중단을 요청했습니다.');
+  } catch (err) {
+    showToast(`중단 실패: ${err.message}`);
+  }
+});
+
 document.getElementById('btn-drawer-archive').addEventListener('click', async () => {
   if (!state.selectedTaskId) return;
   const task = state.tasks.find((t) => t.id === state.selectedTaskId);
@@ -613,10 +735,7 @@ function connectStream() {
       if (state.selectedTaskId) {
         const current = state.tasks.find((t) => t.id === state.selectedTaskId);
         if (current) {
-          document.getElementById('drawer-logs').innerHTML = (current.logs || [])
-            .map((line) => `<div>${escapeHtml(line)}</div>`)
-            .join('');
-          document.getElementById('drawer-updated').textContent = formatRelativeTime(current.updatedAt);
+          renderDrawerDynamic(current);
         }
       }
     } catch {

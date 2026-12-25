@@ -210,6 +210,20 @@ body {
   color: var(--primary-fg);
 }
 .btn-primary:hover { filter: brightness(1.08); background: var(--primary); }
+.btn-danger {
+  background: color-mix(in srgb, var(--blocked) 16%, transparent);
+  border-color: color-mix(in srgb, var(--blocked) 45%, transparent);
+  color: var(--blocked);
+  padding: 4px 9px;
+  font-size: 11px;
+}
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--blocked) 26%, transparent);
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 .link-btn {
   border: none;
@@ -653,6 +667,47 @@ body {
   padding: 14px 18px;
   border-top: 1px solid var(--border);
   display: flex;
+  gap: 8px;
+}
+
+.followup-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.live-run-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.live-run-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.live-log-box {
+  max-height: 180px;
+  border-color: color-mix(in srgb, var(--primary) 40%, var(--border));
+}
+
+.live-run-status {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.prompt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
