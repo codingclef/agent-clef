@@ -72,6 +72,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     let cwd = '';
     let gitBranch = '';
     let title = '';
+    let summaryTitle = '';
     let createdAt = file.birthtimeMs || file.mtimeMs;
 
     for (const line of headLines) {
@@ -81,6 +82,9 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
         const ts = normalizeTimestampMs(obj.timestamp);
         if (ts && ts < createdAt) createdAt = ts;
+        if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
+          summaryTitle = obj.summary.trim();
+        }
         if (!title && obj.type === 'user') {
           const txt = extractTextContent(obj.message?.content ?? obj.content);
           if (txt && !txt.startsWith('<')) {
@@ -113,6 +117,10 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         const ts = normalizeTimestampMs(obj.timestamp);
         const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
 
+        if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
+          summaryTitle = obj.summary.trim();
+          continue;
+        }
         if (obj.type === 'assistant') {
           lastRole = 'assistant';
           lastAssistantHasToolUse = false;
@@ -227,7 +235,9 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       id: `claude:${sessionId}`,
       rawId: sessionId,
       agent: 'Claude',
-      title: truncate(stripMarkdown(title), 100) || `Claude 세션 (${sessionId.slice(0, 8)})`,
+      title:
+        truncate(stripMarkdown(summaryTitle || title), 100) ||
+        `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       fullSummary: fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,

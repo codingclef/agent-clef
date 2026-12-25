@@ -200,9 +200,10 @@ test('Claude adapter skips /clear-only sessions and parses TodoWrite progress', 
       { type: 'user', timestamp: nowIso, message: { content: '<command-name>/clear</command-name>' } },
     ]);
 
-    // Real session with TodoWrite + final assistant text (no tool_use) -> attention, not stuck in running
+    // Real session with summary short title + TodoWrite + final assistant text (no tool_use) -> attention, not stuck in running
     writeJsonl(path.join(tmpHome, 'projects', 'demo', 'real-session.jsonl'), [
-      { type: 'user', timestamp: nowIso, cwd: tmpHome, gitBranch: 'feat/test', message: { content: '테스트 추가해줘' } },
+      { type: 'summary', summary: '단위 테스트 추가 및 검증' },
+      { type: 'user', timestamp: nowIso, cwd: tmpHome, gitBranch: 'feat/test', message: { content: '길고 장황한 첫 번째 프롬프트 내용...' } },
       {
         type: 'assistant',
         timestamp: nowIso,
@@ -233,6 +234,7 @@ test('Claude adapter skips /clear-only sessions and parses TodoWrite progress', 
     const res = await fetchClaudeTasks({ lookbackDays: 14, homeDir: tmpHome });
     assert.equal(res.available, true);
     assert.equal(res.tasks.length, 1);
+    assert.equal(res.tasks[0].title, '단위 테스트 추가 및 검증');
     assert.equal(res.tasks[0].status, 'attention');
     assert.equal(res.tasks[0].actionType, 'review');
     assert.deepEqual(res.tasks[0].progress, { done: 2, total: 2, currentStep: '' });
