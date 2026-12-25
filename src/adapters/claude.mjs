@@ -104,10 +104,12 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     let pendingToolLabel = '';
     let hasError = false;
     let summary = '';
+    let currentTurnSummary = '';
     let fullSummary = '';
     let rawLastAssistant = '';
     let lastUserPrompt = '';
     let lastToolName = '';
+    let lastToolDetail = '';
     let progress = null;
 
     for (const line of tailLines) {
@@ -133,6 +135,13 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
               if (block?.type === 'tool_use' && block.name) {
                 lastAssistantHasToolUse = true;
                 lastToolName = block.name;
+                const fileArg = block.input?.file_path || block.input?.path || '';
+                const descArg = block.input?.description || block.input?.pattern || block.input?.command || '';
+                if (typeof fileArg === 'string' && fileArg.trim()) {
+                  lastToolDetail = path.basename(fileArg.trim()) || fileArg.trim();
+                } else if (typeof descArg === 'string' && descArg.trim()) {
+                  lastToolDetail = truncate(descArg, 60);
+                }
                 if (block.name !== 'TodoWrite') {
                   lastEntryIsPendingTool = true;
                   const label = block.input?.description || block.input?.command || block.name;
@@ -156,6 +165,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
                 if (msg) {
                   logs.push(`${timeTag} ${msg}`.trim());
                   summary = msg;
+                  currentTurnSummary = msg;
                   fullSummary = truncatePreserveLines(block.text, 2000);
                   recentTurns.push({
                     role: 'assistant',
@@ -173,6 +183,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
               rawLastAssistant = rawText;
               logs.push(`${timeTag} ${msg}`.trim());
               summary = msg;
+              currentTurnSummary = msg;
               fullSummary = truncatePreserveLines(rawText, 2000);
               recentTurns.push({
                 role: 'assistant',
@@ -191,6 +202,8 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
             hasError = false;
             progress = null;
             lastToolName = '';
+            lastToolDetail = '';
+            currentTurnSummary = '';
             const plainUser = truncate(stripMarkdown(txt), 260);
             lastUserPrompt = truncate(plainUser, 100);
             if (plainUser) {
@@ -251,8 +264,9 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     }
     const runningDetail = pickRunningDetail({
       currentStep: progress?.currentStep || '',
-      summary: lastRole === 'user' ? '' : summary,
+      summary: currentTurnSummary,
       lastToolName,
+      lastToolDetail,
     });
 
     tasks.push({

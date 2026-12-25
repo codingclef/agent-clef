@@ -111,10 +111,17 @@ export function updateTaskMeta(taskId, patch) {
 
 export function updateSettings(patch) {
   const store = loadStore();
-  store.settings = {
+  const next = {
     ...store.settings,
     ...patch,
   };
+  if ('lookbackDays' in patch) {
+    const parsed = Math.round(Number(patch.lookbackDays));
+    if (Number.isFinite(parsed)) {
+      next.lookbackDays = Math.max(1, Math.min(365, parsed));
+    }
+  }
+  store.settings = next;
   saveStore(store);
   return store.settings;
 }

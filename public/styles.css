@@ -409,6 +409,25 @@ body {
   border-color: var(--primary);
 }
 
+.select-input.lookback-select {
+  width: auto;
+  min-width: 96px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.select-input.lookback-select:hover,
+.select-input.lookback-select:focus {
+  color: var(--text);
+  border-color: var(--primary);
+  outline: none;
+}
+
 .agent-filter {
   display: inline-flex;
   background: var(--surface);

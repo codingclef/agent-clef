@@ -272,6 +272,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     let hasRunningStep = false;
     let hasError = false;
     let summary = '';
+    let currentTurnSummary = '';
     let fullSummary = '';
     let rawLastAssistant = '';
     let lastUserPrompt = '';
@@ -279,6 +280,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     let progress = null;
     let pendingQuestion = '';
     let lastToolName = '';
+    let lastToolDetail = '';
     let tokensUsed = 0;
 
     for (const line of tailLines) {
@@ -312,6 +314,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           currentFocus = '';
           progress = null;
           lastToolName = '';
+          lastToolDetail = '';
+          currentTurnSummary = '';
           const cleaned = cleanUserText(txt);
           if (cleaned) {
             const plainUser = truncate(stripMarkdown(cleaned), 260);
@@ -375,9 +379,19 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
               }
             } else {
               lastToolName = tc.name;
-              if (!pendingToolLabel && tc.args) {
-                const summaryArg = safeJsonParse(tc.args.toolSummary || tc.args.CommandLine || '');
-                if (typeof summaryArg === 'string' && summaryArg.trim()) {
+              if (tc.args) {
+                const pathArg = safeJsonParse(
+                  tc.args.Path || tc.args.TargetFile || tc.args.AbsolutePath || tc.args.DirectoryPath || ''
+                );
+                const summaryArg = safeJsonParse(
+                  tc.args.toolSummary || tc.args.Query || tc.args.CommandLine || ''
+                );
+                if (typeof pathArg === 'string' && pathArg.trim()) {
+                  lastToolDetail = path.basename(pathArg.trim()) || pathArg.trim();
+                } else if (typeof summaryArg === 'string' && summaryArg.trim()) {
+                  lastToolDetail = truncate(summaryArg, 60);
+                }
+                if (!pendingToolLabel && typeof summaryArg === 'string' && summaryArg.trim()) {
                   pendingToolLabel = truncate(summaryArg, 100);
                 }
               }
@@ -393,6 +407,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
             if (msg) {
               logs.push(`${timeTag} ${msg}`.trim());
               summary = msg;
+              currentTurnSummary = msg;
               fullSummary = truncatePreserveLines(txt, 2000);
               recentTurns.push({
                 role: 'assistant',
@@ -453,8 +468,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const runningDetail = pickRunningDetail({
       currentFocus,
       currentStep: progress?.currentStep || '',
-      summary: lastRole === 'user' ? '' : summary,
+      summary: currentTurnSummary,
       lastToolName,
+      lastToolDetail,
     });
 
     tasks.push({

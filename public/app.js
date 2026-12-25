@@ -330,6 +330,19 @@ function updateHeaderAndKpis() {
   const notifyBtn = document.getElementById('btn-toggle-notify');
   notifyBtn.textContent = state.settings?.notifyMacOS ? t('notify_on') : t('notify_off');
 
+  // Lookback period select
+  const lookbackSelect = document.getElementById('lookback-select');
+  if (lookbackSelect) {
+    const days = String(state.settings?.lookbackDays || 14);
+    if (![...lookbackSelect.options].some((o) => o.value === days)) {
+      const opt = document.createElement('option');
+      opt.value = days;
+      opt.textContent = `${days}d`;
+      lookbackSelect.appendChild(opt);
+    }
+    lookbackSelect.value = days;
+  }
+
   // View tabs active state
   document.querySelectorAll('.view-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.view);
@@ -1585,6 +1598,21 @@ bindImageInputHandlers({
   listKey: 'newTaskImages',
   containerId: 'new-task-image-list',
 });
+
+const lookbackSelectEl = document.getElementById('lookback-select');
+if (lookbackSelectEl) {
+  lookbackSelectEl.addEventListener('change', async (e) => {
+    const days = Number(e.target.value) || 14;
+    try {
+      await api('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ lookbackDays: days }),
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
 
 const langSelect = document.getElementById('lang-select');
 langSelect.value = state.lang;

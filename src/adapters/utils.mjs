@@ -264,17 +264,28 @@ const TOOL_LABELS = {
 
 const HAS_CJK_RE = /[\u3131-\uD79D\u3040-\u30FF\u4E00-\u9FFF]/;
 
-export function formatToolActivity(toolName) {
+export function formatToolActivity(toolName, toolDetail = '') {
   if (!toolName) return '';
-  return TOOL_LABELS[toolName] || `도구 실행 중 (${toolName})`;
+  const base = TOOL_LABELS[toolName] || `도구 실행 중 (${toolName})`;
+  const detail = String(toolDetail || '').trim();
+  if (detail && detail !== toolName) {
+    return `${base} · ${truncate(detail, 60)}`;
+  }
+  return base;
 }
 
-export function pickRunningDetail({ currentFocus = '', currentStep = '', summary = '', lastToolName = '' }) {
+export function pickRunningDetail({
+  currentFocus = '',
+  currentStep = '',
+  summary = '',
+  lastToolName = '',
+  lastToolDetail = '',
+}) {
   const primary = currentFocus || currentStep;
   if (primary && HAS_CJK_RE.test(primary)) return primary;
   if (summary && HAS_CJK_RE.test(summary)) return summary;
   if (primary) return primary;
-  if (lastToolName) return formatToolActivity(lastToolName);
+  if (lastToolName) return formatToolActivity(lastToolName, lastToolDetail);
   return summary || '작업 진행 중...';
 }
 

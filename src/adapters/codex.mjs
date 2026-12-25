@@ -117,10 +117,12 @@ export function extractCodexRolloutSummary(rolloutPath) {
     lastEntryIsPendingTool: false,
     pendingToolLabel: '',
     summary: '',
+    currentTurnSummary: '',
     fullSummary: '',
     rawLastAssistant: '',
     lastUserPrompt: '',
     lastToolName: '',
+    lastToolDetail: '',
     progress: null,
   };
   if (!rolloutPath || !fs.existsSync(rolloutPath)) return result;
@@ -164,6 +166,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
           if (msg) {
             parsedLogs.push(`${timeTag} ${msg}`.trim());
             result.summary = msg;
+            result.currentTurnSummary = msg;
             result.fullSummary = truncatePreserveLines(p.message, 2000);
             result.recentTurns.push({
               role: 'assistant',
@@ -179,6 +182,8 @@ export function extractCodexRolloutSummary(rolloutPath) {
           result.pendingToolLabel = '';
           result.progress = null;
           result.lastToolName = '';
+          result.lastToolDetail = '';
+          result.currentTurnSummary = '';
           const plainUser = truncate(stripMarkdown(p.message), 260);
           result.lastUserPrompt = truncate(plainUser, 100);
           if (plainUser) {
@@ -213,6 +218,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
             if (msg) {
               parsedLogs.push(`${timeTag} ${msg}`.trim());
               result.summary = msg;
+              result.currentTurnSummary = msg;
               result.fullSummary = truncatePreserveLines(textPart, 2000);
               const lastTurn = result.recentTurns[result.recentTurns.length - 1];
               const turnText = truncate(plainModel, 280);
@@ -246,6 +252,9 @@ export function extractCodexRolloutSummary(rolloutPath) {
               } else if (args?.cmd || args?.command) {
                 const cmdText = Array.isArray(args.command) ? args.command.join(' ') : String(args.cmd || args.command);
                 result.pendingToolLabel = truncate(cmdText, 100);
+                result.lastToolDetail = truncate(cmdText, 60);
+              } else if (typeof args?.path === 'string' && args.path.trim()) {
+                result.lastToolDetail = path.basename(args.path.trim()) || args.path.trim();
               }
             } catch {
               // ignore
@@ -334,8 +343,9 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     }
     const runningDetail = pickRunningDetail({
       currentStep: rollout.progress?.currentStep || '',
-      summary: rollout.lastRole === 'user' ? '' : rollout.summary,
+      summary: rollout.currentTurnSummary,
       lastToolName: rollout.lastToolName,
+      lastToolDetail: rollout.lastToolDetail,
     });
 
     tasks.push({

@@ -524,3 +524,33 @@ test('isAllowedLocalRequest blocks cross-origin and non-local mutating requests'
     true
   );
 });
+
+test('running detail ignores stale previous-turn assistant summary and shows active tool target', async () => {
+  const tmpHome = makeTempDir('agentclef-ag-stale-');
+  try {
+    const convDir = path.join(tmpHome, 'brain', 'conv-stale-1', '.system_generated', 'logs');
+    const transcript = path.join(convDir, 'transcript.jsonl');
+    const nowIso = new Date().toISOString();
+
+    writeJsonl(transcript, [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', timestamp: nowIso, content: '<USER_REQUEST>이전 작업 해줘</USER_REQUEST>' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', timestamp: nowIso, content: '이전 턴 작업 완료했습니다.' },
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', timestamp: nowIso, content: '<USER_REQUEST>14일 지나면 사라지나?</USER_REQUEST>' },
+      {
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'RUNNING',
+        timestamp: nowIso,
+        tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/adapters/antigravity.mjs' } }],
+      },
+    ]);
+
+    const res = await fetchAntigravityTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(res.tasks.length, 1);
+    assert.equal(res.tasks[0].status, 'running');
+    assert.equal(res.tasks[0].actionHighlight, '파일 확인 중 · antigravity.mjs');
+    assert.ok(!res.tasks[0].actionHighlight.includes('이전 턴'));
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
