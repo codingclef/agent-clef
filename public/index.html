@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentClef</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="toast-container" class="toast-container"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand-logo" aria-hidden="true">𝄞</div>
+        <div>
+          <div class="brand-title-row">
+            <h1 class="brand-title">AgentClef</h1>
+            <span id="live-pill" class="live-pill"><span class="dot"></span>실시간</span>
+          </div>
+          <div id="adapter-pills" class="adapter-pills"></div>
+        </div>
+      </div>
+
+      <nav class="view-tabs" role="tablist" aria-label="보드 보기 전환">
+        <button data-view="status" class="view-tab active">상태별</button>
+        <button data-view="repo" class="view-tab">리포별</button>
+        <button data-view="epic" class="view-tab">Epic별</button>
+        <button data-view="archive" class="view-tab">아카이브 <span id="archive-count" class="tab-count">0</span></button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="btn-new-epic" class="btn btn-primary">+ 새 Epic</button>
+        <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트">🔔 알림 테스트</button>
+        <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
+        <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="controls-row">
+      <div class="kpi-grid">
+        <button class="kpi-card" data-status="attention">
+          <div class="kpi-label"><span>내 차례 (확인 필요)</span><span class="status-dot dot-attention"></span></div>
+          <div id="kpi-attention" class="kpi-value">0</div>
+        </button>
+        <button class="kpi-card" data-status="running">
+          <div class="kpi-label"><span>진행 중</span><span class="status-dot dot-running"></span></div>
+          <div id="kpi-running" class="kpi-value">0</div>
+        </button>
+        <button class="kpi-card" data-status="blocked">
+          <div class="kpi-label"><span>막힘 / 오류</span><span class="status-dot dot-blocked"></span></div>
+          <div id="kpi-blocked" class="kpi-value">0</div>
+        </button>
+        <button class="kpi-card" data-status="done">
+          <div class="kpi-label"><span>완료</span><span class="status-dot dot-done"></span></div>
+          <div id="kpi-done" class="kpi-value">0</div>
+        </button>
+      </div>
+
+      <div class="filter-bar">
+        <input id="search-input" type="search" class="search-input" placeholder="제목, 리포, 브랜치, 메모 검색..." />
+        <div class="agent-filter" role="group" aria-label="에이전트 필터">
+          <button data-agent="all" class="chip active">전체</button>
+          <button data-agent="Codex" class="chip">Codex</button>
+          <button data-agent="Claude" class="chip">Claude</button>
+          <button data-agent="Gemini" class="chip">Gemini</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="filter-banner" class="filter-banner hidden">
+      <span id="filter-banner-text"></span>
+      <button id="btn-clear-filters" class="link-btn">필터 초기화</button>
+    </div>
+
+    <section id="board-root" class="board-root"></section>
+  </main>
+
+  <!-- Task Detail Drawer -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="detail-drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-title-wrap">
+        <div id="drawer-badges" class="badge-row"></div>
+        <h2 id="drawer-title" class="drawer-title"></h2>
+        <div id="drawer-repo-branch" class="drawer-sub mono"></div>
+      </div>
+      <button id="btn-close-drawer" class="btn btn-ghost">닫기</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="meta-grid">
+        <div class="meta-box">
+          <div class="meta-label">소요 시간</div>
+          <div id="drawer-elapsed" class="meta-value mono">-</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-label">마지막 활동</div>
+          <div id="drawer-updated" class="meta-value mono">-</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-label">토큰 사용량</div>
+          <div id="drawer-tokens" class="meta-value mono">-</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-label">작업 폴더</div>
+          <div id="drawer-cwd" class="meta-value mono truncate">-</div>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="field-label">바로가기</div>
+        <div class="quick-actions">
+          <button type="button" id="btn-open-resume" class="btn btn-primary">▶ 세션 이어하기</button>
+          <button type="button" id="btn-open-finder" class="btn btn-ghost">폴더 열기</button>
+          <button type="button" id="btn-open-terminal" class="btn btn-ghost">터미널</button>
+          <button type="button" id="btn-copy-cwd" class="btn btn-ghost">경로 복사</button>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="drawer-epic-select">Epic (내 그룹) 지정</label>
+        <select id="drawer-epic-select" class="select-input"></select>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="drawer-status-select">상태 수동 조정</label>
+        <select id="drawer-status-select" class="select-input">
+          <option value="">자동 감지 사용</option>
+          <option value="attention">내 차례 (확인 필요)</option>
+          <option value="running">진행 중</option>
+          <option value="blocked">막힘 / 오류</option>
+          <option value="done">완료</option>
+        </select>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="drawer-note">개인 메모 / Jira · PR 링크</label>
+        <textarea id="drawer-note" class="textarea-input" rows="2" placeholder="메모나 링크를 적어두면 이 맥북에만 저장됩니다..."></textarea>
+      </div>
+
+      <div class="drawer-section">
+        <div class="field-label">현재 요약</div>
+        <div id="drawer-summary" class="summary-box"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="field-label-row">
+          <span class="field-label">최근 로그</span>
+          <span class="mono muted">read-only tail</span>
+        </div>
+        <div id="drawer-logs" class="log-box mono"></div>
+      </div>
+    </div>
+
+    <div class="drawer-footer">
+      <button id="btn-drawer-done" class="btn btn-primary">확인 완료</button>
+      <button id="btn-drawer-archive" class="btn btn-ghost">아카이브</button>
+    </div>
+  </aside>
+
+  <!-- Create Epic Modal -->
+  <div id="epic-modal-backdrop" class="backdrop hidden"></div>
+  <div id="epic-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="epic-modal-title">
+    <div class="modal-header">
+      <h2 id="epic-modal-title">새 Epic 만들기</h2>
+      <button id="btn-close-epic-modal" class="btn btn-ghost">닫기</button>
+    </div>
+    <form id="epic-form" class="modal-body">
+      <div class="drawer-section">
+        <label class="field-label" for="epic-name">Epic 이름</label>
+        <input id="epic-name" type="text" required class="text-input" placeholder="예: Q4 정산 개편, 환불 API 오픈" />
+      </div>
+      <div class="drawer-section">
+        <label class="field-label" for="epic-desc">설명 (선택)</label>
+        <input id="epic-desc" type="text" class="text-input" placeholder="관련 리포지토리나 목표 간단 메모" />
+      </div>
+      <div class="drawer-section">
+        <label class="field-label">색상</label>
+        <div id="epic-colors" class="color-row"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-epic" class="btn btn-ghost">취소</button>
+        <button type="submit" class="btn btn-primary">Epic 생성</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

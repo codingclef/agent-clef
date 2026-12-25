@@ -1,0 +1,288 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  loadStore,
+  createEpic,
+  deleteEpic,
+  updateTaskMeta,
+  updateSettings,
+} from './store.mjs';
+import { collectAllTasks } from './adapters/index.mjs';
+import { sendMacNotification } from './notify.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const PORT = Number(process.env.PORT || 4173);
+const POLL_INTERVAL_MS = Number(process.env.AGENTCLEF_POLL_MS || 4000);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+let latestSnapshot = {
+  tasks: [],
+  epics: [],
+  adapters: {},
+  settings: {},
+  host: os.hostname(),
+  updatedAt: Date.now(),
+};
+
+const prevStatuses = new Map();
+const sseClients = new Set();
+
+async function refreshState({ notifyTransitions = false } = {}) {
+  const store = loadStore();
+  const { tasks, adapters } = await collectAllTasks(store);
+
+  if (notifyTransitions && store.settings?.notifyMacOS) {
+    for (const task of tasks) {
+      if (task.archived) continue;
+      const prev = prevStatuses.get(task.id);
+      if (prev && prev !== task.status) {
+        if (task.status === 'attention') {
+          sendMacNotification({
+            title: `AgentClef — ${task.agent} 내 차례`,
+            subtitle: `${task.repo} · ${task.branch}`,
+            message: task.title,
+          });
+        } else if (task.status === 'blocked') {
+          sendMacNotification({
+            title: `AgentClef — ${task.agent} 막힘/오류`,
+            subtitle: `${task.repo} · ${task.branch}`,
+            message: task.title,
+          });
+        }
+      }
+    }
+  }
+
+  for (const task of tasks) {
+    prevStatuses.set(task.id, task.status);
+  }
+
+  latestSnapshot = {
+    tasks,
+    epics: store.epics,
+    adapters,
+    settings: store.settings,
+    host: os.hostname(),
+    updatedAt: Date.now(),
+  };
+
+  broadcastSse(latestSnapshot);
+  return latestSnapshot;
+}
+
+function broadcastSse(payload) {
+  if (sseClients.size === 0) return;
+  const data = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(data);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(data));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 1024 * 1024) reject(new Error('Body too large'));
+    });
+    req.on('end', () => {
+      if (!body.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(body));
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function runExecFile(cmd, args) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: 5000 }, (err) => {
+      if (err) return reject(err);
+      resolve({ ok: true });
+    });
+  });
+}
+
+function shellQuote(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
+
+function escapeAppleScript(str) {
+  return String(str).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+async function openTaskTarget(task, target) {
+  const hasValidCwd = Boolean(task.cwd && fs.existsSync(task.cwd));
+
+  if (target === 'finder') {
+    if (!hasValidCwd) throw new Error('유효한 작업 폴더 경로가 없습니다.');
+    await runExecFile('open', [task.cwd]);
+    return { ok: true, message: 'Finder에서 작업 폴더를 열었습니다.' };
+  }
+
+  if (target === 'terminal') {
+    if (!hasValidCwd) throw new Error('유효한 작업 폴더 경로가 없습니다.');
+    await runExecFile('open', ['-a', 'Terminal', task.cwd]);
+    return { ok: true, message: '터미널에서 작업 폴더를 열었습니다.' };
+  }
+
+  if (target === 'resume') {
+    if (task.agent === 'Gemini') {
+      const args = hasValidCwd ? ['-a', 'Antigravity', task.cwd] : ['-a', 'Antigravity'];
+      await runExecFile('open', args);
+      return { ok: true, message: 'Antigravity를 열었습니다.' };
+    }
+
+    const safeId = String(task.rawId || '');
+    if (!/^[a-zA-Z0-9_-]+$/.test(safeId)) {
+      throw new Error('유효한 세션 ID가 아닙니다.');
+    }
+
+    const cliCmd = task.agent === 'Codex' ? `codex resume ${safeId}` : `claude --resume ${safeId}`;
+    const fullCmd = hasValidCwd ? `cd ${shellQuote(task.cwd)} && ${cliCmd}` : cliCmd;
+    const script = `tell application "Terminal"
+      activate
+      do script "${escapeAppleScript(fullCmd)}"
+    end tell`;
+    await runExecFile('osascript', ['-e', script]);
+    return { ok: true, message: `터미널에서 ${task.agent} 세션을 이어서 열었습니다.` };
+  }
+
+  throw new Error('지원하지 않는 열기 대상입니다.');
+}
+
+function serveStatic(req, res, pathname) {
+  const safePath = pathname === '/' ? '/index.html' : pathname;
+  const filePath = path.resolve(PUBLIC_DIR, `.${safePath}`);
+  if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
+  }
+  const ext = path.extname(filePath);
+  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+  const pathname = url.pathname;
+
+  try {
+    if (req.method === 'GET' && pathname === '/api/state') {
+      const snap = await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, snap);
+    }
+
+    if (req.method === 'GET' && pathname === '/api/stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write(`data: ${JSON.stringify(latestSnapshot)}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/epics') {
+      const body = await readJsonBody(req);
+      const epic = createEpic(body);
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 201, { epic });
+    }
+
+    if (req.method === 'DELETE' && pathname.startsWith('/api/epics/')) {
+      const epicId = decodeURIComponent(pathname.slice('/api/epics/'.length));
+      deleteEpic(epicId);
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/open')) {
+      const taskId = decodeURIComponent(
+        pathname.slice('/api/tasks/'.length, -'/open'.length)
+      );
+      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      const body = await readJsonBody(req);
+      const result = await openTaskTarget(task, body.target);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'PATCH' && pathname.startsWith('/api/tasks/')) {
+      const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length));
+      const body = await readJsonBody(req);
+      const meta = updateTaskMeta(taskId, body);
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, { meta });
+    }
+
+    if (req.method === 'PATCH' && pathname === '/api/settings') {
+      const body = await readJsonBody(req);
+      const settings = updateSettings(body);
+      await refreshState({ notifyTransitions: false });
+      return sendJson(res, 200, { settings });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/notify/test') {
+      const result = await sendMacNotification({
+        title: 'AgentClef 알림 테스트',
+        subtitle: os.hostname(),
+        message: 'macOS 시스템 알림이 정상적으로 연결되었습니다.',
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'GET') {
+      return serveStatic(req, res, pathname);
+    }
+
+    sendJson(res, 405, { error: 'Method Not Allowed' });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message || 'Internal Server Error' });
+  }
+});
+
+await refreshState({ notifyTransitions: false });
+
+setInterval(() => {
+  refreshState({ notifyTransitions: true }).catch(() => {});
+}, POLL_INTERVAL_MS);
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`\n  🎼 AgentClef running at http://localhost:${PORT}`);
+  console.log(`  Adapters:`, Object.entries(latestSnapshot.adapters)
+    .map(([k, v]) => `${k}(${v.available ? v.count : 'off'})`)
+    .join(' · '));
+  console.log(`  Press Ctrl+C to stop.\n`);
+});

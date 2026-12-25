@@ -1,0 +1,11 @@
+# Local user data (Epics, archives, memos — never commit company project info)
+data/
+
+# OS & Editor
+.DS_Store
+*.log
+.env
+.env.*
+*.pem
+*.key
+node_modules/
