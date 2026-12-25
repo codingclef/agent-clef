@@ -1,0 +1,240 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  analyzeAssistantMessage,
+  extractPrLinks,
+  formatToolActivity,
+  pickRunningDetail,
+  stripMarkdown,
+  truncate,
+} from '../src/adapters/utils.mjs';
+import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
+import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function writeJsonl(filePath, records) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+}
+
+test('truncate decodes HTML entities and collapses whitespace', () => {
+  assert.equal(truncate('어플 작업 의뢰를 할건데&#x20; 작업을   시작해줘', 80), '어플 작업 의뢰를 할건데 작업을 시작해줘');
+  assert.equal(truncate('A &amp; B &lt;C&gt;', 80), 'A & B <C>');
+});
+
+test('stripMarkdown cleans formatting and shortens GitHub PR URLs', () => {
+  const cleaned = stripMarkdown('@[Quote] **PR**: https://github.com/org/repo/pull/117 (`v0.3.48`)');
+  assert.equal(cleaned, 'PR: PR #117 (v0.3.48)');
+});
+
+test('extractPrLinks extracts up to two unique GitHub pull request links', () => {
+  const links = extractPrLinks(
+    'Merged https://github.com/org/app/pull/117 and https://github.com/org/app/pull/117, see https://github.com/org/app/pull/313.'
+  );
+  assert.deepEqual(links, [
+    { label: 'PR #117', url: 'https://github.com/org/app/pull/117' },
+    { label: 'PR #313', url: 'https://github.com/org/app/pull/313' },
+  ]);
+});
+
+test('analyzeAssistantMessage does not misclassify 승인(Approved) report as decision', () => {
+  const report = [
+    '시안 #3 기준으로 반영, 독립 리뷰, PR 작성 및 `main` 머지까지 완료했습니다.',
+    '- **PR**: https://github.com/org/app/pull/117',
+    '- Goldfish #2 (사후 Diff 리뷰): 0 P0 / 0 P1 / 0 P2 / 0 P3 — 승인(Approved)',
+  ].join('\n');
+
+  const res = analyzeAssistantMessage(report);
+  assert.equal(res.actionType, 'review');
+  assert.equal(res.prLinks.length, 1);
+  assert.equal(res.prLinks[0].label, 'PR #117');
+  assert.match(res.actionHighlight, /시안 #3 기준으로 반영/);
+});
+
+test('analyzeAssistantMessage detects real user questions and approval requests at end', () => {
+  const msg = '구현을 마쳤습니다.\n\n이 방향대로 Step 2-2 바로 진행할까요?';
+  const res = analyzeAssistantMessage(msg);
+  assert.equal(res.actionType, 'decision');
+  assert.match(res.actionHighlight, /Step 2-2 바로 진행할까요\?/);
+
+  const askApproval = analyzeAssistantMessage('배포 준비가 끝났습니다.\n운영 배포 승인해 주시겠어요?');
+  assert.equal(askApproval.actionType, 'decision');
+});
+
+test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {
+  assert.equal(formatToolActivity('run_command'), '터미널 명령 실행 중');
+  assert.equal(formatToolActivity('edit_file'), '파일 수정 중');
+
+  assert.equal(
+    pickRunningDetail({
+      currentFocus: 'Checking server logs',
+      summary: '로컬 서버 로그를 확인하고 있습니다.',
+    }),
+    '로컬 서버 로그를 확인하고 있습니다.'
+  );
+
+  assert.equal(
+    pickRunningDetail({
+      currentFocus: '브라우저에서 새 Task 모달 검증 중',
+      summary: '이전 요약',
+    }),
+    '브라우저에서 새 Task 모달 검증 중'
+  );
+});
+
+test('Antigravity adapter ignores whitespace-only final reply, background daemons, and subagents', async () => {
+  const tmpHome = makeTempDir('agentclef-ag-');
+  try {
+    const nowIso = new Date().toISOString();
+
+    // 1. Subagent transcript starting with SYSTEM_MESSAGE should be skipped
+    writeJsonl(
+      path.join(tmpHome, 'brain', 'subagent-1', '.system_generated', 'logs', 'transcript.jsonl'),
+      [{ source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: nowIso, content: 'internal' }]
+    );
+
+    // 2. Real conversation with background daemon + real reply + trailing whitespace reply
+    writeJsonl(
+      path.join(tmpHome, 'brain', 'conv-1', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        {
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n포트폴리오 정리해줘\n</USER_REQUEST>',
+        },
+        {
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          created_at: nowIso,
+          content: 'Tool is running as a background task with task id: conv-1/task-1',
+        },
+        {
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '13개 리포지토리의 정밀 진단표를 정리했습니다! 확인 후 진행할까요?',
+          tool_calls: [],
+        },
+        {
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '   ',
+          tool_calls: [],
+        },
+      ]
+    );
+
+    // 3. New user turn should reset stale previous turn focus/progress
+    writeJsonl(
+      path.join(tmpHome, 'brain', 'conv-2', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        {
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n첫 번째 작업\n</USER_REQUEST>',
+        },
+        {
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '첫 번째 작업 완료했습니다.',
+          tool_calls: [
+            { name: 'update_focus', args: { focus: '"이전 턴 포커스"' } },
+            { name: 'update_steps', args: { steps: JSON.stringify([{ title: '이전 단계', status: 'done' }]) } },
+          ],
+        },
+        {
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n두 번째 질문이야\n</USER_REQUEST>',
+        },
+      ]
+    );
+
+    const res = await fetchAntigravityTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(res.available, true);
+    assert.equal(res.tasks.length, 2);
+
+    const conv1 = res.tasks.find((t) => t.rawId === 'conv-1');
+    assert.ok(conv1);
+    assert.equal(conv1.status, 'attention');
+    assert.equal(conv1.actionType, 'decision');
+    assert.match(conv1.summary, /13개 리포지토리/);
+
+    const conv2 = res.tasks.find((t) => t.rawId === 'conv-2');
+    assert.ok(conv2);
+    assert.equal(conv2.status, 'running');
+    assert.equal(conv2.progress, null);
+    assert.doesNotMatch(conv2.actionHighlight, /이전 턴 포커스/);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('Claude adapter skips /clear-only sessions and parses TodoWrite progress', async () => {
+  const tmpHome = makeTempDir('agentclef-claude-');
+  try {
+    const nowIso = new Date().toISOString();
+
+    // Noise-only session should be skipped
+    writeJsonl(path.join(tmpHome, 'projects', 'demo', 'noise.jsonl'), [
+      { type: 'user', timestamp: nowIso, message: { content: '<command-name>/clear</command-name>' } },
+    ]);
+
+    // Real session with TodoWrite + final assistant text (no tool_use) -> attention, not stuck in running
+    writeJsonl(path.join(tmpHome, 'projects', 'demo', 'real-session.jsonl'), [
+      { type: 'user', timestamp: nowIso, cwd: tmpHome, gitBranch: 'feat/test', message: { content: '테스트 추가해줘' } },
+      {
+        type: 'assistant',
+        timestamp: nowIso,
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'TodoWrite',
+              input: {
+                todos: [
+                  { content: '테스트 작성', status: 'completed' },
+                  { content: '테스트 실행', status: 'completed' },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: 'assistant',
+        timestamp: nowIso,
+        message: {
+          content: [{ type: 'text', text: '단위 테스트 작성을 완료했습니다.' }],
+        },
+      },
+    ]);
+
+    const res = await fetchClaudeTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(res.available, true);
+    assert.equal(res.tasks.length, 1);
+    assert.equal(res.tasks[0].status, 'attention');
+    assert.equal(res.tasks[0].actionType, 'review');
+    assert.deepEqual(res.tasks[0].progress, { done: 2, total: 2, currentStep: '' });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

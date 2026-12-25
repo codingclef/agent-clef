@@ -7,6 +7,31 @@ import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/u
 
 const runs = new Map(); // taskId -> internal run record
 const MAX_LOG_LINES = 80;
+const UPLOADS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../data/uploads');
+
+function sanitizeImagePaths(images) {
+  if (!Array.isArray(images)) return [];
+  const valid = [];
+  for (const raw of images.slice(0, 4)) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const resolved = path.resolve(raw);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) continue;
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        valid.push(resolved);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return valid;
+}
+
+function buildFinalPrompt(prompt, agent, imagePaths) {
+  if (imagePaths.length === 0 || agent !== 'Claude') return prompt;
+  const list = imagePaths.map((p) => `- ${p}`).join('\n');
+  return `${prompt}\n\n[첨부 이미지 — Read 도구로 아래 로컬 이미지 파일을 확인해 주세요]\n${list}`;
+}
 
 function expandHome(inputPath) {
   const p = String(inputPath || '').trim();
@@ -367,7 +392,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 }
 
-export function startFollowUp(task, prompt, { onUpdate, onComplete } = {}) {
+export function startFollowUp(task, prompt, { images = [], onUpdate, onComplete } = {}) {
   const existing = runs.get(task.id);
   if (existing && existing.status === 'running') {
     const err = new Error('이미 이 세션에서 후속 작업이 실행 중입니다.');
@@ -395,11 +420,13 @@ export function startFollowUp(task, prompt, { onUpdate, onComplete } = {}) {
     throw err;
   }
 
+  const imagePaths = sanitizeImagePaths(images);
   const cwd = task.cwd && fs.existsSync(task.cwd) ? task.cwd : process.cwd();
   const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
+  const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const args =
     task.agent === 'Codex'
-      ? ['exec', 'resume', '--json', '--skip-git-repo-check', safeId, '-']
+      ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...codexImgArgs, safeId, '-']
       : ['-p', '--resume', safeId, '--output-format', 'stream-json', '--verbose'];
 
   const record = {
@@ -421,6 +448,9 @@ export function startFollowUp(task, prompt, { onUpdate, onComplete } = {}) {
   };
 
   pushLog(record, `👤 ${trimmedPrompt}`);
+  if (imagePaths.length > 0) {
+    pushLog(record, `📎 이미지 ${imagePaths.length}장 첨부됨`);
+  }
   pushLog(record, `▶ ${cmd} 실행 시작...`);
   runs.set(task.id, record);
 
@@ -432,7 +462,7 @@ export function startFollowUp(task, prompt, { onUpdate, onComplete } = {}) {
   record.child = child;
 
   try {
-    child.stdin.write(trimmedPrompt);
+    child.stdin.write(buildFinalPrompt(trimmedPrompt, task.agent, imagePaths));
     child.stdin.end();
   } catch {
     // handled by error/close
@@ -443,7 +473,7 @@ export function startFollowUp(task, prompt, { onUpdate, onComplete } = {}) {
 }
 
 export async function startNewTask(
-  { agent, cwd, prompt, title = '', epicId = null, useWorktree = false, branchName = '' },
+  { agent, cwd, prompt, title = '', epicId = null, useWorktree = false, branchName = '', images = [] },
   { onSessionBound, onUpdate, onComplete } = {}
 ) {
   if (agent !== 'Codex' && agent !== 'Claude') {
@@ -471,11 +501,13 @@ export async function startNewTask(
     execCwd = await createIsolatedWorktree(expandedCwd, branchName);
   }
 
+  const imagePaths = sanitizeImagePaths(images);
   const gitInfo = getGitInfo(execCwd);
   const cmd = agent === 'Codex' ? 'codex' : 'claude';
+  const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const args =
     agent === 'Codex'
-      ? ['exec', '--json', '--skip-git-repo-check', '-']
+      ? ['exec', '--json', '--skip-git-repo-check', ...codexImgArgs, '-']
       : ['-p', '--output-format', 'stream-json', '--verbose'];
 
   const tempId = `new:${crypto.randomBytes(6).toString('hex')}`;
@@ -509,6 +541,9 @@ export async function startNewTask(
     pushLog(record, `🌿 Worktree 생성: ${execCwd} (${gitInfo.branch})`);
   }
   pushLog(record, `👤 ${trimmedPrompt}`);
+  if (imagePaths.length > 0) {
+    pushLog(record, `📎 이미지 ${imagePaths.length}장 첨부됨`);
+  }
   pushLog(record, `▶ ${cmd} 새 세션 시작...`);
   runs.set(tempId, record);
 
@@ -520,7 +555,7 @@ export async function startNewTask(
   record.child = child;
 
   try {
-    child.stdin.write(trimmedPrompt);
+    child.stdin.write(buildFinalPrompt(trimmedPrompt, agent, imagePaths));
     child.stdin.end();
   } catch {
     // handled by error/close

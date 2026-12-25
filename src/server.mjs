@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -23,6 +24,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const UPLOADS_DIR = path.resolve(__dirname, '../data/uploads');
 const PORT = Number(process.env.PORT || 4173);
 const POLL_INTERVAL_MS = Number(process.env.AGENTCLEF_POLL_MS || 4000);
 
@@ -152,12 +154,16 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', (chunk) => {
       body += chunk;
-      if (body.length > 1024 * 1024) reject(new Error('Body too large'));
+      if (body.length > maxBytes) {
+        const err = new Error('요청 크기가 너무 큽니다.');
+        err.statusCode = 413;
+        reject(err);
+      }
     });
     req.on('end', () => {
       if (!body.trim()) return resolve({});
@@ -169,6 +175,31 @@ function readJsonBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+function saveUploadedImage({ name = 'image.png', dataUrl = '' }) {
+  const match = String(dataUrl).match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) {
+    const err = new Error('지원하는 이미지 형식(PNG, JPG, WebP, GIF)만 첨부할 수 있습니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const buf = Buffer.from(match[2], 'base64');
+  if (buf.length > 15 * 1024 * 1024) {
+    const err = new Error('이미지 크기는 장당 15MB 이하만 가능합니다.');
+    err.statusCode = 413;
+    throw err;
+  }
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  const filename = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  const fullPath = path.join(UPLOADS_DIR, filename);
+  fs.writeFileSync(fullPath, buf);
+  return {
+    name: path.basename(String(name || filename)).slice(0, 80),
+    path: fullPath,
+    size: buf.length,
+  };
 }
 
 function runExecFile(cmd, args) {
@@ -280,6 +311,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (req.method === 'POST' && pathname === '/api/uploads') {
+      const body = await readJsonBody(req, 25 * 1024 * 1024);
+      const saved = saveUploadedImage(body);
+      return sendJson(res, 201, saved);
+    }
+
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
       const run = await startNewTask(body, {
@@ -316,6 +353,7 @@ const server = http.createServer(async (req, res) => {
       updateTaskMeta(taskId, { acknowledgedAt: null, statusOverride: null });
 
       const run = startFollowUp(task, body.prompt, {
+        images: body.images || [],
         onUpdate: () => {
           // Fast live broadcast without re-polling every adapter
           latestSnapshot = {

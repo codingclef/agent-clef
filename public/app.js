@@ -20,7 +20,110 @@ const state = {
   selectedTaskId: null,
   selectedEpicColor: EPIC_COLORS[0],
   newTaskAgent: 'Codex',
+  drawerImages: [],
+  newTaskImages: [],
 };
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('파일 읽기 실패'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderImageChips(listKey, containerId) {
+  const el = document.getElementById(containerId);
+  const items = state[listKey] || [];
+  el.classList.toggle('hidden', items.length === 0);
+  el.innerHTML = items
+    .map(
+      (img, idx) => `
+      <div class="image-chip">
+        <img class="image-chip-thumb" src="${escapeHtml(img.previewUrl)}" alt="${escapeHtml(img.name)}" />
+        <span class="image-chip-name" title="${escapeHtml(img.name)}">${escapeHtml(img.name)}</span>
+        <button type="button" class="image-chip-remove" data-img-list="${listKey}" data-img-idx="${idx}" title="첨부 제거">×</button>
+      </div>
+    `
+    )
+    .join('');
+
+  el.querySelectorAll('.image-chip-remove').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.imgIdx);
+      state[listKey].splice(idx, 1);
+      renderImageChips(listKey, containerId);
+    });
+  });
+}
+
+async function attachImageFiles(files, listKey, containerId) {
+  const imageFiles = [...(files || [])].filter((f) => f && f.type && f.type.startsWith('image/'));
+  if (imageFiles.length === 0) return;
+
+  for (const file of imageFiles) {
+    if (state[listKey].length >= 4) {
+      showToast('이미지는 최대 4장까지 첨부할 수 있습니다.');
+      break;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const uploaded = await api('/api/uploads', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: file.name || `screenshot-${Date.now()}.png`,
+          dataUrl,
+        }),
+      });
+      state[listKey].push({
+        name: uploaded.name,
+        path: uploaded.path,
+        previewUrl: dataUrl,
+      });
+      renderImageChips(listKey, containerId);
+    } catch (err) {
+      showToast(`이미지 첨부 실패: ${err.message}`);
+    }
+  }
+}
+
+function bindImageInputHandlers({ textareaId, buttonId, fileInputId, listKey, containerId }) {
+  const textarea = document.getElementById(textareaId);
+  const button = document.getElementById(buttonId);
+  const fileInput = document.getElementById(fileInputId);
+
+  button.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    await attachImageFiles(fileInput.files, listKey, containerId);
+    fileInput.value = '';
+  });
+
+  textarea.addEventListener('paste', async (e) => {
+    const items = [...(e.clipboardData?.items || [])];
+    const imageFiles = items
+      .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      await attachImageFiles(imageFiles, listKey, containerId);
+    }
+  });
+
+  textarea.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    textarea.classList.add('drag-over');
+  });
+  textarea.addEventListener('dragleave', () => textarea.classList.remove('drag-over'));
+  textarea.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    textarea.classList.remove('drag-over');
+    if (e.dataTransfer?.files?.length) {
+      await attachImageFiles(e.dataTransfer.files, listKey, containerId);
+    }
+  });
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -592,6 +695,8 @@ function openDrawer(taskId) {
 
   if (isDifferentTask) {
     document.getElementById('drawer-prompt-input').value = '';
+    state.drawerImages = [];
+    renderImageChips('drawerImages', 'drawer-image-list');
   }
 
   // Epic select
@@ -712,6 +817,8 @@ function openNewTaskModal() {
   document.getElementById('new-task-branch').value = '';
   document.getElementById('new-task-title').value = '';
   document.getElementById('new-task-prompt').value = '';
+  state.newTaskImages = [];
+  renderImageChips('newTaskImages', 'new-task-image-list');
 
   document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.newAgent === state.newTaskAgent);
@@ -942,9 +1049,14 @@ async function submitFollowUpPrompt() {
   try {
     await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/prompt`, {
       method: 'POST',
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify({
+        prompt,
+        images: state.drawerImages.map((img) => img.path),
+      }),
     });
     input.value = '';
+    state.drawerImages = [];
+    renderImageChips('drawerImages', 'drawer-image-list');
     showToast('후속 지시를 전송했습니다.');
   } catch (err) {
     showToast(`전송 실패: ${err.message}`);
@@ -1059,8 +1171,11 @@ async function submitNewTaskForm() {
         title,
         epicId,
         prompt,
+        images: state.newTaskImages.map((img) => img.path),
       }),
     });
+    state.newTaskImages = [];
+    renderImageChips('newTaskImages', 'new-task-image-list');
     closeNewTaskModal();
     if (state.view === 'archive') {
       state.view = 'status';
@@ -1136,6 +1251,22 @@ document.getElementById('btn-theme').addEventListener('click', () => {
   const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
   root.setAttribute('data-theme', next);
   localStorage.setItem('agentclef_theme', next);
+});
+
+bindImageInputHandlers({
+  textareaId: 'drawer-prompt-input',
+  buttonId: 'btn-drawer-attach-image',
+  fileInputId: 'drawer-image-file',
+  listKey: 'drawerImages',
+  containerId: 'drawer-image-list',
+});
+
+bindImageInputHandlers({
+  textareaId: 'new-task-prompt',
+  buttonId: 'btn-new-task-attach-image',
+  fileInputId: 'new-task-image-file',
+  listKey: 'newTaskImages',
+  containerId: 'new-task-image-list',
 });
 
 // Restore saved theme

@@ -128,8 +128,8 @@ for r in rows:
 print(json.dumps(out, default=str))
 `;
 
-function loadConversationSummaries() {
-  const dbPath = path.join(ANTIGRAVITY_HOME, 'conversation_summaries.db');
+function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
+  const dbPath = path.join(homeDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return Promise.resolve({});
   return new Promise((resolve) => {
     execFile(
@@ -164,13 +164,13 @@ function workspaceFromUris(rawUris) {
   return '';
 }
 
-export async function fetchAntigravityTasks({ lookbackDays = 14 } = {}) {
-  const brainDir = path.join(ANTIGRAVITY_HOME, 'brain');
+export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME } = {}) {
+  const brainDir = path.join(homeDir, 'brain');
   if (!fs.existsSync(brainDir)) {
     return { available: false, reason: '~/.gemini/antigravity/brain not found', tasks: [] };
   }
 
-  const summariesMap = await loadConversationSummaries();
+  const summariesMap = await loadConversationSummaries(homeDir);
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;

@@ -181,9 +181,14 @@
         </div>
 
         <form id="drawer-prompt-form" class="prompt-form">
-          <textarea id="drawer-prompt-input" class="textarea-input" rows="2" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+Enter 전송)"></textarea>
+          <div id="drawer-image-list" class="image-chip-list hidden"></div>
+          <textarea id="drawer-prompt-input" class="textarea-input" rows="2" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
+          <input id="drawer-image-file" type="file" accept="image/*" multiple class="hidden" />
           <div class="prompt-actions">
-            <span id="drawer-prompt-hint" class="muted" style="font-size:11px;">로컬 CLI로 세션에 직접 전송됩니다</span>
+            <div class="prompt-tools">
+              <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)">📎 이미지</button>
+              <span id="drawer-prompt-hint" class="muted" style="font-size:11px;">로컬 CLI로 세션에 직접 전송됩니다</span>
+            </div>
             <button type="submit" id="btn-send-prompt" class="btn btn-primary">전송</button>
           </div>
         </form>
@@ -244,8 +249,13 @@
       </div>
 
       <div class="drawer-section">
-        <label class="field-label" for="new-task-prompt">작업 지시 프롬프트</label>
-        <textarea id="new-task-prompt" required class="textarea-input" rows="4" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+Enter 실행)"></textarea>
+        <div class="field-label-row">
+          <label class="field-label" for="new-task-prompt">작업 지시 프롬프트</label>
+          <button type="button" id="btn-new-task-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)">📎 이미지 첨부</button>
+        </div>
+        <div id="new-task-image-list" class="image-chip-list hidden"></div>
+        <textarea id="new-task-prompt" required class="textarea-input" rows="4" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 실행)"></textarea>
+        <input id="new-task-image-file" type="file" accept="image/*" multiple class="hidden" />
       </div>
 
       <div class="modal-footer">

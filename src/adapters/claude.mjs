@@ -50,8 +50,8 @@ function extractTextContent(content) {
   return '';
 }
 
-export async function fetchClaudeTasks({ lookbackDays = 14 } = {}) {
-  const projectsDir = path.join(CLAUDE_HOME, 'projects');
+export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME } = {}) {
+  const projectsDir = path.join(homeDir, 'projects');
   if (!fs.existsSync(projectsDir)) {
     return { available: false, reason: '~/.claude/projects not found', tasks: [] };
   }
