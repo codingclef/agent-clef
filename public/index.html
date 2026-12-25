@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="ko" data-theme="dark">
+<html lang="ko" data-theme="dark" data-accent="teal">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AgentClef</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -12,7 +13,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-group">
-        <div class="brand-logo" aria-hidden="true">𝄞</div>
+        <img class="brand-logo-img" src="/logo.svg" alt="AgentClef" width="36" height="36" />
         <div>
           <div class="brand-title-row">
             <h1 class="brand-title">AgentClef</h1>
@@ -38,10 +39,17 @@
         <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트" data-i18n="btn_test_notify">🔔 알림 테스트</button>
         <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
         <select id="lang-select" class="select-input lang-select" aria-label="Language">
-          <option value="ko">한국어</option>
-          <option value="ja">日本語</option>
+          <option value="ko">KO</option>
+          <option value="ja">JP</option>
           <option value="en">EN</option>
         </select>
+        <div id="accent-picker" class="accent-picker" role="group" aria-label="Accent color">
+          <button type="button" class="accent-dot active" data-accent="teal" title="Teal (CodingClef)" style="background:#14b8a6"></button>
+          <button type="button" class="accent-dot" data-accent="blue" title="Ocean Blue" style="background:#0ea5e9"></button>
+          <button type="button" class="accent-dot" data-accent="emerald" title="Emerald" style="background:#10b981"></button>
+          <button type="button" class="accent-dot" data-accent="amber" title="Warm Amber" style="background:#f59e0b"></button>
+          <button type="button" class="accent-dot" data-accent="indigo" title="Indigo" style="background:#6366f1"></button>
+        </div>
         <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
       </div>
     </div>

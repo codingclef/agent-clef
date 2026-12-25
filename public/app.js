@@ -1593,6 +1593,23 @@ langSelect.addEventListener('change', (e) => {
 
 applyStaticTranslations();
 
+// Accent color picker
+function applyAccent(accent) {
+  const valid = ['teal', 'blue', 'emerald', 'amber', 'indigo'];
+  const next = valid.includes(accent) ? accent : 'teal';
+  document.documentElement.setAttribute('data-accent', next);
+  localStorage.setItem('agentclef_accent', next);
+  document.querySelectorAll('.accent-dot').forEach((dot) => {
+    dot.classList.toggle('active', dot.dataset.accent === next);
+  });
+}
+
+document.querySelectorAll('.accent-dot').forEach((dot) => {
+  dot.addEventListener('click', () => applyAccent(dot.dataset.accent));
+});
+
+applyAccent(localStorage.getItem('agentclef_accent') || 'teal');
+
 // Restore saved theme
 const savedTheme = localStorage.getItem('agentclef_theme');
 if (savedTheme) {
