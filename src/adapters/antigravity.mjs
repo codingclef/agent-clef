@@ -435,7 +435,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     ) {
       status = 'running';
     } else if (hasError) {
-      status = 'blocked';
+      status = 'attention';
     } else if (lastRole === 'assistant' && !lastPlannerHasTools && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
     }
@@ -447,6 +447,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const analysis = analyzeAssistantMessage(rawLastAssistant, {
       forcedQuestion: pendingQuestion || approvalQuestion,
     });
+    if (status === 'attention' && !hasError && analysis.actionType === 'waiting') {
+      status = 'waiting';
+    }
     const runningDetail = pickRunningDetail({
       currentFocus,
       currentStep: progress?.currentStep || '',
@@ -461,7 +464,14 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       title: truncate(stripMarkdown(title), 100) || `Antigravity 대화 (${item.id.slice(0, 8)})`,
       summary: summary || 'Antigravity 로컬 대화 세션',
       fullSummary: fullSummary || summary || 'Antigravity 로컬 대화 세션',
-      actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,
+      actionType:
+        status === 'attention'
+          ? hasError
+            ? 'blocked'
+            : analysis.actionType
+          : status === 'waiting'
+            ? 'waiting'
+            : null,
       actionHighlight:
         status === 'running'
           ? runningDetail || '작업 진행 중...'

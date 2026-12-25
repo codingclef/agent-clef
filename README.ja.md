@@ -67,6 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 - 進捗ステータス（`update_focus`, `update_steps`, `update_plan`, `TodoWrite`）は日本語で記述する。
 - 応答の最終行に AgentClef ダッシュボード用の隠しステータスタグを1行追加する:
   - ユーザーの判断・選択・承認・返信が必要なとき: `<!-- clef:status=decision | action=ユーザーが判断・確認すべき要点1行 -->`
+  - CI/CD・レビュー・デプロイ・他タスク待ちのとき: `<!-- clef:status=waiting | reason=待機理由1行 -->`
   - 作業完了報告や一般案内のとき: `<!-- clef:status=review | summary=完了した要点1行 -->`
 ```
 

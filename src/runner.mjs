@@ -253,11 +253,9 @@ export function getPendingNewTasks(existingTaskIds) {
     const status =
       record.status === 'running'
         ? 'running'
-        : record.status === 'error'
-          ? 'blocked'
-          : record.status === 'done'
-            ? 'attention'
-            : 'done';
+        : record.status === 'error' || record.status === 'done'
+          ? 'attention'
+          : 'done';
 
     const summary = record.lastMessage
       ? truncate(stripMarkdown(record.lastMessage), 160)
@@ -272,7 +270,7 @@ export function getPendingNewTasks(existingTaskIds) {
       customTitle: null,
       summary,
       fullSummary: record.lastMessage || summary,
-      actionType: status === 'attention' ? 'review' : status === 'blocked' ? 'blocked' : null,
+      actionType: record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
       actionHighlight:
         status === 'running'
           ? record.logs[record.logs.length - 1]?.replace(/^\[[^\]]+\]\s*/, '') || '새 세션 실행 중...'

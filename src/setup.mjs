@@ -16,6 +16,7 @@ export const RULE_BLOCKS = {
 - Write progress updates (\`update_focus\`, \`update_steps\`, \`update_plan\`, \`TodoWrite\`) in the user's preferred language.
 - Append one hidden status tag at the very end of every response for the AgentClef dashboard:
   - When user decision, choice, approval, or reply is required: \`<!-- clef:status=decision | action=One-line action or question for the user -->\`
+  - When waiting on external CI/CD, review, deploy, or another task: \`<!-- clef:status=waiting | reason=One-line waiting reason -->\`
   - When reporting completed work or general info: \`<!-- clef:status=review | summary=One-line summary of the completed result -->\`
 `,
   ko: `## AgentClef 상태 보고
@@ -23,6 +24,7 @@ export const RULE_BLOCKS = {
 - 진행 상태(\`update_focus\`, \`update_steps\`, \`update_plan\`, \`TodoWrite\`)는 한국어로 작성한다.
 - 답변 맨 마지막 줄에 AgentClef 대시보드용 숨김 상태 태그를 1줄 남긴다:
   - 사용자의 결정·선택·승인·답변이 필요할 때: \`<!-- clef:status=decision | action=사용자가 결정/확인할 핵심 1줄 -->\`
+  - CI/CD·리뷰·배포·다른 작업 완료를 기다릴 때: \`<!-- clef:status=waiting | reason=대기 중인 사유 1줄 -->\`
   - 작업 완료 보고나 단순 안내일 때: \`<!-- clef:status=review | summary=완료된 핵심 결과 1줄 -->\`
 `,
   ja: `## AgentClef ステータス報告
@@ -30,6 +32,7 @@ export const RULE_BLOCKS = {
 - 進捗ステータス（\`update_focus\`, \`update_steps\`, \`update_plan\`, \`TodoWrite\`）は日本語で記述する。
 - 応答の最終行に AgentClef ダッシュボード用の隠しステータスタグを1行追加する:
   - ユーザーの判断・選択・承認・返信が必要なとき: \`<!-- clef:status=decision | action=ユーザーが判断・確認すべき要点1行 -->\`
+  - CI/CD・レビュー・デプロイ・他タスク待ちのとき: \`<!-- clef:status=waiting | reason=待機理由1行 -->\`
   - 作業完了報告や一般案内のとき: \`<!-- clef:status=review | summary=完了した要点1行 -->\`
 `,
 };

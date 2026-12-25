@@ -175,14 +175,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
       const prev = prevStatuses.get(task.id);
       if (prev && prev !== task.status) {
         if (task.status === 'attention') {
+          const isError = task.actionType === 'blocked';
           sendMacNotification({
-            title: `AgentClef — ${task.agent} 내 차례`,
-            subtitle: `${task.repo} · ${task.branch}`,
-            message: task.title,
-          });
-        } else if (task.status === 'blocked') {
-          sendMacNotification({
-            title: `AgentClef — ${task.agent} 막힘/오류`,
+            title: isError
+              ? `AgentClef — ${task.agent} 오류 / 중단`
+              : `AgentClef — ${task.agent} 내 차례`,
             subtitle: `${task.repo} · ${task.branch}`,
             message: task.title,
           });

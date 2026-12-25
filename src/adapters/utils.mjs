@@ -168,9 +168,11 @@ export function parseClefTag(rawText) {
     actionType = 'review';
   } else if (rawStatus === 'blocked' || rawStatus === 'error') {
     actionType = 'blocked';
+  } else if (rawStatus === 'waiting' || rawStatus === 'wait' || rawStatus === 'pending') {
+    actionType = 'waiting';
   }
 
-  const highlight = fields.action || fields.question || fields.summary || '';
+  const highlight = fields.action || fields.question || fields.reason || fields.summary || '';
   if (!actionType && !highlight) return null;
 
   return {

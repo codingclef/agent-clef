@@ -104,6 +104,12 @@ test('parseClefTag and analyzeAssistantMessage prioritize explicit inline clef t
   const resReview = analyzeAssistantMessage(reviewMsg);
   assert.equal(resReview.actionType, 'review');
   assert.equal(resReview.actionHighlight, 'demo-app Public 전환 완료');
+
+  const waitingMsg =
+    'PR을 올렸습니다.\n<!-- clef:status=waiting | reason=Screwdriver CI 빌드 대기 중 -->';
+  const resWait = analyzeAssistantMessage(waitingMsg);
+  assert.equal(resWait.actionType, 'waiting');
+  assert.equal(resWait.actionHighlight, 'Screwdriver CI 빌드 대기 중');
 });
 
 test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {

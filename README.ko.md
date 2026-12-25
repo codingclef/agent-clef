@@ -67,6 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 - 진행 상태(`update_focus`, `update_steps`, `update_plan`, `TodoWrite`)는 한국어로 작성한다.
 - 답변 맨 마지막 줄에 AgentClef 대시보드용 숨김 상태 태그를 1줄 남긴다:
   - 사용자의 결정·선택·승인·답변이 필요할 때: `<!-- clef:status=decision | action=사용자가 결정/확인할 핵심 1줄 -->`
+  - CI/CD·리뷰·배포·다른 작업 완료를 기다릴 때: `<!-- clef:status=waiting | reason=대기 중인 사유 1줄 -->`
   - 작업 완료 보고나 단순 안내일 때: `<!-- clef:status=review | summary=완료된 핵심 결과 1줄 -->`
 ```
 

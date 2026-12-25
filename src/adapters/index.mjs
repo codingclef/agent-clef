@@ -16,13 +16,20 @@ export async function collectAllTasks(store) {
   const merged = rawTasks.map((task) => {
     const meta = store.taskMeta?.[task.id] || {};
     const acknowledgedAt = typeof meta.acknowledgedAt === 'number' ? meta.acknowledgedAt : null;
+    const rawOverride = meta.statusOverride === 'blocked' ? 'attention' : meta.statusOverride || null;
     const isAcknowledged =
-      !meta.statusOverride &&
+      !rawOverride &&
       acknowledgedAt != null &&
-      (task.status === 'attention' || task.status === 'blocked') &&
+      (task.status === 'attention' || task.status === 'waiting') &&
       (task.updatedAt || 0) <= acknowledgedAt;
 
-    const effectiveStatus = meta.statusOverride || (isAcknowledged ? 'done' : task.status);
+    const effectiveStatus = rawOverride || (isAcknowledged ? 'done' : task.status);
+    const effectiveActionType =
+      meta.statusOverride === 'blocked'
+        ? 'blocked'
+        : effectiveStatus === 'waiting'
+          ? 'waiting'
+          : task.actionType;
     const archived = 'archived' in meta ? Boolean(meta.archived) : Boolean(task.sourceArchived);
 
     return {
@@ -31,7 +38,8 @@ export async function collectAllTasks(store) {
       originalTitle: task.title,
       customTitle: meta.customTitle || null,
       status: effectiveStatus,
-      statusOverride: meta.statusOverride || null,
+      actionType: effectiveActionType,
+      statusOverride: rawOverride,
       acknowledgedAt,
       epicId: meta.epicId || null,
       archived,

@@ -10,7 +10,7 @@ function t(key, vars = {}) {
 }
 
 function getStatusMeta(key) {
-  const orderMap = { attention: 0, blocked: 1, running: 2, done: 3 };
+  const orderMap = { attention: 0, running: 1, waiting: 2, done: 3 };
   const k = key in orderMap ? key : 'done';
   return {
     order: orderMap[k],
@@ -285,19 +285,19 @@ function updateHeaderAndKpis() {
   const active = getActiveTasks();
   const archived = getArchivedTasks();
 
-  const counts = { attention: 0, running: 0, blocked: 0, done: 0 };
+  const counts = { attention: 0, running: 0, waiting: 0, done: 0 };
   active.forEach((t) => {
     if (counts[t.status] !== undefined) counts[t.status]++;
   });
 
   document.getElementById('kpi-attention').textContent = counts.attention;
   document.getElementById('kpi-running').textContent = counts.running;
-  document.getElementById('kpi-blocked').textContent = counts.blocked;
+  document.getElementById('kpi-waiting').textContent = counts.waiting;
   document.getElementById('kpi-done').textContent = counts.done;
   document.getElementById('archive-count').textContent = archived.length;
 
   // Browser tab badge
-  const alertCount = counts.attention + counts.blocked;
+  const alertCount = counts.attention;
   document.title = alertCount > 0 ? `(${alertCount}) AgentClef` : 'AgentClef';
 
   // Adapter status pills
@@ -379,7 +379,9 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   // Action sub-badge for attention tasks
   let actionBadgeHtml = '';
   if (task.status === 'attention') {
-    if (task.actionType === 'decision') {
+    if (task.actionType === 'blocked') {
+      actionBadgeHtml = `<span class="badge badge-blocked">${t('badge_blocked')}</span>`;
+    } else if (task.actionType === 'decision') {
       actionBadgeHtml = `<span class="badge badge-decision">${t('badge_decision')}</span>`;
     } else {
       actionBadgeHtml = `<span class="badge badge-review">${t('badge_review')}</span>`;
@@ -392,7 +394,10 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   let calloutText = task.actionHighlight || task.summary || '-';
 
   if (task.status === 'attention') {
-    if (task.actionType === 'decision') {
+    if (task.actionType === 'blocked') {
+      calloutLabel = t('callout_blocked');
+      calloutVariant = 'blocked';
+    } else if (task.actionType === 'decision') {
       calloutLabel = t('callout_decision');
       calloutVariant = 'decision';
     } else {
@@ -402,9 +407,9 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   } else if (task.status === 'running') {
     calloutLabel = t('callout_running');
     calloutVariant = 'running';
-  } else if (task.status === 'blocked') {
-    calloutLabel = t('callout_blocked');
-    calloutVariant = 'blocked';
+  } else if (task.status === 'waiting') {
+    calloutLabel = t('callout_waiting');
+    calloutVariant = 'waiting';
   } else {
     calloutLabel = t('callout_done');
     calloutVariant = 'done';
@@ -441,7 +446,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
       : '';
 
   return `
-    <article class="task-card is-${task.status} ${task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
+    <article class="task-card is-${task.status} ${task.actionType === 'blocked' ? 'is-blocked' : task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
       <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
         <div class="card-top">
           <div class="badge-row">
@@ -524,21 +529,21 @@ function renderBoard() {
   }
 
   if (state.view === 'status') {
-    const order = ['attention', 'blocked', 'running', 'done'];
+    const order = ['attention', 'running', 'waiting', 'done'];
     root.innerHTML = order
       .map((key) => {
         const groupItems = items.filter((item) => item.status === key);
         if (groupItems.length === 0) return '';
         if (key === 'attention') {
+          const pri = (tItem) => (tItem.actionType === 'blocked' ? 0 : tItem.actionType === 'decision' ? 1 : 2);
           groupItems.sort((a, b) => {
-            const aPri = a.actionType === 'decision' ? 0 : 1;
-            const bPri = b.actionType === 'decision' ? 0 : 1;
-            if (aPri !== bPri) return aPri - bPri;
+            const diff = pri(a) - pri(b);
+            if (diff !== 0) return diff;
             return (b.updatedAt || 0) - (a.updatedAt || 0);
           });
         }
         const meta = getStatusMeta(key);
-        const gridClass = key === 'attention' || key === 'blocked' ? 'card-grid wide' : 'card-grid';
+        const gridClass = key === 'attention' ? 'card-grid wide' : 'card-grid';
         return `
           <div class="section-group">
             <div class="section-header">
@@ -678,9 +683,9 @@ function renderDrawerDynamic(task) {
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
 
-  // Show "확인 완료" only when the task actually needs attention or is blocked
+  // Show "확인 완료" only when the task actually needs attention or is waiting
   const doneBtn = document.getElementById('btn-drawer-done');
-  const needsAck = !task.archived && (task.status === 'attention' || task.status === 'blocked');
+  const needsAck = !task.archived && (task.status === 'attention' || task.status === 'waiting');
   doneBtn.classList.toggle('hidden', !needsAck);
 
   const archiveBtn = document.getElementById('btn-drawer-archive');

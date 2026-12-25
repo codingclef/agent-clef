@@ -67,6 +67,7 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
 - Write progress updates (`update_focus`, `update_steps`, `update_plan`, `TodoWrite`) in the user's preferred language.
 - Append one hidden status tag at the very end of every response for the AgentClef dashboard:
   - When user decision, choice, approval, or reply is required: `<!-- clef:status=decision | action=One-line action or question for the user -->`
+  - When waiting on external CI/CD, review, deploy, or another task: `<!-- clef:status=waiting | reason=One-line waiting reason -->`
   - When reporting completed work or general info: `<!-- clef:status=review | summary=One-line summary of the completed result -->`
 ```
 

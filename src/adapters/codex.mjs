@@ -314,7 +314,7 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     } else if (ageMs < 45 * 1000 && !rollout.turnCompleted) {
       status = 'running';
     } else if (rollout.hasError) {
-      status = 'blocked';
+      status = 'attention';
     } else if (hasUnread || (rollout.lastRole === 'assistant' && ageMs < 24 * 60 * 60 * 1000)) {
       status = 'attention';
     } else if (rollout.lastRole === 'user' && ageMs < 5 * 60 * 1000) {
@@ -329,6 +329,9 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
       forcedQuestion: approvalQuestion,
     });
+    if (status === 'attention' && !rollout.hasError && analysis.actionType === 'waiting') {
+      status = 'waiting';
+    }
     const runningDetail = pickRunningDetail({
       currentStep: rollout.progress?.currentStep || '',
       summary: rollout.lastRole === 'user' ? '' : rollout.summary,
@@ -347,7 +350,14 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
         rollout.fullSummary ||
         rollout.summary ||
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
-      actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,
+      actionType:
+        status === 'attention'
+          ? rollout.hasError
+            ? 'blocked'
+            : analysis.actionType
+          : status === 'waiting'
+            ? 'waiting'
+            : null,
       actionHighlight:
         status === 'running'
           ? runningDetail || '작업 진행 중...'

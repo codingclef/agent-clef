@@ -232,7 +232,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     } else if (ageMs < 45 * 1000 && (lastRole === 'user' || lastAssistantHasToolUse)) {
       status = 'running';
     } else if (hasError) {
-      status = 'blocked';
+      status = 'attention';
     } else if (lastRole === 'assistant' && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
     }
@@ -246,6 +246,9 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     const analysis = analyzeAssistantMessage(rawLastAssistant, {
       forcedQuestion: approvalQuestion,
     });
+    if (status === 'attention' && !hasError && analysis.actionType === 'waiting') {
+      status = 'waiting';
+    }
     const runningDetail = pickRunningDetail({
       currentStep: progress?.currentStep || '',
       summary: lastRole === 'user' ? '' : summary,
@@ -261,7 +264,14 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       fullSummary: fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
-      actionType: status === 'attention' ? analysis.actionType : status === 'blocked' ? 'blocked' : null,
+      actionType:
+        status === 'attention'
+          ? hasError
+            ? 'blocked'
+            : analysis.actionType
+          : status === 'waiting'
+            ? 'waiting'
+            : null,
       actionHighlight:
         status === 'running'
           ? runningDetail || '작업 진행 중...'
