@@ -26,7 +26,18 @@ npm start
 PORT=4200 npm start
 ```
 
-## 別のMacへ移行する
+## 1コマンド自動セットアップ (新しいMac)
+
+クローン・グローバルルール登録・macOSログイン自動起動・ブラウザ起動までを1コマンドで完了します:
+
+```bash
+gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
+```
+
+*(`gh` を使わない場合: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
+*(Publicリポジトリの場合は `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash` でも実行できます。)*
+
+## 手動で移行する
 
 1. 移行先のMacでこのリポジトリを `git clone` します。
 2. 必要に応じて初期設定とログイン時自動起動を登録します:

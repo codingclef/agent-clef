@@ -26,7 +26,18 @@ npm start
 PORT=4200 npm start
 ```
 
-## 회사 맥북으로 옮기기
+## 한 줄 자동 설치 (새 맥북 / 회사 맥북)
+
+클론 + 글로벌 규칙 자동 등록 + macOS 로그인 시 자동 실행 + 브라우저 오픈을 명령어 1줄로 끝냅니다:
+
+```bash
+gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
+```
+
+*(`gh` 없이 일반 git 사용 시: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
+*(리포가 Public인 경우 `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash`로도 실행 가능합니다.)*
+
+## 수동으로 옮기기
 
 1. 회사 맥북에서 이 리포지토리를 `git clone`합니다.
 2. 필요에 따라 초기 설정과 로그인 시 자동 실행을 등록합니다:

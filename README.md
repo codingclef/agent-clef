@@ -26,7 +26,18 @@ Open `http://localhost:4173` in your browser. To use a custom port:
 PORT=4200 npm start
 ```
 
-## Moving to Another MacBook
+## One-Command Install (New MacBook)
+
+Clone, register global agent rules, enable macOS login autostart, and open the dashboard in one command:
+
+```bash
+gh repo clone codingclef/agent-clef ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh
+```
+
+*(If using HTTPS/SSH without `gh`: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*  
+*(If the repository is public, you can also run `curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash`.)*
+
+## Moving to Another MacBook (Manual)
 
 1. Clone this repository on your target MacBook.
 2. Run the optional one-command setup and login autostart:

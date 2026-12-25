@@ -81,12 +81,31 @@ body {
 .topbar-inner {
   max-width: 1360px;
   margin: 0 auto;
-  padding: 10px 18px;
+  padding: 10px 20px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.topbar-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 10px;
+  gap: 8px 12px;
+}
+
+.topbar-row-nav {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.topbar-utils,
+.topbar-primary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .brand-group {
@@ -818,35 +837,32 @@ body {
 
 .drawer-title-wrap { min-width: 0; flex: 1; }
 .drawer-title-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
   margin: 6px 0 4px;
 }
 .drawer-title {
   margin: 0;
   font-size: 16px;
+  line-height: 1.4;
   overflow-wrap: anywhere;
   word-break: break-word;
-  flex: 0 1 auto;
 }
 .btn-edit-title {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: -2px;
+  margin-left: 6px;
+  padding: 2px;
+  border: none;
+  background: transparent;
   color: var(--muted);
   cursor: pointer;
-  flex-shrink: 0;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
+  border-radius: 4px;
+  transition: color 0.15s, transform 0.12s;
 }
 .btn-edit-title:hover {
   color: var(--primary);
-  border-color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 12%, var(--surface-2));
+  transform: scale(1.1);
 }
 .btn-icon {
   margin-top: 5px;

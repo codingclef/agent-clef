@@ -12,45 +12,52 @@
 
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand-group">
-        <img class="brand-logo-img" src="/logo.svg" alt="AgentClef" width="36" height="36" />
-        <div>
-          <div class="brand-title-row">
-            <h1 class="brand-title">AgentClef</h1>
-            <span id="live-pill" class="live-pill"><span class="dot"></span><span data-i18n="live">실시간</span></span>
+      <div class="topbar-row topbar-row-main">
+        <div class="brand-group">
+          <img class="brand-logo-img" src="/logo.svg" alt="AgentClef" width="36" height="36" />
+          <div>
+            <div class="brand-title-row">
+              <h1 class="brand-title">AgentClef</h1>
+              <span id="live-pill" class="live-pill"><span class="dot"></span><span data-i18n="live">실시간</span></span>
+            </div>
+            <div class="brand-sub-row">
+              <div id="adapter-pills" class="adapter-pills"></div>
+              <div id="system-pill" class="system-pill mono hidden" title="로컬 맥북 실시간 CPU / RAM 사용량"></div>
+            </div>
           </div>
-          <div class="brand-sub-row">
-            <div id="adapter-pills" class="adapter-pills"></div>
-            <div id="system-pill" class="system-pill mono hidden" title="로컬 맥북 실시간 CPU / RAM 사용량"></div>
+        </div>
+
+        <div class="topbar-utils">
+          <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트" data-i18n="btn_test_notify">🔔 알림 테스트</button>
+          <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
+          <select id="lang-select" class="select-input lang-select" aria-label="Language">
+            <option value="ko">KO</option>
+            <option value="ja">JP</option>
+            <option value="en">EN</option>
+          </select>
+          <div id="accent-picker" class="accent-picker" role="group" aria-label="Accent color">
+            <button type="button" class="accent-dot active" data-accent="teal" title="Teal (CodingClef)" style="background:#14b8a6"></button>
+            <button type="button" class="accent-dot" data-accent="blue" title="Ocean Blue" style="background:#0ea5e9"></button>
+            <button type="button" class="accent-dot" data-accent="emerald" title="Emerald" style="background:#10b981"></button>
+            <button type="button" class="accent-dot" data-accent="amber" title="Warm Amber" style="background:#f59e0b"></button>
+            <button type="button" class="accent-dot" data-accent="indigo" title="Indigo" style="background:#6366f1"></button>
           </div>
+          <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
         </div>
       </div>
 
-      <nav class="view-tabs" role="tablist" aria-label="보드 보기 전환">
-        <button data-view="status" class="view-tab active" data-i18n="tab_status">상태별</button>
-        <button data-view="repo" class="view-tab" data-i18n="tab_repo">리포별</button>
-        <button data-view="epic" class="view-tab" data-i18n="tab_epic">Epic별</button>
-        <button data-view="archive" class="view-tab"><span data-i18n="tab_archive">아카이브</span> <span id="archive-count" class="tab-count">0</span></button>
-      </nav>
+      <div class="topbar-row topbar-row-nav">
+        <nav class="view-tabs" role="tablist" aria-label="보드 보기 전환">
+          <button data-view="status" class="view-tab active" data-i18n="tab_status">상태별</button>
+          <button data-view="repo" class="view-tab" data-i18n="tab_repo">리포별</button>
+          <button data-view="epic" class="view-tab" data-i18n="tab_epic">Epic별</button>
+          <button data-view="archive" class="view-tab"><span data-i18n="tab_archive">아카이브</span> <span id="archive-count" class="tab-count">0</span></button>
+        </nav>
 
-      <div class="topbar-actions">
-        <button id="btn-new-task" class="btn btn-primary" data-i18n="btn_new_task">+ 새 Task</button>
-        <button id="btn-new-epic" class="btn btn-ghost" data-i18n="btn_new_epic">+ 새 Epic</button>
-        <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트" data-i18n="btn_test_notify">🔔 알림 테스트</button>
-        <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
-        <select id="lang-select" class="select-input lang-select" aria-label="Language">
-          <option value="ko">KO</option>
-          <option value="ja">JP</option>
-          <option value="en">EN</option>
-        </select>
-        <div id="accent-picker" class="accent-picker" role="group" aria-label="Accent color">
-          <button type="button" class="accent-dot active" data-accent="teal" title="Teal (CodingClef)" style="background:#14b8a6"></button>
-          <button type="button" class="accent-dot" data-accent="blue" title="Ocean Blue" style="background:#0ea5e9"></button>
-          <button type="button" class="accent-dot" data-accent="emerald" title="Emerald" style="background:#10b981"></button>
-          <button type="button" class="accent-dot" data-accent="amber" title="Warm Amber" style="background:#f59e0b"></button>
-          <button type="button" class="accent-dot" data-accent="indigo" title="Indigo" style="background:#6366f1"></button>
+        <div class="topbar-primary-actions">
+          <button id="btn-new-task" class="btn btn-primary" data-i18n="btn_new_task">+ 새 Task</button>
+          <button id="btn-new-epic" class="btn btn-ghost" data-i18n="btn_new_epic">+ 새 Epic</button>
         </div>
-        <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
       </div>
     </div>
   </header>
@@ -110,13 +117,14 @@
       <div class="drawer-title-wrap">
         <div id="drawer-badges" class="badge-row"></div>
         <div id="drawer-title-view" class="drawer-title-row">
-          <h2 id="drawer-title" class="drawer-title"></h2>
-          <button type="button" id="btn-edit-title" class="btn-edit-title" title="제목 별칭 수정" aria-label="제목 수정">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 20h9"></path>
-              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
-            </svg>
-          </button>
+          <h2 id="drawer-title" class="drawer-title">
+            <span id="drawer-title-text"></span><button type="button" id="btn-edit-title" class="btn-edit-title" title="제목 별칭 수정" aria-label="제목 수정">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+              </svg>
+            </button>
+          </h2>
         </div>
         <form id="drawer-title-form" class="drawer-title-form hidden">
           <input id="drawer-title-input" type="text" class="text-input" maxlength="120" placeholder="카드에 표시할 짧은 제목 입력..." />

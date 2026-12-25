@@ -891,7 +891,7 @@ function openDrawer(taskId) {
   const isDifferentTask = state.selectedTaskId !== taskId;
   state.selectedTaskId = taskId;
 
-  document.getElementById('drawer-title').textContent = task.title;
+  document.getElementById('drawer-title-text').textContent = task.title;
   document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
   document.getElementById('drawer-cwd').textContent = task.cwd || '-';
   document.getElementById('drawer-cwd').title = task.cwd || '';
@@ -1193,7 +1193,7 @@ document.getElementById('drawer-title-form').addEventListener('submit', async (e
     method: 'PATCH',
     body: JSON.stringify({ customTitle: nextTitle || null }),
   });
-  document.getElementById('drawer-title').textContent = nextTitle || task?.originalTitle || '';
+  document.getElementById('drawer-title-text').textContent = nextTitle || task?.originalTitle || '';
   closeTitleEdit();
   showToast('카드 제목을 수정했습니다.', {
     undo: async () => {
@@ -1214,7 +1214,7 @@ document.getElementById('btn-reset-title').addEventListener('click', async () =>
     method: 'PATCH',
     body: JSON.stringify({ customTitle: null }),
   });
-  document.getElementById('drawer-title').textContent = task?.originalTitle || '';
+  document.getElementById('drawer-title-text').textContent = task?.originalTitle || '';
   closeTitleEdit();
   showToast('원래 제목으로 복원했습니다.', {
     undo: async () => {
@@ -1633,7 +1633,7 @@ function connectStream() {
       if (state.selectedTaskId) {
         const current = state.tasks.find((t) => t.id === state.selectedTaskId);
         if (current) {
-          document.getElementById('drawer-title').textContent = current.title;
+          document.getElementById('drawer-title-text').textContent = current.title;
           renderDrawerDynamic(current);
         }
       }
