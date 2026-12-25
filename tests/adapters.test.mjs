@@ -19,6 +19,7 @@ import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
 import {
   getSystemMetrics,
   getTaskGitFileDiff,
+  isAllowedLocalRequest,
   isManagedWorktree,
   parseGitPorcelain,
 } from '../src/system.mjs';
@@ -68,7 +69,7 @@ test('analyzeAssistantMessage does not misclassify 승인(Approved) report as de
   assert.match(res.actionHighlight, /시안 #3 기준으로 반영/);
 
   const optionalTip =
-    'codingclef/BebeStat 리포지토리를 Public으로 전환 완료했습니다.\n\n이제 원하시면 main 브랜치에 Branch Protection도 설정하실 수 있습니다.';
+    'example/demo-app 리포지토리를 Public으로 전환 완료했습니다.\n\n이제 원하시면 main 브랜치에 Branch Protection도 설정하실 수 있습니다.';
   assert.equal(analyzeAssistantMessage(optionalTip).actionType, 'review');
 });
 
@@ -99,10 +100,10 @@ test('parseClefTag and analyzeAssistantMessage prioritize explicit inline clef t
 
   // Explicit review tag overrides even a question-like body sentence
   const reviewMsg =
-    '원하시면 확인해 볼까요?\n<!-- clef:status=review | summary=BebeStat Public 전환 완료 -->';
+    '원하시면 확인해 볼까요?\n<!-- clef:status=review | summary=demo-app Public 전환 완료 -->';
   const resReview = analyzeAssistantMessage(reviewMsg);
   assert.equal(resReview.actionType, 'review');
-  assert.equal(resReview.actionHighlight, 'BebeStat Public 전환 완료');
+  assert.equal(resReview.actionHighlight, 'demo-app Public 전환 완료');
 });
 
 test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {
@@ -327,7 +328,7 @@ test('Antigravity adapter marks stalled pending tool_call as attention/decision 
         content: '',
         tool_calls: [
           { name: 'update_focus', args: { focus: '"진행 중"' } },
-          { name: 'run_command', args: { toolSummary: '"Push yoribook README update"' } },
+          { name: 'run_command', args: { toolSummary: '"Push demo-app README update"' } },
         ],
       },
       // Sibling parallel tool (update_focus) already completed, while run_command is still waiting for approval
@@ -347,7 +348,7 @@ test('Antigravity adapter marks stalled pending tool_call as attention/decision 
     assert.equal(res.tasks.length, 1);
     assert.equal(res.tasks[0].status, 'attention');
     assert.equal(res.tasks[0].actionType, 'decision');
-    assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push yoribook README update/);
+    assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push demo-app README update/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -493,4 +494,27 @@ test('i18n dictionary has matching keys across ko, ja, and en', () => {
   const koKeys = Object.keys(ko).sort();
   assert.deepEqual(Object.keys(ja).sort(), koKeys);
   assert.deepEqual(Object.keys(en).sort(), koKeys);
+});
+
+test('isAllowedLocalRequest blocks cross-origin and non-local mutating requests', () => {
+  assert.equal(
+    isAllowedLocalRequest({ method: 'POST', host: 'localhost:4173', origin: 'http://localhost:4173', port: 4173 }),
+    true
+  );
+  assert.equal(
+    isAllowedLocalRequest({ method: 'POST', host: '127.0.0.1:4173', origin: '', port: 4173 }),
+    true
+  );
+  assert.equal(
+    isAllowedLocalRequest({ method: 'POST', host: 'localhost:4173', origin: 'https://evil.example', port: 4173 }),
+    false
+  );
+  assert.equal(
+    isAllowedLocalRequest({ method: 'PATCH', host: 'evil.example:4173', origin: '', port: 4173 }),
+    false
+  );
+  assert.equal(
+    isAllowedLocalRequest({ method: 'GET', host: 'localhost:4173', origin: 'https://evil.example', port: 4173 }),
+    true
+  );
 });

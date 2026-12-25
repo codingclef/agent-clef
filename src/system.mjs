@@ -11,6 +11,19 @@ export function isManagedWorktree(cwd, baseDir = MANAGED_WORKTREES_DIR) {
   return resolved.startsWith(path.resolve(baseDir) + path.sep);
 }
 
+export function isAllowedLocalRequest({ method = 'GET', host = '', origin = '', port = 4173 }) {
+  const m = String(method).toUpperCase();
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return true;
+
+  const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
+  const cleanHost = String(host || '').trim().toLowerCase();
+  if (cleanHost && !allowedHosts.has(cleanHost)) return false;
+
+  const cleanOrigin = String(origin || '').trim().toLowerCase();
+  if (!cleanOrigin) return true; // Local CLI callers (e.g. clef-hook.mjs) do not send Origin
+  return cleanOrigin === `http://localhost:${port}` || cleanOrigin === `http://127.0.0.1:${port}`;
+}
+
 let prevCpuTimes = null;
 let cachedCpuPct = 0;
 

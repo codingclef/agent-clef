@@ -25,6 +25,7 @@ import {
   getSystemMetrics,
   getTaskGitFileDiff,
   getTaskGitSummary,
+  isAllowedLocalRequest,
   isManagedWorktree,
   removeManagedWorktree,
 } from './system.mjs';
@@ -354,6 +355,17 @@ function serveStatic(req, res, pathname) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://localhost:${PORT}`);
   const pathname = url.pathname;
+
+  if (
+    !isAllowedLocalRequest({
+      method: req.method,
+      host: req.headers.host,
+      origin: req.headers.origin,
+      port: PORT,
+    })
+  ) {
+    return sendJson(res, 403, { error: 'Forbidden: cross-origin local request blocked' });
+  }
 
   try {
     if (req.method === 'GET' && pathname === '/api/state') {
