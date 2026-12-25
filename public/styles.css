@@ -248,10 +248,12 @@ body {
 
 .select-input.lang-select {
   width: auto;
-  padding: 5px 7px;
+  padding: 5px 26px 5px 9px;
   font-size: 12px;
   font-weight: 600;
-  background: var(--surface);
+  background-color: var(--surface);
+  background-position: right 8px center;
+  background-size: 12px 12px;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -412,11 +414,14 @@ body {
 .select-input.lookback-select {
   width: auto;
   min-width: 96px;
-  padding: 6px 10px;
+  padding: 6px 28px 6px 10px;
   border-radius: 9px;
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
+  background-color: var(--surface);
+  background-position: right 9px center;
+  background-size: 12px 12px;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -955,13 +960,24 @@ body {
 
 .select-input, .text-input, .textarea-input {
   width: 100%;
-  background: var(--bg);
+  background-color: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
   color: var(--text);
   font-size: 13px;
   font-family: inherit;
+}
+
+.select-input {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 13px 13px;
+  cursor: pointer;
 }
 
 .summary-box {
