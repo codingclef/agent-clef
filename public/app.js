@@ -453,10 +453,17 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     task.lastUserPrompt.length > 4 &&
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
-  const quickAckHtml =
-    task.status === 'attention' && !task.archived
-      ? `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}">${t('btn_ack')}</button>`
-      : '';
+  const quickActionsHtml =
+    !task.archived && task.status === 'attention'
+      ? `<div class="card-footer-actions">
+          <button type="button" class="btn btn-wait" data-wait-id="${escapeHtml(task.id)}">${t('btn_wait')}</button>
+          <button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}">${t('btn_ack')}</button>
+        </div>`
+      : !task.archived && task.status === 'waiting'
+        ? `<div class="card-footer-actions">
+            <button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}">${t('btn_ack')}</button>
+          </div>`
+        : '';
 
   return `
     <article class="task-card is-${task.status} ${task.actionType === 'blocked' ? 'is-blocked' : task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
@@ -498,7 +505,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             ? `<span class="muted">${t('recent_prompt_prefix')}</span> ${escapeHtml(task.lastUserPrompt)}`
             : `<span class="mono">${t('elapsed_prefix')} ${formatElapsed(task.createdAt, task.updatedAt)}</span>`}
         </span>
-        ${quickAckHtml}
+        ${quickActionsHtml}
       </div>
     </article>
   `;
@@ -670,6 +677,33 @@ function bindCardClicks() {
         }),
       });
       showToast('확인 완료 처리했습니다.', {
+        undo: () =>
+          api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(prev),
+          }),
+      });
+    });
+  });
+  document.querySelectorAll('.btn-wait').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const taskId = btn.dataset.waitId;
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (!task) return;
+      const prev = {
+        acknowledgedAt: task.acknowledgedAt ?? null,
+        statusOverride: task.statusOverride ?? null,
+      };
+      btn.disabled = true;
+      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          statusOverride: 'waiting',
+          acknowledgedAt: null,
+        }),
+      });
+      showToast('대기 중으로 이동했습니다.', {
         undo: () =>
           api(`/api/tasks/${encodeURIComponent(taskId)}`, {
             method: 'PATCH',

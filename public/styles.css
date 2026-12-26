@@ -781,16 +781,34 @@ body {
   color: var(--muted);
 }
 
-.btn-ack {
+.card-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-ack,
+.btn-wait {
   padding: 3px 9px;
   font-size: 11px;
   border-radius: 6px;
+}
+.btn-ack {
   color: var(--done);
   border-color: color-mix(in srgb, var(--done) 40%, var(--border));
   background: color-mix(in srgb, var(--done) 10%, transparent);
 }
 .btn-ack:hover {
   background: color-mix(in srgb, var(--done) 20%, transparent);
+}
+.btn-wait {
+  color: var(--waiting);
+  border-color: color-mix(in srgb, var(--waiting) 40%, var(--border));
+  background: color-mix(in srgb, var(--waiting) 10%, transparent);
+}
+.btn-wait:hover {
+  background: color-mix(in srgb, var(--waiting) 20%, transparent);
 }
 
 .repo-tag {
