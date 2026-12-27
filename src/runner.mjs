@@ -52,8 +52,8 @@ export async function handOff(task, open) {
   } finally { handingOff.delete(task.id); }
 }
 
-export function answerApproval(id, token, allow) {
-  pool.answer(runs.get(id)?.resident, token, allow);
+export function answerApproval(id, token, answer) {
+  pool.answer(runs.get(id)?.resident, token, answer);
 }
 
 function transcriptStamp(file) {
@@ -115,6 +115,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   }
   function once() {
     checkedFolder(record.cwd);
+    record.interactive = false;
     const child = spawn(cmd, args, { cwd: record.cwd, stdio: 'pipe', detached: process.platform !== 'win32' });
     record.child = child;
     attachProcessListeners(record, child, cmd, callbacks);
@@ -127,6 +128,8 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     attach: s => { record.resident = s; },
     bind: id => bindSessionIfNeeded(record, id, onSessionBound),
     approval: view => { record.approval = view; onUpdate?.(serializeRun(record)); },
+    permission: mode => { record.permissionMode = mode; },
+    plan: text => { record.plan = text; },
     chunk: text => { record.lastMessage = text; update(); },
     log: (line, final) => {
       if (final) record.lastMessage = line;
@@ -374,6 +377,8 @@ export function serializeRun(record) {
     model: record.model,
     reasoningEffort: record.reasoningEffort,
     approval: record.approval || null,
+    plan: record.plan || null,
+    interactive: record.interactive !== false,
     prompt: record.prompt,
     status: record.status,
     startedAt: record.startedAt,

@@ -505,7 +505,8 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   // Status-specific at-a-glance callout
   let calloutLabel = t('callout_done');
   let calloutVariant = 'done';
-  let calloutText = task.actionHighlight || task.summary || '-';
+  const pendingRequest = task.liveRun?.approval;
+  let calloutText = pendingRequest?.kind ? requestCardText(pendingRequest) : task.actionHighlight || task.summary || '-';
 
   if (task.status === 'attention') {
     if (task.actionType === 'blocked') {
@@ -815,9 +816,231 @@ function bindCardClicks() {
   });
 }
 
+// Claude plan approvals and questions. The panel is rebuilt only when its request or language
+// changes, so the periodic refresh never touches an answer being written.
+const openRequests = new Map(); // taskId -> { request, sending }
+const REQUEST_DRAFT = 'clef-request:';
+
+function readRequestDraft(token) {
+  try { return JSON.parse(sessionStorage.getItem(REQUEST_DRAFT + token)) || {}; } catch { return {}; }
+}
+
+function writeRequestDraft(token, draft) {
+  try {
+    if (draft) sessionStorage.setItem(REQUEST_DRAFT + token, JSON.stringify(draft));
+    else sessionStorage.removeItem(REQUEST_DRAFT + token);
+  } catch { /* storage may be unavailable; the form still holds the answer */ }
+}
+
+function pruneRequestDrafts() {
+  const live = new Set(state.tasks.map((task) => REQUEST_DRAFT + task.liveRun?.approval?.token));
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith(REQUEST_DRAFT) && !live.has(key)) sessionStorage.removeItem(key);
+    }
+  } catch { /* ignore */ }
+}
+
+function requestCardText(request) {
+  const text = request.kind === 'plan' ? t('rq_card_plan') : t('rq_card_q', { n: request.questions.length });
+  // A function keeps "$&" and similar text in the request literal.
+  return text.replace('{x}', () => request.detail);
+}
+
+function renderRequest(task) {
+  const panel = document.getElementById('request-panel');
+  const approval = task.liveRun?.approval;
+  const request = approval?.kind ? approval : null;
+  if (request && openRequests.get(task.id)?.request.token !== request.token) {
+    openRequests.set(task.id, { request, sending: false });
+  }
+  const entry = openRequests.get(task.id);
+  const expired = Boolean(entry) && !request;
+  if (!entry || (expired && entry.sending)) {
+    panel.dataset.key = '';
+    panel.classList.add('hidden');
+    return;
+  }
+  const key = [entry.request.token, state.lang, expired].join(':');
+  if (panel.dataset.key === key) return;
+  panel.dataset.key = key;
+  panel.className = `request-panel${expired ? ' is-expired' : ''}`;
+  if (expired) renderExpiredRequest(panel, task.id, entry.request);
+  else renderRequestForm(panel, task.id, entry);
+}
+
+function requestOption(type, name, value, label, description, { tag = '', body = '' } = {}) {
+  return `<label class="request-option"><input type="${type}" name="${name}" value="${value}" /><span>${tag}${escapeHtml(label)}${
+    description ? `<small>${escapeHtml(description)}</small>` : ''}${body}</span></label>`;
+}
+
+function requestPlanHtml(request) {
+  const writes = `<span class="request-write">${t('rq_write')}</span>`;
+  const keep = request.readonly ? '' : '_keep';
+  const approve = !request.canApprove
+    ? `<p>${t('rq_no_approve')}</p>`
+    : request.modes.map((mode) => {
+        const text = !request.readonly ? 'rq_go_keep' : mode === 'default' ? 'rq_go_default' : 'rq_go_auto';
+        return requestOption('radio', 'step', mode, t(text), t(`${text}_d`), { tag: request.readonly ? writes : '' });
+      }).join('');
+  const feedback = `<textarea name="feedback" class="textarea-input request-text hidden" rows="3" maxlength="8000" aria-label="${t('rq_revise')}" placeholder="${t('rq_revise_ph')}"></textarea>`;
+  return `<div><h3 id="request-title">${t('rq_plan_title')}</h3><p>${t(`rq_plan_desc${keep}`)}</p></div>
+    <pre class="request-plan" tabindex="0">${escapeHtml(request.plan)}</pre>
+    <fieldset><legend>${t('rq_next')}</legend>
+      ${requestOption('radio', 'step', 'finish', t('rq_finish'), t(`rq_finish${keep}_d`))}
+      ${requestOption('radio', 'step', 'revise', t('rq_revise'), t(`rq_revise${keep}_d`), { body: feedback })}
+      ${approve}
+    </fieldset>
+    <div class="request-footer"><span>${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'}+Enter</span><button type="submit" class="btn btn-primary"></button></div>`;
+}
+
+function requestQuestionsHtml(request) {
+  const questions = request.questions.map((q, i) => {
+    const type = q.multiSelect ? 'checkbox' : 'radio';
+    const kind = [q.header, q.multiSelect ? t('rq_multi') : ''].filter(Boolean).join(' · ');
+    const other = `<input type="text" name="t${i}" class="text-input request-text hidden" maxlength="2000" aria-label="${escapeHtml(q.question)}" placeholder="${t('rq_other_ph')}" />`;
+    return `<fieldset><legend><span class="request-kind">${escapeHtml(kind)}</span>${escapeHtml(q.question)}</legend>
+      ${q.options.map((option, n) => requestOption(type, `q${i}`, n, option.label, option.description)).join('')}
+      ${requestOption(type, `q${i}`, 'other', t('rq_other'), '', { body: other })}</fieldset>`;
+  });
+  return `<div><h3 id="request-title">${t('rq_q_title')}</h3><p>${t('rq_q_desc')}</p></div>${questions.join('')}
+    <div class="request-footer"><span aria-live="polite"></span>
+      <button type="button" class="btn btn-ghost" data-skip>${t('rq_skip')}</button>
+      <button type="submit" class="btn btn-primary">${t('rq_send')}</button></div>`;
+}
+
+function renderRequestForm(panel, taskId, entry) {
+  const { request } = entry;
+  const isPlan = request.kind === 'plan';
+  const draft = readRequestDraft(request.token);
+  panel.innerHTML = isPlan ? requestPlanHtml(request) : requestQuestionsHtml(request);
+
+  const submit = panel.querySelector('[type=submit]');
+  const skip = panel.querySelector('[data-skip]');
+  const texts = [...panel.querySelectorAll('.request-text')];
+  const names = isPlan ? ['step'] : request.questions.map((_, i) => `q${i}`);
+  for (const input of panel.querySelectorAll('[type=radio], [type=checkbox]')) {
+    input.checked = (draft[input.name] || (isPlan ? ['finish'] : [])).includes(input.value);
+  }
+  for (const text of texts) text.value = draft[text.name] || '';
+
+  const answered = (name, i) => draft[name].length > 0 && (!draft[name].includes('other') || draft[`t${i}`].trim() !== '');
+  const sync = () => {
+    for (const name of names) {
+      draft[name] = [...panel.querySelectorAll(`[name="${name}"]:checked`)].map((input) => input.value);
+    }
+    for (const text of texts) {
+      draft[text.name] = text.value;
+      text.classList.toggle('hidden', !text.closest('label').querySelector('input').checked);
+    }
+    writeRequestDraft(request.token, draft);
+    if (isPlan) {
+      const step = draft.step[0];
+      submit.textContent = t(step === 'finish' ? 'rq_btn_finish' : step === 'revise' ? 'rq_btn_revise' : 'rq_btn_go');
+      submit.disabled = entry.sending || !step || (step === 'revise' && !draft.feedback.trim());
+    } else {
+      const done = names.filter(answered).length;
+      const count = t('rq_count', { n: names.length, done });
+      const counter = panel.querySelector('.request-footer span');
+      if (counter.textContent !== count) counter.textContent = count;
+      submit.disabled = entry.sending || done < names.length;
+      skip.disabled = entry.sending;
+    }
+  };
+
+  const send = async (answer) => {
+    if (entry.sending) return;
+    entry.sending = true;
+    sync();
+    try {
+      await api(`/api/tasks/${encodeURIComponent(taskId)}/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ token: request.token, answer }),
+      });
+      writeRequestDraft(request.token, null);
+    } catch (err) {
+      showToast(err.message);
+      entry.sending = false;
+      if (openRequests.get(taskId) !== entry || state.selectedTaskId !== taskId) return;
+      if (panel.dataset.key.startsWith(request.token)) sync();
+      const current = state.tasks.find((item) => item.id === taskId);
+      if (current) renderRequest(current);
+    }
+  };
+
+  panel.oninput = sync;
+  panel.onsubmit = (e) => {
+    e.preventDefault();
+    if (submit.disabled) return;
+    if (!isPlan) {
+      return send({
+        answers: names.map((name, i) => ({
+          choices: draft[name].filter((value) => value !== 'other').map(Number),
+          text: draft[name].includes('other') ? draft[`t${i}`] : null,
+        })),
+      });
+    }
+    const step = draft.step[0];
+    if (step === 'finish') return send({ step });
+    if (step === 'revise') return send({ step, feedback: draft.feedback });
+    return send({ step: 'approve', permissionMode: step });
+  };
+  panel.onkeydown = (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      if (!submit.disabled) panel.requestSubmit();
+    } else if (e.target.tagName === 'INPUT') {
+      // A bare Enter must not send an answer or approve a plan.
+      e.preventDefault();
+    }
+  };
+  if (skip) skip.onclick = () => send({ skip: true });
+  sync();
+}
+
+function renderExpiredRequest(panel, taskId, request) {
+  const draft = readRequestDraft(request.token);
+  const text = request.kind === 'plan'
+    ? draft.feedback || ''
+    : request.questions.map((q, i) => {
+        const values = (draft[`q${i}`] || []).map((v) => (v === 'other' ? draft[`t${i}`] : q.options[v]?.label)).filter(Boolean);
+        return values.length ? `${q.question}\n→ ${values.join(', ')}` : '';
+      }).filter(Boolean).join('\n\n');
+  panel.oninput = panel.onkeydown = null;
+  panel.onsubmit = (e) => e.preventDefault();
+  panel.innerHTML = `<div><h3 id="request-title" role="status">${t('rq_exp_title')}</h3><p>${t(text ? 'rq_exp_desc' : 'rq_exp_desc_empty')}</p></div>
+    ${text ? `<pre class="request-answers">${escapeHtml(text)}</pre>` : ''}
+    <div class="request-footer"><span></span>
+      ${text ? `<button type="button" class="btn btn-ghost" data-copy>${t('rq_copy')}</button>` : ''}
+      <button type="button" class="btn btn-primary" data-close>${t('btn_close')}</button></div>`;
+  panel.querySelector('[data-copy]')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(t('rq_copied'));
+    } catch {
+      showToast(t('rq_copy_failed'));
+    }
+  });
+  panel.querySelector('[data-close]').addEventListener('click', () => {
+    openRequests.delete(taskId);
+    writeRequestDraft(request.token, null);
+    panel.dataset.key = '';
+    panel.classList.add('hidden');
+  });
+}
+
+function renderPromptHint() {
+  const task = state.tasks.find((item) => item.id === state.selectedTaskId);
+  const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
+  document.getElementById('drawer-prompt-hint').textContent =
+    task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : '로컬 CLI로 세션에 직접 전송됩니다';
+}
+
 function renderApproval(task) {
+  renderRequest(task);
   const banner = document.getElementById('drawer-approval-banner');
-  const request = task.liveRun?.approval;
+  const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
   const direct = Boolean(request);
   const external = task.liveRun?.status !== 'running' && task.status === 'attention' &&
     task.actionHighlight?.startsWith('실행 승인 대기 중');
@@ -867,7 +1090,9 @@ function renderDrawerDynamic(task) {
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
   document.getElementById('drawer-tokens').textContent = task.tokensUsed ? task.tokensUsed.toLocaleString() : '-';
-  document.getElementById('drawer-summary').textContent = task.fullSummary || task.summary || '-';
+  // A plan the user kept is not an assistant message, so the transcript summary misses it.
+  const keptPlan = task.liveRun?.status === 'done' && task.updatedAt <= task.liveRun.endedAt + 5000 && task.liveRun.plan;
+  document.getElementById('drawer-summary').textContent = keptPlan || task.fullSummary || task.summary || '-';
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
@@ -917,10 +1142,10 @@ function renderDrawerDynamic(task) {
   const stopBtn = document.getElementById('btn-stop-run');
   const sendBtn = document.getElementById('btn-send-prompt');
   const promptInput = document.getElementById('drawer-prompt-input');
-  const promptHint = document.getElementById('drawer-prompt-hint');
 
   formEl.classList.toggle('hidden', !canPrompt);
   unsupportedEl.classList.toggle('hidden', canPrompt);
+  renderPromptHint();
 
 
   const run = task.liveRun;
@@ -934,7 +1159,7 @@ function renderDrawerDynamic(task) {
       error: '❌ 오류',
       stopped: '⏹ 중단됨',
     }[run.status] || run.status;
-    liveStatus.textContent = run.approval ? t('approval_banner_title') : statusLabel;
+    liveStatus.textContent = run.approval ? t({ plan: 'rq_plan_title', question: 'rq_q_title' }[run.approval.kind] || 'approval_banner_title') : statusLabel;
     liveStatus.style.color =
       run.status === 'running'
         ? 'var(--running)'
@@ -1081,6 +1306,7 @@ function openDrawer(taskId) {
   if (isDifferentTask) {
     document.getElementById('drawer-permission-mode').value =
       task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
+    renderPromptHint();
     document.getElementById('drawer-prompt-input').value = '';
     state.drawerImages = [];
     renderImageChips('drawerImages', 'drawer-image-list');
@@ -1575,6 +1801,8 @@ document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => 
   submitFollowUpPrompt();
 });
 
+document.getElementById('drawer-permission-mode').addEventListener('change', renderPromptHint);
+
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
@@ -1927,6 +2155,7 @@ api('/api/state')
     state.system = snap.system || null;
     state.setup = snap.setup || null;
     state.settings = snap.settings || { notifyMacOS: true };
+    pruneRequestDrafts();
     renderBoard();
     connectStream();
   })

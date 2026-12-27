@@ -192,6 +192,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
     return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
   });
   const tasks = [...pendingNew, ...mergedCollected];
+  // Only sessions started here keep a process that can relay questions and plans.
+  for (const task of tasks) {
+    const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
+    task.interactive = own && task.liveRun?.interactive !== false;
+  }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
   if (notifyTransitions && store.settings?.notifyMacOS) {
@@ -559,8 +564,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/approval')) {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/approval'.length));
-      const { token, allow } = await readJsonBody(req);
-      answerApproval(taskId, token, allow);
+      const { token, allow, answer } = await readJsonBody(req, 64 * 1024);
+      answerApproval(taskId, token, answer ?? allow);
       return sendJson(res, 200, { ok: true });
     }
 
