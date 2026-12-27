@@ -55,6 +55,17 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 - `ANTIGRAVITY_HOME`: Antigravityホームパスの上書き（デフォルト `~/.gemini/antigravity`）
 - `AGENTCLEF_LOOKBACK_DAYS`: 読み込むセッションの日数範囲（デフォルト `14`）
 
+### 別の Mac での実行
+
+Node.js 18 以上、Git と使用する CLI をインストールし、その CLI にログインしてください。Codex の履歴と Antigravity の要約には SQLite 対応の Python 3 が必要です。会社の端末でグローバルルール登録や自動起動を避けたい場合は、リポジトリを複製して `node src/server.mjs` を実行してください。ワンライナーは macOS で両方を設定します。ターミナルを開く機能、通知、ログイン時の自動起動は macOS 向けです。
+
+直接開始した Claude と Codex のセッションでは標準入出力で常駐プロセスを再利用します。外部セッションや出所不明のセッションは毎回再開します。指示と CLI が読んだファイルは設定済みのモデル提供者へ送信される場合があります。追加の中継サーバーはありません。内容を確認して今回のみ許可または拒否してください。切断後は次の入力で保存済みのセッションを再開します。再実行前に変更内容を確認してください。
+
+- `AGENTCLEF_RESIDENT_MAX` は既定で 5 です。0 の場合、全枠が使用中の場合、必要な CLI オプションがない場合は単発で実行します。
+- `AGENTCLEF_RESIDENT_IDLE_MINUTES` は既定で 30 分です。毎分確認し、実行中や承認待ちのプロセスは終了しません。
+
+CLI のパスや設定の変更後は再起動し、自動起動の場合はその環境で `npm run autostart:install` を再実行してください。
+
 ## 精度向上のための任意設定
 
 ### 1. グローバルルール（インライン隠し状態タグ）

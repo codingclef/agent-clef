@@ -150,6 +150,14 @@
           <strong data-i18n="approval_banner_title">⚠️ 실행 승인 대기 중</strong>
           <div id="drawer-approval-detail" class="mono" style="font-size:11.5px;margin-top:2px;"></div>
         </div>
+        <div id="approval-actions" class="hidden">
+          <pre id="approval-command" class="mono"></pre>
+          <div class="approval-controls">
+            <span id="approval-cwd" class="mono"></span>
+            <button type="button" class="btn btn-ghost btn-sm" data-allow="no" data-i18n="decline_once">거절</button>
+            <button type="button" class="btn btn-primary btn-sm" data-allow="yes" data-i18n="approve_once">이번만 승인</button>
+          </div>
+        </div>
         <button type="button" id="btn-approval-jump" class="btn btn-primary btn-sm">▶ 이동해 승인</button>
       </div>
 
@@ -261,14 +269,19 @@
           <div id="drawer-image-list" class="image-chip-list hidden"></div>
           <textarea id="drawer-prompt-input" class="textarea-input" rows="2" data-i18n-placeholder="followup_placeholder" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
           <input id="drawer-image-file" type="file" accept="image/*" multiple class="hidden" />
+          <div class="prompt-options-row">
+            <select id="drawer-model" class="select-input select-sm" title="모델"></select>
+            <select id="drawer-effort" class="select-input select-sm" title="추론 레벨"></select>
+            <select id="drawer-permission-mode" class="select-input select-sm" title="CLI 실행 권한 모드">
+              <option value="default" data-i18n="perm_short_default">권한: 기본</option>
+              <option value="workspace_auto" data-i18n="perm_short_auto">권한: 작업공간 자동 승인</option>
+              <option value="readonly" data-i18n="perm_short_readonly">권한: 읽기 전용</option>
+            </select>
+          </div>
+          <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
           <div class="prompt-actions">
             <div class="prompt-tools">
               <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image_short">📎 이미지</button>
-              <select id="drawer-permission-mode" class="select-input select-sm" title="CLI 실행 권한 모드">
-                <option value="default" data-i18n="perm_short_default">권한: 기본</option>
-                <option value="workspace_auto" data-i18n="perm_short_auto">권한: 작업공간 자동 승인</option>
-                <option value="readonly" data-i18n="perm_short_readonly">권한: 읽기 전용</option>
-              </select>
             </div>
             <button type="submit" id="btn-send-prompt" class="btn btn-primary" data-i18n="btn_send">전송</button>
           </div>
@@ -300,6 +313,18 @@
         <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택">
           <button type="button" class="agent-toggle-btn active" data-new-agent="Codex">Codex CLI</button>
           <button type="button" class="agent-toggle-btn" data-new-agent="Claude">Claude CLI</button>
+        </div>
+      </div>
+
+      <div class="modal-two-col">
+        <div class="drawer-section">
+          <label class="field-label" for="new-task-model" data-i18n="label_model">모델</label>
+          <select id="new-task-model" class="select-input"></select>
+          <input id="new-task-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
+        </div>
+        <div class="drawer-section">
+          <label class="field-label" for="new-task-effort" data-i18n="label_effort">추론 레벨</label>
+          <select id="new-task-effort" class="select-input"></select>
         </div>
       </div>
 

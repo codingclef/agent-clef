@@ -376,6 +376,7 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     tasks.push({
       id: `codex:${row.id}`,
       rawId: row.id,
+      [Symbol.for('clef.transcript')]: row.rollout_path,
       agent: 'Codex',
       title: truncate(stripMarkdown(row.title || '제목 없는 Codex 세션'), 100),
       summary:

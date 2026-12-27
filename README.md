@@ -55,6 +55,17 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 - `ANTIGRAVITY_HOME`: Override Antigravity home directory (default `~/.gemini/antigravity`)
 - `AGENTCLEF_LOOKBACK_DAYS`: Lookback window in days for sessions (default `14`)
 
+### Running on another Mac
+
+Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer configures both on macOS. Terminal shortcuts, desktop notifications and login startup target macOS.
+
+New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
+
+- `AGENTCLEF_RESIDENT_MAX` defaults to 5. Set 0 for one-shot execution. Busy pools and unsupported CLI options also use one-shot execution.
+- `AGENTCLEF_RESIDENT_IDLE_MINUTES` defaults to 30. Cleanup runs every minute and skips active turns and pending approvals.
+
+Restart after changing CLI paths or settings. For login startup, rerun `npm run autostart:install` from the desired environment.
+
 ## Accuracy Enhancements (Optional)
 
 ### 1. Global Agent Rules (Inline Hidden Status Tag)

@@ -39,7 +39,7 @@ export function loadStore() {
       },
     };
   } catch {
-    return structuredClone(DEFAULT_STORE);
+    throw new Error('store.json을 읽을 수 없어 변경을 중단했습니다.');
   }
 }
 
@@ -78,10 +78,19 @@ export function deleteEpic(epicId) {
   return true;
 }
 
+export function bindLocalTask(taskId, patch) {
+  return writeMeta(taskId, patch, true);
+}
+
 export function updateTaskMeta(taskId, patch) {
+  return writeMeta(taskId, patch, false);
+}
+
+function writeMeta(taskId, patch, local) {
   const store = loadStore();
   const prev = store.taskMeta[taskId] || {};
   const next = { ...prev };
+  if (local) next.origin = 'agent-clef';
 
   if ('epicId' in patch) {
     next.epicId = patch.epicId || null;

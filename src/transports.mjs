@@ -1,0 +1,150 @@
+import { randomUUID } from 'node:crypto';
+
+// A transport belongs to exactly one process. Only the manager may replace it.
+export function codexTransport(io) {
+  let seq = 0;
+  const requests = new Map();
+  let threadId, turnId;
+  function rpc(method, params, resolve) {
+    requests.set(++seq, resolve);
+    io.write({ id: seq, method, params });
+  }
+  function start({ text, images, model, reasoningEffort, permissionMode }) {
+    turnId = null;
+    const input = [{ type: 'text', text }, ...images.map(path => ({ type: 'localImage', path }))];
+    const params = { threadId, input };
+    if (model) params.model = model;
+    if (reasoningEffort) params.effort = reasoningEffort;
+    if (permissionMode === 'readonly') {
+      params.sandboxPolicy = { type: 'readOnly' };
+      params.approvalPolicy = 'never';
+    }
+    if (permissionMode === 'workspace_auto') {
+      params.approvalPolicy = 'never';
+      params.sandboxPolicy = { type: 'workspaceWrite' };
+    }
+    rpc('turn/start', params, result => {
+      turnId = result.turn.id;
+      io.started();
+    });
+  }
+  return {
+    init(spec) {
+      rpc('initialize', { clientInfo: { name: 'agentclef', version: '0.1.0' } }, () => {
+        io.write({ method: 'initialized' });
+        const params = { cwd: spec.cwd };
+        if (spec.permissionMode === 'readonly') {
+          params.sandbox = 'read-only';
+          params.approvalPolicy = 'never';
+        }
+        if (spec.permissionMode === 'workspace_auto') {
+          params.sandbox = 'workspace-write';
+          params.approvalPolicy = 'never';
+        }
+        if (spec.model) params.model = spec.model;
+        if (spec.rawId) params.threadId = spec.rawId;
+        rpc(spec.rawId ? 'thread/resume' : 'thread/start', params, result => {
+          threadId = result.thread.id;
+          io.bind(threadId);
+          start(spec);
+        });
+      });
+    },
+    start,
+    interrupt() {
+      if (!turnId) return false;
+      rpc('turn/interrupt', { threadId, turnId }, () => {});
+      return true;
+    },
+    receive({ id, method, params: p = {}, result, error }) {
+      if (!method) {
+        const resolve = requests.get(id);
+        if (!resolve) return;
+        requests.delete(id);
+        if (error) throw new Error(error.message);
+        resolve(result);
+        return;
+      }
+      if (method === 'serverRequest/resolved') return io.clear(p.requestId);
+      const tid = p.turnId || p.turn?.id;
+      const matches = threadId && p.threadId === threadId && turnId && tid === turnId;
+      if (id != null) {
+        const command = method === 'item/commandExecution/requestApproval';
+        const file = method === 'item/fileChange/requestApproval';
+        const detail = command ? p.command : file ? io.changes.get(p.itemId) : null;
+        const choices = p.availableDecisions;
+        if (!matches || !detail || p.additionalPermissions || p.networkApprovalContext || p.grantRoot ||
+            (choices && (!choices.includes('accept') || !choices.includes('decline')))) {
+          throw new Error('직접 처리할 수 없는 요청입니다. 터미널에서 이어서 진행해 주세요.');
+        }
+        io.ask(id, p.reason, detail, p.cwd || io.cwd, allow =>
+          io.write({ id, result: { decision: allow ? 'accept' : 'decline' } }));
+        return;
+      }
+      if (!matches) return;
+      const item = p.item;
+      if (method === 'item/started' && item.type === 'fileChange') {
+        io.changes.set(item.id, JSON.stringify(item.changes, null, 2));
+      }
+      if (method === 'item/started' && item.type === 'commandExecution') io.log(item.command);
+      if (method === 'item/completed' && item.type === 'agentMessage') io.log(item.text, true);
+      if (method === 'turn/completed') {
+        turnId = null;
+        io.finish(p.turn.status === 'completed' ? null : p.turn.error?.message || p.turn.status);
+      }
+    },
+  };
+}
+
+export function claudeTransport(io) {
+  const initId = randomUUID();
+  let pending;
+  function start(spec) {
+    io.write({ type: 'user', session_id: spec.rawId || '', parent_tool_use_id: null,
+      message: { role: 'user', content: spec.text } });
+  }
+  return {
+    init(spec) {
+      pending = spec;
+      io.write({ type: 'control_request', request_id: initId, request: { subtype: 'initialize' } });
+    },
+    start,
+    interrupt() {
+      if (pending) return false;
+      io.write({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'interrupt' } });
+      return true;
+    },
+    receive(msg) {
+      if (msg.type === 'control_response') {
+        if (pending && msg.response.request_id === initId) {
+          if (msg.response.subtype !== 'success') throw new Error(msg.response.error);
+          start(pending);
+          pending = null;
+        }
+        return;
+      }
+      if (msg.type === 'control_cancel_request') return io.clear(msg.request_id);
+      if (msg.type === 'control_request') {
+        const r = msg.request;
+        if (r.subtype !== 'can_use_tool' || !r.tool_name || !r.input ||
+            ['AskUserQuestion','ExitPlanMode'].includes(r.tool_name)) {
+          throw new Error('터미널에서 요청을 확인해 주세요.');
+        }
+        const detail = r.tool_name + '\n' + JSON.stringify(r.input, null, 2);
+        io.ask(msg.request_id, r.description || r.tool_name, detail, io.cwd, allow =>
+          io.write({ type: 'control_response', response: {
+            subtype: 'success', request_id: msg.request_id,
+            response: allow ? { behavior: 'allow', updatedInput: r.input } :
+              { behavior: 'deny', message: 'User declined' },
+          } }));
+        return;
+      }
+      if (msg.session_id && !msg.parent_tool_use_id && ['system','assistant','result'].includes(msg.type)) {
+        io.bind(msg.session_id);
+        io.started();
+      }
+      io.claude(msg);
+      if (msg.type === 'result') io.finish(msg.is_error ? msg.result || msg.subtype : null);
+    },
+  };
+}

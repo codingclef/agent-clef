@@ -1,0 +1,212 @@
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
+import { claudeTransport, codexTransport } from './transports.mjs';
+
+function limit(value, fallback) {
+  return Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : fallback;
+}
+export function conflict(message) {
+  return Object.assign(new Error(message), { statusCode: 409 });
+}
+
+export class SessionManager {
+  sessions = new Set();
+  closing = false;
+
+  constructor({ max = limit(process.env.AGENTCLEF_RESIDENT_MAX, 5),
+    idle = limit(process.env.AGENTCLEF_RESIDENT_IDLE_MINUTES, 30) * 60000,
+    launch = spawn, timeout = 30000, grace = 3000 } = {}) {
+    Object.assign(this, { max, idle, launch, timeout, grace });
+    this.timer = setInterval(() => this.sweep(), 60000);
+    this.timer.unref();
+  }
+
+  sweep(now = Date.now()) {
+    for (const s of this.sessions) {
+      if (!s.turn && now - s.last >= this.idle) this.retire(s);
+    }
+  }
+
+  find(id) {
+    return [...this.sessions].find(s => s.id === id);
+  }
+
+  // The runner reserves the logical task before help probes or asynchronous eviction.
+  async run(turn) {
+    const { spec } = turn;
+    const key = JSON.stringify([spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
+    let s = this.find(spec.id);
+    if (s?.turn) throw conflict('이미 실행 중입니다.');
+    if (s && (s.key !== key || s.retiring || s.dirty || s.child.exitCode != null || s.child.signalCode)) {
+      await this.retire(s);
+      s = null;
+    }
+    if (!s && this.sessions.size >= this.max) {
+      const oldest = [...this.sessions].filter(x => !x.turn && !x.retiring).sort((a,b) => a.last - b.last)[0];
+      if (oldest) await this.retire(oldest);
+    }
+    if (this.closing || turn.stopped()) return turn.finish('실행 중단');
+    const transient = !s && this.sessions.size >= this.max;
+    if (transient) return turn.once();
+    const fresh = !s;
+    if (fresh) s = this.open(spec, key);
+    s.turn = turn;
+    turn.attach(s);
+    s.io.changes.clear();
+    s.initTimer = setTimeout(() => this.retire(s, 'CLI 응답 시간 초과'), this.timeout);
+    try {
+      if (fresh) s.transport.init(spec);
+      else s.transport.start(spec);
+    } catch (err) {
+      this.retire(s, err.message);
+    }
+  }
+
+  open(spec, key) {
+    const claude = spec.agent === 'Claude';
+    const args = claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+      '--verbose', '--permission-prompt-tool', 'stdio', ...spec.options,
+      ...(spec.rawId ? ['--resume', spec.rawId] : [])] : ['app-server', '--listen', 'stdio://'];
+    const child = this.launch(claude ? 'claude' : 'codex', args, {
+      cwd: spec.cwd, stdio: 'pipe', detached: process.platform !== 'win32',
+    });
+    const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), rawId: spec.rawId };
+    this.sessions.add(s);
+    s.closed = new Promise(resolve => {
+      child.once('close', () => {
+        clearTimeout(s.killTimer);
+        // The CLI can exit before a tool in its private process group.
+        if (s.retiring || s.turn?.stopped()) killRemainingGroup(child);
+        this.sessions.delete(s);
+        if (s.turn) this.complete(s, s.failure || 'CLI 연결이 끊겼습니다. 실행 결과를 확인해 주세요.');
+        resolve();
+      });
+    });
+    const fail = err => this.retire(s, err.message);
+    // A tool may inherit the pipes, delaying close even after its CLI has exited.
+    child.once('exit', () => {
+      if (s.retiring) return;
+      s.exitTimer = setTimeout(() => this.retire(s, 'CLI 연결이 끊겼습니다.'), this.grace);
+      s.closed.then(() => clearTimeout(s.exitTimer));
+    });
+    child.on('error', fail);
+    child.stdin.on('error', fail);
+    child.stdout.on('error', fail);
+    child.stderr.on('error', fail);
+    const io = s.io = {
+      cwd: spec.cwd, changes: new Map(),
+      write: msg => {
+        if (!child.stdin.writable || s.retiring) throw new Error('CLI 연결이 닫혔습니다.');
+        child.stdin.write(JSON.stringify(msg) + '\n');
+      },
+      started: () => clearTimeout(s.initTimer),
+      bind: id => {
+        if (!id || (s.rawId && id !== s.rawId)) throw new Error('세션 ID가 일치하지 않습니다.');
+        if (s.rawId) return;
+        s.rawId = id;
+        s.id = (claude ? 'claude:' : 'codex:') + id;
+        s.turn.bind(id);
+      },
+      log: (line, final) => s.turn.log(line, final),
+      claude: msg => s.turn.claude(msg),
+      chunk: text => s.turn.chunk(text),
+      finish: (error, status) => this.complete(s, error, status),
+      ask: (id, reason, detail, cwd, reply, cancel) => {
+        if (s.turn.spec.permissionMode === 'readonly') return reply(false);
+        if (id == null || typeof detail !== 'string' || !detail || detail.length > 65536 ||
+            s.turn.stopped() || s.approvals.has(id)) throw new Error('승인 요청을 처리할 수 없습니다.');
+        clearTimeout(s.initTimer);
+        const view = { token: randomUUID(), reason, detail, cwd };
+        s.approvals.set(id, { view, reply, cancel });
+        this.publish(s);
+      },
+      clear: id => { if (s.approvals.delete(id)) this.publish(s); },
+    };
+    s.transport = claude ? claudeTransport(io) : codexTransport(io);
+    createInterface({ input: child.stdout }).on('error', fail).on('line', line => {
+      if (s.retiring || !s.turn || !line.trim()) return;
+      try { s.transport.receive(JSON.parse(line)); } catch (err) { fail(err); }
+    });
+    createInterface({ input: child.stderr }).on('error', fail).on('line', line => {
+      if (s.turn && !s.retiring && !line.startsWith('{"timestamp":')) s.turn.log(line);
+    });
+    return s;
+  }
+
+  publish(s) {
+    s.turn?.approval(s.approvals.values().next().value?.view || null);
+  }
+
+  answer(s, token, allow) {
+    const first = s?.approvals.entries().next().value;
+    if (!first || first[1].view.token !== token || typeof allow !== 'boolean' ||
+        s.retiring || s.turn.stopped()) throw conflict('만료되었거나 처리된 요청입니다.');
+    s.approvals.delete(first[0]);
+    try { first[1].reply(allow); } catch (err) {
+      this.retire(s, err.message);
+      throw err;
+    }
+    this.publish(s);
+  }
+
+  complete(s, error, status) {
+    clearTimeout(s.initTimer);
+    clearTimeout(s.stopTimer);
+    s.approvals.clear();
+    s.io.changes.clear();
+    const turn = s.turn;
+    s.turn = null;
+    s.last = Date.now();
+    if (status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
+    turn.finish(error, status);
+  }
+
+  stop(s) {
+    if (s.retiring || s.stopTimer) return;
+    const waiting = [...s.approvals.values()];
+    s.approvals.clear();
+    this.publish(s);
+    try {
+      const sent = s.transport.interrupt();
+      for (const request of waiting) request.cancel?.();
+      if (sent) {
+        s.stopTimer = setTimeout(() => this.retire(s), this.grace);
+        return;
+      }
+    } catch { /* fall through to process termination */ }
+    this.retire(s);
+  }
+
+  retire(s, failure) {
+    if (!s.retiring && this.sessions.has(s)) {
+      s.retiring = true;
+      s.failure = failure;
+      terminate(s.child, 'SIGTERM');
+      s.killTimer = setTimeout(() => {
+        terminate(s.child, 'SIGKILL');
+        s.child.stdout.destroy();
+        s.child.stderr.destroy();
+      }, this.grace);
+    }
+    return s.closed;
+  }
+
+  shutdown() {
+    this.closing = true;
+    clearInterval(this.timer);
+    return Promise.all([...this.sessions].map(s => this.retire(s)));
+  }
+}
+
+export function killRemainingGroup(child) {
+  if (!child.pid || process.platform === 'win32') return;
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ }
+}
+
+export function terminate(child, signal) {
+  if (child.pid && process.platform !== 'win32') {
+    try { process.kill(-child.pid, signal); return; } catch { /* process group already gone */ }
+  }
+  if (child.exitCode == null && !child.signalCode) child.kill(signal);
+}
