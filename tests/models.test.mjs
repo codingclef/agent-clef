@@ -123,7 +123,7 @@ test('every failure becomes an error result, and the last list survives', async 
 
 test('the CLI process is gone after success and after a timeout', async t => {
   for (const mode of ['ok', 'hang']) {
-    const c = setup(t, { timeout: 700 });
+    const c = setup(t, { timeout: mode === 'hang' ? 3000 : 10000 });
     c.mode = mode;
     await c.catalog.get('Codex');
     const pid = Number(c.log().match(/START (\d+)/)[1]);
@@ -133,6 +133,61 @@ test('the CLI process is gone after success and after a timeout', async t => {
     }
     assert.equal(alive, false, mode);
   }
+});
+
+test('shutdown ends a running lookup at once and refuses new ones', async t => {
+  const c = setup(t);
+  c.mode = 'hang';
+  const pending = c.catalog.get('Codex');
+  const began = Date.now();
+  c.catalog.shutdown();
+  assert.equal((await pending).status, 'error');
+  assert.ok(Date.now() - began < 1000);
+  c.mode = 'ok';
+  assert.equal((await c.catalog.get('Codex', { refresh: true })).status, 'error');
+});
+
+test('a stdout failure is a failed lookup, not a crash', async t => {
+  const c = setup(t);
+  c.mode = 'hang';
+  const { launch } = c.catalog;
+  c.catalog.launch = (...args) => {
+    const child = launch(...args);
+    setTimeout(() => child.stdout.destroy(new Error('EIO')), 50);
+    return child;
+  };
+  assert.equal((await c.catalog.get('Codex')).status, 'error');
+});
+
+test('a helper left behind by the CLI is stopped, with or without the pipe', { skip: process.platform === 'win32' }, async t => {
+  await Promise.all(['ignore', 'inherit'].map(async stdio => {
+    const dir = tmp(t);
+    const pidFile = path.join(dir, 'pid');
+    const helper = `process.on('SIGTERM',()=>{});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
+    const cli = `const {spawn}=require('child_process'),fs=require('fs');
+      spawn(process.execPath,['-e',${JSON.stringify(helper)}],{stdio:['ignore','${stdio}','ignore']});
+      const wait=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(pidFile)}))return;clearInterval(wait);
+        console.log(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:'models',response:${JSON.stringify(CLAUDE)}}}))},20);`;
+    let child;
+    const catalog = new ModelCatalog({ fingerprint: () => '', launch: (cmd, args, opts) => (child = spawn(process.execPath, ['-e', cli], opts)) });
+    const closed = catalog.get('Claude').then(() => once(child, 'close'));
+    await closed;
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    let alive = true;
+    for (let i = 0; i < 40 && alive; i++) {
+      try { process.kill(pid, 0); await sleep(50); } catch { alive = false; }
+    }
+    if (alive) process.kill(pid, 'SIGKILL');
+    assert.equal(alive, false, stdio);
+  }));
+});
+
+test('effort check accepts default-only levels and full IDs behind an alias', async t => {
+  const c = setup(t);
+  c.catalog.entries.set('Claude', { result: { status: 'ok', defaultEfforts: ['low', 'max'], models: [
+    { value: 'sonnet', detail: 'claude-sonnet-9', efforts: ['low'] }, { value: 'opus', efforts: ['low', 'high'] }] } });
+  assert.equal(c.catalog.checkEffort('Claude', 'max'), 'max');
+  assert.throws(() => c.catalog.checkEffort('Claude', 'high', 'claude-sonnet-9'), err => err.statusCode === 400);
 });
 
 test('effort check follows the chosen model and stays format-only without a current list', async t => {

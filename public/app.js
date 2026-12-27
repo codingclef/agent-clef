@@ -57,6 +57,11 @@ function getModelCatalog(agent) {
   return modelCatalogs[agent] || { status: 'loading', models: [], defaultEfforts: [] };
 }
 
+// An alias and the full ID it stands for describe the same model.
+function findListedModel(models, id) {
+  return models.find((m) => m.value === id) || models.find((m) => m.detail === id);
+}
+
 function getModelPanelTask(modelSelectId) {
   return modelSelectId === 'drawer-model' ? state.tasks.find((x) => x.id === state.selectedTaskId) : null;
 }
@@ -94,7 +99,7 @@ function getModelEfforts(agent, model, wanted) {
     return [...new Set([...(FALLBACK_EFFORTS[agent] || []), ...(wanted ? [wanted] : [])])];
   }
   if (!model) return defaultEfforts;
-  return models.find((m) => m.value === model)?.efforts || [...new Set(models.flatMap((m) => m.efforts))];
+  return findListedModel(models, model)?.efforts || [...new Set(models.flatMap((m) => m.efforts))];
 }
 
 function effortLabel(effort) {
@@ -104,7 +109,7 @@ function effortLabel(effort) {
 // Returns a warning when the wanted effort had to be dropped.
 function renderEffortOptions({ agent, model, effortSelect, compact, wanted }) {
   const efforts = getModelEfforts(agent, model, wanted);
-  const known = getModelCatalog(agent).models.find((m) => m.value === model);
+  const known = findListedModel(getModelCatalog(agent).models, model);
   const prefix = compact ? `${t('effort_short_prefix')}: ` : '';
   effortSelect.innerHTML = [
     `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
@@ -117,56 +122,65 @@ function renderEffortOptions({ agent, model, effortSelect, compact, wanted }) {
   effortSelect.disabled = !efforts.length;
   const ok = !wanted || efforts.includes(wanted);
   effortSelect.value = ok ? wanted : '';
-  if (ok) return '';
-  const vars = { model: known?.label || model || t('opt_cli_default'), effort: effortLabel(wanted) };
-  return t(efforts.length ? 'model_note_effort_reset' : 'model_note_no_effort', vars);
+  if (ok) return null;
+  return { key: efforts.length ? 'model_note_effort_reset' : 'model_note_no_effort',
+    model: known?.label || model, effort: effortLabel(wanted) };
 }
 
-function renderModelNote(modelSelectId, warning = '') {
+function renderModelNote(modelSelectId, warning = null) {
   const el = document.getElementById(`${modelSelectId}-note`);
   if (!el) return;
   const agent = getModelPanelAgent(modelSelectId);
   const { status, models, busy } = getModelCatalog(agent);
   const { compact, customInputId } = MODEL_PANELS[modelSelectId];
-  el.dataset.warning = warning;
+  el.modelWarning = warning;
 
   const lines = [];
-  if (warning) lines.push(`<div class="model-note-warn">${escapeHtml(warning)}</div>`);
+  if (warning) {
+    const text = t(warning.key, { model: warning.model || t('opt_cli_default'), effort: warning.effort });
+    lines.push(`<div class="model-note-warn">${escapeHtml(text)}</div>`);
+  }
   const model = readModelControlValue(modelSelectId, customInputId);
   if (status === 'ok' && model && model === getModelPanelTask(modelSelectId)?.liveRun?.model &&
-      !models.some((m) => m.value === model)) {
+      !findListedModel(models, model)) {
     lines.push(`<div class="model-note-warn">${escapeHtml(t('model_note_previous_missing', { model }))}</div>`);
   }
   if (FALLBACK_MODELS[agent]) {
     let text = '';
     let action = 'model_note_retry';
-    if (status === 'loading') text = t('model_note_loading');
-    else if (status === 'error') {
+    const failed = status === 'error' && !(busy && !models.length);
+    if (status !== 'ok' && !failed) text = t('model_note_loading');
+    else if (failed) {
       text = t(models.length ? 'model_note_stale' : FALLBACK_MODELS[agent].length ? 'model_note_failed_alias' : 'model_note_failed');
     } else if (!compact) {
       text = t('model_note_source', { agent, count: models.length });
       action = 'model_note_refresh';
     }
     const button = status === 'loading' ? ''
-      : ` <button type="button" class="model-note-btn"${busy ? ' disabled' : ''}>${escapeHtml(t(action))}</button>`;
-    if (text) lines.push(`<div${status === 'error' ? ' class="model-note-warn"' : ''}>${escapeHtml(text)}${button}</div>`);
+      : ` <button type="button" class="model-note-btn"${busy ? ' aria-disabled="true"' : ''}>${escapeHtml(t(action))}</button>`;
+    if (text) lines.push(`<div${failed ? ' class="model-note-warn"' : ''}>${escapeHtml(text)}${button}</div>`);
   }
-  el.innerHTML = lines.join('');
-  el.classList.toggle('hidden', !lines.length);
-  el.querySelector('button')?.addEventListener('click', () => loadModelCatalog(agent, { refresh: true }));
+  el.onclick = (e) => { if (e.target.closest('button')) loadModelCatalog(agent, { refresh: true }); };
+  // Rewriting identical text would drop focus and repeat it to screen readers.
+  const html = lines.join('');
+  if (el.modelNoteHtml === html) return;
+  const focused = el.contains(document.activeElement);
+  el.innerHTML = el.modelNoteHtml = html;
+  el.classList.toggle('hidden', !html);
+  if (focused) el.querySelector('button')?.focus();
 }
 
 function renderModelNotes(agent) {
   for (const id of Object.keys(MODEL_PANELS)) {
-    if (getModelPanelAgent(id) === agent) renderModelNote(id, document.getElementById(`${id}-note`)?.dataset.warning);
+    if (getModelPanelAgent(id) === agent) renderModelNote(id, document.getElementById(`${id}-note`)?.modelWarning);
   }
 }
 
 function handleModelChange(modelSelectId) {
   const { effortSelectId, compact, customInputId } = MODEL_PANELS[modelSelectId];
   const effortSelect = document.getElementById(effortSelectId);
-  const select = document.getElementById(modelSelectId);
-  const model = select.value === '__custom__' ? select.value : readModelControlValue(modelSelectId, customInputId);
+  const model = readModelControlValue(modelSelectId, customInputId) ||
+    (document.getElementById(modelSelectId).value === '__custom__' ? '__custom__' : '');
   const warning = renderEffortOptions({
     agent: getModelPanelAgent(modelSelectId), model, effortSelect, compact, wanted: effortSelect.value,
   });
@@ -223,7 +237,8 @@ function populateAgentModelControls({
   const warning = renderEffortOptions({
     agent, model: prevModel || (custom ? '__custom__' : ''), effortSelect, compact, wanted: prevEffort,
   });
-  renderModelNote(modelSelectId, warning);
+  const shown = document.getElementById(`${modelSelectId}-note`)?.modelWarning;
+  renderModelNote(modelSelectId, warning || (preserveValue ? shown : null));
 }
 
 function readModelControlValue(selectId, customInputId) {
@@ -1743,6 +1758,8 @@ document.getElementById('new-task-model').addEventListener('change', (e) => {
   if (isCustom) customInput.focus();
 });
 document.getElementById('new-task-model-custom').addEventListener('input', () => renderModelNote('new-task-model'));
+document.getElementById('new-task-model-custom').addEventListener('change', () => handleModelChange('new-task-model'));
+document.getElementById('new-task-effort').addEventListener('change', () => renderModelNote('new-task-model'));
 
 document.getElementById('drawer-model').addEventListener('change', (e) => {
   const customInput = document.getElementById('drawer-model-custom');
@@ -1752,6 +1769,8 @@ document.getElementById('drawer-model').addEventListener('change', (e) => {
   if (isCustom) customInput.focus();
 });
 document.getElementById('drawer-model-custom').addEventListener('input', () => renderModelNote('drawer-model'));
+document.getElementById('drawer-model-custom').addEventListener('change', () => handleModelChange('drawer-model'));
+document.getElementById('drawer-effort').addEventListener('change', () => renderModelNote('drawer-model'));
 
 document.getElementById('new-task-repo-select').addEventListener('change', (e) => {
   const customInput = document.getElementById('new-task-cwd-custom');

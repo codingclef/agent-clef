@@ -3,13 +3,18 @@ import { createInterface } from 'node:readline';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { terminate } from './session-manager.mjs';
+import { killRemainingGroup, terminate } from './session-manager.mjs';
 
 // Values here become CLI arguments and part of a quoted Codex config override.
 const EFFORT = /^[a-z][a-z0-9_-]{0,31}$/;
 
 export function isSafeModelId(id) {
   return typeof id === 'string' && id.length <= 100 && /^[a-zA-Z0-9._:@/-]+$/.test(id) && !id.startsWith('-');
+}
+
+// An alias and the full ID it stands for describe the same model.
+function findModel(models, id) {
+  return models.find(m => m.value === id) || models.find(m => m.detail === id);
 }
 
 // Only these fields leave the lookup: Claude's reply also carries account details.
@@ -62,7 +67,7 @@ const CLIS = {
   },
 };
 
-function lookup({ cmd, args, open, receive }, launch, timeout) {
+function lookup({ cmd, args, open, receive }, { launch, timeout, active }) {
   return new Promise((resolve, reject) => {
     const child = launch(cmd, args, { cwd: os.homedir(), stdio: ['pipe', 'pipe', 'ignore'],
       detached: process.platform !== 'win32' });
@@ -73,18 +78,26 @@ function lookup({ cmd, args, open, receive }, launch, timeout) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      active.delete(finish);
       terminate(child, 'SIGTERM');
-      const kill = setTimeout(() => terminate(child, 'SIGKILL'), 2000);
-      child.once('close', () => clearTimeout(kill));
+      const kill = setTimeout(() => {
+        terminate(child, 'SIGKILL');
+        child.stdout.destroy();
+      }, 2000);
+      child.once('close', () => {
+        clearTimeout(kill);
+        killRemainingGroup(child);
+      });
       if (err) reject(err);
       else resolve(result);
     }
+    active.add(finish);
     const write = msg => child.stdin.write(JSON.stringify(msg) + '\n');
     child.on('error', finish);
     child.on('close', () => finish(new Error('CLI closed before listing models')));
     child.stdin.on('error', finish);
     child.stdout.on('error', finish);
-    createInterface({ input: child.stdout }).on('line', line => {
+    createInterface({ input: child.stdout }).on('error', finish).on('line', line => {
       if (settled || !line.trim()) return;
       try {
         const result = receive(JSON.parse(line), found, write);
@@ -110,8 +123,10 @@ export function cliFingerprint(cmd, dirs = (process.env.PATH || '').split(path.d
 
 export class ModelCatalog {
   entries = new Map();
+  active = new Set();
+  closing = false;
 
-  constructor({ launch = spawn, timeout = 10000, maxAge = 10 * 60000, retryAge = 30000,
+  constructor({ launch = spawn, timeout = 20000, maxAge = 10 * 60000, retryAge = 30000,
     now = Date.now, fingerprint = cliFingerprint } = {}) {
     Object.assign(this, { launch, timeout, maxAge, retryAge, now, fingerprint });
   }
@@ -122,6 +137,7 @@ export class ModelCatalog {
     }
     const cli = CLIS[agent];
     const old = this.entries.get(agent);
+    if (this.closing) return { agent, status: 'error', models: [], defaultEfforts: [] };
     if (old?.pending) return old.pending;
     const print = this.fingerprint(cli.cmd);
     const age = old?.result.status === 'ok' ? this.maxAge : this.retryAge;
@@ -131,12 +147,17 @@ export class ModelCatalog {
       this.entries.set(agent, { result, print, at: this.now() });
       return result;
     };
-    const pending = lookup(cli, this.launch, this.timeout).then(
+    const pending = lookup(cli, this).then(
       found => save({ agent, status: 'ok', ...found }),
       () => save({ agent, status: 'error', models: old?.result.models || [],
         defaultEfforts: old?.result.defaultEfforts || [] }));
     this.entries.set(agent, { ...old, pending });
     return pending;
+  }
+
+  shutdown() {
+    this.closing = true;
+    for (const finish of [...this.active]) finish(new Error('Server is closing'));
   }
 
   checkEffort(agent, effort, model = '') {
@@ -145,7 +166,8 @@ export class ModelCatalog {
     const list = this.entries.get(agent)?.result;
     // Without a current list (server just restarted, lookup failed) the CLI is the judge.
     const known = list?.status === 'ok' ? list.models : null;
-    const allowed = known && (known.find(m => m.value === model)?.efforts || known.flatMap(m => m.efforts));
+    const allowed = known && (findModel(known, model)?.efforts ||
+      [...known.flatMap(m => m.efforts), ...(model ? [] : list.defaultEfforts)]);
     if (!EFFORT.test(clean) || (allowed && !allowed.includes(clean))) {
       throw Object.assign(new Error(`${model || agent}에서 지원하지 않는 추론 레벨입니다: ${clean.slice(0, 40)}`), { statusCode: 400 });
     }

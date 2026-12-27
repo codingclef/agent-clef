@@ -1476,4 +1476,4 @@ body {
 .model-note-warn { color: var(--text); }
 .model-note-warn::before { content: '⚠ '; color: #f59e0b; }
 .model-note-btn { margin-left: 4px; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }
-.model-note-btn:disabled { opacity: 0.5; cursor: default; }
+.model-note-btn[aria-disabled="true"] { opacity: 0.5; cursor: default; }

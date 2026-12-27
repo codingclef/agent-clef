@@ -646,6 +646,7 @@ function closeServer() {
   clearInterval(pollTimer);
   server.close();
   for (const client of sseClients) client.end();
+  modelCatalog.shutdown();
   shutdown().catch(console.error);
 }
 process.once('SIGTERM', closeServer);
