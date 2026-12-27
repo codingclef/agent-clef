@@ -278,7 +278,8 @@
               <option value="readonly" data-i18n="perm_short_readonly">권한: 읽기 전용</option>
             </select>
           </div>
-          <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
+          <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="사용할 모델 ID 입력" />
+          <div id="drawer-model-note" class="model-note hidden" aria-live="polite"></div>
           <div class="prompt-actions">
             <div class="prompt-tools">
               <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image_short">📎 이미지</button>
@@ -320,12 +321,13 @@
         <div class="drawer-section">
           <label class="field-label" for="new-task-model" data-i18n="label_model">모델</label>
           <select id="new-task-model" class="select-input"></select>
-          <input id="new-task-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
+          <input id="new-task-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="사용할 모델 ID 입력" />
         </div>
         <div class="drawer-section">
           <label class="field-label" for="new-task-effort" data-i18n="label_effort">추론 레벨</label>
           <select id="new-task-effort" class="select-input"></select>
         </div>
+        <div id="new-task-model-note" class="model-note" aria-live="polite"></div>
       </div>
 
       <div class="drawer-section">

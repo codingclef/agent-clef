@@ -43,13 +43,12 @@ test('buildModelAndReasoningArgs builds Claude --model and --effort', () => {
   });
 });
 
-test('sanitizeReasoningEffort rejects unsupported effort per agent', () => {
-  assert.throws(
-    () => sanitizeReasoningEffort('Codex', 'max'),
-    (err) => err.statusCode === 400
-  );
+test('sanitizeReasoningEffort blocks option injection even before a model list is known', () => {
+  for (const effort of ['high"', 'high" -c x="y', 'a b', '--max', 'high\nmax', 'x'.repeat(33), '높음']) {
+    assert.throws(() => sanitizeReasoningEffort('Codex', effort), (err) => err.statusCode === 400, effort);
+  }
   assert.equal(sanitizeReasoningEffort('Claude', 'MAX'), 'max');
-  assert.equal(sanitizeReasoningEffort('Codex', 'xhigh'), 'xhigh');
+  assert.equal(sanitizeReasoningEffort('Codex', 'ultra'), 'ultra');
 });
 
 test('sanitizeModelOption rejects flag-like or unsafe model strings', () => {
