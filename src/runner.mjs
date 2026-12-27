@@ -8,6 +8,12 @@ import { execFile, spawn } from 'node:child_process';
 import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
+export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
+export function scheduleLimit() { return pool.max; }
+export function releaseScheduledRun(id,runId) {
+  const record=runs.get(id);
+  if (record?.schedule?.id===runId && record.status!=='running') runs.delete(id);
+}
 const blockedRoots = new Set();
 const handingOff = new Map();
 const supported = new Map();
@@ -92,7 +98,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   const text = buildFinalPrompt(record.prompt, record.agent, imagePaths);
   record.permissionMode = permissionMode;
   const { rawId, agent, model, reasoningEffort, cwd } = record;
-  const spec = { rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
+  const spec = { schedule:record.schedule, rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
   let timer;
   const update = () => {
     if (!timer) timer = setTimeout(() => {
@@ -140,7 +146,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   };
   runs.set(record.taskId, record);
   async function start() {
-    const resident = owned && await canStay(cmd);
+    const resident = record.schedule || (owned && await canStay(cmd));
     if (record.stoppedByUser || pool.closing) return finish('중단됨');
     checkedFolder(record.cwd);
     const previous = pool.find(record.taskId);
@@ -369,6 +375,7 @@ export function serializeRun(record) {
   return {
     taskId: record.boundTaskId || record.taskId,
     agent: record.agent,
+    scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
     permissionMode: record.permissionMode,
     model: record.model,
@@ -706,7 +713,7 @@ export async function startNewTask(
     model = '',
     reasoningEffort = '',
   },
-  { onSessionBound, onUpdate, onComplete } = {}
+  { onSessionBound, onUpdate, onComplete, schedule } = {}
 ) {
   if (agent !== 'Codex' && agent !== 'Claude') {
     const err = new Error('Codex 또는 Claude를 선택해 주세요.');
@@ -730,7 +737,7 @@ export async function startNewTask(
     throw err;
   }
 
-  const permArgs = buildPermissionArgs(agent, permissionMode);
+  const permArgs = schedule ? [] : buildPermissionArgs(agent, permissionMode);
   let execCwd = checkedFolder(expandedCwd);
   if (useWorktree) {
     execCwd = checkedFolder(await createIsolatedWorktree(execCwd, branchName));
@@ -745,10 +752,11 @@ export async function startNewTask(
       ? ['exec', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, '-']
       : ['-p', '--output-format', 'stream-json', '--verbose', ...modelOpt.args, ...permArgs];
 
-  const tempId = `new:${crypto.randomBytes(6).toString('hex')}`;
+  const tempId = schedule ? 'new:'+schedule.id : `new:${crypto.randomBytes(6).toString('hex')}`;
   const cleanTitle = String(title || '').trim() || truncate(stripMarkdown(trimmedPrompt), 90);
 
   const record = {
+    schedule,
     taskId: tempId,
     isNewTask: true,
     boundTaskId: null,
@@ -787,9 +795,9 @@ export async function startNewTask(
   });
 }
 
-export function stopFollowUp(taskId) {
+export function stopFollowUp(taskId, runId) {
   const record = runs.get(taskId) || [...runs.values()].find(r => r.taskId === taskId);
-  if (!record || record.status !== 'running') {
+  if (!record || record.status !== 'running' || (runId && record.schedule?.id !== runId)) {
     return { stopped: false, reason: '실행 중인 작업이 없습니다.' };
   }
 

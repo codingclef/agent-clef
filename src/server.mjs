@@ -1,3 +1,4 @@
+import { Scheduler, scheduleApi, attachScheduledTasks, publicTask } from './scheduler.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -131,11 +132,37 @@ function collectKnownRepos(tasks) {
     .slice(0, 15);
 }
 
+let refreshTimer;
+const scheduler = new Scheduler({
+  change() {
+    if (!refreshTimer) refreshTimer=setTimeout(() => {
+      refreshTimer=null;
+      refreshState().catch(console.error);
+    }, 300);
+  },
+  notice(event) {
+    if (latestSnapshot.settings?.notifyMacOS) sendMacNotification({title:'AgentClef · 예약 봇',
+      message:({approval:'실행 승인 대기 중',skipped:'예약 건너뜀',unknown:'결과 확인 필요',
+        expired:'승인 대기 시간 초과',timeout:'예약 실행 시간 초과',stopped:'실행 중지',done:'응답 완료'})[event] || '예약 실행 실패'});
+  },
+});
+// If the metadata store is damaged, even apparently external sessions may be scheduled.
+const publicSnapshot = snap => ({
+  ...snap, schedules:true, tasks:snap.tasks.map(task => publicTask(task, snap.settings?.readOnly)),
+});
 let refreshNumber = 0;
 let lastApplied = 0;
+function dashboardStore() {
+  try { return loadStore(); }
+  catch {
+    scheduler.fail();
+    return {epics:[],taskMeta:{},settings:{notifyMacOS:false,lookbackDays:14,readOnly:true}};
+  }
+}
+
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
-  const store = loadStore();
+  const store = dashboardStore();
   const [{ tasks: collectedTasks, adapters }, system] = await Promise.all([
     collectAllTasks(store),
     getSystemMetrics(),
@@ -192,11 +219,13 @@ async function refreshState({ notifyTransitions = false } = {}) {
     return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
   });
   const tasks = [...pendingNew, ...mergedCollected];
+  // Re-read bindings after async collection; a thread can be created during the scan.
+  attachScheduledTasks(scheduler,tasks,dashboardStore(),isManagedWorktree);
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
-      if (task.archived) continue;
+      if (task.archived || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
       const prev = prevStatuses.get(task.id);
       if (prev && prev !== task.status) {
         if (task.status === 'attention') {
@@ -205,8 +234,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
             title: isError
               ? `AgentClef — ${task.agent} 오류 / 중단`
               : `AgentClef — ${task.agent} 내 차례`,
-            subtitle: `${task.repo} · ${task.branch}`,
-            message: task.title,
+            subtitle: task.scheduleRunId ? 'AgentClef' : `${task.repo} · ${task.branch}`,
+            message: task.scheduleRunId ? '후속 작업을 확인하세요.' : task.title,
           });
         }
       }
@@ -237,7 +266,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
 
 function broadcastSse(payload) {
   if (sseClients.size === 0) return;
-  const data = `data: ${JSON.stringify(payload)}\n\n`;
+  const data = `data: ${JSON.stringify(publicSnapshot(payload))}\n\n`;
   for (const res of sseClients) {
     try {
       res.write(data);
@@ -380,6 +409,10 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://localhost:${PORT}`);
   const pathname = url.pathname;
 
+  if (pathname.startsWith('/api/') && (!['localhost:'+PORT,'127.0.0.1:'+PORT].includes(req.headers.host) ||
+      (req.headers.origin && req.headers.origin!=='http://'+req.headers.host))) {
+    return sendJson(res,403,{error:'Local requests only'});
+  }
   if (
     !isAllowedLocalRequest({
       method: req.method,
@@ -392,9 +425,27 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method!=='GET' && latestSnapshot.settings?.readOnly && !pathname.endsWith('/stop')) {
+      return sendJson(res,503,{error:'store.json 읽기 실패 · 읽기 전용 관제'});
+    }
+    if (pathname==='/api/schedules' || pathname.startsWith('/api/schedules/')) {
+      if (req.method!=='GET' && (req.headers.origin!=='http://'+req.headers.host ||
+          !/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))) {
+        return sendJson(res,403,{error:'origin'});
+      }
+      const input=req.method==='GET' ? null : await readJsonBody(req,160000);
+      try { return sendJson(res,200,await scheduleApi(scheduler,req.method,url,input)); }
+      catch (err) { return sendJson(res,err.statusCode || 400,{error:err.statusCode ? err.message : 'invalid'}); }
+    }
+    if (req.method==='GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/detail')) {
+      const id=decodeURIComponent(pathname.slice('/api/tasks/'.length,-'/detail'.length));
+      const task=latestSnapshot.tasks.find(t=>t.id===id);
+      if (!task?.scheduleRunId) return sendJson(res,404,{error:'Task not found'});
+      return sendJson(res,200,{...task,liveRun:getRunState(id)||task.liveRun});
+    }
     if (req.method === 'GET' && pathname === '/api/state') {
       const snap = await refreshState({ notifyTransitions: false });
-      return sendJson(res, 200, snap);
+      return sendJson(res, 200, publicSnapshot(snap));
     }
 
     if (req.method === 'GET' && pathname === '/api/stream') {
@@ -403,7 +454,7 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
-      res.write(`data: ${JSON.stringify(latestSnapshot)}\n\n`);
+      res.write(`data: ${JSON.stringify(publicSnapshot(latestSnapshot))}\n\n`);
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
       return;
@@ -441,7 +492,11 @@ const server = http.createServer(async (req, res) => {
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
-      const result = await withWorktreeLock(task.cwd, () => removeManagedWorktree(task.cwd, { force: Boolean(body.force) }));
+      if (scheduler.protectedTask(task,true)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
+      const result = await withWorktreeLock(task.cwd, () => {
+        if (scheduler.protectedTask(task,true)) throw Object.assign(new Error('예약 실행 중'),{statusCode:409});
+        return removeManagedWorktree(task.cwd, { force: Boolean(body.force) });
+      });
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
     }
@@ -479,6 +534,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
+      if (typeof body.cwd==='string' && fs.existsSync(body.cwd) &&
+          scheduler.protectedTask({id:'',cwd:fs.realpathSync(body.cwd)})) return sendJson(res,409,{error:'예약 실행 중'});
       const run = await startNewTask(body, {
         onSessionBound: (realTaskId, record) => {
           const patch = {};
@@ -508,7 +565,7 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
 
-      if (getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
+      if (scheduler.protectedTask(task) || getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
       const run = startFollowUp(task, body.prompt, {
         owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
         images: body.images || [],
@@ -540,6 +597,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/approval')) {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/approval'.length));
       const { token, allow } = await readJsonBody(req);
+      if (getRunState(taskId)?.scheduleRunId) return sendJson(res,409,{error:'runId required'});
       answerApproval(taskId, token, allow);
       return sendJson(res, 200, { ok: true });
     }
@@ -548,6 +606,7 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/stop'.length)
       );
+      if (getRunState(taskId)?.scheduleRunId) return sendJson(res,409,{error:'runId required'});
       const result = stopFollowUp(taskId);
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
@@ -560,6 +619,7 @@ const server = http.createServer(async (req, res) => {
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+      if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       const result = await openTaskTarget(task, body.target);
       return sendJson(res, 200, result);
     }
@@ -601,13 +661,18 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-await refreshState({ notifyTransitions: false });
-
 const pollTimer = setInterval(() => {
   refreshState({ notifyTransitions: true }).catch(() => {});
 }, POLL_INTERVAL_MS);
 
-server.listen(PORT, '127.0.0.1', () => {
+server.listen(PORT, '127.0.0.1', async () => {
+  try { loadStore(); scheduler.open(); }
+  catch {
+    scheduler.store.open();
+    scheduler.fail();
+    console.warn('store.json 읽기 실패 · 읽기 전용 관제');
+  }
+  await refreshState({notifyTransitions:false});
   console.log(`\n  🎼 AgentClef running at http://localhost:${PORT}`);
   console.log(`  Adapters:`, Object.entries(latestSnapshot.adapters)
     .map(([k, v]) => `${k}(${v.available ? v.count : 'off'})`)
@@ -619,7 +684,7 @@ function closeServer() {
   clearInterval(pollTimer);
   server.close();
   for (const client of sseClients) client.end();
-  shutdown().catch(console.error);
+  Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
 process.once('SIGTERM', closeServer);
 process.once('SIGINT', closeServer);

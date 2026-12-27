@@ -35,6 +35,7 @@ export class SessionManager {
   // The runner reserves the logical task before help probes or asynchronous eviction.
   async run(turn) {
     const { spec } = turn;
+    if (spec.schedule && (this.sessions.size >= this.max || this.find(spec.id))) throw conflict('capacity');
     const key = JSON.stringify([spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
     let s = this.find(spec.id);
     if (s?.turn) throw conflict('이미 실행 중입니다.');
@@ -68,7 +69,10 @@ export class SessionManager {
     const args = claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
       '--verbose', '--permission-prompt-tool', 'stdio', ...spec.options,
       ...(spec.rawId ? ['--resume', spec.rawId] : [])] : ['app-server', '--listen', 'stdio://'];
-    const child = this.launch(claude ? 'claude' : 'codex', args, {
+    const policy = spec.schedule?.policy;
+    const launchArgs = !policy ? args : claude ? [...args, ...policy.args] : policy.args;
+    const child = this.launch(policy?.bin || (claude ? 'claude' : 'codex'), launchArgs, {
+      env: policy?.env,
       cwd: spec.cwd, stdio: 'pipe', detached: process.platform !== 'win32',
     });
     const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), rawId: spec.rawId };
@@ -95,9 +99,13 @@ export class SessionManager {
     child.stdout.on('error', fail);
     child.stderr.on('error', fail);
     const io = s.io = {
-      cwd: spec.cwd, changes: new Map(),
+      cwd: spec.cwd, changes: new Map(), schedule: spec.schedule,
       write: msg => {
         if (!child.stdin.writable || s.retiring) throw new Error('CLI 연결이 닫혔습니다.');
+        if (spec.schedule && (msg.type === 'user' || msg.method === 'turn/start')) {
+          if (!s.turn || s.turn.stopped()) throw conflict('stopped');
+          spec.schedule.beforeSend();
+        }
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
       started: () => clearTimeout(s.initTimer),
@@ -111,8 +119,12 @@ export class SessionManager {
       log: (line, final) => s.turn.log(line, final),
       claude: msg => s.turn.claude(msg),
       chunk: text => s.turn.chunk(text),
-      finish: (error, status) => this.complete(s, error, status),
+      finish: (error, status) => {
+        if (spec.schedule) spec.schedule.terminal=true;
+        this.complete(s,error,status);
+      },
       ask: (id, reason, detail, cwd, reply, cancel) => {
+        if (spec.schedule && s.approvals.size) throw conflict('approval');
         if (s.turn.spec.permissionMode === 'readonly') return reply(false);
         if (id == null || typeof detail !== 'string' || !detail || detail.length > 65536 ||
             s.turn.stopped() || s.approvals.has(id)) throw new Error('승인 요청을 처리할 수 없습니다.');
@@ -158,6 +170,10 @@ export class SessionManager {
     const turn = s.turn;
     s.turn = null;
     s.last = Date.now();
+    if (turn.spec.schedule) {
+      this.retire(s).then(() => turn.finish(error, status));
+      return;
+    }
     if (status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
     turn.finish(error, status);
   }

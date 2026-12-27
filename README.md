@@ -93,6 +93,17 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
   notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
   ```
 
+## Local scheduled tasks
+
+On a managed Mac, start with `node src/server.mjs` from the checkout. This does not register login startup or global rules. Check Git, CLI versions and sign-in in the schedules panel. Choose a trusted Git repository root and its current branch. New schedules and duplicates start disabled. If permitted, rerun the optional `npm run autostart:install` after PATH or environment changes.
+
+- Automatic execution requires macOS and Claude Code 2.1.351 or Codex 0.174.0 / 0.180.0. Keep unsupported configurations as drafts. Managed policies or failed permission checks may block execution. Read-only is the default. Reads may extend beyond the project.
+- Claude editing creates a fresh worktree from the selected branch’s commit without uncommitted changes. External Git filters can prevent checkout. Each write needs approval within five minutes. Runs stop after 30 minutes. Failed edit setup before dispatch pauses the schedule. History shows the path and branch. There is no automatic commit, push or cleanup. If no Task exists, inspect `git worktree list` and preserve changes before manual cleanup.
+- Keep the computer awake and server running. The browser can close. Checks run every 15 seconds. Runs at least 60 seconds late are skipped without catch-up. The saved time zone stays fixed. Missing dates and times are skipped and repeated times run only once at the first occurrence. Pause and delete affect future runs. Stop a current run separately in history.
+- At most two runs can execute together, one per Git repository. Manual residents are never evicted. `AGENTCLEF_RESIDENT_MAX=0` disables execution. The rolling 24-hour budget defaults to 24 attempts. Set `AGENTCLEF_SCHEDULE_LIMIT` to adjust it. Costs can vary.
+- Prompts and material read by the CLI may reach its configured provider (normally Anthropic or OpenAI) and consume quota or incur API charges. No extra relay or result forwarding is added. CLIs may retain transcripts. Plaintext schedules live in `data/schedules.json`. Completed history older than 31 days moves to `data/schedule-runs-YYYY-MM.json`.
+- Use local storage on one host. Do not copy `~/.agentclef/scheduler-install.json`. Reselect the project and enable schedules after installation identity or data path changes. Only the owner of `data/schedules.lock` can modify schedules. For stale locks, verify all servers and related processes have stopped, back up data and restart. Preserve corrupted files and restore from backup. Inspect processes and changes before acknowledging an unknown outcome to unblock its repository.
+
 ## Tests
 
 ```bash
