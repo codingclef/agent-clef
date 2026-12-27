@@ -1464,3 +1464,9 @@ body {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card-grid, .card-grid.wide { grid-template-columns: 1fr; }
 }
+
+.approval-banner.direct { display:block; overflow-wrap:anywhere; }
+.direct #drawer-approval-detail { font:inherit !important; margin-top:8px !important; }
+#approval-command { padding:8px; background:var(--bg); border-radius:6px; margin:4px 0 10px; white-space:pre-wrap; max-height:30vh; overflow:auto; }
+.approval-controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+#approval-cwd { flex:1; min-width:100px; }

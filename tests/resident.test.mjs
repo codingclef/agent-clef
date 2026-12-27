@@ -145,3 +145,32 @@ test('invalid permission mode is rejected before starting a CLI', () => {
   const task = {agent:'Claude', id:'claude:abc', rawId:'abc', cwd:process.cwd()};
   assert.throws(() => startFollowUp(task, 'test', {permissionMode:'unknown'}), {statusCode:400});
 });
+
+test('retiring a CLI also stops a tool that ignores TERM and closes its pipes',
+  { skip: process.platform === 'win32', timeout: 10000 }, async t => {
+    const { spawn } = await import('node:child_process');
+    const { once } = await import('node:events');
+    const { setTimeout: delay } = await import('node:timers/promises');
+    const tool = "process.on('SIGTERM',()=>{}); process.send('ready'); setTimeout(()=>process.exit(),8000)";
+    const cli = `
+      const tool = require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(tool)}],
+        {stdio:['ignore','ignore','ignore','ipc']});
+      tool.once('message',()=>console.log(tool.pid));
+      setTimeout(()=>process.exit(),8000);
+    `;
+    const pool = new SessionManager({grace:500,launch:(_cmd,_args,opts) =>
+      spawn(process.execPath,['-e',cli],opts)});
+    t.after(() => pool.shutdown());
+    const s = pool.open({agent:'Codex',id:'codex:test',cwd:process.cwd()}, 'test');
+    const [data] = await once(s.child.stdout, 'data', {signal:AbortSignal.timeout(5000)});
+    const toolPid = Number(String(data).trim());
+    assert.ok(toolPid > 1);
+    process.kill(toolPid, 0);
+    await pool.retire(s);
+    for (let i = 0; i < 60; i++) {
+      try { process.kill(toolPid, 0); }
+      catch (err) { assert.equal(err.code, 'ESRCH'); return; }
+      await delay(25);
+    }
+    assert.fail('tool survived CLI retirement');
+  });

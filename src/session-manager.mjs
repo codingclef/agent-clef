@@ -51,7 +51,6 @@ export class SessionManager {
     if (transient) return turn.once();
     const fresh = !s;
     if (fresh) s = this.open(spec, key);
-    s.transient = transient;
     s.turn = turn;
     turn.attach(s);
     s.io.changes.clear();
@@ -69,7 +68,7 @@ export class SessionManager {
     const args = claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
       '--verbose', '--permission-prompt-tool', 'stdio', ...spec.options,
       ...(spec.rawId ? ['--resume', spec.rawId] : [])] : ['app-server', '--listen', 'stdio://'];
-    const child = this.launch((claude ? 'claude' : 'codex'), args, {
+    const child = this.launch(claude ? 'claude' : 'codex', args, {
       cwd: spec.cwd, stdio: 'pipe', detached: process.platform !== 'win32',
     });
     const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), rawId: spec.rawId };
@@ -77,6 +76,8 @@ export class SessionManager {
     s.closed = new Promise(resolve => {
       child.once('close', () => {
         clearTimeout(s.killTimer);
+        // The CLI can exit before a tool in its private process group.
+        if (s.retiring || s.turn?.stopped()) killRemainingGroup(child);
         this.sessions.delete(s);
         if (s.turn) this.complete(s, s.failure || 'CLI 연결이 끊겼습니다. 실행 결과를 확인해 주세요.');
         resolve();
@@ -157,7 +158,7 @@ export class SessionManager {
     const turn = s.turn;
     s.turn = null;
     s.last = Date.now();
-    if (s.transient || status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
+    if (status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
     turn.finish(error, status);
   }
 
@@ -196,6 +197,11 @@ export class SessionManager {
     clearInterval(this.timer);
     return Promise.all([...this.sessions].map(s => this.retire(s)));
   }
+}
+
+export function killRemainingGroup(child) {
+  if (!child.pid || process.platform === 'win32') return;
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ }
 }
 
 export function terminate(child, signal) {

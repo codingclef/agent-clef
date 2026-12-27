@@ -72,6 +72,7 @@ function populateAgentModelControls({
   effortSelectId,
   compact = false,
   preserveValue = false,
+  previousRun,
 }) {
   const safeAgent = agent;
   const modelSelect = document.getElementById(modelSelectId);
@@ -82,8 +83,8 @@ function populateAgentModelControls({
     if (!preserveValue) document.getElementById('new-task-permission').value = 'default';
   }
 
-  const prevModel = preserveValue ? modelSelect.value : '';
-  const prevEffort = preserveValue ? effortSelect.value : '';
+  const prevModel = preserveValue ? modelSelect.value : previousRun?.model || '';
+  const prevEffort = preserveValue ? effortSelect.value : previousRun?.reasoningEffort || '';
 
   const models = AGENT_MODEL_OPTIONS[safeAgent] || [];
   const efforts = AGENT_EFFORT_OPTIONS[safeAgent] || [];
@@ -113,7 +114,7 @@ function populateAgentModelControls({
   ].join('');
 
   const validModelValues = new Set(['', '__custom__', ...models.map((m) => m.value)]);
-  modelSelect.value = validModelValues.has(prevModel) ? prevModel : '';
+  modelSelect.value = validModelValues.has(prevModel) ? prevModel : '__custom__';
 
   const validEffortValues = new Set(['', ...efforts.map((ef) => ef.value)]);
   effortSelect.value = validEffortValues.has(prevEffort) ? prevEffort : '';
@@ -121,7 +122,7 @@ function populateAgentModelControls({
   if (customInput) {
     const showCustom = modelSelect.value === '__custom__';
     customInput.classList.toggle('hidden', !showCustom);
-    if (!preserveValue) customInput.value = '';
+    if (!preserveValue) customInput.value = showCustom ? prevModel : '';
   }
 }
 
@@ -1086,6 +1087,7 @@ function openDrawer(taskId) {
     if (task.agent === 'Codex' || task.agent === 'Claude') {
       populateAgentModelControls({
         agent: task.agent,
+        previousRun: task.liveRun,
         modelSelectId: 'drawer-model',
         customInputId: 'drawer-model-custom',
         effortSelectId: 'drawer-effort',

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { SessionManager, conflict, terminate } from './session-manager.mjs';
+import { SessionManager, conflict, killRemainingGroup, terminate } from './session-manager.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -140,7 +140,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   };
   runs.set(record.taskId, record);
   async function start() {
-    const resident = (owned && await canStay(cmd));
+    const resident = owned && await canStay(cmd);
     if (record.stoppedByUser || pool.closing) return finish('중단됨');
     checkedFolder(record.cwd);
     const previous = pool.find(record.taskId);
@@ -371,6 +371,8 @@ export function serializeRun(record) {
     agent: record.agent,
     temporaryId: record.isNewTask ? record.taskId : null,
     permissionMode: record.permissionMode,
+    model: record.model,
+    reasoningEffort: record.reasoningEffort,
     approval: record.approval || null,
     prompt: record.prompt,
     status: record.status,
@@ -508,6 +510,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 
   child.on('close', (code) => {
+    if (record.stoppedByUser) killRemainingGroup(child);
     if (notifyTimer) {
       clearTimeout(notifyTimer);
       notifyTimer = null;

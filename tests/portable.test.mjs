@@ -42,6 +42,7 @@ if (args[0] === 'exec') {
   const probe = `
     import assert from 'node:assert/strict';
     import {startNewTask, startFollowUp, getPendingNewTasks, shutdown} from './src/runner.mjs';
+    import {applyTaskMeta} from './src/adapters/index.mjs';
     import {bindLocalTask, updateTaskMeta, loadStore} from './src/store.mjs';
     import fs from 'node:fs';
     const run = f => new Promise((resolve,reject)=>Promise.resolve(f(resolve)).catch(reject));
@@ -58,6 +59,11 @@ if (args[0] === 'exec') {
       assert.equal(getPendingNewTasks(new Set())[0].title, 'test');
     });
     assert.equal(done.status,'done');
+    updateTaskMeta(task.id,{customTitle:'edited',archived:true,acknowledgedAt:done.endedAt});
+    const card = applyTaskMeta(getPendingNewTasks(new Set())[0],loadStore());
+    assert.equal(card.status,'done');
+    assert.equal(card.title,'edited');
+    assert.equal(card.archived,true);
     await run(onComplete => startFollowUp({...task,id:'codex:outside',rawId:'outside'}, 'test', {onComplete}));
     await shutdown();
     assert.deepEqual(fs.readFileSync('calls','utf8').trim().split('\\n'),

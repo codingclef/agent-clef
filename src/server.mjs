@@ -12,7 +12,7 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { collectAllTasks } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks } from './adapters/index.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
@@ -183,7 +183,14 @@ async function refreshState({ notifyTransitions = false } = {}) {
   });
 
   const existingIds = new Set(mergedCollected.map((t) => t.id));
-  const pendingNew = getPendingNewTasks(existingIds);
+  const pendingNew = getPendingNewTasks(existingIds).map(task => {
+    const next = applyTaskMeta(task, store);
+    if (task.liveRun.status === 'running') {
+      next.status = task.status;
+      next.actionType = task.actionType;
+    }
+    return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
+  });
   const tasks = [...pendingNew, ...mergedCollected];
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
