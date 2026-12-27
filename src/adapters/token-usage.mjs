@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 
 const CHUNK = 4 * 1024 * 1024;
+const MAX_LINE = 16 * 1024 * 1024; // longer lines are tool output, never a usage record
 const MAX_FILES = 400;
 const files = new Map(); // path -> running total for the bytes already read
 
@@ -20,7 +21,9 @@ export function readTokenUsage(filePath, marker, extract, budget = tokenBudget()
     fd = fs.openSync(filePath, 'r');
     const { ino, size } = fs.fstatSync(fd);
     let f = files.get(filePath);
-    if (!f || f.ino !== ino || size < f.offset) f = { ino, offset: 0, total: 0, cached: 0, seen: new Map() };
+    if (!f || f.ino !== ino || size < f.offset || !continues(fd, f)) {
+      f = { ino, offset: 0, total: 0, cached: 0, seen: new Map(), last: Buffer.alloc(0), skipping: false };
+    }
     // Re-inserting keeps the least recently used file first for eviction.
     files.delete(filePath);
     files.set(filePath, f);
@@ -31,7 +34,13 @@ export function readTokenUsage(filePath, marker, extract, budget = tokenBudget()
       const buf = Buffer.allocUnsafe(Math.min(want, size - f.offset));
       const read = fs.readSync(fd, buf, 0, buf.length, f.offset);
       budget.left -= read;
+      if (read === 0) break;
       const end = buf.subarray(0, read).lastIndexOf(10) + 1;
+      if (end === 0 && (f.skipping || read >= MAX_LINE)) {
+        f.skipping = true;
+        advance(f, buf.subarray(0, read));
+        continue;
+      }
       if (end === 0) {
         // Either the last line is still being written, or it is longer than this chunk.
         if (f.offset + read >= size) break;
@@ -39,8 +48,10 @@ export function readTokenUsage(filePath, marker, extract, budget = tokenBudget()
         continue;
       }
       want = CHUNK;
-      addLines(f, buf.subarray(0, end), marker, extract);
-      f.offset += end;
+      const from = f.skipping ? buf.indexOf(10) + 1 : 0;
+      f.skipping = false;
+      addLines(f, buf.subarray(from, end), marker, extract);
+      advance(f, buf.subarray(0, end));
       if (f.offset + (read - end) >= size) break;
     }
     const waiting = size - f.offset;
@@ -52,6 +63,18 @@ export function readTokenUsage(filePath, marker, extract, budget = tokenBudget()
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+function advance(f, consumed) {
+  f.offset += consumed.length;
+  f.last = Buffer.from(consumed.subarray(-64));
+}
+
+// A file rewritten in place can be larger than before; its old position then holds other bytes.
+function continues(fd, f) {
+  const now = Buffer.alloc(f.last.length);
+  fs.readSync(fd, now, 0, now.length, f.offset - now.length);
+  return now.equals(f.last);
 }
 
 function addLines(f, buf, marker, extract) {

@@ -1632,9 +1632,9 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     }
     showToast('후속 지시를 전송했습니다.');
   } catch (err) {
-    if (err.code !== 'external_active') showToast(`전송 실패: ${err.message}`);
     // The prompt stays in the box, so cancelling loses nothing.
-    else if (state.selectedTaskId === taskId) setExternalConfirm(taskId);
+    if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
+    else showToast(`전송 실패: ${err.message}`);
     sendBtn.disabled = false;
     sendBtn.textContent = '전송';
   }

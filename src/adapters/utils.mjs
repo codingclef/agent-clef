@@ -35,7 +35,11 @@ export function readHeadLines(filePath, maxBytes = 24576, maxLines = 20) {
 
 const fileCache = new Map(); // path -> { key, value }
 
-/** Reuse `compute(filePath)` until the file changes. Only small summaries belong here. */
+/**
+ * Reuse `compute(filePath)` until the file changes. Only small summaries belong here.
+ * A result with `failed` set (the file could not be read) is never kept: reading may work again
+ * without the file changing. It is returned over the last good summary, if there is one.
+ */
 export function cachedByFile(filePath, compute) {
   let key;
   try {
@@ -46,6 +50,7 @@ export function cachedByFile(filePath, compute) {
   }
   const hit = fileCache.get(filePath);
   const value = hit?.key === key ? hit.value : compute(filePath);
+  if (value.failed) return hit ? { ...hit.value, failed: value.failed } : value;
   fileCache.delete(filePath);
   fileCache.set(filePath, { key, value });
   if (fileCache.size > 400) fileCache.delete(fileCache.keys().next().value);
@@ -55,18 +60,20 @@ export function cachedByFile(filePath, compute) {
 /**
  * Parse the end of a JSONL transcript, reading further back until enough conversation is found.
  * One tool result can exceed any fixed window, and dozens of bookkeeping records can follow it.
- * `capped` means the byte limit was reached before any relevant record appeared.
+ * With `isBoundary`, reading also continues until a record that starts or ends a turn is found.
+ * `capped` means the byte limit was reached before any relevant record appeared, and `failed`
+ * holds the error code when the file could not be read.
  */
-export function readTailRecords(filePath, { relevant, isPrompt = () => true, want = 30,
+export function readTailRecords(filePath, { relevant, isPrompt = () => true, isBoundary, want = 30,
   promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024 } = {}) {
-  const empty = { records: [], lines: 0, found: 0, complete: true, capped: false };
+  const empty = { records: [], lines: 0, found: 0, complete: true, capped: false, failed: null };
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
     const { size } = fs.fstatSync(fd);
     let result = empty;
     for (let bytes = 65536; size > 0; bytes *= 2) {
-      const length = Math.min(size, bytes, maxBytes);
+      const length = Math.min(size, bytes);
       const buf = Buffer.alloc(length);
       fs.readSync(fd, buf, 0, length, size - length);
       const complete = length === size;
@@ -84,14 +91,17 @@ export function readTailRecords(filePath, { relevant, isPrompt = () => true, wan
         }
       }
       const hits = records.filter(relevant);
-      const capped = !complete && length >= maxBytes;
-      result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0 };
+      // A few huge lines are ordinary tool output, so look further before calling the format unknown.
+      const limit = hits.length === 0 && records.length < 20 ? maxBytes * 8 : maxBytes;
+      const capped = !complete && length >= limit;
+      result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
       if (complete || capped) break;
+      if (isBoundary && !hits.some(isBoundary)) continue;
       if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
     }
     return result;
-  } catch {
-    return empty;
+  } catch (err) {
+    return { ...empty, failed: err.code || 'EIO' };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }

@@ -237,6 +237,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const tasks = [];
   const budget = tokenBudget();
   let unreadable = 0;
+  let readError = '';
 
   for (const item of entries) {
     if (tasks.length >= 40) break;
@@ -250,7 +251,12 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const headLines = readHeadLines(item.path, 32768, 15);
-    if (headLines.length === 0) continue;
+    if (headLines.length === 0) {
+      try { fs.accessSync(item.path, fs.constants.R_OK); } catch (err) {
+        if (err.code !== 'ENOENT') readError = err.code;
+      }
+      continue;
+    }
 
     // Skip internal subagent transcripts (which start with SYSTEM_MESSAGE rather than USER_INPUT)
     try {
@@ -263,11 +269,11 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const tail = cachedByFile(item.path, (file) => {
-      const { records, lines, found, complete, capped } = readTailRecords(file, {
+      const { records, lines, found, complete, capped, failed } = readTailRecords(file, {
         relevant: isKnownStep, isPrompt: (obj) => obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT', want: 30,
       });
       // Keep the cache small: only the most recent steps matter here.
-      return { records: records.slice(-120), unreadable: capped || (complete && lines >= 10 && found === 0) };
+      return { failed, records: records.slice(-120), unreadable: capped || (complete && lines >= 10 && found === 0) };
     });
 
     let title = summaryMeta?.title ? String(summaryMeta.title).trim() : '';
@@ -467,9 +473,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       (isDbRunning || !summaryMeta);
 
     let status = 'done';
-    const isUnreadable = tail.unreadable && ageMs < DAY_MS;
+    if (tail.failed) readError = tail.failed;
+    const isUnreadable = (tail.unreadable || tail.failed) && ageMs < DAY_MS;
     if (isUnreadable) {
-      unreadable++;
+      if (!tail.failed) unreadable++;
       status = 'attention';
     } else if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
@@ -549,8 +556,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   }
 
   return {
-    available: true, state: unreadable || summariesError ? 'partial' : 'ok', unreadable,
-    reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
+    available: true, state: unreadable || readError || summariesError ? 'partial' : 'ok', unreadable,
+    reasonCode: summariesError?.reasonCode || (readError && 'permission'), reason: summariesError?.reason || readError,
     source: 'brain/*/transcript.jsonl', tasks,
   };
 }

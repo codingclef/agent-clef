@@ -2,8 +2,10 @@ import { execFile } from 'node:child_process';
 
 const FRESH_MS = 3000;
 const RETRY_MS = 10 * 60 * 1000;
+const GRACE_MS = 60 * 1000;
 let support = null; // { ok, at }
 let last = null; // { at, sessions }
+let lastGood = null; // sessions of the last successful call
 let pending = null;
 
 function run(args) {
@@ -20,9 +22,10 @@ function run(args) {
 
 // Older CLIs treat an unknown word as a prompt, so never run "agents" before its help confirms it.
 async function supported() {
-  if (support && (support.ok || Date.now() - support.at < RETRY_MS)) return support.ok;
+  if (support && (support.ok || Date.now() - support.at < support.retry)) return support.ok;
   const help = await run(['agents', '--help']);
-  support = { ok: /Usage: claude agents/.test(help || '') && /--json\s/.test(help), at: Date.now() };
+  support = { ok: /Usage: claude agents/.test(help || '') && /--json\s/.test(help), at: Date.now(),
+    retry: help === null ? 30 * 1000 : RETRY_MS };
   return support.ok;
 }
 
@@ -31,6 +34,7 @@ export function parseClaudeAgents(stdout, checkedAt = Date.now()) {
   try { list = JSON.parse(stdout); } catch { return null; }
   if (!Array.isArray(list)) return null;
   const sessions = new Map();
+  sessions.checkedAt = checkedAt;
   for (const item of list) {
     if (!item?.sessionId) continue;
     // A status this version does not know still proves that the session is open.
@@ -53,7 +57,10 @@ export async function claudeAgents({ fresh = false } = {}) {
   if (!fresh && last && Date.now() - last.at < FRESH_MS) return last.sessions;
   pending ||= (async () => {
     const at = Date.now();
-    const sessions = await supported() ? parseClaudeAgents(await run(['agents', '--json']), at) : null;
+    let sessions = await supported() ? parseClaudeAgents(await run(['agents', '--json']), at) : null;
+    // One failed call must not flip every card and back, which would also repeat notifications.
+    if (sessions) lastGood = sessions;
+    else if (lastGood && at - lastGood.checkedAt < GRACE_MS) sessions = lastGood;
     last = { at: Date.now(), sessions };
     return sessions;
   })().finally(() => { pending = null; });

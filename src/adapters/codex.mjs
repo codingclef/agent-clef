@@ -129,6 +129,8 @@ function isCodexTurn(obj) {
 // Tool records are recognized by shape: Codex renames its tools and adds new call kinds.
 const isCall = (p) => p.type === 'function_call' || (/_call$/.test(p.type || '') && Boolean(p.call_id));
 const isCallOutput = (p) => /_call_output$/.test(p.type || '');
+const isTurnBoundary = (obj) => obj.type === 'event_msg' &&
+  ['task_started', 'task_complete', 'turn_aborted'].includes(obj.payload?.type);
 const isCodexPrompt = (obj) => obj.type === 'event_msg' &&
   (obj.payload?.type === 'user_message' || obj.payload?.item?.type === 'UserMessage');
 
@@ -137,9 +139,20 @@ function itemText(item) {
     .map((part) => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
 }
 
+const COMMAND_RE = /\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])+)\1/;
 function commandFromInput(input) {
-  const m = /\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])+)\1/.exec(String(input || '').slice(0, 20000));
+  const m = COMMAND_RE.exec(String(input || '').slice(0, 20000));
   return m ? m[2].replace(/\\n/g, ' ').replace(/\\(["'`\\])/g, '$1') : '';
+}
+
+// Look at the parameter itself, not at command text that merely mentions it.
+function isEscalated(input) {
+  if (typeof input === 'string') {
+    try { input = JSON.parse(input); } catch {
+      return /\bsandbox_permissions["']?\s*:\s*["'`]require_escalated/.test(input.replace(COMMAND_RE, ''));
+    }
+  }
+  return input?.sandbox_permissions === 'require_escalated';
 }
 
 export function extractCodexRolloutSummary(rolloutPath) {
@@ -170,16 +183,23 @@ function parseCodexRollout(rolloutPath) {
     unreadable: false,
     cachedShare: 0,
   };
-  if (!rolloutPath || !fs.existsSync(rolloutPath)) return result;
+  if (!rolloutPath) return result;
 
   try {
     const stat = fs.statSync(rolloutPath);
     result.lastActivityMs = stat.mtimeMs;
-  } catch {
+  } catch (err) {
+    // A deleted rollout has nothing to say; one that cannot be read must not look finished.
+    if (err.code !== 'ENOENT') result.failed = err.code;
     return result;
   }
 
-  const tail = readTailRecords(rolloutPath, { relevant: isCodexTurn, isPrompt: isCodexPrompt, want: 30 });
+  const tail = readTailRecords(rolloutPath, { relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
+  if (tail.failed) return { ...result, failed: tail.failed };
+  // Without a boundary in a partly read file, the current turn is longer than what was read.
+  const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
+  const hasBoundaries = longTurn || tail.records.some(isTurnBoundary);
+  result.turnStarted = longTurn;
   const parsedLogs = [];
   const openTools = new Map(); // call_id -> { name, label, escalated }
   let policy = '';
@@ -218,7 +238,8 @@ function parseCodexRollout(rolloutPath) {
     result.lastToolName = '';
     result.lastToolDetail = '';
     result.currentTurnSummary = '';
-    openTools.clear();
+    // A message sent while a command runs steers the same turn; the command goes on.
+    if (!hasBoundaries) openTools.clear();
   }
 
   for (const obj of tail.records) {
@@ -233,7 +254,12 @@ function parseCodexRollout(rolloutPath) {
 
       if (obj.type === 'event_msg' && obj.payload) {
         const p = obj.payload;
-        if (p.type === 'error' || p.type === 'turn_aborted') {
+        if (p.type === 'turn_aborted' && p.reason === 'interrupted') {
+          // The user pressed Escape: the turn is over, not failed.
+          result.turnCompleted = true;
+          openTools.clear();
+          parsedLogs.push(`${timeTag} ⏹ 중단됨`.trim());
+        } else if (p.type === 'error' || p.type === 'turn_aborted') {
           result.hasError = true;
           if (p.type === 'turn_aborted') result.turnCompleted = true;
           openTools.clear();
@@ -285,7 +311,7 @@ function parseCodexRollout(rolloutPath) {
         } else if (isCall(p)) {
           const name = p.name || p.type.replace(/_call$/, '');
           const input = p.arguments ?? p.input;
-          const tool = { name, label: name, escalated: /require_escalated/.test(typeof input === 'string' ? input : JSON.stringify(input ?? '')) };
+          const tool = { name, label: name, escalated: isEscalated(input) };
           openTools.set(p.call_id || `#${openTools.size}`, tool);
           result.hasError = false; // still working after a retried error
           result.lastToolName = name;
@@ -334,7 +360,7 @@ function parseCodexRollout(rolloutPath) {
 }
 
 function classifyCodex(rollout, ageMs, hasUnread) {
-  if (rollout.unreadable) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
+  if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
   const finished = () => ({ status: rollout.hasError || hasUnread ||
     (rollout.lastRole === 'assistant' && ageMs < DAY_MS) ? 'attention' : 'done' });
   if (rollout.turnCompleted || rollout.hasError) return finished();
@@ -373,6 +399,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const tasks = [];
   let unreadable = 0;
+  let readError = '';
 
   for (const row of threads) {
     const createdAt = normalizeTimestampMs(row.created_at);
@@ -396,7 +423,8 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
     const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread);
     let { status } = state;
-    if (state.unreadable) unreadable++;
+    if (rollout.failed) readError = rollout.failed;
+    else if (state.unreadable) unreadable++;
 
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
       forcedQuestion: state.question || '',
@@ -459,5 +487,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     });
   }
 
-  return { available: true, state: unreadable ? 'partial' : 'ok', unreadable, source: path.basename(dbPath), tasks };
+  return { available: true, state: unreadable || readError ? 'partial' : 'ok', unreadable,
+    ...(readError && { reasonCode: 'permission', reason: readError }), source: path.basename(dbPath), tasks };
 }

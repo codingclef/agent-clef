@@ -13,6 +13,7 @@ import {
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks } from './adapters/index.mjs';
+import { DAY_MS } from './adapters/utils.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
@@ -20,7 +21,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses,
+  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -76,6 +77,12 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
   const ev = String(event || '').toLowerCase();
   const now = Date.now();
 
+  // Claude repeats an open request as a notification a few seconds later. That is not a new one.
+  const open = hookSignals.get(taskId);
+  if (ev === 'notification' && open?.acknowledged && now - open.receivedAt < 60 * 1000) {
+    return { taskId, signal: open };
+  }
+
   if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approve|허용|승인/i.test(message))) {
     const signal = {
       status: 'attention',
@@ -109,10 +116,16 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
 
 // The newest report wins: a hook fires at once, while the CLI state is polled and also shows
 // when an approval was answered. The transcript stays silent until the tool has finished.
-function isHookCurrent(hook, task) {
+function isHookCurrent(hook, task, liveRun) {
   if (!hook || (task.updatedAt || 0) > hook.receivedAt + 3000) return false;
   if (task.cli && task.cli.checkedAt > hook.receivedAt + 3000) return false;
-  return Date.now() - hook.receivedAt < (hook.status === 'attention' ? 24 * 60 : 10) * 60 * 1000;
+  // Our own run answers for itself: its approvals arrive directly, and its end settles them.
+  if (liveRun?.endedAt >= hook.receivedAt || (liveRun?.status === 'running' && hasResident(task.id))) return false;
+  const age = Date.now() - hook.receivedAt;
+  // The CLI no longer lists a session it knew: it was closed. One it never listed may just be unlisted.
+  if (task.cliAbsent?.closed && task.cliAbsent.checkedAt > hook.receivedAt + 3000) return false;
+  const lifetime = hook.status === 'attention' && !task.cliAbsent ? DAY_MS : 10 * 60 * 1000;
+  return age < lifetime;
 }
 
 // Is another program (a terminal or a desktop app) in the middle of a turn in this session?
@@ -165,8 +178,14 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const liveRun = getRunState(task.id);
     const hook = hookSignals.get(task.id);
     let next = task;
+    const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, liveRun);
+    const asks = hookIsCurrent && hook.status === 'attention' && !hook.acknowledged && !task.statusOverride;
 
-    if (isHookCurrent(hook, task)) {
+    if (hookIsCurrent && task.statusOverride) {
+      next = { ...next, turnActive: true }; // the user has decided what this card says
+    } else if (hookIsCurrent && hook.acknowledged) {
+      next = { ...next, status: 'done', statusBasis: null, turnActive: true };
+    } else if (hookIsCurrent) {
       next = {
         ...next,
         status: hook.status || next.status,
@@ -186,7 +205,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     if (liveRun.approval) {
       next = { ...next, status: 'attention', actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + liveRun.approval.detail.slice(0, 120) };
-    } else if (liveRun.status === 'running' && hook?.status !== 'attention') {
+    } else if (liveRun.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };
     } else if (!next.statusOverride && !(next.acknowledgedAt >= liveRun.endedAt)
         && next.updatedAt <= liveRun.endedAt + 1000 && (liveRun.status === 'error' || next.status === 'running')) {
@@ -237,6 +256,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
 
   for (const task of tasks) {
     if (notifyTransitions || alertKey(task) !== 'attention' || !prevStatuses.has(task.id)) {
+      // A card that is unreadable for a moment and then asks again is not a new request.
+      if (alertKey(task) === 'unreadable' && prevStatuses.get(task.id) === 'attention') continue;
       prevStatuses.set(task.id, alertKey(task));
     }
   }
@@ -620,6 +641,13 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length));
       const body = await readJsonBody(req);
       const meta = updateTaskMeta(taskId, body);
+      const hook = hookSignals.get(taskId);
+      if (hook && 'acknowledgedAt' in body) {
+        // Undo sends back the previous value, which may be an acknowledgement of an earlier turn.
+        const current = latestSnapshot.tasks.find((t) => t.id === taskId);
+        hook.acknowledged = hook.status === 'attention' && meta.acknowledgedAt != null
+          && meta.acknowledgedAt >= (current?.updatedAt || 0);
+      }
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, { meta });
     }

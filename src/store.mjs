@@ -21,8 +21,20 @@ function ensureStoreFile() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  if (!fs.existsSync(STORE_PATH)) {
-    writeAtomic(STORE_PATH, JSON.stringify(DEFAULT_STORE, null, 2));
+  if (fs.existsSync(STORE_PATH)) return;
+  const backup = readBackup();
+  const restored = backup == null ? null : parseStore(backup);
+  if (backup != null && !restored) fs.copyFileSync(BACKUP_PATH, `${BACKUP_PATH}.corrupt-${Date.now()}`);
+  writeAtomic(STORE_PATH, restored ? backup : JSON.stringify(DEFAULT_STORE, null, 2));
+  if (restored) console.error('[store] store.json이 없어 백업에서 복구했습니다.');
+}
+
+function readBackup() {
+  try {
+    return fs.readFileSync(BACKUP_PATH, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
   }
 }
 
@@ -63,12 +75,7 @@ function parseStore(raw) {
 }
 
 function recoverStore() {
-  let backup = null;
-  try {
-    backup = fs.readFileSync(BACKUP_PATH, 'utf8');
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
+  const backup = readBackup();
   const stamp = `corrupt-${Date.now()}`;
   const keptPath = `${STORE_PATH}.${stamp}`;
   const restored = backup == null ? null : parseStore(backup);
@@ -188,10 +195,11 @@ export function updateSettings(patch) {
     ...patch,
   };
   if ('lookbackDays' in patch) {
-    const parsed = Math.round(Number(patch.lookbackDays));
-    if (Number.isFinite(parsed)) {
-      next.lookbackDays = Math.max(1, Math.min(365, parsed));
-    }
+    const given = patch.lookbackDays;
+    const parsed = typeof given === 'number' || (typeof given === 'string' && given.trim())
+      ? Math.round(Number(given)) : NaN;
+    const kept = Number(store.settings.lookbackDays) || DEFAULT_STORE.settings.lookbackDays;
+    next.lookbackDays = Number.isFinite(parsed) ? Math.max(1, Math.min(365, parsed)) : kept;
   }
   store.settings = next;
   saveStore(store);

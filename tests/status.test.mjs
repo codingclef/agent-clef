@@ -16,9 +16,18 @@ import { readTokenUsage, tokenBudget } from '../src/adapters/token-usage.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const servers = new Map(); // app copy -> child
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-status-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // One hook: a server that still writes would make the removal fail and then outlive the test.
+  t.after(async () => {
+    const child = servers.get(dir);
+    if (child && child.exitCode == null && !child.signalCode) {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+    }
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
   return dir;
 }
 
@@ -284,9 +293,13 @@ export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringif
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  // Lets a test move the server's clock forward.
+  const clock = path.join(dir, 'clock');
+  fs.writeFileSync(path.join(bin, 'clock.js'), `const fs = require('fs'), now = Date.now;
+    Date.now = () => { try { return now() + Number(fs.readFileSync(${JSON.stringify(clock)}, 'utf8')); } catch { return now(); } };`);
+  const child = spawn(process.execPath, ['--require', path.join(bin, 'clock.js'), 'src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: [bin, '/usr/bin', '/bin'].join(':'), AGENTCLEF_POLL_MS: '600000' } });
-  t.after(async () => { child.kill('SIGKILL'); if (child.exitCode == null && !child.signalCode) await once(child, 'exit'); });
+  servers.set(dir, child);
   const url = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
     try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
@@ -296,7 +309,11 @@ export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringif
     return { status: res.status, body: await res.json() };
   };
   return {
-    transcript, setAgents, post,
+    transcript, setAgents, post, dir,
+    breakAgents: () => fs.writeFileSync(path.join(bin, 'agents.json'), 'not json'),
+    advance: (ms) => fs.writeFileSync(clock, String(ms)),
+    patch: async (body) => (await fetch(url + '/api/tasks/claude%3As', { method: 'PATCH', body: JSON.stringify(body) })).status,
+    poll: () => fetch(url + '/api/settings', { method: 'PATCH', body: '{}' }),
     task: async () => (await (await fetch(url + '/api/state')).json()).tasks.find((x) => x.rawId === 's'),
     state: async () => (await fetch(url + '/api/state')).json(),
     prompt: (extra = {}) => post('/api/tasks/claude%3As/prompt', { prompt: '이어서', ...extra }),
@@ -382,4 +399,191 @@ test('failed reads keep the last cards and other agents', async (t) => {
   const [before, after] = out.trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(before, [['claude:s', 'codex:x'], 'ok', false, 'missing']);
   assert.deepEqual(after, [['claude:s', 'codex:x'], 'error', true, 'missing']);
+});
+
+// ---------- Regressions found in review ----------
+const bigTurn = (id, n) => Array.from({ length: n }, (_, i) =>
+  [exec(`${id}${i}`, 'x'), { ...output(`${id}${i}`), padding: 'y'.repeat(40_000) }]).flat();
+
+test('a Codex turn longer than the tail window is still running', async (t) => {
+  for (const [label, n] of [['2.4 MB', 60], ['6 MB, no boundary in reach', 150]]) {
+    const homeDir = codexHome(t, [event('task_started'), context('user'), item('UserMessage', '해줘'), ...bigTurn('c', n)], 60);
+    assert.equal((await fetchCodexTasks({ homeDir })).tasks[0].status, 'running', label);
+  }
+  const homeDir = codexHome(t, [event('task_started'), context('user'), item('UserMessage', '해줘'), ...bigTurn('c', 60), exec('last', ESCALATED)], 60);
+  assert.equal((await fetchCodexTasks({ homeDir })).tasks[0].actionType, 'decision', 'approval settings are found too');
+});
+
+test('Codex: text that mentions escalation, steering and Escape are read correctly', async (t) => {
+  const start = [event('task_started'), context('user'), item('UserMessage', '해줘')];
+  const status = async (records, age) => (await fetchCodexTasks({ homeDir: codexHome(t, records, age) })).tasks[0];
+  assert.equal((await status([...start, exec('a', 'tools.exec_command({cmd:"rg require_escalated src"})')], 60)).status, 'running');
+  const grep = `grep -r 'sandbox_permissions: "require_escalated"' .`;
+  for (const input of [JSON.stringify({ cmd: grep }), `tools.exec_command({cmd:${JSON.stringify(grep)}})`]) {
+    assert.equal((await status([...start, exec('a', input)], 60)).status, 'running', input);
+  }
+  const json = JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' });
+  assert.equal((await status([...start, exec('a', json)], 60)).actionType, 'decision');
+  assert.equal((await status([...start, exec('a', 'npm test'), item('UserMessage', '이것도')], 400)).status, 'running');
+  const stopped = await status([...start, item('AgentMessage', '중간 보고'), event('turn_aborted', { reason: 'interrupted' })], 60);
+  assert.deepEqual([stopped.status, stopped.actionType], ['attention', 'review']);
+  assert.equal((await status([...start, event('turn_aborted', { reason: 'failed' })], 60)).actionType, 'blocked');
+});
+
+test('Claude API errors are blocked until work goes on, and shell output is not a prompt', async (t) => {
+  const failed = reply('API Error: 529', { isApiErrorMessage: true });
+  const error = await claude(t, [user('시작'), failed], { age: 5 });
+  assert.deepEqual([error.task.status, error.task.actionType], ['attention', 'blocked']);
+  assert.equal((await claude(t, [user('시작'), failed, reply('복구')], { age: 5 })).task.actionType, 'review');
+  const shell = await claude(t, [user('시작'), reply('끝'), user('<bash-stdout>a</bash-stdout>'),
+    user('이전 대화 요약', { isCompactSummary: true })], { age: 5 });
+  assert.deepEqual([shell.task.status, shell.task.lastUserPrompt], ['attention', '시작']);
+  const inline = await claude(t, [user('시작'), call('t', 'Task'), reply('하위 답변', { isSidechain: true })], { age: 60 });
+  assert.equal(inline.task.status, 'running');
+  const side = Array.from({ length: 60 }, () => reply('x'.repeat(3000), { isSidechain: true }));
+  const parallel = await claude(t, [user('시작'), call('a', 'Task', {}, 'm'), call('b', 'Task', {}, 'm'), ...side, result('a'), ...side], { age: 60 });
+  assert.equal(parallel.task.status, 'running', 'the calls lie far behind subagent records');
+});
+
+test('one huge line is tool output, not an unknown format', async (t) => {
+  const { res, task } = await claude(t, [user('시작'), call('t1', 'Read'), result('t1', 'x'.repeat(5_000_000))], { age: 20 });
+  assert.deepEqual([task.status, res.state], ['running', 'ok']);
+});
+
+test('an unreadable folder or file is reported and recovers', { skip: process.getuid?.() === 0 || process.platform === 'win32' }, async (t) => {
+  const homeDir = tempDir(t);
+  const file = path.join(homeDir, 'projects', 'p', 's.jsonl');
+  write(file, [user('시작'), reply('끝')], 60);
+  const look = async () => {
+    const { state, reasonCode, unreadable, tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+    return [state, reasonCode, unreadable, tasks[0]?.actionType];
+  };
+  fs.chmodSync(file, 0);
+  assert.deepEqual(await look(), ['partial', 'permission', 0, 'unreadable']);
+  fs.chmodSync(file, 0o600);
+  assert.deepEqual(await look(), ['ok', undefined, 0, 'review'], 'the failure is not cached');
+  fs.chmodSync(path.join(homeDir, 'projects'), 0);
+  try { assert.deepEqual(await look(), ['error', 'permission', undefined, undefined]); }
+  finally { fs.chmodSync(path.join(homeDir, 'projects'), 0o700); }
+
+  const codex = codexHome(t, [event('task_started'), item('UserMessage', 'q'), item('AgentMessage', '답'), event('task_complete')], 60);
+  fs.chmodSync(path.join(codex, 'r.jsonl'), 0);
+  const bad = await fetchCodexTasks({ homeDir: codex });
+  assert.deepEqual([bad.state, bad.reasonCode, bad.tasks[0].actionType], ['partial', 'permission', 'unreadable']);
+  fs.chmodSync(path.join(codex, 'r.jsonl'), 0o600);
+  assert.equal((await fetchCodexTasks({ homeDir: codex })).tasks[0].actionType, 'review');
+});
+
+test('token totals survive a larger rewrite in place and an enormous line', (t) => {
+  const file = path.join(tempDir(t), 'u.jsonl');
+  const read = (left = 1 << 30) => readTokenUsage(file, '"usage"', extractClaudeUsage, { left });
+  write(file, [usage('a', 5)]);
+  read();
+  write(file, [usage('b', 1), usage('c', 2), usage('d', 3)]);
+  assert.deepEqual(read(), { total: 339, cached: 300 });
+
+  write(file, [usage('a', 5), { type: 'user', text: 'x'.repeat(40 * 1024 * 1024) }, usage('b', 5)]);
+  let total = null;
+  for (let i = 0; i < 6 && !total; i++) total = read(32 * 1024 * 1024);
+  assert.deepEqual(total, { total: 232, cached: 200 });
+});
+
+const WAITING = [{ sessionId: 's', pid: 1, status: 'waiting', waitingFor: 'permission prompt' }];
+
+test('one failed CLI call neither flips the card nor repeats the notification', async (t) => {
+  const s = await serve(t, { agents: WAITING, records: RUNNING });
+  await s.hook('Stop');
+  assert.equal((await s.task()).status, 'attention');
+  const before = s.notes();
+  s.breakAgents();
+  s.advance(5000);
+  await s.hook('Stop');
+  assert.equal((await s.task()).status, 'attention');
+  s.setAgents(WAITING);
+  s.advance(10_000);
+  await s.hook('Stop');
+  assert.equal(s.notes(), before);
+});
+
+test('an approval hook ends with the session, else lasts hours', async (t) => {
+  const closed = await serve(t, { agents: WAITING, records: RUNNING });
+  await closed.hook('PermissionRequest', 'Bash');
+  closed.setAgents([]);
+  closed.advance(10_000);
+  await closed.poll();
+  assert.notEqual((await closed.task()).status, 'attention');
+  assert.equal((await closed.prompt()).status, 202);
+
+  const open = await serve(t, { records: RUNNING });
+  await open.hook('PermissionRequest', 'Bash');
+  open.advance(3 * 3600_000);
+  await open.poll();
+  assert.equal((await open.task()).actionType, 'decision');
+  open.advance(25 * 3600_000);
+  await open.poll();
+  assert.notEqual((await open.task()).status, 'attention');
+});
+
+test('the user can acknowledge, undo and override a card with an approval hook', async (t) => {
+  const s = await serve(t, { records: RUNNING });
+  await s.hook('PermissionRequest', 'Bash');
+  const { updatedAt } = await s.task();
+  for (const [body, status] of [[{ acknowledgedAt: updatedAt }, 'done'], [{ acknowledgedAt: null }, 'attention'],
+    [{ statusOverride: 'waiting' }, 'waiting'], [{ statusOverride: null }, 'attention']]) {
+    assert.equal(await s.patch(body), 200);
+    assert.equal((await s.task()).status, status, JSON.stringify(body));
+  }
+  await s.patch({ acknowledgedAt: updatedAt });
+  await s.hook('PermissionRequest', 'Bash');
+  assert.equal((await s.task()).status, 'attention', 'a new request is shown again');
+});
+
+test('undo and repeated notifications treat an acknowledged approval correctly', async (t) => {
+  const s = await serve(t, { records: RUNNING });
+  const { updatedAt } = await s.task();
+  await s.patch({ acknowledgedAt: updatedAt - 3600_000 });
+  await s.hook('PermissionRequest', 'Bash');
+  await s.patch({ acknowledgedAt: updatedAt });
+  assert.equal((await s.task()).status, 'done');
+  await s.post('/api/hook', { agent: 'claude', sessionId: 's', event: 'Notification', message: 'Claude needs your permission to use Bash' });
+  assert.equal((await s.task()).status, 'done', 'the same request, announced again');
+  await s.patch({ acknowledgedAt: updatedAt - 3600_000 });
+  assert.equal((await s.task()).status, 'attention', 'undo restores an older acknowledgement');
+});
+
+test('a run from the dashboard settles older hooks and leaves nothing to confirm', async (t) => {
+  const s = await serve(t, { records: RUNNING });
+  await s.hook('PermissionRequest', 'Bash');
+  assert.equal((await s.prompt({ force: true })).status, 202);
+  for (let i = 0; i < 60 && (await s.task()).liveRun?.status === 'running'; i++) await sleep(50);
+  const task = await s.task();
+  assert.doesNotMatch(task.actionHighlight || '', /승인/);
+  assert.equal(task.externalActive, false);
+  assert.equal((await s.prompt()).status, 202);
+});
+
+test('only processes started by the dashboard count as its own', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = tempDir(t);
+  // Like an npm launcher: the CLI that reports its pid is a child of the process we started.
+  fs.writeFileSync(path.join(dir, 'claude'), `#!/bin/sh\nsleep 20 &\necho $! > "${dir}/pid"\nwait\n`, { mode: 0o755 });
+  const saved = process.env.PATH;
+  process.env.PATH = `${dir}:/usr/bin:/bin`;
+  const { startFollowUp, stopFollowUp, ownsProcesses } = await import('../src/runner.mjs');
+  const stranger = spawn('sleep', ['20']);
+  try {
+    startFollowUp({ id: 'claude:own', rawId: 'own', agent: 'Claude', cwd: dir }, 'x', {});
+    let pid = 0;
+    for (let i = 0; i < 100 && !pid; i++) {
+      await sleep(50);
+      try { pid = Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8')); } catch { /* not started yet */ }
+    }
+    assert.ok(pid);
+    assert.equal(ownsProcesses('claude:own', [pid]), true);
+    assert.equal(ownsProcesses('claude:own', [stranger.pid]), false);
+    assert.equal(ownsProcesses('claude:own', [pid, stranger.pid]), false);
+  } finally {
+    stranger.kill();
+    stopFollowUp('claude:own');
+    process.env.PATH = saved;
+  }
 });

@@ -42,6 +42,8 @@ const CLAUDE_META_TYPES = new Set(['system', 'summary', 'attachment', 'progress'
   'call-started', 'data-flow-records', 'atis-latch', 'api-request', 'api-request-route',
   'api-request-shape', 'api-request-blob']);
 
+const listedSessions = new Set(); // sessions the CLI has reported while this process runs
+
 const isTurn = (obj) => obj.type === 'assistant' || obj.type === 'user';
 // New bookkeeping kinds appear often and are harmless. A record that has a place in the
 // conversation (uuid) and a speaker (message.role) is conversation, whatever its type is called.
@@ -56,9 +58,10 @@ function isBrokenTurn(obj) {
 }
 
 function isUserPrompt(obj) {
-  if (obj.type !== 'user' || obj.isMeta) return false;
+  if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
   const text = extractTextContent(obj.message?.content ?? obj.content).trim();
   return Boolean(text) && !text.startsWith('<local-command-') && !text.startsWith('<command-name>') &&
+    !text.startsWith('<bash-') &&
     !text.startsWith('[Request interrupted');
 }
 
@@ -72,14 +75,14 @@ export function extractClaudeUsage(obj) {
     total: n(u.input_tokens) + n(u.cache_creation_input_tokens) + cached + n(u.output_tokens) };
 }
 
-function collectJsonlFiles(dir, out = [], depth = 0) {
-  if (depth > 3 || !fs.existsSync(dir)) return out;
+function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
+  if (depth > 3) return out;
   try {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (entry.name === 'subagents') continue;
-        collectJsonlFiles(full, out, depth + 1);
+        collectJsonlFiles(full, out, depth + 1, onError);
       } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
         try {
           const stat = fs.statSync(full);
@@ -89,8 +92,9 @@ function collectJsonlFiles(dir, out = [], depth = 0) {
         }
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    if (depth === 0) throw err;
+    if (err.code !== 'ENOENT') onError(err.code);
   }
   return out;
 }
@@ -108,7 +112,10 @@ function extractTextContent(content) {
 
 function parseClaudeTranscript(filePath) {
   const headLines = readHeadLines(filePath, 24576, 15);
-  const tail = readTailRecords(filePath, { relevant: isTurn, isPrompt: isUserPrompt, want: 25 });
+  // Older versions wrote subagent turns into the parent transcript; look past them.
+  const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj), want: 25 });
+  let tail = read((obj) => isTurn(obj) && !obj.isSidechain);
+  if (tail.found === 0 && tail.records.some(isTurn)) tail = read(isTurn);
 
   let cwd = '';
   let gitBranch = '';
@@ -127,7 +134,7 @@ function parseClaudeTranscript(filePath) {
       if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
         summaryTitle = obj.summary.trim();
       }
-      if (!title && !obj.isMeta && (obj.type === 'user' || (isUnknownTurn(obj) && obj.message.role === 'user'))) {
+      if (!title && !obj.isMeta && !obj.isCompactSummary && (obj.type === 'user' || (isUnknownTurn(obj) && obj.message.role === 'user'))) {
         const txt = extractTextContent(obj.message?.content ?? obj.content);
         if (txt && !txt.startsWith('<')) {
           title = truncate(txt, 100);
@@ -157,7 +164,9 @@ function parseClaudeTranscript(filePath) {
   let lastToolDetail = '';
   let progress = null;
 
+  const inlineSubagents = tail.records.some((obj) => isTurn(obj) && !obj.isSidechain);
   for (const obj of tail.records) {
+    if (obj.isSidechain && inlineSubagents) continue;
     try {
       if (obj.version) version = obj.version;
       if (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))) {
@@ -175,8 +184,19 @@ function parseClaudeTranscript(filePath) {
         summaryTitle = obj.summary.trim();
         continue;
       }
-      if (obj.type === 'assistant') {
+      if (obj.isApiErrorMessage && (obj.type === 'system' || obj.type === 'assistant')) {
+        openTools.clear();
+        turnEnded = true;
+        hasError = true;
+        const rawErr = extractTextContent(obj.message?.content ?? obj.content) || 'Claude API 오류';
+        rawLastAssistant = rawErr;
+        const msg = truncate(stripMarkdown(rawErr), 160);
+        logs.push(`${timeTag} ❌ ${msg}`.trim());
+        summary = msg;
+        fullSummary = truncatePreserveLines(rawErr, 2000);
+      } else if (obj.type === 'assistant') {
         lastRole = 'assistant';
+        hasError = false;
         const messageId = obj.message?.id;
         if (!messageId || messageId !== openMessageId) openTools.clear();
         openMessageId = messageId;
@@ -278,16 +298,6 @@ function parseClaudeTranscript(filePath) {
           }
           logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
         }
-      } else if (obj.type === 'system' && obj.isApiErrorMessage) {
-        openTools.clear();
-        turnEnded = true;
-        hasError = true;
-        const rawErr = obj.content || 'Claude API 오류';
-        rawLastAssistant = rawErr;
-        const msg = truncate(stripMarkdown(rawErr), 160);
-        logs.push(`${timeTag} ❌ ${msg}`.trim());
-        summary = msg;
-        fullSummary = truncatePreserveLines(rawErr, 2000);
       }
     } catch {
       // ignore
@@ -304,15 +314,15 @@ function parseClaudeTranscript(filePath) {
 
   return { cwd, gitBranch, title: summaryTitle || title, createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
-    unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
+    failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress };
 }
 
 /** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */
-function classifyClaude(s, ageMs, cli, cliKnown) {
+function classifyClaude(s, ageMs, cli, cliAbsent) {
   const finished = () => {
     if (ageMs >= DAY_MS) return { status: 'done' };
-    if (s.unreadableLast) return { status: 'attention', unreadable: true };
+    if (s.unreadableLast || s.failed) return { status: 'attention', unreadable: true };
     return { status: s.hasError || s.rawLastAssistant ? 'attention' : 'done' };
   };
   const userTool = s.openTools.find((tool) => CLAUDE_USER_TOOLS.has(tool.name));
@@ -329,9 +339,9 @@ function classifyClaude(s, ageMs, cli, cliKnown) {
   // A prompt is written slightly before the CLI reports that it is busy.
   if (cli?.status === 'idle' && ageMs >= 5000) return finished();
 
-  if (s.unreadableLast || s.hasError || (s.turnEnded && s.openTools.length === 0)) return finished();
+  if (s.failed || s.unreadableLast || s.hasError || (s.turnEnded && s.openTools.length === 0)) return finished();
   // The CLI lists every live session, so a quiet one it does not know has been closed mid-turn.
-  if (cliKnown && !cli && ageMs >= 10 * 60 * 1000) return finished();
+  if (cliAbsent && ageMs >= (cliAbsent.closed ? 1 : 10) * 60 * 1000) return finished();
   if (userTool && ageMs < DAY_MS) return { status: 'attention', turnActive: true, question: ask };
 
   const subagentsOnly = s.openTools.length > 0 && s.openTools.every((tool) => CLAUDE_SUBAGENT_TOOLS.has(tool.name));
@@ -343,13 +353,19 @@ function classifyClaude(s, ageMs, cli, cliKnown) {
 
 export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
-  if (!fs.existsSync(projectsDir)) {
-    return { available: false, state: 'missing', reason: '~/.claude/projects not found', tasks: [] };
+  let found;
+  let readError = '';
+  try {
+    found = collectJsonlFiles(projectsDir, [], 0, (code) => { readError = code; });
+  } catch (err) {
+    return err.code === 'ENOENT'
+      ? { available: false, state: 'missing', reason: '~/.claude/projects not found', tasks: [] }
+      : { available: false, state: 'error', reasonCode: 'permission', reason: err.code || err.message, tasks: [] };
   }
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
-  const files = collectJsonlFiles(projectsDir)
+  const files = found
     .filter((f) => f.mtimeMs >= cutoffMs)
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
     .slice(0, 40);
@@ -365,13 +381,20 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
 
   for (const file of files) {
     const s = cachedByFile(file.path, parseClaudeTranscript);
+    if (s.failed === 'ENOENT') continue; // deleted since it was listed
+    if (s.failed) readError = s.failed;
     const { cwd, gitBranch, title, summary, logs, hasError, progress } = s;
-    if (!title && !summary && logs.length === 0 && !s.unreadable) continue;
+    if (!title && !summary && logs.length === 0 && !s.unreadable && !s.failed) continue;
 
     const ageMs = now - file.mtimeMs;
     const sessionId = path.basename(file.path, '.jsonl');
-    const cli = agents?.get(sessionId);
-    const state = classifyClaude(s, ageMs, cli, Boolean(agents));
+    const listed = agents?.get(sessionId);
+    if (listed) listedSessions.add(file.path);
+    // An older report of "idle" says nothing about a turn that was written after it.
+    const cli = listed?.status === 'idle' && file.mtimeMs > listed.checkedAt + 1000 ? null : listed;
+    const cliAbsent = agents && !listed
+      ? { checkedAt: agents.checkedAt, closed: listedSessions.has(file.path) } : null;
+    const state = classifyClaude(s, ageMs, cli, cliAbsent);
     let { status } = state;
     if (s.unreadable && ageMs < DAY_MS) {
       unreadable++;
@@ -426,6 +449,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       statusBasis: state.statusBasis || null,
       turnActive: Boolean(state.turnActive),
       cli: cli?.status ? cli : null,
+      cliAbsent,
       repo: gitInfo.repo !== 'unknown' ? gitInfo.repo : path.basename(path.dirname(file.path)),
       branch: gitBranch || gitInfo.branch || '-',
       cwd,
@@ -438,5 +462,6 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     });
   }
 
-  return { available: true, state: unreadable ? 'partial' : 'ok', unreadable, version, source: 'projects/*.jsonl', tasks };
+  return { available: true, state: unreadable || readError ? 'partial' : 'ok', unreadable, version,
+    ...(readError && { reasonCode: 'permission', reason: readError }), source: 'projects/*.jsonl', tasks };
 }
