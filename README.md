@@ -93,6 +93,15 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
   notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
   ```
 
+### 3. How Status Is Decided
+
+- **Claude**: When the CLI supports `claude agents --json`, its own busy, idle or waiting state comes first. Otherwise AgentClef uses the transcript and hooks.
+- **Codex**: The approval settings in the transcript show whether a command needs your approval.
+- **Approval unconfirmed**: When a quiet tool could be either a long command or an approval prompt, the card stays in `Running` with this badge and sends no notification. Gemini gives no signal to confirm, so it always works this way.
+- **Read failed / Unreadable record**: These are shown separately from "not installed". A banner gives the cause and the last cards that were read stay visible. Sessions with a changed record format appear in `Your Turn`.
+- **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app.
+- **Total tokens**: Input, cache and output for the whole session. Claude subagent usage is not included.
+
 ## Tests
 
 ```bash

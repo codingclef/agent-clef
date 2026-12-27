@@ -70,6 +70,15 @@ export function observeTranscript(task) {
   if (!s.turn && s.file && s.stamp === undefined) s.stamp = transcriptStamp(s.file);
 }
 
+/** True when every listed process was started by this dashboard. */
+export function ownsProcesses(taskId, pids = []) {
+  const own = new Set([...pool.sessions].map(s => s.child.pid));
+  for (const record of runs.values()) if (record.child) own.add(record.child.pid);
+  if (pids.length > 0 && pids.every(pid => own.has(pid))) return true;
+  // An npm launcher can put its own process in front of the one the CLI reports.
+  return pids.length === 1 && Boolean(pool.find(taskId));
+}
+
 export function shutdown() {
   for (const record of new Set(runs.values())) {
     if (record.status === 'running') stopFollowUp(record.boundTaskId || record.taskId);

@@ -33,30 +33,90 @@ export function readHeadLines(filePath, maxBytes = 24576, maxLines = 20) {
   }
 }
 
-export function readTailLines(filePath, maxBytes = 65536, maxLines = 30) {
+const fileCache = new Map(); // path -> { key, value }
+
+/** Reuse `compute(filePath)` until the file changes. Only small summaries belong here. */
+export function cachedByFile(filePath, compute) {
+  let key;
   try {
-    const stat = fs.statSync(filePath);
-    const size = stat.size;
-    if (size === 0) return [];
-    const readSize = Math.min(size, maxBytes);
-    const offset = size - readSize;
-    const fd = fs.openSync(filePath, 'r');
-    try {
-      const buf = Buffer.alloc(readSize);
-      fs.readSync(fd, buf, 0, readSize, offset);
-      const text = buf.toString('utf8');
-      const lines = text.split(/\r?\n/).filter((l) => l.trim());
-      // Drop potentially truncated first line if we started mid-file
-      if (offset > 0 && lines.length > 1) {
-        lines.shift();
-      }
-      return lines.slice(-maxLines);
-    } finally {
-      fs.closeSync(fd);
-    }
+    const { ino, size, mtimeMs } = fs.statSync(filePath);
+    key = [ino, size, mtimeMs].join(':');
   } catch {
-    return [];
+    return compute(filePath);
   }
+  const hit = fileCache.get(filePath);
+  const value = hit?.key === key ? hit.value : compute(filePath);
+  fileCache.delete(filePath);
+  fileCache.set(filePath, { key, value });
+  if (fileCache.size > 400) fileCache.delete(fileCache.keys().next().value);
+  return value;
+}
+
+/**
+ * Parse the end of a JSONL transcript, reading further back until enough conversation is found.
+ * One tool result can exceed any fixed window, and dozens of bookkeeping records can follow it.
+ * `capped` means the byte limit was reached before any relevant record appeared.
+ */
+export function readTailRecords(filePath, { relevant, isPrompt = () => true, want = 30,
+  promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024 } = {}) {
+  const empty = { records: [], lines: 0, found: 0, complete: true, capped: false };
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const { size } = fs.fstatSync(fd);
+    let result = empty;
+    for (let bytes = 65536; size > 0; bytes *= 2) {
+      const length = Math.min(size, bytes, maxBytes);
+      const buf = Buffer.alloc(length);
+      fs.readSync(fd, buf, 0, length, size - length);
+      const complete = length === size;
+      // Started mid-file: everything before the first newline is a truncated line.
+      const start = complete ? 0 : buf.indexOf(10) + 1;
+      const lines = !complete && start === 0 ? [] :
+        buf.toString('utf8', start).split(/\r?\n/).filter((l) => l.trim());
+      const records = [];
+      for (const line of lines) {
+        try {
+          const obj = JSON.parse(line);
+          if (obj && typeof obj === 'object') records.push(obj);
+        } catch {
+          // The last line may still be being written.
+        }
+      }
+      const hits = records.filter(relevant);
+      const capped = !complete && length >= maxBytes;
+      result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0 };
+      if (complete || capped) break;
+      if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
+    }
+    return result;
+  } catch {
+    return empty;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+const MINUTE = 60 * 1000;
+export const DAY_MS = 24 * 60 * MINUTE;
+
+/**
+ * Classify a turn that the transcript shows as unfinished. Elapsed time alone cannot tell a long
+ * command from an approval prompt, so a quiet turn stays "running" and is marked as an estimate.
+ * `quietAfter` is how long silence is normal for what is currently open.
+ */
+export function openTurnStatus({ ageMs, hasOpenTool, quietAfter }) {
+  if (ageMs >= DAY_MS) return { status: 'done' };
+  if (!hasOpenTool && ageMs >= quietAfter) return { status: 'stalled' };
+  return ageMs < quietAfter ? { status: 'running' } : { status: 'running', statusBasis: 'estimate' };
+}
+
+/** Last meaningful stderr line; execFile's own message embeds the whole script. */
+export function describeQueryError(err, stderr = '') {
+  if (err?.code === 'ENOENT') return { reasonCode: 'no_python', reason: 'python3 not found' };
+  if (err?.killed) return { reasonCode: 'timeout', reason: 'query timed out' };
+  const line = String(stderr).trim().split('\n').pop();
+  return { reasonCode: 'db', reason: truncate(line || 'query failed', 160) };
 }
 
 /**
@@ -243,6 +303,7 @@ const TOOL_LABELS = {
   run_command: '터미널 명령 실행 중',
   Bash: '터미널 명령 실행 중',
   exec_command: '터미널 명령 실행 중',
+  exec: '터미널 명령 실행 중',
   shell: '터미널 명령 실행 중',
   edit_file: '파일 수정 중',
   Edit: '파일 수정 중',

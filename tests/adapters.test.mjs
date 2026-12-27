@@ -15,6 +15,7 @@ import {
 } from '../src/adapters/utils.mjs';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
 import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
 import {
   getSystemMetrics,
@@ -313,7 +314,7 @@ test('getSystemMetrics returns valid CPU and RAM numbers', async () => {
   assert.ok(m.memPct >= 0 && m.memPct <= 100);
 });
 
-test('Antigravity adapter marks stalled pending tool_call as attention/decision (awaiting approval)', async () => {
+test('Antigravity adapter keeps a quiet tool_call running and marks the approval as unconfirmed', async () => {
   const tmpHome = makeTempDir('agentclef-ag-approval-');
   try {
     const pastIso = new Date(Date.now() - 60 * 1000).toISOString();
@@ -352,15 +353,14 @@ test('Antigravity adapter marks stalled pending tool_call as attention/decision 
 
     const res = await fetchAntigravityTasks({ lookbackDays: 14, homeDir: tmpHome });
     assert.equal(res.tasks.length, 1);
-    assert.equal(res.tasks[0].status, 'attention');
-    assert.equal(res.tasks[0].actionType, 'decision');
-    assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push demo-app README update/);
+    assert.equal(res.tasks[0].status, 'running');
+    assert.equal(res.tasks[0].statusBasis, 'estimate');
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
 
-test('Claude adapter marks stalled pending tool_use as attention/decision (awaiting approval)', async () => {
+test('Claude adapter marks a quiet tool_use as an estimate until the CLI confirms an approval prompt', async () => {
   const tmpHome = makeTempDir('agentclef-claude-approval-');
   try {
     const pastIso = new Date(Date.now() - 60 * 1000).toISOString();
@@ -384,9 +384,17 @@ test('Claude adapter marks stalled pending tool_use as attention/decision (await
     const pastDate = new Date(Date.now() - 60 * 1000);
     fs.utimesSync(fp, pastDate, pastDate);
 
-    const res = await fetchClaudeTasks({ lookbackDays: 14, homeDir: tmpHome });
-    assert.equal(res.tasks.length, 1);
+    const quiet = await fetchClaudeTasks({ lookbackDays: 14, homeDir: tmpHome });
+    assert.equal(quiet.tasks.length, 1);
+    assert.equal(quiet.tasks[0].status, 'running');
+    assert.equal(quiet.tasks[0].statusBasis, 'estimate');
+
+    const agents = parseClaudeAgents(JSON.stringify([
+      { sessionId: 'approval', pid: 1, status: 'waiting', waitingFor: 'permission prompt' },
+    ]));
+    const res = await fetchClaudeTasks({ lookbackDays: 14, homeDir: tmpHome, agents });
     assert.equal(res.tasks[0].status, 'attention');
+    assert.equal(res.tasks[0].statusBasis, null);
     assert.equal(res.tasks[0].actionType, 'decision');
     assert.match(res.tasks[0].actionHighlight, /실행 승인 대기 중: Push commits to origin main/);
   } finally {

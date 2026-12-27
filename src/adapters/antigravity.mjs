@@ -6,7 +6,10 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   readHeadLines,
-  readTailLines,
+  cachedByFile,
+  DAY_MS,
+  describeQueryError,
+  readTailRecords,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -14,6 +17,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
 const ANTIGRAVITY_HOME =
   process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
@@ -128,20 +132,25 @@ for r in rows:
 print(json.dumps(out, default=str))
 `;
 
+let lastSummaries = { homeDir: '', map: {} };
+
+// On failure the previous map keeps subagent transcripts recognizable.
 function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
   const dbPath = path.join(homeDir, 'conversation_summaries.db');
-  if (!fs.existsSync(dbPath)) return Promise.resolve({});
+  if (!fs.existsSync(dbPath)) return Promise.resolve({ map: {} });
   return new Promise((resolve) => {
     execFile(
       'python3',
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
       { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err || !stdout) return resolve({});
+      (err, stdout, stderr) => {
+        const failed = (error) => resolve({ map: lastSummaries.homeDir === homeDir ? lastSummaries.map : {}, error });
+        if (err || !stdout) return failed(describeQueryError(err, stderr));
         try {
-          resolve(JSON.parse(stdout));
-        } catch {
-          resolve({});
+          lastSummaries = { homeDir, map: JSON.parse(stdout) };
+          resolve({ map: lastSummaries.map });
+        } catch (e) {
+          failed({ reasonCode: 'db', reason: e.message });
         }
       }
     );
@@ -164,13 +173,22 @@ function workspaceFromUris(rawUris) {
   return '';
 }
 
+const isKnownStep = (obj) => ['USER_EXPLICIT', 'MODEL', 'SYSTEM'].includes(obj.source) ||
+  ['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC'].includes(obj.type);
+
+export function extractAntigravityUsage(obj) {
+  if (typeof obj.input_tokens !== 'number' && typeof obj.output_tokens !== 'number') return null;
+  const cached = obj.cache_read_tokens || 0;
+  return { id: obj.step_index, total: (obj.input_tokens || 0) + cached + (obj.output_tokens || 0), cached };
+}
+
 export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME } = {}) {
   const brainDir = path.join(homeDir, 'brain');
   if (!fs.existsSync(brainDir)) {
-    return { available: false, reason: '~/.gemini/antigravity/brain not found', tasks: [] };
+    return { available: false, state: 'missing', reason: '~/.gemini/antigravity/brain not found', tasks: [] };
   }
 
-  const summariesMap = await loadConversationSummaries(homeDir);
+  const { map: summariesMap, error: summariesError } = await loadConversationSummaries(homeDir);
   const activeChildByParent = new Map();
   for (const meta of Object.values(summariesMap)) {
     const parentId = meta?.parent_conversation_id;
@@ -211,12 +229,14 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         // ignore
       }
     }
-  } catch {
-    return { available: false, reason: 'cannot read brain directory', tasks: [] };
+  } catch (err) {
+    return { available: false, state: 'error', reasonCode: 'permission', reason: err.code || err.message, tasks: [] };
   }
 
   entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const tasks = [];
+  const budget = tokenBudget();
+  let unreadable = 0;
 
   for (const item of entries) {
     if (tasks.length >= 40) break;
@@ -242,7 +262,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       // continue parsing
     }
 
-    const tailLines = readTailLines(item.path, 65536, 30);
+    const tail = cachedByFile(item.path, (file) => {
+      const { records, lines, found, complete, capped } = readTailRecords(file, {
+        relevant: isKnownStep, isPrompt: (obj) => obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT', want: 30,
+      });
+      // Keep the cache small: only the most recent steps matter here.
+      return { records: records.slice(-120), unreadable: capped || (complete && lines >= 10 && found === 0) };
+    });
 
     let title = summaryMeta?.title ? String(summaryMeta.title).trim() : '';
     let cwd = workspaceFromUris(summaryMeta?.workspace_uris);
@@ -278,7 +304,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     let lastRole = null;
     let lastPlannerHasTools = false;
     let pendingToolCount = 0;
-    let pendingToolLabel = '';
     let hasRunningStep = false;
     let hasError = false;
     let summary = '';
@@ -291,11 +316,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     let pendingQuestion = '';
     let lastToolName = '';
     let lastToolDetail = '';
-    let tokensUsed = 0;
 
-    for (const line of tailLines) {
+    for (const obj of tail.records) {
       try {
-        const obj = JSON.parse(line);
         const ts = normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts);
         const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
         const txt = extractTextFromEntry(obj);
@@ -317,7 +340,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastRole = 'user';
           lastPlannerHasTools = false;
           pendingToolCount = 0;
-          pendingToolLabel = '';
           hasRunningStep = false;
           hasError = false;
           pendingQuestion = '';
@@ -338,7 +360,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
           if (obj.type === 'GENERIC') {
             pendingToolCount = Math.max(0, pendingToolCount - 1);
-            if (pendingToolCount === 0) pendingToolLabel = '';
             if (
               obj.status === 'RUNNING' &&
               !(typeof obj.content === 'string' && obj.content.includes('Tool is running as a background task'))
@@ -352,14 +373,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
           lastPlannerHasTools = toolCalls.length > 0;
           pendingToolCount = toolCalls.length;
-          pendingToolLabel = '';
           if (obj.status === 'DONE' && toolCalls.length === 0) {
             hasRunningStep = false;
-          }
-
-          if (typeof obj.input_tokens === 'number' || typeof obj.output_tokens === 'number') {
-            tokensUsed =
-              (obj.input_tokens || 0) + (obj.cache_read_tokens || 0) + (obj.output_tokens || 0);
           }
 
           for (const tc of toolCalls) {
@@ -400,9 +415,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
                   lastToolDetail = path.basename(pathArg.trim()) || pathArg.trim();
                 } else if (typeof summaryArg === 'string' && summaryArg.trim()) {
                   lastToolDetail = truncate(summaryArg, 60);
-                }
-                if (!pendingToolLabel && typeof summaryArg === 'string' && summaryArg.trim()) {
-                  pendingToolLabel = truncate(summaryArg, 100);
                 }
               }
               logs.push(`${timeTag} 🔧 ${tc.name}`.trim());
@@ -447,17 +459,22 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       !isDbRunning &&
       (Boolean(summaryMeta?.not_fully_idle) || Boolean(activeSubagentTitle)) &&
       ageMs < 30 * 60 * 1000;
-    const isAwaitingApproval =
+    // Nothing here says whether the user was asked, so a quiet tool call is only an estimate.
+    const isQuietTool =
       pendingToolCount > 0 &&
       ageMs >= 15 * 1000 &&
-      ageMs < 24 * 60 * 60 * 1000 &&
+      ageMs < DAY_MS &&
       (isDbRunning || !summaryMeta);
 
     let status = 'done';
-    if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
+    const isUnreadable = tail.unreadable && ageMs < DAY_MS;
+    if (isUnreadable) {
+      unreadable++;
       status = 'attention';
-    } else if (isAwaitingApproval) {
+    } else if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
+    } else if (isQuietTool) {
+      status = 'running';
     } else if (
       isWaitingSubagent ||
       (hasRunningStep && ageMs < 5 * 60 * 1000) ||
@@ -472,13 +489,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const gitInfo = cwd ? getGitInfo(cwd) : { repo: 'antigravity', branch: '-' };
-    const approvalQuestion = isAwaitingApproval
-      ? `실행 승인 대기 중: ${pendingToolLabel || lastToolName || '도구 실행'}`
-      : '';
     const analysis = analyzeAssistantMessage(rawLastAssistant, {
-      forcedQuestion: pendingQuestion || approvalQuestion,
+      forcedQuestion: pendingQuestion,
     });
-    if (status === 'attention' && !hasError && analysis.actionType === 'waiting') {
+    if (status === 'attention' && !hasError && !isUnreadable && analysis.actionType === 'waiting') {
       status = 'waiting';
     }
     const runningDetail = isWaitingSubagent
@@ -488,10 +502,12 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       : pickRunningDetail({
           currentFocus,
           currentStep: progress?.currentStep || '',
-          summary: currentTurnSummary,
+          summary: isQuietTool ? '' : currentTurnSummary,
           lastToolName,
           lastToolDetail,
         });
+
+    const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
       id: `antigravity:${item.id}`,
@@ -502,9 +518,11 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       fullSummary: fullSummary || summary || 'Antigravity 로컬 대화 세션',
       actionType:
         status === 'attention'
-          ? hasError
-            ? 'blocked'
-            : analysis.actionType
+          ? isUnreadable
+            ? 'unreadable'
+            : hasError
+              ? 'blocked'
+              : analysis.actionType
           : status === 'waiting'
             ? 'waiting'
             : null,
@@ -517,10 +535,12 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       lastUserPrompt,
       recentTurns: recentTurns.slice(-6),
       status,
+      statusBasis: status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
       repo: gitInfo.repo,
       branch: gitInfo.branch,
       cwd,
-      tokensUsed,
+      tokensUsed: usage?.total || 0,
+      tokensCached: usage?.cached || 0,
       createdAt,
       updatedAt: item.mtimeMs,
       sourceArchived: false,
@@ -528,5 +548,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     });
   }
 
-  return { available: true, source: 'brain/*/transcript.jsonl', tasks };
+  return {
+    available: true, state: unreadable || summariesError ? 'partial' : 'ok', unreadable,
+    reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
+    source: 'brain/*/transcript.jsonl', tasks,
+  };
 }

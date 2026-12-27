@@ -13,13 +13,14 @@ import {
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks } from './adapters/index.mjs';
+import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript,
+  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -106,6 +107,22 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
   return null;
 }
 
+// The newest report wins: a hook fires at once, while the CLI state is polled and also shows
+// when an approval was answered. The transcript stays silent until the tool has finished.
+function isHookCurrent(hook, task) {
+  if (!hook || (task.updatedAt || 0) > hook.receivedAt + 3000) return false;
+  if (task.cli && task.cli.checkedAt > hook.receivedAt + 3000) return false;
+  return Date.now() - hook.receivedAt < (hook.status === 'attention' ? 24 * 60 : 10) * 60 * 1000;
+}
+
+// Is another program (a terminal or a desktop app) in the middle of a turn in this session?
+function isActiveElsewhere(task, liveRun) {
+  if (!task.turnActive || liveRun?.status === 'running') return false;
+  if (task.cli) return !ownsProcesses(task.id, task.cli.pids);
+  // A stopped dashboard run can leave an unfinished turn behind in the transcript.
+  return !(liveRun?.endedAt && task.updatedAt <= liveRun.endedAt + 1000);
+}
+
 function collectKnownRepos(tasks) {
   const byCwd = new Map();
   for (const t of tasks) {
@@ -149,11 +166,12 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const hook = hookSignals.get(task.id);
     let next = task;
 
-    // Apply fresh hook signal until the transcript updates noticeably after the hook
-    if (hook && Date.now() - hook.receivedAt < 10 * 60 * 1000 && (task.updatedAt || 0) <= hook.receivedAt + 3000) {
+    if (isHookCurrent(hook, task)) {
       next = {
         ...next,
         status: hook.status || next.status,
+        statusBasis: hook.status === 'attention' ? null : next.statusBasis,
+        turnActive: true,
         actionType: hook.actionType ?? next.actionType,
         actionHighlight: hook.actionHighlight || next.actionHighlight,
       };
@@ -161,22 +179,24 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
+    const externalActive = isActiveElsewhere(next, liveRun);
     if (!liveRun) {
-      return { ...next, isManagedWorktree: isManagedWorktree(next.cwd) };
+      return { ...next, externalActive, isManagedWorktree: isManagedWorktree(next.cwd) };
     }
     if (liveRun.approval) {
       next = { ...next, status: 'attention', actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + liveRun.approval.detail.slice(0, 120) };
     } else if (liveRun.status === 'running' && hook?.status !== 'attention') {
-      next = { ...next, status: 'running' };
+      next = { ...next, status: 'running', statusBasis: null };
     } else if (!next.statusOverride && !(next.acknowledgedAt >= liveRun.endedAt)
         && next.updatedAt <= liveRun.endedAt + 1000 && (liveRun.status === 'error' || next.status === 'running')) {
       const failed = liveRun.status === 'error';
-      next = { ...next, status: liveRun.status === 'stopped' ? 'done' : 'attention',
+      next = { ...next, status: liveRun.status === 'stopped' ? 'done' : 'attention', statusBasis: null,
         actionType: failed ? 'blocked' : 'review', actionHighlight: liveRun.error || liveRun.lastMessage };
     }
     return {
       ...next,
+      externalActive,
       isManagedWorktree: isManagedWorktree(next.cwd),
       liveRun,
     };
@@ -194,12 +214,14 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const tasks = [...pendingNew, ...mergedCollected];
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
+  // An unreadable transcript is shown on its card, but it is not a known request to the user.
+  const alertKey = (task) => (task.actionType === 'unreadable' && task.status === 'attention' ? 'unreadable' : task.status);
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
       if (task.archived) continue;
       const prev = prevStatuses.get(task.id);
-      if (prev && prev !== task.status) {
-        if (task.status === 'attention') {
+      if (prev && prev !== alertKey(task)) {
+        if (alertKey(task) === 'attention') {
           const isError = task.actionType === 'blocked';
           sendMacNotification({
             title: isError
@@ -214,8 +236,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
   }
 
   for (const task of tasks) {
-    if (notifyTransitions || task.status !== 'attention' || !prevStatuses.has(task.id)) {
-      prevStatuses.set(task.id, task.status);
+    if (notifyTransitions || alertKey(task) !== 'attention' || !prevStatuses.has(task.id)) {
+      prevStatuses.set(task.id, alertKey(task));
     }
   }
 
@@ -524,9 +546,19 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/prompt'.length)
       );
-      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+
+      if (!body.force && getRunState(task.id)?.status !== 'running') {
+        // Decide on the state right now, not on a snapshot that may be several seconds old.
+        if (task.agent === 'Claude') await claudeAgents({ fresh: true });
+        const snapshot = await refreshState({ notifyTransitions: false });
+        task = snapshot.tasks.find((t) => t.id === taskId) || task;
+        if (task.externalActive) {
+          return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
+        }
+      }
 
       if (getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
       const run = startFollowUp(task, body.prompt, {
