@@ -66,6 +66,14 @@ New Claude and Codex tasks reuse a local process over stdio. External and unmark
 
 Restart after changing CLI paths or settings. For login startup, rerun `npm run autostart:install` from the desired environment.
 
+### Optional Antigravity CLI
+
+Follow [Google’s installation guide](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli) and sign in from the terminal on each device. Tested with `agy` 1.6.4. The server checks PATH and `~/.local/bin`. Run `~/.local/bin/agy` directly if needed. Missing or incompatible ACP support prevents new CLI runs. App and IDE history remains visible.
+
+- Select Antigravity CLI in New Task for text prompts using local `agy acp` with the CLI’s default model and permissions. It shares the Claude and Codex resident limit. After a disconnect the next input resumes the conversation without resending the previous prompt.
+- AgentClef reads `~/.gemini/antigravity-cli/brain` and saves session IDs, folders, run and handoff states in local `data/store.json`. External CLI sessions are view-only. After a macOS Terminal handoff, exit that conversation before reconnecting in AgentClef. Concurrent use outside AgentClef may go undetected.
+- Prompts and code read by the CLI may reach the configured model provider. Configured hooks, MCP servers and plugins may receive data or run actions from session startup. Default permissions can allow writes and previously authorized actions without another prompt. Check company policy and CLI settings before use.
+
 ## Accuracy Enhancements (Optional)
 
 ### 1. Global Agent Rules (Inline Hidden Status Tag)

@@ -1246,6 +1246,8 @@ body {
   font-size: 11px;
 }
 
+.image-chip-list[hidden] { display: none; }
+
 .image-chip-list {
   display: flex;
   flex-wrap: wrap;
@@ -1337,7 +1339,7 @@ body {
 
 .agent-toggle {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -1361,6 +1363,10 @@ body {
   color: var(--primary-fg);
 }
 
+.agent-toggle-btn:disabled { opacity: .65; cursor: default; }
+.agent-toggle-btn { overflow-wrap: anywhere; }
+.agy-note { font-size: 12px; margin-top: 6px; line-height: 1.55; }
+#new-task-modal { max-height: calc(100dvh - 24px); overflow-y: auto; }
 
 .worktree-box {
   background: var(--bg);

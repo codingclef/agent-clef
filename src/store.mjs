@@ -82,6 +82,16 @@ export function bindLocalTask(taskId, patch) {
   return writeMeta(taskId, patch, true);
 }
 
+export function markAgy(taskId, changes) {
+  const store = loadStore();
+  const meta = store.taskMeta[taskId];
+  if (!taskId.startsWith('agy:') || !meta?.agy || meta.origin !== 'agent-clef') {
+    throw new Error('등록되지 않은 Antigravity CLI 세션입니다.');
+  }
+  Object.assign(meta.agy, changes);
+  saveStore(store);
+}
+
 export function updateTaskMeta(taskId, patch) {
   return writeMeta(taskId, patch, false);
 }
@@ -91,6 +101,7 @@ function writeMeta(taskId, patch, local) {
   const prev = store.taskMeta[taskId] || {};
   const next = { ...prev };
   if (local) next.origin = 'agent-clef';
+  if (local && taskId.startsWith('agy:') && patch.agy) next.agy = patch.agy;
 
   if ('epicId' in patch) {
     next.epicId = patch.epicId || null;

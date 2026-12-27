@@ -6,20 +6,20 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  loadStore, bindLocalTask,
+  loadStore, bindLocalTask, markAgy,
   createEpic,
   deleteEpic,
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks, newerAgyTranscript } from './adapters/index.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript,
+  stopFollowUp, requireAgy, assertAgyTask, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -161,8 +161,16 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
-    if (!liveRun) {
+    if (!liveRun || (task.source === 'agy' && liveRun.endedAt != null &&
+        newerAgyTranscript(task.updatedAt, liveRun.endedAt))) {
       return { ...next, isManagedWorktree: isManagedWorktree(next.cwd) };
+    }
+    if (task.source === 'agy' && liveRun.status === 'running') {
+      next = { ...next, summary:liveRun.lastMessage || 'Antigravity CLI', actionHighlight:'', actionType:null };
+    }
+    if (task.source === 'agy' && liveRun.status === 'done' && liveRun.lastMessage &&
+        next.updatedAt <= liveRun.endedAt) {
+      next = { ...next, summary:liveRun.lastMessage.slice(0, 160), fullSummary:liveRun.lastMessage };
     }
     if (liveRun.approval) {
       next = { ...next, status: 'attention', actionType: 'decision',
@@ -336,7 +344,13 @@ async function openTaskTarget(task, target) {
   }
 
   if (target === 'resume') {
-    if (task.agent === 'Gemini') {
+    const agy = task.source === 'agy' ? await requireAgy() : null;
+    if (agy) {
+      if (process.platform !== 'darwin') throw new Error('macOS에서만 터미널 인계를 지원합니다.');
+      assertAgyTask(task);
+    } else if (task.source === 'agy-external') {
+      throw new Error('외부 CLI 세션은 조회만 가능합니다.');
+    } else if (task.agent === 'Gemini') {
       const args = hasValidCwd ? ['-a', 'Antigravity', task.cwd] : ['-a', 'Antigravity'];
       await runExecFile('open', args);
       return { ok: true, message: 'Antigravity를 열었습니다.' };
@@ -347,7 +361,7 @@ async function openTaskTarget(task, target) {
       throw new Error('유효한 세션 ID가 아닙니다.');
     }
 
-    const cliCmd = task.agent === 'Codex' ? `codex resume ${safeId}` : `claude --resume ${safeId}`;
+    const cliCmd = agy ? `${shellQuote(agy.file)} --conversation ${safeId}` : task.agent === 'Codex' ? `codex resume ${safeId}` : `claude --resume ${safeId}`;
     const fullCmd = `cd ${shellQuote(task.cwd || '')} && ${cliCmd}`;
     const script = `tell application "Terminal"
       activate
@@ -440,6 +454,7 @@ const server = http.createServer(async (req, res) => {
       );
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      if (task.source === 'agy-external') return sendJson(res, 403, { error: '외부 CLI 세션은 조회만 가능합니다.' });
       const body = await readJsonBody(req);
       const result = await withWorktreeLock(task.cwd, () => removeManagedWorktree(task.cwd, { force: Boolean(body.force) }));
       await refreshState({ notifyTransitions: false });
@@ -484,12 +499,20 @@ const server = http.createServer(async (req, res) => {
           const patch = {};
           if (record.customTitle) patch.customTitle = record.customTitle;
           if (record.epicId) patch.epicId = record.epicId;
+          if (record.agy) {
+            patch.agy = {cwd:record.cwd, repo:record.repo, branch:record.branch,
+              createdAt:record.startedAt, time:record.startedAt, state:'running', handed:false};
+          }
           bindLocalTask(realTaskId, patch);
           prevStatuses.set(realTaskId, 'running');
           refreshState({ notifyTransitions: false }).catch(() => {});
         },
         onUpdate: run => {
-          refreshState({ notifyTransitions: true }).catch(() => {});
+          const current = latestSnapshot.tasks.find(t => t.id === run.taskId);
+          if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
+            current.liveRun = run;
+            broadcastSse(latestSnapshot);
+          } else refreshState({ notifyTransitions: true }).catch(() => {});
         },
         onComplete: () => {
           refreshState({ notifyTransitions: true }).catch(() => {});
@@ -509,7 +532,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
 
       if (getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
+      const agy = task.source === 'agy' ? await requireAgy() : null;
       const run = startFollowUp(task, body.prompt, {
+        agy,
         owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
         images: body.images || [],
         permissionMode: body.permissionMode || 'default',
@@ -560,7 +585,15 @@ const server = http.createServer(async (req, res) => {
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+      if (body.target === 'reclaim') {
+        if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
+        assertAgyTask(task, true);
+        markAgy(task.id, {handed:false});
+        await refreshState();
+        return sendJson(res, 200, {ok:true});
+      }
       const result = await openTaskTarget(task, body.target);
+      if (task.source === 'agy') await refreshState();
       return sendJson(res, 200, result);
     }
 

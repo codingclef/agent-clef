@@ -495,6 +495,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
 
     tasks.push({
       id: `antigravity:${item.id}`,
+      [Symbol.for('clef.transcript')]: item.path,
       rawId: item.id,
       agent: 'Gemini',
       title: truncate(stripMarkdown(title), 100) || `Antigravity 대화 (${item.id.slice(0, 8)})`,

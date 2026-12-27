@@ -1,3 +1,4 @@
+import { agyTransport, readAgyFrames, unsafeModeUpdate } from './agy.mjs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -35,7 +36,7 @@ export class SessionManager {
   // The runner reserves the logical task before help probes or asynchronous eviction.
   async run(turn) {
     const { spec } = turn;
-    const key = JSON.stringify([spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
+    const key = JSON.stringify([spec.agy?.key, spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
     let s = this.find(spec.id);
     if (s?.turn) throw conflict('이미 실행 중입니다.');
     if (s && (s.key !== key || s.retiring || s.dirty || s.child.exitCode != null || s.child.signalCode)) {
@@ -48,9 +49,10 @@ export class SessionManager {
     }
     if (this.closing || turn.stopped()) return turn.finish('실행 중단');
     const transient = !s && this.sessions.size >= this.max;
-    if (transient) return turn.once();
+    if (transient && !spec.agy) return turn.once();
     const fresh = !s;
     if (fresh) s = this.open(spec, key);
+    s.transient = transient;
     s.turn = turn;
     turn.attach(s);
     s.io.changes.clear();
@@ -65,10 +67,10 @@ export class SessionManager {
 
   open(spec, key) {
     const claude = spec.agent === 'Claude';
-    const args = claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+    const args = spec.agy ? ['acp', '--disable-telemetry'] : claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
       '--verbose', '--permission-prompt-tool', 'stdio', ...spec.options,
       ...(spec.rawId ? ['--resume', spec.rawId] : [])] : ['app-server', '--listen', 'stdio://'];
-    const child = this.launch(claude ? 'claude' : 'codex', args, {
+    const child = this.launch(spec.agy?.file || (claude ? 'claude' : 'codex'), args, {
       cwd: spec.cwd, stdio: 'pipe', detached: process.platform !== 'win32',
     });
     const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), rawId: spec.rawId };
@@ -101,11 +103,12 @@ export class SessionManager {
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
       started: () => clearTimeout(s.initTimer),
+      sent: () => s.turn.sent?.(),
       bind: id => {
         if (!id || (s.rawId && id !== s.rawId)) throw new Error('세션 ID가 일치하지 않습니다.');
         if (s.rawId) return;
         s.rawId = id;
-        s.id = (claude ? 'claude:' : 'codex:') + id;
+        s.id = (spec.agy ? 'agy:' : claude ? 'claude:' : 'codex:') + id;
         s.turn.bind(id);
       },
       log: (line, final) => s.turn.log(line, final),
@@ -123,6 +126,22 @@ export class SessionManager {
       },
       clear: id => { if (s.approvals.delete(id)) this.publish(s); },
     };
+    if (spec.agy) {
+      s.transport = agyTransport(io);
+      readAgyFrames(child.stdout, msg => {
+        if (s.retiring) return;
+        if (!s.turn) {
+          const update = msg?.params?.update;
+          if ((msg?.method && msg.id != null) || unsafeModeUpdate(update)) {
+            this.retire(s);
+          }
+          return;
+        }
+        try { s.transport.receive(msg); } catch (err) { fail(err); }
+      }, fail);
+      child.stderr.resume();
+      return s;
+    }
     s.transport = claude ? claudeTransport(io) : codexTransport(io);
     createInterface({ input: child.stdout }).on('error', fail).on('line', line => {
       if (s.retiring || !s.turn || !line.trim()) return;
@@ -158,7 +177,7 @@ export class SessionManager {
     const turn = s.turn;
     s.turn = null;
     s.last = Date.now();
-    if (status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
+    if (s.transient || status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
     turn.finish(error, status);
   }
 
