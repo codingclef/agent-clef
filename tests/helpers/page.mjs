@@ -140,6 +140,10 @@ class Element extends Target {
   matches(selector) {
     return selector.split(',').some((part) => matchChain(this, part.trim().split(/\s+/)));
   }
+  contains(node) {
+    for (let el = node; el; el = el.parentNode) if (el === this) return true;
+    return false;
+  }
   closest(selector) {
     for (let el = this; el; el = el.parentNode) if (el.matches(selector)) return el;
     return null;
