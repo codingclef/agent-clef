@@ -1215,6 +1215,17 @@ body {
   gap: 8px;
 }
 
+.prompt-options-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.prompt-options-row .select-sm {
+  width: 100%;
+  min-width: 0;
+}
+
 .prompt-actions {
   display: flex;
   align-items: center;
@@ -1349,6 +1360,7 @@ body {
   background: var(--primary);
   color: var(--primary-fg);
 }
+
 
 .worktree-box {
   background: var(--bg);

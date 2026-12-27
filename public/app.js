@@ -34,6 +34,106 @@ function applyStaticTranslations() {
 
 const EPIC_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#a855f7', '#ec4899'];
 
+const AGENT_MODEL_OPTIONS = {
+  Codex: [
+    { value: 'gpt-5.4', label: 'gpt-5.4' },
+    { value: 'gpt-5.4-mini', label: 'gpt-5.4-mini' },
+    { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
+    { value: 'gpt-5.2-codex', label: 'gpt-5.2-codex' },
+    { value: 'o3', label: 'o3' },
+  ],
+  Claude: [
+    { value: 'sonnet', label: 'Sonnet', longLabel: 'Sonnet (최신)' },
+    { value: 'opus', label: 'Opus', longLabel: 'Opus (최신)' },
+    { value: 'haiku', label: 'Haiku', longLabel: 'Haiku (최신)' },
+  ],
+};
+
+const AGENT_EFFORT_OPTIONS = {
+  Codex: [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'xhigh', label: 'xhigh', longLabel: 'Extra High (xhigh)' },
+  ],
+  Claude: [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'xhigh', label: 'xhigh', longLabel: 'Extra High (xhigh)' },
+    { value: 'max', label: 'Max' },
+  ],
+};
+
+function populateAgentModelControls({
+  agent,
+  modelSelectId,
+  customInputId,
+  effortSelectId,
+  compact = false,
+  preserveValue = false,
+}) {
+  const safeAgent = agent;
+  const modelSelect = document.getElementById(modelSelectId);
+  const customInput = document.getElementById(customInputId);
+  const effortSelect = document.getElementById(effortSelectId);
+  if (!modelSelect || !effortSelect) return;
+  if (modelSelectId === 'new-task-model') {
+    if (!preserveValue) document.getElementById('new-task-permission').value = 'default';
+  }
+
+  const prevModel = preserveValue ? modelSelect.value : '';
+  const prevEffort = preserveValue ? effortSelect.value : '';
+
+  const models = AGENT_MODEL_OPTIONS[safeAgent] || [];
+  const efforts = AGENT_EFFORT_OPTIONS[safeAgent] || [];
+
+  const modelPrefix = t('model_short_prefix');
+  const effortPrefix = t('effort_short_prefix');
+  const defaultLabel = compact ? `${modelPrefix}: ${t('short_default')}` : t('opt_cli_default');
+  const effortDefaultLabel = compact ? `${effortPrefix}: ${t('short_default')}` : t('opt_cli_default');
+
+  modelSelect.innerHTML = [
+    `<option value="">${escapeHtml(defaultLabel)}</option>`,
+    ...models.map((m) => {
+      const text = compact
+        ? `${modelPrefix}: ${m.label}`
+        : (state.lang === 'ko' && m.longLabel ? m.longLabel : m.label);
+      return `<option value="${escapeHtml(m.value)}">${escapeHtml(text)}</option>`;
+    }),
+    `<option value="__custom__">${escapeHtml(t('opt_custom_model'))}</option>`,
+  ].join('');
+
+  effortSelect.innerHTML = [
+    `<option value="">${escapeHtml(effortDefaultLabel)}</option>`,
+    ...efforts.map((ef) => {
+      const text = compact ? `${effortPrefix}: ${ef.label}` : (ef.longLabel || ef.label);
+      return `<option value="${escapeHtml(ef.value)}">${escapeHtml(text)}</option>`;
+    }),
+  ].join('');
+
+  const validModelValues = new Set(['', '__custom__', ...models.map((m) => m.value)]);
+  modelSelect.value = validModelValues.has(prevModel) ? prevModel : '';
+
+  const validEffortValues = new Set(['', ...efforts.map((ef) => ef.value)]);
+  effortSelect.value = validEffortValues.has(prevEffort) ? prevEffort : '';
+
+  if (customInput) {
+    const showCustom = modelSelect.value === '__custom__';
+    customInput.classList.toggle('hidden', !showCustom);
+    if (!preserveValue) customInput.value = '';
+  }
+}
+
+function readModelControlValue(selectId, customInputId) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return '';
+  if (sel.value === '__custom__') {
+    return (document.getElementById(customInputId)?.value || '').trim();
+  }
+  return sel.value || '';
+}
+
 const state = {
   lang: localStorage.getItem('agentclef_lang') || 'ko',
   tasks: [],
@@ -476,7 +576,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             </span>
             ${actionBadgeHtml}
             <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
-            ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
+    ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
           </div>
           <span class="mono muted" style="font-size:11px;flex-shrink:0;">${formatRelativeTime(task.updatedAt)}</span>
@@ -714,12 +814,53 @@ function bindCardClicks() {
   });
 }
 
+function renderApproval(task) {
+  const banner = document.getElementById('drawer-approval-banner');
+  const request = task.liveRun?.approval;
+  const direct = Boolean(request);
+  const external = task.liveRun?.status !== 'running' && task.status === 'attention' &&
+    task.actionHighlight?.startsWith('실행 승인 대기 중');
+  const jump = document.getElementById('btn-approval-jump');
+  document.getElementById('btn-open-resume').disabled = task.liveRun?.status === 'running';
+  banner.classList.toggle('hidden', !external && !direct);
+  banner.classList.toggle('direct', direct);
+  jump.classList.toggle('hidden', direct);
+  document.getElementById('approval-actions').classList.toggle('hidden', !direct);
+  const detail = document.getElementById('drawer-approval-detail');
+  detail.textContent = direct ? request.reason || '' : task.actionHighlight || '';
+  if (!direct) {
+    banner.dataset.token = '';
+    jump.textContent = task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
+    return;
+  }
+  if (banner.dataset.token === request.token) return;
+  banner.dataset.token = request.token;
+  document.getElementById('approval-command').textContent = request.detail;
+  document.getElementById('approval-cwd').textContent = request.cwd;
+  const buttons = banner.querySelectorAll('[data-allow]');
+  for (const button of buttons) {
+    button.disabled = false;
+    button.onclick = async () => {
+      if (banner.dataset.token !== request.token) return;
+      for (const b of buttons) b.disabled = true;
+      try {
+        await api('/api/tasks/' + encodeURIComponent(task.id) + '/approval', {
+          method: 'POST', body: JSON.stringify({ token: request.token, allow: button.dataset.allow === 'yes' }),
+        });
+      } catch (err) {
+        showToast(err.message);
+        if (banner.dataset.token === request.token) for (const b of buttons) b.disabled = false;
+      }
+    };
+  }
+}
+
 function renderDrawerDynamic(task) {
   const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
     <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
-    ${task.liveRun?.status === 'running' ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
+    ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
     ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
@@ -738,18 +879,7 @@ function renderDrawerDynamic(task) {
   const archiveBtn = document.getElementById('btn-drawer-archive');
   archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
 
-  // Approval waiting banner
-  const approvalBanner = document.getElementById('drawer-approval-banner');
-  const isApprovalWait =
-    task.status === 'attention' &&
-    typeof task.actionHighlight === 'string' &&
-    task.actionHighlight.startsWith('실행 승인 대기 중');
-  approvalBanner.classList.toggle('hidden', !isApprovalWait);
-  if (isApprovalWait) {
-    document.getElementById('drawer-approval-detail').textContent = task.actionHighlight;
-    document.getElementById('btn-approval-jump').textContent =
-      task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
-  }
+  renderApproval(task);
 
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
@@ -791,12 +921,6 @@ function renderDrawerDynamic(task) {
   formEl.classList.toggle('hidden', !canPrompt);
   unsupportedEl.classList.toggle('hidden', canPrompt);
 
-  if (canPrompt) {
-    promptHint.textContent =
-      task.agent === 'Codex'
-        ? 'codex exec resume으로 이 세션에 직접 전송됩니다 (⌘+Enter)'
-        : 'claude -p --resume으로 이 세션에 직접 전송됩니다 (⌘+Enter)';
-  }
 
   const run = task.liveRun;
   if (run) {
@@ -809,7 +933,7 @@ function renderDrawerDynamic(task) {
       error: '❌ 오류',
       stopped: '⏹ 중단됨',
     }[run.status] || run.status;
-    liveStatus.textContent = statusLabel;
+    liveStatus.textContent = run.approval ? t('approval_banner_title') : statusLabel;
     liveStatus.style.color =
       run.status === 'running'
         ? 'var(--running)'
@@ -823,7 +947,8 @@ function renderDrawerDynamic(task) {
     stopBtn.classList.toggle('hidden', run.status !== 'running');
 
     const liveLogsEl = document.getElementById('drawer-live-logs');
-    liveLogsEl.innerHTML = (run.logs || [])
+    const lines = [...(run.logs || [])];
+    liveLogsEl.innerHTML = lines
       .map((line) => `<div>${escapeHtml(line)}</div>`)
       .join('');
     liveLogsEl.scrollTop = liveLogsEl.scrollHeight;
@@ -953,9 +1078,21 @@ function openDrawer(taskId) {
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
+    document.getElementById('drawer-permission-mode').value =
+      task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
     document.getElementById('drawer-prompt-input').value = '';
     state.drawerImages = [];
     renderImageChips('drawerImages', 'drawer-image-list');
+    if (task.agent === 'Codex' || task.agent === 'Claude') {
+      populateAgentModelControls({
+        agent: task.agent,
+        modelSelectId: 'drawer-model',
+        customInputId: 'drawer-model-custom',
+        effortSelectId: 'drawer-effort',
+        compact: true,
+        preserveValue: false,
+      });
+    }
   }
 
   // Epic select
@@ -987,19 +1124,6 @@ function openDrawer(taskId) {
   // Footer buttons
   const archiveBtn = document.getElementById('btn-drawer-archive');
   archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
-
-  // Approval waiting banner
-  const approvalBanner = document.getElementById('drawer-approval-banner');
-  const isApprovalWait =
-    task.status === 'attention' &&
-    typeof task.actionHighlight === 'string' &&
-    task.actionHighlight.startsWith('실행 승인 대기 중');
-  approvalBanner.classList.toggle('hidden', !isApprovalWait);
-  if (isApprovalWait) {
-    document.getElementById('drawer-approval-detail').textContent = task.actionHighlight;
-    document.getElementById('btn-approval-jump').textContent =
-      task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
-  }
 
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
@@ -1120,6 +1244,14 @@ function openNewTaskModal() {
 
   document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.newAgent === state.newTaskAgent);
+  });
+  populateAgentModelControls({
+    agent: state.newTaskAgent,
+    modelSelectId: 'new-task-model',
+    customInputId: 'new-task-model-custom',
+    effortSelectId: 'new-task-effort',
+    compact: false,
+    preserveValue: false,
   });
 
   document.getElementById('new-task-backdrop').classList.remove('hidden');
@@ -1398,6 +1530,7 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
 async function submitFollowUpPrompt() {
   if (!state.selectedTaskId) return;
   const input = document.getElementById('drawer-prompt-input');
+  if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
   if (!prompt) return;
 
@@ -1406,11 +1539,21 @@ async function submitFollowUpPrompt() {
   sendBtn.textContent = '전송 중...';
 
   try {
+    const model = readModelControlValue('drawer-model', 'drawer-model-custom');
+    const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
+    if (document.getElementById('drawer-model')?.value === '__custom__' && !model) {
+      showToast('직접 입력할 모델 ID를 입력해 주세요.');
+      sendBtn.disabled = false;
+      sendBtn.textContent = '전송';
+      return;
+    }
     await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         prompt,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
+        model,
+        reasoningEffort,
         images: state.drawerImages.map((img) => img.path),
       }),
     });
@@ -1440,7 +1583,8 @@ document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) =
 document.getElementById('btn-stop-run').addEventListener('click', async () => {
   if (!state.selectedTaskId) return;
   try {
-    await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST' });
+    const result = await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST' });
+    if (result.stopped === false) throw new Error(result.reason);
     showToast('실행 중단을 요청했습니다.');
   } catch (err) {
     showToast(`중단 실패: ${err.message}`);
@@ -1478,7 +1622,29 @@ document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
     document.querySelectorAll('.agent-toggle-btn').forEach((b) => {
       b.classList.toggle('active', b === btn);
     });
+    populateAgentModelControls({
+      agent: state.newTaskAgent,
+      modelSelectId: 'new-task-model',
+      customInputId: 'new-task-model-custom',
+      effortSelectId: 'new-task-effort',
+      compact: false,
+      preserveValue: false,
+    });
   });
+});
+
+document.getElementById('new-task-model').addEventListener('change', (e) => {
+  const customInput = document.getElementById('new-task-model-custom');
+  const isCustom = e.target.value === '__custom__';
+  customInput.classList.toggle('hidden', !isCustom);
+  if (isCustom) customInput.focus();
+});
+
+document.getElementById('drawer-model').addEventListener('change', (e) => {
+  const customInput = document.getElementById('drawer-model-custom');
+  const isCustom = e.target.value === '__custom__';
+  customInput.classList.toggle('hidden', !isCustom);
+  if (isCustom) customInput.focus();
 });
 
 document.getElementById('new-task-repo-select').addEventListener('change', (e) => {
@@ -1505,7 +1671,14 @@ async function submitNewTaskForm() {
   const title = document.getElementById('new-task-title').value.trim();
   const epicId = document.getElementById('new-task-epic').value || null;
   const permissionMode = document.getElementById('new-task-permission').value || 'default';
+  const model = readModelControlValue('new-task-model', 'new-task-model-custom');
+  const reasoningEffort = document.getElementById('new-task-effort')?.value || '';
   const prompt = document.getElementById('new-task-prompt').value.trim();
+
+  if (document.getElementById('new-task-model')?.value === '__custom__' && !model) {
+    showToast('직접 입력할 모델 ID를 입력해 주세요.');
+    return;
+  }
 
   if (!cwd) {
     showToast('작업 폴더 경로를 입력해 주세요.');
@@ -1531,8 +1704,8 @@ async function submitNewTaskForm() {
         branchName,
         title,
         epicId,
-        permissionMode,
         prompt,
+        permissionMode, model, reasoningEffort,
         images: state.newTaskImages.map((img) => img.path),
       }),
     });
@@ -1554,7 +1727,7 @@ async function submitNewTaskForm() {
       state.setup = snap.setup || null;
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
-      openDrawer(res.run.taskId);
+      openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === res.run.taskId)?.id || res.run.taskId);
     }
   } catch (err) {
     showToast(`Task 시작 실패: ${err.message}`);
@@ -1654,10 +1827,30 @@ langSelect.addEventListener('change', (e) => {
   state.lang = e.target.value || 'ko';
   localStorage.setItem('agentclef_lang', state.lang);
   applyStaticTranslations();
+  populateAgentModelControls({
+    agent: state.newTaskAgent,
+    modelSelectId: 'new-task-model',
+    customInputId: 'new-task-model-custom',
+    effortSelectId: 'new-task-effort',
+    compact: false,
+    preserveValue: true,
+  });
   renderBoard();
   if (state.selectedTaskId) {
     const cur = state.tasks.find((item) => item.id === state.selectedTaskId);
-    if (cur) renderDrawerDynamic(cur);
+    if (cur) {
+      if (cur.agent === 'Codex' || cur.agent === 'Claude') {
+        populateAgentModelControls({
+          agent: cur.agent,
+          modelSelectId: 'drawer-model',
+          customInputId: 'drawer-model-custom',
+          effortSelectId: 'drawer-effort',
+          compact: true,
+          preserveValue: true,
+        });
+      }
+      renderDrawerDynamic(cur);
+    }
   }
 });
 
@@ -1701,6 +1894,11 @@ function connectStream() {
       state.settings = snap.settings || { notifyMacOS: true };
       renderBoard();
       if (state.selectedTaskId) {
+        const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
+        if (bound && bound.id !== state.selectedTaskId) {
+          state.selectedTaskId = bound.id;
+          loadDrawerGitSummary(bound.id);
+        }
         const current = state.tasks.find((t) => t.id === state.selectedTaskId);
         if (current) {
           document.getElementById('drawer-title-text').textContent = current.title;

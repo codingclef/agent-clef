@@ -55,6 +55,17 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 - `ANTIGRAVITY_HOME`: Antigravity 홈 경로 재정의 (기본값 `~/.gemini/antigravity`)
 - `AGENTCLEF_LOOKBACK_DAYS`: 최근 며칠 이내 세션을 불러올지 (기본값 `14`)
 
+### 다른 Mac에서 실행하기
+
+Node.js 18 이상과 Git, 사용할 CLI를 설치하고 해당 CLI에 로그인하세요. Codex 기록과 Antigravity 요약 조회에는 SQLite를 지원하는 Python 3가 필요합니다. 회사 기기에서 전역 규칙 변경이나 로그인 자동 실행을 원하지 않으면 저장소를 복제한 뒤 `node src/server.mjs`로 실행하세요. 기존 원클릭 설치는 전역 규칙을 등록하고 macOS 로그인 자동 실행을 설정합니다. 터미널 열기, 알림과 로그인 자동 실행은 macOS용입니다.
+
+AgentClef에서 직접 시작한 Claude·Codex 작업은 프로세스를 재사용합니다. 외부 세션과 출처가 없는 세션은 기존처럼 요청마다 재개합니다. 로컬 CLI와 표준 입출력으로 통신하며 프롬프트와 CLI가 읽은 자료는 기존 모델 제공자에게 전달될 수 있습니다. 추가 중계 서버는 없습니다. 명령을 검토한 후 이번 요청만 승인하거나 거절하세요. 연결이 끊기면 다음 입력에서 같은 세션을 재개합니다. 결과가 불명확할 때는 변경 사항을 확인한 뒤 다시 지시하세요.
+
+- `AGENTCLEF_RESIDENT_MAX`는 상주 한도입니다. 기본 5개이며 0이면 매번 실행합니다. 모두 사용 중이거나 필요한 CLI 옵션이 없으면 일회성 실행을 사용합니다.
+- `AGENTCLEF_RESIDENT_IDLE_MINUTES`는 유휴 정리 시간입니다. 기본 30분이며 매분 확인합니다. 실행·승인 대기 중에는 정리하지 않습니다.
+
+CLI 경로나 환경변수를 바꿨다면 서버를 재시작하세요. 로그인 자동 실행은 원하는 환경에서 `npm run autostart:install`을 다시 실행해야 설정이 반영됩니다.
+
 ## 정확도 극대화 (선택 설정)
 
 ### 1. 글로벌 에이전트 규칙 (인라인 숨김 상태 태그)

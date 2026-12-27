@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  loadStore,
+  loadStore, bindLocalTask,
   createEpic,
   deleteEpic,
   updateTaskMeta,
@@ -19,7 +19,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp,
+  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -131,14 +131,20 @@ function collectKnownRepos(tasks) {
     .slice(0, 15);
 }
 
+let refreshNumber = 0;
+let lastApplied = 0;
 async function refreshState({ notifyTransitions = false } = {}) {
+  const generation = ++refreshNumber;
   const store = loadStore();
   const [{ tasks: collectedTasks, adapters }, system] = await Promise.all([
     collectAllTasks(store),
     getSystemMetrics(),
   ]);
 
+  if (generation < lastApplied) return latestSnapshot;
+  lastApplied = generation;
   const mergedCollected = collectedTasks.map((task) => {
+    observeTranscript(task);
     const liveRun = getRunState(task.id);
     const hook = hookSignals.get(task.id);
     let next = task;
@@ -155,11 +161,23 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
-    if (!liveRun) return { ...next, isManagedWorktree: isManagedWorktree(next.cwd) };
+    if (!liveRun) {
+      return { ...next, isManagedWorktree: isManagedWorktree(next.cwd) };
+    }
+    if (liveRun.approval) {
+      next = { ...next, status: 'attention', actionType: 'decision',
+        actionHighlight: '실행 승인 대기 중: ' + liveRun.approval.detail.slice(0, 120) };
+    } else if (liveRun.status === 'running' && hook?.status !== 'attention') {
+      next = { ...next, status: 'running' };
+    } else if (!next.statusOverride && !(next.acknowledgedAt >= liveRun.endedAt)
+        && next.updatedAt <= liveRun.endedAt + 1000 && (liveRun.status === 'error' || next.status === 'running')) {
+      const failed = liveRun.status === 'error';
+      next = { ...next, status: liveRun.status === 'stopped' ? 'done' : 'attention',
+        actionType: failed ? 'blocked' : 'review', actionHighlight: liveRun.error || liveRun.lastMessage };
+    }
     return {
       ...next,
       isManagedWorktree: isManagedWorktree(next.cwd),
-      status: liveRun.status === 'running' ? 'running' : next.status,
       liveRun,
     };
   });
@@ -189,7 +207,9 @@ async function refreshState({ notifyTransitions = false } = {}) {
   }
 
   for (const task of tasks) {
-    prevStatuses.set(task.id, task.status);
+    if (notifyTransitions || task.status !== 'attention' || !prevStatuses.has(task.id)) {
+      prevStatuses.set(task.id, task.status);
+    }
   }
 
   latestSnapshot = {
@@ -321,12 +341,12 @@ async function openTaskTarget(task, target) {
     }
 
     const cliCmd = task.agent === 'Codex' ? `codex resume ${safeId}` : `claude --resume ${safeId}`;
-    const fullCmd = hasValidCwd ? `cd ${shellQuote(task.cwd)} && ${cliCmd}` : cliCmd;
+    const fullCmd = `cd ${shellQuote(task.cwd || '')} && ${cliCmd}`;
     const script = `tell application "Terminal"
       activate
       do script "${escapeAppleScript(fullCmd)}"
     end tell`;
-    await runExecFile('osascript', ['-e', script]);
+    await handOff(task, () => runExecFile('osascript', ['-e', script]));
     return { ok: true, message: `터미널에서 ${task.agent} 세션을 이어서 열었습니다.` };
   }
 
@@ -414,7 +434,7 @@ const server = http.createServer(async (req, res) => {
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
-      const result = await removeManagedWorktree(task.cwd, { force: Boolean(body.force) });
+      const result = await withWorktreeLock(task.cwd, () => removeManagedWorktree(task.cwd, { force: Boolean(body.force) }));
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
     }
@@ -457,13 +477,12 @@ const server = http.createServer(async (req, res) => {
           const patch = {};
           if (record.customTitle) patch.customTitle = record.customTitle;
           if (record.epicId) patch.epicId = record.epicId;
-          if (Object.keys(patch).length > 0) {
-            updateTaskMeta(realTaskId, patch);
-          }
+          bindLocalTask(realTaskId, patch);
+          prevStatuses.set(realTaskId, 'running');
           refreshState({ notifyTransitions: false }).catch(() => {});
         },
-        onUpdate: () => {
-          refreshState({ notifyTransitions: false }).catch(() => {});
+        onUpdate: run => {
+          refreshState({ notifyTransitions: true }).catch(() => {});
         },
         onComplete: () => {
           refreshState({ notifyTransitions: true }).catch(() => {});
@@ -482,21 +501,22 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
 
-      // Wake task up from acknowledged/override state when sending a new turn
-      updateTaskMeta(taskId, { acknowledgedAt: null, statusOverride: null });
-
+      if (getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
       const run = startFollowUp(task, body.prompt, {
+        owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
         images: body.images || [],
         permissionMode: body.permissionMode || 'default',
-        onUpdate: () => {
-          // Fast live broadcast without re-polling every adapter
-          latestSnapshot = {
-            ...latestSnapshot,
-            tasks: latestSnapshot.tasks.map((t) =>
-              t.id === taskId ? { ...t, status: 'running', liveRun: getRunState(taskId) } : t
-            ),
-            updatedAt: Date.now(),
-          };
+        model: body.model || '',
+        reasoningEffort: body.reasoningEffort || '',
+        onUpdate: run => {
+          const current = latestSnapshot.tasks.find(t => t.id === taskId);
+          if (run.approval || current?.liveRun?.approval || !current) {
+            refreshState({ notifyTransitions: true }).catch(() => {});
+            return;
+          }
+          current.status = 'running';
+          current.liveRun = run;
+          latestSnapshot.updatedAt = Date.now();
           broadcastSse(latestSnapshot);
         },
         onComplete: () => {
@@ -504,8 +524,17 @@ const server = http.createServer(async (req, res) => {
         },
       });
 
+      updateTaskMeta(taskId, { acknowledgedAt: null, statusOverride: null });
+      prevStatuses.set(taskId, 'running');
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 202, { run });
+    }
+
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/approval')) {
+      const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/approval'.length));
+      const { token, allow } = await readJsonBody(req);
+      answerApproval(taskId, token, allow);
+      return sendJson(res, 200, { ok: true });
     }
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/stop')) {
@@ -567,7 +596,7 @@ const server = http.createServer(async (req, res) => {
 
 await refreshState({ notifyTransitions: false });
 
-setInterval(() => {
+const pollTimer = setInterval(() => {
   refreshState({ notifyTransitions: true }).catch(() => {});
 }, POLL_INTERVAL_MS);
 
@@ -578,3 +607,12 @@ server.listen(PORT, '127.0.0.1', () => {
     .join(' · '));
   console.log(`  Press Ctrl+C to stop.\n`);
 });
+
+function closeServer() {
+  clearInterval(pollTimer);
+  server.close();
+  for (const client of sseClients) client.end();
+  shutdown().catch(console.error);
+}
+process.once('SIGTERM', closeServer);
+process.once('SIGINT', closeServer);

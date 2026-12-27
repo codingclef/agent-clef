@@ -14,7 +14,7 @@ import {
   formatLogTime,
 } from './utils.mjs';
 
-const CLAUDE_HOME = process.env.CLAUDE_HOME || path.join(os.homedir(), '.claude');
+const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const CLAUDE_SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
 const CLAUDE_NON_APPROVAL_TOOLS = new Set([
   'TodoWrite',
@@ -293,6 +293,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     });
 
     tasks.push({
+      [Symbol.for('clef.transcript')]: file.path,
       id: `claude:${sessionId}`,
       rawId: sessionId,
       agent: 'Claude',

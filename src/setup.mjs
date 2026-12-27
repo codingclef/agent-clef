@@ -49,8 +49,9 @@ function getAgentRuleTargets(homeDir = os.homedir()) {
   const codexHome = process.env.CODEX_HOME && homeDir === os.homedir()
     ? process.env.CODEX_HOME
     : path.join(homeDir, '.codex');
-  const claudeHome = process.env.CLAUDE_HOME && homeDir === os.homedir()
-    ? process.env.CLAUDE_HOME
+  const configuredClaude = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR;
+  const claudeHome = configuredClaude && homeDir === os.homedir()
+    ? configuredClaude
     : path.join(homeDir, '.claude');
   const antigravityHome = process.env.ANTIGRAVITY_HOME && homeDir === os.homedir()
     ? process.env.ANTIGRAVITY_HOME

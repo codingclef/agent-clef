@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+import { SessionManager, conflict, terminate } from './session-manager.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,9 +7,154 @@ import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
 
+const pool = new SessionManager();
+const blockedRoots = new Set();
+const handingOff = new Map();
+const supported = new Map();
+
+function inside(root, dir) {
+  const rel = path.relative(root, dir);
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
+function checkedFolder(folder) {
+  if (!folder || !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+    throw conflict('원래 작업 폴더를 찾을 수 없습니다.');
+  }
+  const real = fs.realpathSync(folder);
+  if (pool.closing || [...blockedRoots].some(root => inside(root, real))) throw conflict('작업 폴더 정리 중입니다.');
+  return real;
+}
+
+export async function withWorktreeLock(folder, remove) {
+  const root = checkedFolder(folder);
+  if ([...handingOff.values()].some(dir => inside(root, dir)) ||
+      [...blockedRoots].some(dir => inside(root, dir)) ||
+      [...runs.values()].some(r => r.status === 'running' && inside(root, r.cwd))) {
+    throw conflict('사용 중인 작업 폴더입니다.');
+  }
+  blockedRoots.add(root);
+  try {
+    await Promise.all([...pool.sessions].filter(s => inside(root, s.cwd)).map(s => pool.retire(s)));
+    return await remove();
+  } finally { blockedRoots.delete(root); }
+}
+
+export async function handOff(task, open) {
+  const cwd = checkedFolder(task.cwd);
+  if (handingOff.has(task.id) || runs.get(task.id)?.status === 'running') throw conflict('먼저 실행을 중단해 주세요.');
+  handingOff.set(task.id, cwd);
+  try {
+    const s = pool.find(task.id);
+    if (s) await pool.retire(s);
+    checkedFolder(cwd);
+    return await open();
+  } finally { handingOff.delete(task.id); }
+}
+
+export function answerApproval(id, token, allow) {
+  pool.answer(runs.get(id)?.resident, token, allow);
+}
+
+function transcriptStamp(file) {
+  let stat;
+  try { stat = file && fs.statSync(file, { throwIfNoEntry: false }); }
+  catch { return 'unavailable'; }
+  return stat ? [stat.ino, stat.size, stat.mtimeMs].join(':') : null;
+}
+
+export function observeTranscript(task) {
+  const s = pool.find(task.id);
+  if (!s) return;
+  s.file = task[Symbol.for('clef.transcript')];
+  if (!s.turn && s.file && s.stamp === undefined) s.stamp = transcriptStamp(s.file);
+}
+
+export function shutdown() {
+  for (const record of new Set(runs.values())) {
+    if (record.status === 'running') stopFollowUp(record.boundTaskId || record.taskId);
+  }
+  return pool.shutdown();
+}
+
+async function canStay(cmd) {
+  if (!supported.has(cmd)) {
+    const claude = cmd === 'claude';
+    supported.set(cmd, execFileAsync(cmd, claude ? ['--help'] : ['app-server','--help'])
+      .then(({stdout}) => claude ? stdout.includes('--input-format') && stdout.includes('--permission-prompt-tool')
+        : stdout.includes('stdio://')).catch(() => false));
+  }
+  return supported.get(cmd);
+}
+
+function launch(record, cmd, args, imagePaths, options, callbacks) {
+  const { onUpdate, onComplete, onSessionBound, permissionMode, owned } = callbacks;
+  const text = buildFinalPrompt(record.prompt, record.agent, imagePaths);
+  record.permissionMode = permissionMode;
+  const { rawId, agent, model, reasoningEffort, cwd } = record;
+  const spec = { rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
+  let timer;
+  const update = () => {
+    if (!timer) timer = setTimeout(() => {
+      timer = null;
+      if (record.status === 'running') onUpdate?.(serializeRun(record));
+    }, 200);
+  };
+  function finish(error, outcome) {
+    if (record.status !== 'running') return;
+    clearTimeout(timer);
+    if (record.resident) record.resident.stamp = record.resident.file ?
+      transcriptStamp(record.resident.file) : undefined;
+    record.resident = null;
+    record.approval = null;
+    record.endedAt = Date.now();
+    record.status = outcome || (record.stoppedByUser ? 'stopped' : error ? 'error' : 'done');
+    if (record.status === 'error') record.error = String(error);
+    pushLog(record, record.status === 'stopped' ? '⏹ 중단됨' : error || '✅ 응답 완료');
+    onComplete?.(serializeRun(record));
+  }
+  function once() {
+    checkedFolder(record.cwd);
+    const child = spawn(cmd, args, { cwd: record.cwd, stdio: 'pipe', detached: process.platform !== 'win32' });
+    record.child = child;
+    attachProcessListeners(record, child, cmd, callbacks);
+    child.stdin.on('error', e => { record.error = e.message; });
+    child.stdin.end(text);
+  }
+  const turn = {
+    spec, finish, once,
+    stopped: () => record.stoppedByUser,
+    attach: s => { record.resident = s; },
+    bind: id => bindSessionIfNeeded(record, id, onSessionBound),
+    approval: view => { record.approval = view; onUpdate?.(serializeRun(record)); },
+    chunk: text => { record.lastMessage = text; update(); },
+    log: (line, final) => {
+      if (final) record.lastMessage = line;
+      pushLog(record, line);
+      update();
+    },
+    claude: msg => {
+      parseClaudeJsonLine(record, JSON.stringify(msg), onSessionBound);
+      update();
+    },
+  };
+  runs.set(record.taskId, record);
+  async function start() {
+    const resident = (owned && await canStay(cmd));
+    if (record.stoppedByUser || pool.closing) return finish('중단됨');
+    checkedFolder(record.cwd);
+    const previous = pool.find(record.taskId);
+    if (previous?.file && (previous.stamp === 'unavailable' || previous.stamp !== transcriptStamp(previous.file))) previous.dirty = true;
+    if (resident) await pool.run(turn);
+    else once();
+  }
+  start().catch(e => finish(e.message));
+  return serializeRun(record);
+}
+
 const runs = new Map(); // taskId -> internal run record
 const MAX_LOG_LINES = 80;
-const UPLOADS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../data/uploads');
+const UPLOADS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data/uploads');
 
 function sanitizeImagePaths(images) {
   if (!Array.isArray(images)) return [];
@@ -110,6 +257,7 @@ function bindSessionIfNeeded(record, sessionId, onSessionBound) {
   const prefix = record.agent === 'Codex' ? 'codex' : 'claude';
   record.boundTaskId = `${prefix}:${sessionId}`;
   record.rawId = sessionId;
+  runs.delete(record.taskId);
   runs.set(record.boundTaskId, record);
   onSessionBound?.(record.boundTaskId, record);
 }
@@ -221,6 +369,9 @@ export function serializeRun(record) {
   return {
     taskId: record.boundTaskId || record.taskId,
     agent: record.agent,
+    temporaryId: record.isNewTask ? record.taskId : null,
+    permissionMode: record.permissionMode,
+    approval: record.approval || null,
     prompt: record.prompt,
     status: record.status,
     startedAt: record.startedAt,
@@ -242,16 +393,18 @@ export function getPendingNewTasks(existingTaskIds) {
   const seenRecords = new Set();
 
   for (const record of runs.values()) {
-    if (!record.isNewTask || seenRecords.has(record)) continue;
+    if (seenRecords.has(record)) continue;
     seenRecords.add(record);
 
     // Once the real adapter has picked up the bound session, drop the synthetic card
-    if (record.boundTaskId && existingTaskIds.has(record.boundTaskId)) {
+    if (existingTaskIds.has(record.boundTaskId || record.taskId)) {
+      record.observed = true;
       continue;
     }
 
+    if (record.observed && record.status !== 'running') continue;
     const status =
-      record.status === 'running'
+      record.approval ? 'attention' : record.status === 'running'
         ? 'running'
         : record.status === 'error' || record.status === 'done'
           ? 'attention'
@@ -262,7 +415,7 @@ export function getPendingNewTasks(existingTaskIds) {
       : record.error || '새 세션을 시작하고 있습니다...';
 
     out.push({
-      id: record.taskId,
+      id: record.boundTaskId || record.taskId,
       rawId: record.rawId || record.taskId,
       agent: record.agent,
       title: record.title,
@@ -270,8 +423,8 @@ export function getPendingNewTasks(existingTaskIds) {
       customTitle: null,
       summary,
       fullSummary: record.lastMessage || summary,
-      actionType: record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
-      actionHighlight:
+      actionType: record.approval ? 'decision' : record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
+      actionHighlight: record.approval ? '실행 승인 대기 중: ' + record.approval.detail.slice(0, 120) :
         status === 'running'
           ? record.logs[record.logs.length - 1]?.replace(/^\[[^\]]+\]\s*/, '') || '새 세션 실행 중...'
           : summary,
@@ -302,7 +455,7 @@ export function getPendingNewTasks(existingTaskIds) {
 function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, onComplete } = {}) {
   let notifyTimer = null;
   const scheduleUpdate = () => {
-    if (notifyTimer || !onUpdate) return;
+    if (record.status !== 'running' || notifyTimer || !onUpdate) return;
     notifyTimer = setTimeout(() => {
       notifyTimer = null;
       onUpdate(serializeRun(record));
@@ -359,6 +512,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
       clearTimeout(notifyTimer);
       notifyTimer = null;
     }
+    if (record.status !== 'running') return;
     if (stdoutBuf.trim()) {
       if (record.agent === 'Codex') {
         parseCodexJsonLine(record, stdoutBuf.trim(), onSessionBound);
@@ -390,7 +544,52 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 }
 
+const CODEX_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh']);
+const CLAUDE_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+export function sanitizeModelOption(model) {
+  const clean = String(model || '').trim();
+  if (!clean) return '';
+  if (clean.length > 100 || !/^[a-zA-Z0-9._:@/-]+$/.test(clean) || clean.startsWith('-')) {
+    const err = new Error('유효한 모델 이름을 입력해 주세요. (영문, 숫자, ., _, :, /, - 만 허용)');
+    err.statusCode = 400;
+    throw err;
+  }
+  return clean;
+}
+
+export function sanitizeReasoningEffort(agent, effort) {
+  const clean = String(effort || '').trim().toLowerCase();
+  if (!clean) return '';
+  const allowed = agent === 'Codex' ? CODEX_EFFORT_LEVELS : CLAUDE_EFFORT_LEVELS;
+  if (!allowed.has(clean)) {
+    const err = new Error(`${agent}에서 지원하지 않는 추론 레벨입니다: ${clean}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return clean;
+}
+
+export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '' } = {}) {
+  const cleanModel = sanitizeModelOption(model);
+  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort);
+  const args = [];
+
+  if (agent === 'Codex') {
+    if (cleanModel) args.push('-m', cleanModel);
+    if (cleanEffort) args.push('-c', `model_reasoning_effort="${cleanEffort}"`);
+  } else if (agent === 'Claude') {
+    if (cleanModel) args.push('--model', cleanModel);
+    if (cleanEffort) args.push('--effort', cleanEffort);
+  }
+
+  return { args, model: cleanModel, reasoningEffort: cleanEffort };
+}
+
 function buildPermissionArgs(agent, permissionMode = 'default') {
+  if (!['default', 'workspace_auto', 'readonly'].includes(permissionMode)) {
+    throw Object.assign(new Error('유효한 권한 모드를 선택해 주세요.'), { statusCode: 400 });
+  }
   if (permissionMode === 'workspace_auto') {
     return agent === 'Codex'
       ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"']
@@ -398,13 +597,25 @@ function buildPermissionArgs(agent, permissionMode = 'default') {
   }
   if (permissionMode === 'readonly') {
     return agent === 'Codex'
-      ? ['-c', 'sandbox_mode="read-only"']
+      ? ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
       : ['--permission-mode', 'plan'];
   }
   return [];
 }
 
-export function startFollowUp(task, prompt, { images = [], permissionMode = 'default', onUpdate, onComplete } = {}) {
+function formatRunOptionsSuffix({ model, reasoningEffort }) {
+  const parts = [];
+  if (model) parts.push(`모델: ${model}`);
+  if (reasoningEffort) parts.push(`추론: ${reasoningEffort}`);
+  return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
+}
+
+export function startFollowUp(
+  task,
+  prompt,
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, owned = false } = {}
+) {
+  if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
   if (existing && existing.status === 'running') {
     const err = new Error('이미 이 세션에서 후속 작업이 실행 중입니다.');
@@ -413,7 +624,7 @@ export function startFollowUp(task, prompt, { images = [], permissionMode = 'def
   }
 
   if (task.agent !== 'Codex' && task.agent !== 'Claude') {
-    const err = new Error('후속 프롬프트 전송은 현재 Codex와 Claude 세션에서 지원됩니다.');
+    const err = new Error('이 세션은 대시보드에서 후속 지시를 지원하지 않습니다.');
     err.statusCode = 400;
     throw err;
   }
@@ -433,21 +644,29 @@ export function startFollowUp(task, prompt, { images = [], permissionMode = 'def
   }
 
   const imagePaths = sanitizeImagePaths(images);
-  const cwd = task.cwd && fs.existsSync(task.cwd) ? task.cwd : process.cwd();
+  const cwd = checkedFolder(task.cwd);
   const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const permArgs = buildPermissionArgs(task.agent, permissionMode);
+  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort });
   const args =
     task.agent === 'Codex'
-      ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...permArgs, ...codexImgArgs, safeId, '-']
-      : ['-p', '--resume', safeId, '--output-format', 'stream-json', '--verbose', ...permArgs];
+      ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, safeId, '-']
+      : ['-p', '--resume', safeId, '--output-format', 'stream-json', '--verbose', ...modelOpt.args, ...permArgs];
 
   const record = {
     taskId: task.id,
+    title: task.title,
+    repo: task.repo,
+    branch: task.branch,
+    epicId: task.epicId,
+    cwd,
     isNewTask: false,
     boundTaskId: null,
     rawId: safeId,
     agent: task.agent,
+    model: modelOpt.model || null,
+    reasoningEffort: modelOpt.reasoningEffort || null,
     prompt: trimmedPrompt,
     status: 'running',
     startedAt: Date.now(),
@@ -464,25 +683,10 @@ export function startFollowUp(task, prompt, { images = [], permissionMode = 'def
   if (imagePaths.length > 0) {
     pushLog(record, `📎 이미지 ${imagePaths.length}장 첨부됨`);
   }
-  pushLog(record, `▶ ${cmd} 실행 시작...`);
-  runs.set(task.id, record);
-
-  const child = spawn(cmd, args, {
-    cwd,
-    env: process.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
+  pushLog(record, `▶ ${cmd} 실행 시작...${formatRunOptionsSuffix(modelOpt)}`);
+  return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
+    onUpdate, onComplete, permissionMode, owned,
   });
-  record.child = child;
-
-  try {
-    child.stdin.write(buildFinalPrompt(trimmedPrompt, task.agent, imagePaths));
-    child.stdin.end();
-  } catch {
-    // handled by error/close
-  }
-
-  attachProcessListeners(record, child, cmd, { onUpdate, onComplete });
-  return serializeRun(record);
 }
 
 export async function startNewTask(
@@ -496,14 +700,18 @@ export async function startNewTask(
     branchName = '',
     images = [],
     permissionMode = 'default',
+    model = '',
+    reasoningEffort = '',
   },
   { onSessionBound, onUpdate, onComplete } = {}
 ) {
   if (agent !== 'Codex' && agent !== 'Claude') {
-    const err = new Error('새 Task 실행은 Codex 또는 Claude를 선택해 주세요.');
+    const err = new Error('Codex 또는 Claude를 선택해 주세요.');
     err.statusCode = 400;
     throw err;
   }
+
+  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort });
 
   const expandedCwd = expandHome(cwd);
   if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {
@@ -519,20 +727,20 @@ export async function startNewTask(
     throw err;
   }
 
-  let execCwd = expandedCwd;
+  const permArgs = buildPermissionArgs(agent, permissionMode);
+  let execCwd = checkedFolder(expandedCwd);
   if (useWorktree) {
-    execCwd = await createIsolatedWorktree(expandedCwd, branchName);
+    execCwd = checkedFolder(await createIsolatedWorktree(execCwd, branchName));
   }
 
   const imagePaths = sanitizeImagePaths(images);
   const gitInfo = getGitInfo(execCwd);
   const cmd = agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
-  const permArgs = buildPermissionArgs(agent, permissionMode);
   const args =
     agent === 'Codex'
-      ? ['exec', '--json', '--skip-git-repo-check', ...permArgs, ...codexImgArgs, '-']
-      : ['-p', '--output-format', 'stream-json', '--verbose', ...permArgs];
+      ? ['exec', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, '-']
+      : ['-p', '--output-format', 'stream-json', '--verbose', ...modelOpt.args, ...permArgs];
 
   const tempId = `new:${crypto.randomBytes(6).toString('hex')}`;
   const cleanTitle = String(title || '').trim() || truncate(stripMarkdown(trimmedPrompt), 90);
@@ -543,6 +751,8 @@ export async function startNewTask(
     boundTaskId: null,
     rawId: null,
     agent,
+    model: modelOpt.model || null,
+    reasoningEffort: modelOpt.reasoningEffort || null,
     cwd: execCwd,
     repo: gitInfo.repo,
     branch: gitInfo.branch,
@@ -568,41 +778,30 @@ export async function startNewTask(
   if (imagePaths.length > 0) {
     pushLog(record, `📎 이미지 ${imagePaths.length}장 첨부됨`);
   }
-  pushLog(record, `▶ ${cmd} 새 세션 시작...`);
-  runs.set(tempId, record);
-
-  const child = spawn(cmd, args, {
-    cwd: execCwd,
-    env: process.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
+  pushLog(record, `▶ ${cmd} 새 세션 시작...${formatRunOptionsSuffix(modelOpt)}`);
+  return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
+    onSessionBound, onUpdate, onComplete, permissionMode, owned: true,
   });
-  record.child = child;
-
-  try {
-    child.stdin.write(buildFinalPrompt(trimmedPrompt, agent, imagePaths));
-    child.stdin.end();
-  } catch {
-    // handled by error/close
-  }
-
-  attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, onComplete });
-  return serializeRun(record);
 }
 
 export function stopFollowUp(taskId) {
-  const record = runs.get(taskId);
-  if (!record || record.status !== 'running' || !record.child) {
+  const record = runs.get(taskId) || [...runs.values()].find(r => r.taskId === taskId);
+  if (!record || record.status !== 'running') {
     return { stopped: false, reason: '실행 중인 작업이 없습니다.' };
   }
 
   record.stoppedByUser = true;
+  if (record.resident) pool.stop(record.resident);
+  if (!record.child) return { stopped: true };
   const child = record.child;
   try {
-    child.kill('SIGTERM');
+    terminate(child, 'SIGTERM');
     setTimeout(() => {
       if (record.child === child && record.status === 'running') {
         try {
-          child.kill('SIGKILL');
+          terminate(child, 'SIGKILL');
+          child.stdout.destroy();
+          child.stderr.destroy();
         } catch {
           // ignore
         }

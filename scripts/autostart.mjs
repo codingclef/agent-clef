@@ -23,9 +23,15 @@ export function buildLaunchAgentPlist({
   projectRoot = PROJECT_ROOT,
   port = Number(process.env.PORT || 4173),
   envPath = process.env.PATH || '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+  env = process.env,
   logPath = LOG_PATH,
 } = {}) {
   const serverScript = path.join(projectRoot, 'src', 'server.mjs');
+  const extra = ['CODEX_HOME', 'CLAUDE_HOME', 'CLAUDE_CONFIG_DIR', 'ANTIGRAVITY_HOME',
+    'AGENTCLEF_LOOKBACK_DAYS', 'AGENTCLEF_RESIDENT_MAX', 'AGENTCLEF_RESIDENT_IDLE_MINUTES']
+    .filter(key => env[key])
+    .map(key => `    <key>${key}</key>\n    <string>${xmlEscape(env[key])}</string>`)
+    .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -45,6 +51,7 @@ export function buildLaunchAgentPlist({
     <string>${port}</string>
     <key>PATH</key>
     <string>${xmlEscape(envPath)}</string>
+${extra}
   </dict>
   <key>RunAtLoad</key>
   <true/>
