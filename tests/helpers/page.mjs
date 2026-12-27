@@ -358,6 +358,8 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
     confirm: () => page.confirmAnswer,
     setTimeout: (fn, ms = 0) => { timers.push({ id: ++clock, fn, at: page.now + ms }); return clock; },
     clearTimeout: (id) => { timers = timers.filter((timer) => timer.id !== id); },
+    setInterval: (fn, every = 0) => { timers.push({ id: ++clock, fn, every, at: page.now + every }); return clock; },
+    clearInterval: (id) => env.clearTimeout(id),
     Option: function Option(text = '', value = text) {
       const el = document.createElement('option');
       el.textContent = text;
@@ -475,6 +477,7 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
       page.now += ms;
       const due = timers.filter((timer) => timer.at <= page.now);
       timers = timers.filter((timer) => timer.at > page.now);
+      for (const timer of due) if (timer.every) timers.push({ ...timer, at: page.now + timer.every });
       for (const timer of due.sort((a, b) => a.at - b.at)) timer.fn();
       await settle();
     },
@@ -490,32 +493,37 @@ async function runScripts(t, document, env) {
   const fileOf = (el) => path.join(PUBLIC_DIR, el.getAttribute('src').replace(/[?#].*$/, ''));
   const modules = scripts.filter((el) => el.type === 'module');
   const context = vm.createContext(env);
+  const declared = (code) => [...code.matchAll(/^(?:export )?(?:const|let|class|(?:async )?function) (\w+)/gm)].map((m) => m[1]);
+  const shared = {};
   for (const el of scripts.filter((s) => !modules.includes(s))) {
-    vm.runInContext(el.hasAttribute('src') ? fs.readFileSync(fileOf(el), 'utf8') : el.textContent, context, {
-      filename: el.getAttribute('src') || 'inline script',
-    });
+    const code = el.hasAttribute('src') ? fs.readFileSync(fileOf(el), 'utf8') : el.textContent;
+    vm.runInContext(code, context, { filename: el.getAttribute('src') || 'inline script' });
+    // Modules can read what a classic script declares at its top level.
+    for (const name of declared(code)) shared[name] = vm.runInContext(name, context);
   }
   if (modules.length === 0) return;
 
   // Modules cannot run in a vm context without a Node flag. Give every page its own copy instead,
   // with the page globals bound on the first line so parallel pages never share state.
   const id = ++pageCount;
-  pages[id] = env;
+  pages[id] = { ...env, ...shared };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentclef-page-'));
   t.after(() => {
     delete pages[id];
     fs.rmSync(dir, { recursive: true, force: true });
   });
   fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
-  const names = Object.keys(env).filter((name) => /^[a-zA-Z]+$/.test(name));
   const copy = (from, to) => {
     fs.mkdirSync(to, { recursive: true });
     for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
       const source = path.join(from, entry.name);
       if (entry.isDirectory()) copy(source, path.join(to, entry.name));
       else if (/\.m?js$/.test(entry.name)) {
+        const code = fs.readFileSync(source, 'utf8');
+        const own = new Set(declared(code));
+        const names = Object.keys(pages[id]).filter((name) => /^\w+$/.test(name) && !own.has(name));
         fs.writeFileSync(path.join(to, entry.name),
-          `const { ${names.join(', ')} } = globalThis.__agentclefTestPages[${id}]; ${fs.readFileSync(source, 'utf8')}`);
+          `const { ${names.join(', ')} } = globalThis.__agentclefTestPages[${id}]; ${code}`);
       }
     }
   };

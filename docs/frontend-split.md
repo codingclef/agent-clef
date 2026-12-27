@@ -55,9 +55,12 @@
 | `public/app/drawer.js` | 상세 창, 승인, Git, 후속 지시, 상세 창 이벤트 | state, common, controls (병합 뒤 request) | 720줄 |
 | `public/app/board.js` | 상단 수치, 카드, 보드 보기, 확인·대기 | state, common, drawer | 440줄 |
 | `public/app/dialogs.js` | 새 작업 창, Epic 창과 그 이벤트 | state, common, controls, board, drawer | 260줄 |
+| `public/schedule-ui.js` | 예약 봇 창. PR #4에서 추가되며 위치와 이름을 유지한다 | state, common, controls, drawer, schedule-clock | 324줄 |
 | `public/app.js` | 시작점. 상단 이벤트, 언어·테마, 첫 조회, SSE | 위 전부 | 200줄 |
 
 3번 작업의 질문·계획 응답 화면은 약 230줄이고 독립적이다. 병합 뒤 `public/app/request.js`로 나누고 `drawer.js`만 가져다 쓴다. 이보다 더 나누지 않는다.
+
+PR #4의 `public/schedule-clock.js`는 서버(`src/scheduler.mjs`)도 가져다 쓴다. 옮기거나 브라우저 기능을 넣지 않는다.
 
 ### 규칙
 
@@ -73,6 +76,8 @@
 
 모듈 안의 함수는 `window`에서 보이지 않는다. 현재 HTML의 인라인 코드는 PR 링크의 `event.stopPropagation()`뿐이라 문제없다.
 
+예약 봇은 다르다. `schedule-ui.js`는 이미 모듈이지만 `app.js`의 전역 이름 8개(`state`, `t`, `escapeHtml`, `api`, `showToast`, `openDrawer`, `AGENT_MODEL_OPTIONS`, `AGENT_EFFORT_OPTIONS`)를 가져오기 없이 쓴다. `app.js`만 모듈로 바꾸면 `escapeHtml is not defined` 오류로 예약 창이 열리지 않는다. 그래서 4장 1단계에서 `app.js`가 이 이름을 내보내고 `schedule-ui.js`가 가져오게 한다. `app.js`는 이 단계에서 `schedule-ui.js`를 가져오지 않으므로 순환하지 않는다. PR #4 복사본에서 이렇게 바꿔 Chrome으로 열었고, 예약 목록과 새 예약 창이 오류 없이 열렸다.
+
 ### 서버
 
 `src/server.mjs`는 수정할 필요가 없다. 하위 폴더 파일을 `application/javascript`로 제공하고 캐시를 막는다. `state`, `api`, `t`를 `public/app/`으로 나눈 임시 복사본을 실제 서버와 Chromium 기반 브라우저에서 열어 확인했다. 보드 표시, 상세 창, 4초 갱신 중 입력 유지, 언어 전환이 동작했고 콘솔 오류가 없었다. Safari와 Firefox에서는 확인하지 않았다.
@@ -87,8 +92,13 @@
 | 3번 Claude 질문·계획 | `claude/claude-interaction-0a299a` | 카드, 승인 앞의 새 함수들, 상세 창, 첫 조회 |
 | 모델 목록 동적화 | `claude/dynamic-models-743a3d` | 모델 상수, `populateAgentModelControls`, 새 조회 `/api/models` |
 | Antigravity CLI | `feat/antigravity-cli` | 모델 선택, 이미지 첨부, 카드, 보드, 상세 창, 새 작업 전송 |
+| 예약 봇 (PR #4) | `feat/scheduler` | 상태 복사 3곳, 보드, 승인, 상세 창 열기·갱신·닫기, 실행 중단 |
 
-예약 봇(`feat/scheduler`)은 확인 시점에 화면 변경이 없었다. 시작 전에 다시 확인한다.
+예약 봇은 `d223601`을 기준으로 확인했다. 병합할 때 다음을 확인한다.
+
+- 모델 목록 작업(PR #5)은 예약 창이 쓰는 `AGENT_MODEL_OPTIONS`와 `AGENT_EFFORT_OPTIONS`를 없앤다. Git은 충돌로 표시하지 않지만 예약 편집 창이 열리지 않으므로 새 모델 목록을 쓰도록 바꿔야 한다. 그 뒤에는 위의 전역 이름 목록도 다시 확인한다.
+- Antigravity 브랜치와는 `app.js`에서 충돌한다. `styles.css`는 2번, 3번, 모델 목록 작업과 각각 충돌한다.
+- `state.schedules`를 상태 복사 3곳에 추가했다. `applySnapshot`으로 합칠 때 빠뜨리지 않는다.
 
 추가 조건:
 
@@ -104,7 +114,7 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 
 한 단계를 한 커밋으로 한다. 옮기는 커밋에서는 이름과 내용을 바꾸지 않는다. `export`와 `import`, 이벤트를 `init` 함수로 감싸는 것만 허용한다. 중복 제거는 따로 커밋한다.
 
-1. `index.html`에서 `app.js`를 모듈로 바꾼다. 코드는 옮기지 않는다.
+1. `index.html`에서 `app.js`를 모듈로 바꾼다. 코드는 옮기지 않는다. 예약 봇이 병합되어 있으면 같은 커밋에서 `app.js`의 이름 8개를 내보내고 `schedule-ui.js`가 `./app.js`에서 가져오게 한다. 코드를 옮길 때마다 이 가져오기 경로도 새 파일로 바꾼다.
 2. `state.js`를 만든다.
 3. 상태 복사 3곳을 `applySnapshot`으로 합친다.
 4. `common.js`를 옮긴다.
@@ -112,14 +122,15 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 6. `openDrawer`의 중복 렌더링을 지운다.
 7. `request.js`(3번 작업이 병합된 경우), `drawer.js` 순서로 옮긴다.
 8. `board.js`를 옮긴다.
-9. `dialogs.js`를 옮기고 `app.js`에 시작 코드만 남았는지 확인한다.
+9. `dialogs.js`를 옮긴다.
+10. `schedule-ui.js`의 최상위 실행 코드를 `initSchedules()`로 감싸 `app.js`가 부르게 하고, `index.html`의 별도 script를 지운다. `app.js`에 시작 코드만 남았는지 확인한다.
 
 ### 단계마다 확인할 것
 
 1. `npm test`
 2. `git diff --color-moved=dimmed-zebra HEAD~1`로 옮긴 줄 외에 바뀐 곳이 없는지 확인
 3. 임시 HOME과 앱 복사본을 비어 있는 포트에서 열어 콘솔 오류 확인
-4. 1, 7, 9단계 뒤에는 아래 수동 확인 목록 전체 확인
+4. 1, 7, 10단계 뒤에는 아래 수동 확인 목록 전체 확인
 
 ### 되돌리는 방법
 
@@ -139,7 +150,7 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 | `base.css` | 기본값, 유틸리티, 버튼, 입력창, 배지, 상태 점, 창 틀, 토스트, 애니메이션. 상세 창과 새 작업 창이 함께 쓰는 `.drawer-section`, `.field-label`, `.image-chip` | 284줄 |
 | `board.css` | 상단, 필터, 보드 안내줄, 카드, 이 화면의 반응형 규칙 | 603줄 |
 | `drawer.css` | 상세 창, 승인·질문, Git diff, 후속 지시 | 302줄 |
-| `dialogs.css` | 새 작업 창, 새 Epic 창 | 50줄 |
+| `dialogs.css` | 새 작업 창, 새 Epic 창, 예약 봇 창 | 50줄 (예약 봇 제외) |
 
 - 두 화면 이상에서 쓰는 규칙만 `base.css`에 둔다. 반응형 규칙은 해당 화면의 파일에 둔다.
 - 글자 크기와 간격 변수는 아직 없다. 이동할 때 새로 만들지 않고, 값을 정리하는 별도 작업에서 `tokens.css`에 추가한다.
@@ -153,6 +164,7 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 | 3번 | | | `.request-*` | |
 | 모델 목록 | `.model-note*` | | | `.modal-two-col > .model-note` |
 | Antigravity | `.agy-note`, `.image-chip-list[hidden]` | | | `.agent-toggle*`, `#new-task-modal` |
+| 예약 봇 | | `.topbar-primary-actions`의 460px 규칙 | | `.schedule-pane*`, `#schedule-form*` |
 
 2번과 3번은 둘 다 `styles.css` 끝에 규칙을 추가해 병합할 때 충돌한다. 양쪽 규칙을 모두 남기면 된다. 두 작업은 `app.js`에서도 충돌한다.
 
@@ -224,7 +236,7 @@ Node와 컴퓨터에 설치된 Chrome만 쓴다. 개발 중에만 하는 확인�
 | 설치된 Chrome을 직접 조종 | 실제와 가장 가까움 | 브라우저가 없는 컴퓨터에서 실행할 수 없음. 느리고 연결 코드를 직접 만들어야 함 |
 | jsdom, Playwright | 기능이 많음 | npm 패키지 금지 원칙에 맞지 않음 |
 
-`node:vm`에서 ES 모듈을 실행하려면 별도 Node 옵션이 필요하다. 그래서 모듈로 된 앱은 임시 폴더에 복사해 일반 `import`로 불러온다. 일반 script와 모듈을 같은 테스트로 검사하므로 분리할 때 테스트를 고칠 필요가 없다. 이 방식에서 앱 코드는 브라우저 기능을 `window.이름` 또는 `이름`으로 써야 하며 `globalThis.이름`은 지원하지 않는다.
+`node:vm`에서 ES 모듈을 실행하려면 별도 Node 옵션이 필요하다. 그래서 모듈로 된 앱은 임시 폴더에 복사해 일반 `import`로 불러온다. 일반 script, 모듈, 예약 봇처럼 둘을 함께 쓰는 화면을 같은 테스트로 검사하므로 분리할 때 테스트를 고칠 필요가 없다. 이 방식에서 앱 코드는 브라우저 기능을 `window.이름` 또는 `이름`으로 써야 하며 `globalThis.이름`은 지원하지 않는다.
 
 다른 앱 복사본을 검사하려면 다음처럼 실행한다.
 
@@ -261,6 +273,7 @@ SSE 처리 코드는 화면을 그리다 난 오류도 숨긴다. 갱신 뒤 화
 - [ ] 알림 테스트, 폴더·터미널 열기, 세션 이어하기, 경로 복사
 - [ ] Worktree 정리와 강제 정리 확인 창, Epic 삭제 확인 창
 - [ ] 글로벌 규칙 자동 등록과 배너 닫기, CPU·RAM 표시
+- [ ] 예약 봇: 목록과 기록, 새 예약·수정·복제, 실행 중지, Task 열기, 언어 변경
 - [ ] 서버를 껐다 켰을 때 다시 연결됨
 - [ ] Safari와 Firefox에서 첫 화면이 열림
 
