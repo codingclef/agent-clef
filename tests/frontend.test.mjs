@@ -2,11 +2,19 @@
 // between files. Fixed wording is avoided: other work may change it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openPage } from './helpers/page.mjs';
+import { openPage as open } from './helpers/page.mjs';
 
 const HOUR = 3600_000;
 const T0 = Date.now() - HOUR;
 const HANGUL = /[가-힣]/;
+
+// The model list is moving from app.js to the server; answer it so both versions can be checked.
+const EFFORTS = ['low', 'high'];
+const models = { status: 'ok', defaultEfforts: EFFORTS, models: [{ value: 'model-a', label: 'Model A', efforts: EFFORTS }] };
+const openPage = (t, { routes, ...options }) => open(t, {
+  ...options,
+  routes: { 'GET /api/models?agent=Codex': models, 'GET /api/models?agent=Claude': models, ...routes },
+});
 
 function task(id, over = {}) {
   return {

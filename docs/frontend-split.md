@@ -1,4 +1,4 @@
-# `public/app.js` 분리 설계
+# `public/app.js`와 `public/styles.css` 분리 설계
 
 기준 커밋: `8a9fd5e` (2026-12-27). 아직 코드를 옮기지 않았다. 아래 "시작 조건"이 모두 맞을 때 실행한다.
 
@@ -85,7 +85,7 @@
 |---|---|---|
 | 2번 상태 신뢰도 | `claude/status-reliability-864f36` | `api`, 상단 수치, 카드, 상세 창, 후속 지시 전송 |
 | 3번 Claude 질문·계획 | `claude/claude-interaction-0a299a` | 카드, 승인 앞의 새 함수들, 상세 창, 첫 조회 |
-| 모델 목록 동적화 | `claude/dynamic-models-743a3d` | 모델 상수, `populateAgentModelControls` |
+| 모델 목록 동적화 | `claude/dynamic-models-743a3d` | 모델 상수, `populateAgentModelControls`, 새 조회 `/api/models` |
 | Antigravity CLI | `feat/antigravity-cli` | 모델 선택, 이미지 첨부, 카드, 보드, 상세 창, 새 작업 전송 |
 
 예약 봇(`feat/scheduler`)은 확인 시점에 화면 변경이 없었다. 시작 전에 다시 확인한다.
@@ -93,12 +93,14 @@
 추가 조건:
 
 - 병합된 브랜치에서 `npm test`가 통과한다.
-- 옮기는 동안 `public/app.js`를 고치는 다른 작업이 없다.
-- `styles.css`는 이 작업에서 건드리지 않는다. 방향은 따로 정한다.
+- 옮기는 동안 `public/app.js`와 `public/styles.css`를 고치는 다른 작업이 없다.
+- `styles.css`도 같은 조건에서 시작한다. 방법은 5장에 있다.
+
+모델 목록 작업의 새 함수와 `modelCatalogs`는 `controls.js`에 둔다.
 
 Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼다. 그대로 옮기면 `board.js`와 `dialogs.js`가 서로를 부른다. 이 부분은 `dialogs.js`의 함수로 옮기고 `app.js`가 서버 상태를 받을 때 부른다.
 
-## 4. 옮기는 순서
+## 4. `app.js` 옮기는 순서
 
 한 단계를 한 커밋으로 한다. 옮기는 커밋에서는 이름과 내용을 바꾸지 않는다. `export`와 `import`, 이벤트를 `init` 함수로 감싸는 것만 허용한다. 중복 제거는 따로 커밋한다.
 
@@ -123,7 +125,93 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 
 문제가 생기면 그 단계의 커밋만 `git revert`한다. 뒤 단계가 이미 있으면 최신 커밋부터 차례로 되돌린다. 서버 데이터와 저장 형식을 바꾸지 않으므로 데이터는 되돌릴 것이 없다. 열려 있던 탭은 새로고침한다.
 
-## 5. 테스트
+## 5. `styles.css` 분리
+
+사용자가 2026-12-27에 5개 파일 구성을 정했다. `app.js` 분리와 같은 시기에 하되 커밋은 나눈다. 시작 조건은 3장과 같다. Tailwind, Sass, CSS Modules는 쓰지 않는다.
+
+### 파일 구성
+
+`public/styles/`에 두고 `index.html`에서 아래 순서대로 `<link>`로 불러온다. 크기는 기준 커밋을 실제로 나눠 본 값이다.
+
+| 파일 | 내용 | 크기 |
+|---|---|---|
+| `tokens.css` | 색상, 테마, 강조색 변수 | 48줄 |
+| `base.css` | 기본값, 유틸리티, 버튼, 입력창, 배지, 상태 점, 창 틀, 토스트, 애니메이션. 상세 창과 새 작업 창이 함께 쓰는 `.drawer-section`, `.field-label`, `.image-chip` | 284줄 |
+| `board.css` | 상단, 필터, 보드 안내줄, 카드, 이 화면의 반응형 규칙 | 603줄 |
+| `drawer.css` | 상세 창, 승인·질문, Git diff, 후속 지시 | 302줄 |
+| `dialogs.css` | 새 작업 창, 새 Epic 창 | 50줄 |
+
+- 두 화면 이상에서 쓰는 규칙만 `base.css`에 둔다. 반응형 규칙은 해당 화면의 파일에 둔다.
+- 글자 크기와 간격 변수는 아직 없다. 이동할 때 새로 만들지 않고, 값을 정리하는 별도 작업에서 `tokens.css`에 추가한다.
+- 안내 상자도 지금은 공통 규칙이 없다. 이동할 때는 각 화면 파일에 두고, 통합할 때 공통 부분을 `base.css`로 옮긴다.
+
+병합 대기 작업이 추가한 규칙은 다음 위치로 옮긴다.
+
+| 작업 | `base.css` | `board.css` | `drawer.css` | `dialogs.css` |
+|---|---|---|---|---|
+| 2번 | `.badge-unsure` | `.adapter-pill.is-*`, `.source-banner`, `.is-unsure`, `.callout-note` | `#drawer-tokens`, `.external-*` | |
+| 3번 | | | `.request-*` | |
+| 모델 목록 | `.model-note*` | | | `.modal-two-col > .model-note` |
+| Antigravity | `.agy-note`, `.image-chip-list[hidden]` | | | `.agent-toggle*`, `#new-task-modal` |
+
+2번과 3번은 둘 다 `styles.css` 끝에 규칙을 추가해 병합할 때 충돌한다. 양쪽 규칙을 모두 남기면 된다. 두 작업은 `app.js`에서도 충돌한다.
+
+### 옮기는 순서
+
+1. `styles.css`를 5개 파일로 나누고 `index.html`의 `<link>`를 바꾼다. 규칙 내용은 바꾸지 않고, 한 파일 안의 상대 순서도 원본대로 유지한다. 계산된 스타일을 비교한다.
+2. 모든 파일에 `@layer`를 한 커밋으로 적용하고 같은 비교를 반복한다.
+3. 안내 상자 통합, 대비, 값 편차 수정은 화면이 바뀌므로 별도 작업으로 한다. 목업 승인을 먼저 받는다.
+
+레이어 순서는 가장 먼저 읽는 `tokens.css` 첫 줄에 적는다. 각 파일의 규칙은 자기 이름의 레이어로 감싼다.
+
+```css
+@layer tokens, base, board, drawer, dialogs;
+```
+
+### 주의할 점
+
+- **선언 순서**: `.btn`과 `.btn-sm`·`.btn-ack`, `.select-input`과 `.select-sm`은 우선순위가 같아 뒤에 적은 규칙이 이긴다. `board.css`를 `base.css`보다 먼저 읽게 한 시험에서는 카드 버튼의 색과 크기가 바뀌었다.
+- **레이어는 한꺼번에 적용**: 레이어 밖의 규칙은 레이어 안의 규칙보다 항상 우선한다. `board.css`에만 적용한 시험에서는 언어 선택 상자의 배경, 여백, 글자 크기가 바뀌었다.
+- **레이어 적용 뒤의 우선순위**: 뒤 레이어의 단순한 선택자가 앞 레이어의 구체적인 선택자를 이긴다. 병합으로 들어온 규칙까지 포함해 다시 비교한다.
+- **`.hidden`의 `!important`는 유지**: `base`는 앞 레이어라 `!important`가 없으면 `.drawer`나 `.modal-two-col`의 `display`에 진다. `!important`끼리는 앞 레이어가 이기므로 `base`에 두면 모든 화면 규칙과 인라인 스타일보다 우선한다.
+- **인라인 `style`**: HTML 15곳, JS 16곳에 있으며 레이어의 일반 규칙보다 우선한다. `.direct #drawer-approval-detail`의 `!important`는 인라인 값을 덮으려고 필요하다. 이동할 때 둘 다 그대로 둔다.
+- **미사용 클래스**: 클래스 189개 중 `.card-summary`와 `.topbar-actions`는 사용처가 없다. 이동과 섞지 말고 따로 지운다. `badge-`, `dot-`, `is-`로 시작하는 이름은 JS가 조합하므로 단순 검색으로 판단하지 않는다.
+- **비슷한 안내 상자**: `.approval-banner`, 2번의 `.source-banner`와 `.external-box`, 3번의 `.request-panel`이 주황색 바탕과 테두리를 조금씩 다른 비율로 쓴다. 위 3단계에서 통합한다.
+
+### 계산된 스타일 비교
+
+Node와 컴퓨터에 설치된 Chrome만 쓴다. 개발 중에만 하는 확인이며 `npm test`에는 넣지 않는다.
+
+1. `tests/helpers/page.mjs`로 화면을 열어 상태별 HTML을 저장한다. 보드 4개 보기, 카드의 모든 상태, 승인·실행 중인 상세 창, 새 작업 창, Epic 창, 토스트를 포함한다.
+2. Node로 임시 서버를 열고, 임시 프로필을 쓰는 Chrome을 화면 없이(`--headless=new`) 실행한다.
+3. 같은 HTML을 iframe 두 개에 넣고 한쪽에는 이전 CSS, 다른 쪽에는 새 CSS를 넣는다. iframe 폭은 1280, 900, 600, 390px로 바꾼다. 반응형 기준인 960px와 640px의 양쪽을 확인하기 위해서다.
+4. 모든 요소와 `::before`, `::after`의 `getComputedStyle` 값을 전부 비교한다. 라이트와 다크를 모두 확인하고, 강조색 5개는 보드에서 확인한다. 비교 전에 애니메이션을 취소한다.
+5. `:hover`, `:focus`, `:disabled`는 비교할 때만 양쪽 CSS에서 같은 임시 클래스로 바꿔 모든 요소에 적용한다. `:focus-visible`, `:checked`, `:has()`를 쓰는 규칙이 병합되면 같은 방식으로 추가한다.
+6. 같은 CSS끼리는 차이가 0건이고, 파일 순서를 일부러 바꾸면 차이가 나오는지 먼저 확인한다.
+
+기준 커밋에서 이 방법을 시험했다. 요소를 누적 31,520회 비교했고 Chrome 4개로 나눠 약 1분 걸렸다.
+
+| 비교 대상 | 차이 |
+|---|---|
+| 같은 CSS | 0건 |
+| 5개 파일로 분리 | 0건 |
+| 5개 파일 + `@layer` | 0건 |
+| `board.css`에만 `@layer` (일부러 잘못 적용) | 8,874건 |
+| `board.css`를 `base.css`보다 먼저 읽음 (일부러 잘못 적용) | 6,150건 |
+
+병합 대기 작업의 CSS는 이 시험에 넣지 않았으므로 병합 뒤에 다시 비교한다. 이 방법은 스크롤 막대, 실제 화면 그림, Safari와 Firefox의 차이를 확인하지 못한다. 보드, 상세 창, 새 작업 창은 이동 전후 화면을 눈으로도 비교한다.
+
+### 서버와 브라우저
+
+`src/server.mjs`는 수정할 필요가 없다. 하위 폴더의 `.css`를 `text/css`로 제공한다. `<link>` 5개는 모두 받은 뒤 화면을 그리므로 스타일이 늦게 적용되지 않는다. 파일 하나가 빠져도 화면은 열리므로, 이동한 뒤 5개 파일이 모두 200으로 응답하는지 확인한다.
+
+`@layer`가 새로 요구하는 브라우저 버전은 없다. 이미 쓰고 있는 `color-mix()`가 더 최신 버전을 요구한다.
+
+### 되돌리는 방법
+
+파일 분리와 레이어 적용을 각각 한 커밋으로 둔다. 레이어에 문제가 있으면 그 커밋만 `git revert`하고, 분리까지 되돌리려면 레이어 커밋을 먼저 되돌린다. `styles.css` 삭제와 `<link>` 변경은 분리 커밋에 함께 넣어 한 번에 돌아오게 한다. 저장 데이터는 바뀌지 않는다.
+
+## 6. 테스트
 
 `tests/frontend.test.mjs`가 실제 `index.html`, `i18n.js`, `app.js`를 불러와 사용자처럼 누르고 입력한 뒤 화면 내용과 서버 요청을 확인한다. `tests/helpers/page.mjs`가 이를 위한 작은 DOM 대역이다. `npm test`에 포함된다.
 
@@ -144,6 +232,8 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 AGENTCLEF_PUBLIC_DIR=/path/to/public node --test tests/frontend.test.mjs
 ```
 
+모델 목록 작업이 쓰는 `/api/models` 응답은 작업 중인 형식에 맞춰 테스트에 미리 넣었다. 병합할 때 형식이 달라졌으면 `tests/frontend.test.mjs` 위쪽의 `models`를 맞춘다.
+
 SSE 처리 코드는 화면을 그리다 난 오류도 숨긴다. 갱신 뒤 화면이 바뀌지 않아 테스트가 실패하면 DOM 대역에 없는 기능을 썼는지 먼저 확인한다.
 
 ### 수동 확인 목록
@@ -161,7 +251,7 @@ SSE 처리 코드는 화면을 그리다 난 오류도 숨긴다. 갱신 뒤 화
 - [ ] 서버를 껐다 켰을 때 다시 연결됨
 - [ ] Safari와 Firefox에서 첫 화면이 열림
 
-## 6. 분리와 별개로 고칠 문제
+## 7. 분리와 별개로 고칠 문제
 
 기준 커밋에서 확인한 문제다. 테스트에서 정답으로 고정하지 않았다. 옮기는 커밋에 섞지 말고 따로 고친다. 모두 재현했다. 단, 4번에서 카드가 아닌 저장 동작은 코드로만 확인했다.
 

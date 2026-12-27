@@ -380,6 +380,8 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
       let answer = routes[`${method} ${request.path}`];
       if (answer === undefined && request.path === '/api/state') answer = page.snapshot;
       if (typeof answer === 'function') answer = answer(request.body);
+      // Like the server: an address nobody answers is an error, not an empty success.
+      if (answer === undefined && method === 'GET') answer = new Error('Not Found');
       answer = await answer;
       const failed = answer instanceof Error;
       const text = JSON.stringify(failed ? { error: answer.message } : answer ?? {});
