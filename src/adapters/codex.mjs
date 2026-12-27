@@ -19,7 +19,7 @@ import {
 } from './utils.mjs';
 import {
   answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
-  judgeApprovals, mayStillAsk,
+  judgeApprovals, mayStillAsk, nextTurn, noteWaits,
 } from './codex-approvals.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
@@ -251,6 +251,7 @@ function parseCodexRollout(rolloutPath) {
           // The user pressed Escape: the turn is over, not failed.
           result.turnCompleted = true;
           openTools.clear();
+          result.commands = commandLedger(); // this also stops scripts in the background
           parsedLogs.push(`${timeTag} ⏹ 중단됨`.trim());
         } else if (p.type === 'error' || p.type === 'turn_aborted') {
           result.hasError = true;
@@ -272,7 +273,7 @@ function parseCodexRollout(rolloutPath) {
           result.turnStarted = true;
           result.turnCompleted = false;
           openTools.clear();
-          result.commands = commandLedger();
+          result.commands = nextTurn(result.commands, ts);
         } else if (p.type === 'agent_message' || (p.type === 'item_completed' && p.item?.type === 'AgentMessage')) {
           const text = p.item ? itemText(p.item) : p.message;
           if (text?.trim()) {
@@ -351,6 +352,7 @@ function parseCodexRollout(rolloutPath) {
       : tool.escalated && result.asksUser ? 'user' : 'none';
   }
   result.openTools = [...openTools.values()];
+  noteWaits(result.commands, result.openTools);
   const approvable = result.openTools.find((tool) => !CODEX_NON_APPROVAL_TOOLS.has(tool.name));
   result.lastEntryIsPendingTool = Boolean(approvable);
   result.lastEntryIsSubagentWait = result.openTools.length > 0 && !approvable &&

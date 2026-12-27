@@ -51,6 +51,26 @@ export function commandLedger() {
   return { scripts: [], ended: new Map() };
 }
 
+/** Scripts in the background go on, and can still ask, in the turns that follow. */
+export function nextTurn(ledger, ts) {
+  if (!ledger.scripts.some((script) => script.live && script.background)) return commandLedger();
+  for (const script of ledger.scripts) {
+    if (script.live && script.background) script.carried = true;
+    else if (script.live) Object.assign(script, { live: false, closedAt: ts });
+  }
+  return ledger;
+}
+
+/** Which background scripts the open calls wait for, and whether one was started out of sight. */
+export function noteWaits(ledger, openTools) {
+  for (const { cell } of openTools) {
+    if (cell === undefined) continue;
+    const script = ledger.scripts.find((s) => s.live && s.background === String(cell));
+    if (script) script.awaited = true;
+    else ledger.unseen = true;
+  }
+}
+
 /** What a tool call may ask the user. */
 export function describeEscalations(input, name) {
   let args = input;
@@ -74,8 +94,13 @@ export function callClosed(ledger, tool, output, ts) {
   const cell = /^Script running with cell ID (\S+)/.exec(text)?.[1];
   const script = tool?.script ? tool : ledger.scripts.find((s) => s.live && s.background === String(tool?.cell));
   if (!script) return;
-  if (cell) script.background = cell;
-  else Object.assign(script, { live: false, closedAt: ts });
+  if (cell) {
+    // Numbers start again when Codex is restarted, which also ended the older script.
+    for (const other of ledger.scripts) {
+      if (other !== script && other.live && other.background === cell) Object.assign(other, { live: false, closedAt: ts });
+    }
+    script.background = cell;
+  } else Object.assign(script, { live: false, closedAt: ts });
 }
 
 export function commandEnded(ledger, item) {
@@ -107,15 +132,16 @@ export function judgeApprovals(tools, ledger, answered = new Map()) {
     if (owners.length === 1) own.set(owners[0], own.get(owners[0]) + 1);
     if (!ledger.ended.has(id)) for (const tool of owners) busy.add(tool);
   }
+  let unknown = Boolean(ledger.unseen);
   // As many answers as there can be requests: nothing is left, whichever answer was whose.
-  if (count >= asking.reduce((sum, tool) => sum + tool.script.asks, 0)) return {};
-  let unknown = false;
+  if (count >= asking.reduce((sum, tool) => sum + tool.script.asks, 0)) return unknown ? { unknown } : {};
   let waiting = null;
   const finished = new Set(ledger.ended.values());
   for (const tool of asking.filter(mayStillAsk)) {
     const { asks, unclear, names } = tool.script;
     if (own.get(tool) >= asks) continue; // every request it can make has been answered
-    if (unclear || busy.has(tool)) unknown = true;
+    // A script of an earlier turn may have ended unnoticed, unless Codex waits for it now.
+    if (unclear || busy.has(tool) || (tool.carried && !tool.awaited)) unknown = true;
     else {
       const left = names.filter((name) => !finished.has(name));
       // With a command that is only known when it runs, it cannot be told which one is left.

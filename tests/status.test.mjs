@@ -590,19 +590,20 @@ test('only processes started by the dashboard count as its own', { skip: process
 });
 
 // ---------- Codex approvals ----------
-const at = (record, agoSec) => ({ ...record, timestamp: new Date(Date.now() - agoSec * 1000).toISOString() });
+const CLOCK = Date.now(); // one clock for the records and the log
+const at = (record, agoSec) => ({ ...record, timestamp: new Date(CLOCK - agoSec * 1000).toISOString() });
 const ended = (id) => event('item_completed', { item: { type: 'CommandExecution', id } });
 const SCRIPT = (n) => Array.from({ length: n }, (_, i) =>
   `await tools.exec_command({cmd:"step ${i}",sandbox_permissions:"require_escalated"});`).join('\n');
 
 // Same shape as Codex 0.180: the answer is logged with the id of the command, not of the script.
 function logAnswers(homeDir, rows, table = 'logs') {
-  execFileSync('python3', ['-c', `import json,sqlite3,sys,time
+  execFileSync('python3', ['-c', `import json,sqlite3,sys
 c=sqlite3.connect(sys.argv[1]);t=sys.argv[3]
 c.execute('drop table if exists logs');c.execute('create table '+t+'(id integer primary key,ts integer,target text,feedback_log_body text,thread_id text)')
 for thread,id,ago in json.loads(sys.argv[2]):
-    c.execute('insert into '+t+'(ts,target,feedback_log_body,thread_id) values(?,?,?,?)',(int(time.time())-ago,'codex_core::session::handlers','session_loop: Submission operation="exec_approval" op=ExecApproval { id: "'+id+'", turn_id: Some("t"), decision: approved }',thread))
-c.commit()`, path.join(homeDir, 'logs_2.sqlite'), JSON.stringify(rows), table]);
+    c.execute('insert into '+t+'(ts,target,feedback_log_body,thread_id) values(?,?,?,?)',(int(sys.argv[4])-ago,'codex_core::session::handlers','session_loop: Submission operation="exec_approval" op=ExecApproval { id: "'+id+'", turn_id: Some("t"), decision: approved }',thread))
+c.commit()`, path.join(homeDir, 'logs_2.sqlite'), JSON.stringify(rows), table, String(Math.floor(CLOCK / 1000))]);
 }
 
 test('an answered Codex approval is running, one that was not answered is still the user\'s turn', async (t) => {
@@ -734,6 +735,7 @@ test('a Codex script that can still ask waits for the user, also in the backgrou
   const completed = (id, ago) => said(id, 'Script completed\nWall time 1.0 seconds\nOutput:\n', ago);
   const wait = (id, cell, ago = 79) => at({ type: 'response_item', payload: { type: 'function_call', call_id: id, name: 'wait', arguments: JSON.stringify({ cell_id: cell }) } }, ago);
   const call = (cmd, ask) => `tools.exec_command({cmd:${JSON.stringify(cmd)}${ask ? `,${ESC}` : ''}})`;
+  const again = [at(event('task_complete'), 76), at(event('task_started'), 75)];
   const A = escalated('make a');
   const B = escalated('make b');
   const testThenB = run('npm test') + B;
@@ -749,6 +751,18 @@ test('a Codex script that can still ask waits for the user, also in the backgrou
     ['answered in the background', [script('a', testThenB), background('a', 1), wait('w', '1'), endedCommand('exec-0', 'npm test')], [['exec-b', 60]], running],
     ['a wait that returns leaves it open', [script('a', testThenB), background('a', 1), wait('w', '1'), background('w', 1, 70), endedCommand('exec-0', 'npm test')], [], asks('make b')],
     ['a wait that ends it closes it', [script('a', testThenB), background('a', 1), wait('w', '1'), completed('w', 70), script('p', run('ls'), 60)], [], running],
+    // Into the next turn
+    ['a later turn waits for it', [script('a', testThenB), background('a', 1), ...again, wait('w', '1', 70)], [], asks('make b')],
+    ['a later turn does something else', [script('a', testThenB), background('a', 1), ...again, script('p', run('ls'), 70)], [], unsure],
+    ['answered in a later turn', [script('a', testThenB), background('a', 1), ...again, wait('w', '1', 70)], [['exec-b', 60]], running],
+    ['collected before the later turn', [script('a', testThenB), background('a', 1), wait('w', '1'), completed('w', 77), ...again, script('p', run('ls'), 70)], [], running],
+    ['collected in a later turn', [script('a', testThenB), background('a', 1), ...again, wait('w', '1', 70), completed('w', 65), script('p', run('ls'), 60)], [], running],
+    ['interrupted before the later turn', [script('a', testThenB), background('a', 1), at(event('turn_aborted', { reason: 'interrupted' }), 76), ...again, script('p', run('ls'), 70)], [], running],
+    ['an answer from the earlier turn belongs elsewhere', [script('a', B), background('a', 1), script('p', A, 79), completed('p', 77), ...again, wait('w', '1', 70)], [['exec-p', 78]], unsure],
+    ['the same, and that command ended', [script('a', B), background('a', 1), script('p', A, 79), endedCommand('exec-p', 'make a'), completed('p', 77), ...again, wait('w', '1', 70)], [['exec-p', 78]], asks('make b')],
+    ['nothing asks in the background', [script('a', run('npm test')), background('a', 1), ...again, wait('w', '1', 70)], [], running],
+    ['waits for a script whose start was not read', [wait('w', '7')], [], unsure],
+    ['the number is used again after a restart', [script('a', B), background('a', 1), ...again, script('p', run('npm test'), 74), background('p', 1, 72), wait('w', '1', 70)], [], running],
     // Two scripts
     ['answer after going to the background', [script('a', A), script('b', B), background('a', 1)], [['exec-a', 60]], unsure],
     ['other script opened later', [script('a', testThenB, 100), background('a', 1, 90), script('b', A, 85)], [['exec-1', 60]], unsure],
