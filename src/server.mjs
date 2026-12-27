@@ -257,20 +257,27 @@ function sendJson(res, status, data) {
 
 function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    let chunks = [];
+    let size = 0;
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > maxBytes) {
+      size += chunk.length;
+      if (size <= maxBytes) {
+        chunks.push(chunk);
+      } else {
+        chunks = [];
         const err = new Error('요청 크기가 너무 큽니다.');
         err.statusCode = 413;
         reject(err);
       }
     });
     req.on('end', () => {
+      // Decode once: a multi-byte character can be split across chunks.
+      const body = Buffer.concat(chunks).toString('utf8');
       if (!body.trim()) return resolve({});
       try {
         resolve(JSON.parse(body));
       } catch (e) {
+        e.statusCode = 400;
         reject(e);
       }
     });
@@ -363,7 +370,7 @@ async function openTaskTarget(task, target) {
 function serveStatic(req, res, pathname) {
   const safePath = pathname === '/' ? '/index.html' : pathname;
   const filePath = path.resolve(PUBLIC_DIR, `.${safePath}`);
-  if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath)) {
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;
@@ -373,13 +380,22 @@ function serveStatic(req, res, pathname) {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
     'Cache-Control': 'no-store',
   });
-  fs.createReadStream(filePath).pipe(res);
+  fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+}
+
+function parseRequestUrl(raw) {
+  // Prefixing the origin keeps "//host" a path instead of a new authority.
+  if (!raw?.startsWith('/')) return null;
+  try {
+    const url = new URL(`http://localhost:${PORT}${raw}`);
+    decodeURIComponent(url.pathname);
+    return url;
+  } catch {
+    return null;
+  }
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://localhost:${PORT}`);
-  const pathname = url.pathname;
-
   if (
     !isAllowedLocalRequest({
       method: req.method,
@@ -390,6 +406,10 @@ const server = http.createServer(async (req, res) => {
   ) {
     return sendJson(res, 403, { error: 'Forbidden: cross-origin local request blocked' });
   }
+
+  const url = parseRequestUrl(req.url);
+  if (!url) return sendJson(res, 400, { error: 'Bad Request' });
+  const pathname = url.pathname;
 
   try {
     if (req.method === 'GET' && pathname === '/api/state') {
@@ -594,6 +614,7 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 405, { error: 'Method Not Allowed' });
   } catch (err) {
+    if (res.headersSent) return res.destroy();
     sendJson(res, err.statusCode || 500, {
       error: err.message || 'Internal Server Error',
       needsForce: Boolean(err.needsForce),

@@ -502,7 +502,14 @@ test('i18n dictionary has matching keys across ko, ja, and en', () => {
   assert.deepEqual(Object.keys(en).sort(), koKeys);
 });
 
-test('isAllowedLocalRequest blocks cross-origin and non-local mutating requests', () => {
+test('isAllowedLocalRequest blocks non-local hosts and cross-origin mutating requests', () => {
+  for (const method of ['GET', 'HEAD', 'OPTIONS', 'POST']) {
+    for (const host of ['evil.example:4173', 'localhost:9999', 'localhost', '']) {
+      assert.equal(isAllowedLocalRequest({ method, host, port: 4173 }), false, `${method} ${host}`);
+    }
+    assert.equal(isAllowedLocalRequest({ method, host: 'LOCALHOST:4173', port: 4173 }), true);
+    assert.equal(isAllowedLocalRequest({ method, host: 'localhost', port: 80 }), true);
+  }
   assert.equal(
     isAllowedLocalRequest({ method: 'POST', host: 'localhost:4173', origin: 'http://localhost:4173', port: 4173 }),
     true

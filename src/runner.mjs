@@ -464,9 +464,12 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
     }, 250);
   };
 
+  // Streaming decoders keep multi-byte characters intact across chunks.
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
   let stdoutBuf = '';
   child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk.toString('utf8');
+    stdoutBuf += chunk;
     const lines = stdoutBuf.split(/\r?\n/);
     stdoutBuf = lines.pop() || '';
     for (const line of lines) {
@@ -482,7 +485,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
 
   let stderrBuf = '';
   child.stderr.on('data', (chunk) => {
-    stderrBuf += chunk.toString('utf8');
+    stderrBuf += chunk;
     const lines = stderrBuf.split(/\r?\n/);
     stderrBuf = lines.pop() || '';
     for (const line of lines) {
