@@ -1498,3 +1498,4 @@ body {
 .request-footer > span { flex:1; color:var(--muted); font-size:12px; }
 .is-expired .request-answers { margin:6px 0 0; padding:10px 12px; background:var(--surface); border:1px solid var(--border); border-radius:8px; white-space:pre-wrap; font:inherit; }
 #drawer-title:focus { outline:none; }
+:root[data-theme="light"] .request-panel { --muted:#526075; }

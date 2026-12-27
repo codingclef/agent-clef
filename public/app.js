@@ -911,7 +911,7 @@ function renderRequest(task) {
   if (expired && focusInRequest()) document.getElementById('drawer-title').focus();
   panel.dataset.key = key;
   panel.className = `request-panel${expired ? ' is-expired' : ''}`;
-  if (expired) renderExpiredRequest(panel, entry);
+  if (expired) renderExpiredRequest(panel, entry, answered);
   else renderRequestForm(panel, entry);
 }
 
@@ -931,7 +931,7 @@ function requestPlanHtml(request) {
       }).join('');
   const feedback = `<textarea name="feedback" class="textarea-input request-text hidden" rows="3" maxlength="8000" aria-label="${t('rq_revise')}" placeholder="${t('rq_revise_ph')}"></textarea>`;
   return `<div><h3 id="request-title">${t('rq_plan_title')}</h3><p>${t(`rq_plan_desc${keep}`)}</p></div>
-    <pre class="request-plan" tabindex="0" role="region" aria-labelledby="request-title">${escapeHtml(request.plan)}</pre>
+    ${request.plan.trim() ? `<pre class="request-plan" tabindex="0" role="region" aria-labelledby="request-title">${escapeHtml(request.plan)}</pre>` : ''}
     <fieldset><legend>${t('rq_next')}</legend>
       ${requestOption('radio', 'step', 'finish', t('rq_finish'), t(`rq_finish${keep}_d`))}
       ${requestOption('radio', 'step', 'revise', t('rq_revise'), t(`rq_revise${keep}_d`), { body: feedback })}
@@ -1051,12 +1051,12 @@ function renderRequestForm(panel, entry) {
   sync();
 }
 
-function renderExpiredRequest(panel, entry) {
+function renderExpiredRequest(panel, entry, answered) {
   const { request } = entry;
   const text = requestAnswerText(request);
   panel.oninput = panel.onkeydown = null;
   panel.onsubmit = (e) => e.preventDefault();
-  panel.innerHTML = `<div><h3 id="request-title" role="status">${t('rq_exp_title')}</h3><p>${t(text ? 'rq_exp_desc' : 'rq_exp_desc_empty')}</p></div>
+  panel.innerHTML = `<div><h3 id="request-title" role="status">${t(answered ? 'rq_else_title' : 'rq_exp_title')}</h3><p>${t(answered ? 'rq_else_desc' : text ? 'rq_exp_desc' : 'rq_exp_desc_empty')}</p></div>
     ${text ? `<pre class="request-answers">${escapeHtml(text)}</pre>` : ''}
     <div class="request-footer"><span></span>
       ${text ? `<button type="button" class="btn btn-ghost" data-copy>${t('rq_copy')}</button>` : ''}
