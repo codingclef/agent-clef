@@ -637,3 +637,88 @@ test('a Codex answer is remembered after its log row is gone, and an unknown log
   logAnswers(homeDir, []);
   assert.equal(await status(), 'running');
 });
+
+const escalated = (cmd) => `await tools.exec_command({cmd:${JSON.stringify(cmd)},sandbox_permissions:"require_escalated"});`;
+const endedCommand = (id, cmd) => event('item_completed', { item: { type: 'CommandExecution', id, command: ['/bin/zsh', '-lc', cmd] } });
+
+test('a Codex answer is not credited to another command that still waits', async (t) => {
+  const start = [event('task_started'), context('user'), item('UserMessage', '해줘')];
+  const direct = at(exec('d', JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' })), 90);
+  const a = at(exec('a', escalated('make a')), 90);
+  const b = at(exec('b', escalated('make b')), 90);
+  const loop = at(exec('l', 'await Promise.all(["a","b"].map((cmd)=>tools.exec_command({cmd,sandbox_permissions:"require_escalated"})))'), 90);
+  const plain = at(exec('p', 'await tools.exec_command({cmd:"make b"});'), 95);
+  const wait = (cmd) => ['attention', null, `실행 승인 대기 중: ${cmd}`];
+  for (const [label, records, answers, expected] of [
+    ['one of several parallel runs', [loop], ['exec-1'], ['running', 'estimate']],
+    ['parallel runs, none answered', [loop], [], wait('exec')],
+    ['other script answered and closed', [a, b, endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a'], wait('make b')],
+    ['other script closed before its command ended', [a, b, at(output('a'), 50)], ['exec-a'], ['running', 'estimate']],
+    ['both answered, other one closed', [a, b, endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a', 'exec-b'], ['running', null]],
+    ['this one ended, other one closed later', [a, b, endedCommand('exec-b', 'make b'), endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a', 'exec-b'], ['running', 'estimate']],
+    ['plain call next to a running script', [direct, b], ['exec-b'], wait('git push')],
+    ['plain call next to a closed script', [direct, b, endedCommand('exec-b', 'make b'), at(output('b'), 50)], ['exec-b'], wait('git push')],
+    ['plain call answered, script waits', [direct, b], ['d'], wait('make b')],
+    ['same command tried without approval first', [plain, endedCommand('exec-p', 'make b'), at(output('p'), 92), b], [], wait('make b')],
+    ['second command of a script', [at(exec('s', escalated('make a') + escalated('make b')), 90), endedCommand('exec-1', 'make a')], ['exec-1'], wait('make b')],
+  ]) {
+    const homeDir = codexHome(t, [...start, ...records], 40);
+    logAnswers(homeDir, answers.map((id) => ['x', id, 60]));
+    const { tasks: [task] } = await fetchCodexTasks({ homeDir });
+    assert.deepEqual([task.status, task.statusBasis, task.actionHighlight].slice(0, expected.length), expected, label);
+  }
+});
+
+test('a Codex answer outlives its log row while the session stays busy', async (t) => {
+  const records = [event('task_started'), context('user'), item('UserMessage', '해줘'),
+    at(exec('c', JSON.stringify({ cmd: 'x', sandbox_permissions: 'require_escalated' })), 90)];
+  const homeDir = codexHome(t, records, 40);
+  const file = path.join(homeDir, 'r.jsonl');
+  const quietFor = (sec) => fs.utimesSync(file, new Date(), new Date(Date.now() - sec * 1000));
+  const status = async () => (await fetchCodexTasks({ homeDir })).tasks[0].status;
+  logAnswers(homeDir, [['x', 'c', 60]]);
+  quietFor(2);
+  await status(); // busy: the answer is read before its row is pruned
+  logAnswers(homeDir, []);
+  quietFor(40);
+  assert.equal(await status(), 'running');
+  fs.appendFileSync(file, JSON.stringify(event('token_count')) + '\n');
+  assert.equal(await status(), 'running');
+  quietFor(40);
+  assert.equal(await status(), 'running');
+});
+
+test('an unreadable Gemini record keeps its card, and an internal or empty one gets none', { skip: process.getuid?.() === 0 }, async (t) => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-gemini-'));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const add = (id, records) => {
+    const dir = path.join(homeDir, 'brain', id, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'transcript.jsonl'), records.map((r) => JSON.stringify(r) + '\n').join(''));
+    return path.join(dir, 'transcript.jsonl');
+  };
+  add('empty', []);
+  add('internal', [{ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'x' }]);
+  const file = add('denied', [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '질문' }]);
+  fs.chmodSync(file, 0);
+  const read = async () => {
+    const r = await fetchAntigravityTasks({ homeDir });
+    return [r.state, r.readFailed, r.tasks.map((x) => [x.rawId, x.actionType, x.readFailed])];
+  };
+  assert.deepEqual(await read(), ['partial', 1, [['denied', 'unreadable', true]]]);
+  fs.chmodSync(file, 0o600);
+  const { state, tasks } = await fetchAntigravityTasks({ homeDir });
+  assert.deepEqual([state, tasks.map((x) => [x.title, x.readFailed])], ['ok', [['질문', false]]]);
+});
+
+test('Codex records older than the period shown are not read', async (t) => {
+  const homeDir = codexHome(t, [event('task_started')], 40);
+  execFileSync('python3', ['-c', 'import sqlite3,sys\nc=sqlite3.connect(sys.argv[1]);c.execute("update threads set updated_at=updated_at-2592000,created_at=created_at-2592000");c.commit()',
+    path.join(homeDir, fs.readdirSync(homeDir).find((f) => /^state_/.test(f)))]);
+  const file = path.join(homeDir, 'r.jsonl');
+  const opened = [];
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (...args) => { opened.push(args[0]); return open(...args); });
+  assert.deepEqual((await fetchCodexTasks({ homeDir })).tasks, []);
+  assert.ok(!opened.includes(file));
+});

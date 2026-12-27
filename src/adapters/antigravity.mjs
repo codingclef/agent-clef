@@ -182,6 +182,39 @@ export function extractAntigravityUsage(obj) {
   return { id: obj.step_index, total: (obj.input_tokens || 0) + cached + (obj.output_tokens || 0), cached };
 }
 
+/** Title, folder and start time from the first records. */
+function readHead(file) {
+  const lines = readHeadLines(file, 32768, 15);
+  const head = { empty: lines.length === 0, internal: false, title: '', cwd: '', createdAt: Infinity };
+  for (const [i, line] of lines.entries()) {
+    try {
+      const obj = JSON.parse(line);
+      // Internal subagent transcripts start with SYSTEM_MESSAGE rather than USER_INPUT.
+      if (i === 0 && (obj.source === 'SYSTEM' || obj.type === 'SYSTEM_MESSAGE')) head.internal = true;
+      const ts = normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts);
+      if (ts && ts < head.createdAt) head.createdAt = ts;
+      if (!head.cwd && (obj.cwd || obj.workspace)) head.cwd = obj.cwd || obj.workspace;
+
+      const txt = extractTextFromEntry(obj);
+      if (!head.cwd && txt) head.cwd = guessWorkspaceFromText(txt);
+      if (!head.cwd && obj.tool_calls) head.cwd = guessWorkspaceFromToolCalls(obj.tool_calls);
+
+      const isUser =
+        obj.source === 'USER_EXPLICIT' ||
+        obj.type === 'USER_INPUT' ||
+        String(obj.role || '').toLowerCase() === 'user';
+
+      if (!head.title && isUser && txt) {
+        const cleaned = cleanUserText(txt);
+        if (cleaned) head.title = truncate(cleaned, 100);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return head;
+}
+
 export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME } = {}) {
   const brainDir = path.join(homeDir, 'brain');
   if (!fs.existsSync(brainDir)) {
@@ -250,60 +283,21 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       continue;
     }
 
-    const headLines = readHeadLines(item.path, 32768, 15);
-    if (headLines.length === 0) {
-      try { fs.accessSync(item.path, fs.constants.R_OK); } catch (err) {
-        if (err.code !== 'ENOENT') readErrors.push(err.code);
-      }
-      continue;
-    }
-
-    // Skip internal subagent transcripts (which start with SYSTEM_MESSAGE rather than USER_INPUT)
-    try {
-      const firstObj = JSON.parse(headLines[0]);
-      if (firstObj.source === 'SYSTEM' || firstObj.type === 'SYSTEM_MESSAGE') {
-        continue;
-      }
-    } catch {
-      // continue parsing
-    }
-
     const tail = cachedByFile(item.path, (file) => {
       const { records, lines, found, complete, capped, failed } = readTailRecords(file, {
         relevant: isKnownStep, isPrompt: (obj) => obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT', want: 30,
       });
       // Keep the cache small: only the most recent steps matter here.
-      return { failed, records: records.slice(-120), unreadable: capped || (complete && lines >= 10 && found === 0) };
+      return { head: readHead(file), failed, records: records.slice(-120), unreadable: capped || (complete && lines >= 10 && found === 0) };
     });
 
-    let title = summaryMeta?.title ? String(summaryMeta.title).trim() : '';
-    let cwd = workspaceFromUris(summaryMeta?.workspace_uris);
-    let createdAt = item.birthtimeMs || item.mtimeMs;
+    // A file that cannot be read still gets its card; an empty one, or one just deleted, does not.
+    if (tail.failed === 'ENOENT' || (tail.head.empty && !tail.failed)) continue;
+    if (tail.head.internal) continue;
 
-    for (const line of headLines) {
-      try {
-        const obj = JSON.parse(line);
-        const ts = normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts);
-        if (ts && ts < createdAt) createdAt = ts;
-        if (!cwd && (obj.cwd || obj.workspace)) cwd = obj.cwd || obj.workspace;
-
-        const txt = extractTextFromEntry(obj);
-        if (!cwd && txt) cwd = guessWorkspaceFromText(txt);
-        if (!cwd && obj.tool_calls) cwd = guessWorkspaceFromToolCalls(obj.tool_calls);
-
-        const isUser =
-          obj.source === 'USER_EXPLICIT' ||
-          obj.type === 'USER_INPUT' ||
-          String(obj.role || '').toLowerCase() === 'user';
-
-        if (!title && isUser && txt) {
-          const cleaned = cleanUserText(txt);
-          if (cleaned) title = truncate(cleaned, 100);
-        }
-      } catch {
-        // ignore
-      }
-    }
+    const title = (summaryMeta?.title && String(summaryMeta.title).trim()) || tail.head.title;
+    let cwd = workspaceFromUris(summaryMeta?.workspace_uris) || tail.head.cwd;
+    const createdAt = Math.min(item.birthtimeMs || item.mtimeMs, tail.head.createdAt);
 
     const logs = [];
     const recentTurns = [];

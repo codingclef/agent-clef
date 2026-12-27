@@ -17,7 +17,9 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
-import { answeredApprovals } from './codex-approvals.mjs';
+import {
+  answeredApprovals, commandEnded, commandFromInput, commandLedger, describeEscalations, judgeApprovals, scriptClosed,
+} from './codex-approvals.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
@@ -140,23 +142,6 @@ function itemText(item) {
     .map((part) => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
 }
 
-const COMMAND_RE = /\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])+)\1/;
-function commandFromInput(input) {
-  const m = COMMAND_RE.exec(String(input || '').slice(0, 20000));
-  return m ? m[2].replace(/\\n/g, ' ').replace(/\\(["'`\\])/g, '$1') : '';
-}
-
-// Look at the parameter itself, not at command text that merely mentions it.
-function countEscalations(input) {
-  if (typeof input === 'string') {
-    try { input = JSON.parse(input); } catch {
-      return input.replace(new RegExp(COMMAND_RE, 'g'), '')
-        .match(/\bsandbox_permissions["']?\s*:\s*["'`]require_escalated/g)?.length || 0;
-    }
-  }
-  return input?.sandbox_permissions === 'require_escalated' ? 1 : 0;
-}
-
 export function extractCodexRolloutSummary(rolloutPath) {
   return rolloutPath ? cachedByFile(rolloutPath, parseCodexRollout) : parseCodexRollout('');
 }
@@ -182,6 +167,7 @@ function parseCodexRollout(rolloutPath) {
     progress: null,
     turnStarted: false, // true only when the record marks where turns begin and end
     openTools: [],
+    commands: commandLedger(),
     unreadable: false,
     cachedShare: 0,
   };
@@ -203,7 +189,7 @@ function parseCodexRollout(rolloutPath) {
   const hasBoundaries = longTurn || tail.records.some(isTurnBoundary);
   result.turnStarted = longTurn;
   const parsedLogs = [];
-  const openTools = new Map(); // call_id -> { name, label, escalations, ... }
+  const openTools = new Map(); // call_id -> { name, label, startedAt, ...describeEscalations() }
   let policy = '';
   let reviewer = '';
 
@@ -275,7 +261,7 @@ function parseCodexRollout(rolloutPath) {
           const usage = p.info?.total_token_usage;
           if (usage?.total_tokens > 0) result.cachedShare = (usage.cached_input_tokens || 0) / usage.total_tokens;
         } else if (p.type === 'item_completed' && p.item?.type === 'CommandExecution') {
-          for (const tool of openTools.values()) tool.finished.push(p.item.id);
+          commandEnded(result.commands, p.item);
         } else if (p.type === 'task_started') {
           result.turnStarted = true;
           result.turnCompleted = false;
@@ -310,12 +296,16 @@ function parseCodexRollout(rolloutPath) {
             : '';
           if (textPart?.trim()) say('assistant', textPart, ts, timeTag);
         } else if (isCallOutput(p)) {
-          if (p.call_id) openTools.delete(p.call_id);
+          if (p.call_id) {
+            const closed = openTools.get(p.call_id);
+            openTools.delete(p.call_id);
+            scriptClosed(result.commands, closed, [...openTools.values()], ts);
+          }
           else if ([...openTools.keys()].every((id) => id.startsWith('#'))) openTools.clear();
         } else if (isCall(p)) {
           const name = p.name || p.type.replace(/_call$/, '');
           const input = p.arguments ?? p.input;
-          const tool = { name, label: name, id: p.call_id, startedAt: ts, escalations: countEscalations(input), finished: [] };
+          const tool = { name, label: name, id: p.call_id, startedAt: ts, ...describeEscalations(input) };
           openTools.set(p.call_id || `#${openTools.size}`, tool);
           result.hasError = false; // still working after a retried error
           result.lastToolName = name;
@@ -365,18 +355,6 @@ function parseCodexRollout(rolloutPath) {
 
 const ASK_AFTER_MS = 15 * 1000;
 
-/** Is this escalated call still waiting for the user? 'yes', 'no' or 'unknown'. */
-function isWaitingForUser(tool, needed, answered) {
-  if (answered.has(tool.id)) return 'no';
-  // One call can run a script with several commands. Each has its own id, which also appears in
-  // the transcript when that command ends.
-  const ids = [...answered].filter(([id, ts]) => id.startsWith('exec-') && ts >= Math.floor(tool.startedAt / 1000))
-    .map(([id]) => id);
-  const running = ids.some((id) => !tool.finished.includes(id));
-  if (ids.length < needed) return running ? 'unknown' : 'yes';
-  return running ? 'no' : 'unknown'; // a loop may ask again
-}
-
 function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
   const finished = () => ({ status: rollout.hasError || hasUnread ||
@@ -385,13 +363,10 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
 
   const hasOpenTool = rollout.openTools.length > 0;
   if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
-    const mayWait = rollout.openTools.filter((tool) => tool.approval === 'user');
-    // Script answers do not name their call, so calls that are open together are counted together.
-    const needed = mayWait.reduce((sum, tool) => sum + (answered.has(tool.id) ? 0 : tool.escalations), 0);
-    const asking = mayWait.map((tool) => ({ tool, waiting: isWaitingForUser(tool, needed, answered) }));
-    const open = asking.find((a) => a.waiting === 'yes');
-    if (open) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${open.tool.label}` };
-    if (asking.some((a) => a.waiting === 'unknown')) return { status: 'running', statusBasis: 'estimate', turnActive: true };
+    const asking = rollout.openTools.filter((tool) => tool.approval === 'user');
+    const { waiting, unknown } = judgeApprovals(asking, rollout.commands, answered);
+    if (waiting) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${truncate(waiting, 100)}` };
+    if (unknown) return { status: 'running', statusBasis: 'estimate', turnActive: true };
   }
   const mayAsk = rollout.lastEntryIsPendingTool && rollout.openTools.some((tool) => tool.approval === 'unknown');
   // Older records do not mark turn boundaries, so a reply there may already be the final one.
@@ -425,13 +400,15 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   let unreadable = 0;
   const readErrors = [];
 
+  // Answers are looked up and kept for as long as the call is open, also while the session is busy.
   const waiting = new Map();
   for (const row of threads) {
-    if (row.archived) continue;
+    const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
+    if (row.archived || (updatedAt && updatedAt < cutoffMs)) continue;
     const { openTools, turnCompleted, lastActivityMs } = extractCodexRolloutSummary(row.rollout_path);
-    const age = now - Math.max(normalizeTimestampMs(row.updated_at), lastActivityMs || 0);
+    const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
     const asked = openTools.filter((tool) => tool.approval === 'user' && tool.startedAt);
-    if (turnCompleted || !asked.length || age < ASK_AFTER_MS || age >= DAY_MS) continue;
+    if (turnCompleted || !asked.length || age >= DAY_MS) continue;
     waiting.set(row.id, Math.floor(Math.min(...asked.map((tool) => tool.startedAt)) / 1000));
   }
   const answers = await answeredApprovals(homeDir, waiting);
