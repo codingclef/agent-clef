@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { fetchClaudeTasks, extractClaudeUsage } from '../src/adapters/claude.mjs';
 import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
 import { fetchCodexTasks } from '../src/adapters/codex.mjs';
-import { scriptSteps } from '../src/adapters/codex-script.mjs';
+import { readScript } from '../src/adapters/codex-approvals.mjs';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { readTokenUsage, tokenBudget } from '../src/adapters/token-usage.mjs';
 
@@ -724,7 +724,7 @@ test('Codex records older than the period shown are not read', async (t) => {
   assert.ok(!opened.includes(file));
 });
 
-test('a Codex script is followed step by step, also in the background', async (t) => {
+test('a Codex script that can still ask waits for the user, also in the background', async (t) => {
   const start = [event('task_started'), context('user'), item('UserMessage', '해줘')];
   const ESC = 'sandbox_permissions:"require_escalated"';
   const run = (cmd) => `await tools.exec_command({cmd:${JSON.stringify(cmd)}});`;
@@ -733,6 +733,7 @@ test('a Codex script is followed step by step, also in the background', async (t
   const background = (id, cell, ago = 80) => said(id, `Script running with cell ID ${cell}\nWall time 10.0 seconds\nOutput:\n`, ago);
   const completed = (id, ago) => said(id, 'Script completed\nWall time 1.0 seconds\nOutput:\n', ago);
   const wait = (id, cell, ago = 79) => at({ type: 'response_item', payload: { type: 'function_call', call_id: id, name: 'wait', arguments: JSON.stringify({ cell_id: cell }) } }, ago);
+  const call = (cmd, ask) => `tools.exec_command({cmd:${JSON.stringify(cmd)}${ask ? `,${ESC}` : ''}})`;
   const A = escalated('make a');
   const B = escalated('make b');
   const testThenB = run('npm test') + B;
@@ -744,7 +745,7 @@ test('a Codex script is followed step by step, also in the background', async (t
     // In the background
     ['asks after it went to the background', [script('a', testThenB), background('a', 1), wait('w', '1'), endedCommand('exec-0', 'npm test')], [], asks('make b')],
     ['nothing else open', [script('a', testThenB), background('a', 1), endedCommand('exec-0', 'npm test')], [], asks('make b')],
-    ['still testing', [script('a', testThenB), background('a', 1), wait('w', '1')], [], unsure],
+    ['still testing', [script('a', testThenB), background('a', 1), wait('w', '1')], [], asks('make b')],
     ['answered in the background', [script('a', testThenB), background('a', 1), wait('w', '1'), endedCommand('exec-0', 'npm test')], [['exec-b', 60]], running],
     ['a wait that returns leaves it open', [script('a', testThenB), background('a', 1), wait('w', '1'), background('w', 1, 70), endedCommand('exec-0', 'npm test')], [], asks('make b')],
     ['a wait that ends it closes it', [script('a', testThenB), background('a', 1), wait('w', '1'), completed('w', 70), script('p', run('ls'), 60)], [], running],
@@ -755,21 +756,21 @@ test('a Codex script is followed step by step, also in the background', async (t
     ['same command without approval first', [script('a', run('make a') + A), script('b', B), endedCommand('exec-0', 'make a'), background('a', 1, 50)], [['exec-a', 60]], unsure],
     ['template answered, other script closes', [script('a', A), script('b', template + run('npm test')), endedCommand('exec-b', 'make /x'), endedCommand('exec-a', 'make a'), completed('a', 50)], [['exec-a', 70], ['exec-b', 60]], running],
     ['same command in both', [script('a', A), script('b', A + run('npm test')), endedCommand('exec-b', 'make a'), endedCommand('exec-a', 'make a'), completed('a', 50)], [['exec-a', 70], ['exec-b', 60]], running],
-    ['same command in both, one ended', [script('a', A), script('b', A), endedCommand('exec-b', 'make a')], [['exec-b', 60]], unsure],
+    ['same command in both, one ended', [script('a', A), script('b', A), endedCommand('exec-b', 'make a')], [['exec-b', 60]], asks('make a')],
     // Order within a script
-    ['plain command between', [script('s', A + run('npm test') + B), endedCommand('exec-1', 'make a')], [['exec-1', 60]], unsure],
-    ['plain command first', [script('s', testThenB)], [], unsure],
+    ['plain command between', [script('s', A + run('npm test') + B), endedCommand('exec-1', 'make a')], [['exec-1', 60]], asks('make b')],
+    ['plain command first', [script('s', testThenB)], [], asks('make b')],
     ['plain command ended', [script('s', testThenB), endedCommand('exec-0', 'npm test')], [], asks('make b')],
     ['only if it passed', [script('s', 'const r=' + run('npm test') + 'if(r.exit_code===0){' + B + '}'), endedCommand('exec-0', 'npm test')], [], asks('make b')],
-    ['one branch done, tests running', [script('s', `if(x){${A}}else{${B}}${run('npm test')}`), endedCommand('exec-1', 'make a')], [['exec-1', 60]], unsure],
-    ['another tool first', [script('s', `await tools.apply_patch("x");${B}`)], [], unsure],
+    ['one branch done, tests running', [script('s', `if(x){${A}}else{${B}}${run('npm test')}`), endedCommand('exec-1', 'make a')], [['exec-1', 60]], asks('make b')],
+    ['another tool first', [script('s', `await tools.apply_patch("x");${B}`)], [], asks('make b')],
     ['a plan update first', [script('s', `await tools.update_plan({plan:[]});${B}`)], [], asks('make b')],
-    ['two together, one answered', [script('s', `await Promise.all([tools.exec_command({cmd:"make a",${ESC}}),tools.exec_command({cmd:"make b",${ESC}})]);`)], [['exec-1', 60]], asks('exec')],
+    ['two together, one answered', [script('s', `await Promise.all([tools.exec_command({cmd:"make a",${ESC}}),tools.exec_command({cmd:"make b",${ESC}})]);`)], [['exec-1', 60]], unsure],
     ['two together, one ended', [script('s', `await Promise.all([tools.exec_command({cmd:"make a",${ESC}}),tools.exec_command({cmd:"make b",${ESC}})]);`), endedCommand('exec-1', 'make b')], [['exec-1', 60]], asks('make a')],
     // How the permission is written
     ['permission in a constant', [script('s', 'const p="require_escalated";await tools.exec_command({cmd:"make a",sandbox_permissions:p})')], [], asks('make a')],
     ['shared options', [script('s', `const o={${ESC}};await tools.exec_command({cmd:"make a",...o});`)], [], asks('make a')],
-    ['permission decided when run', [script('s', 'await tools.exec_command({cmd:"make a",sandbox_permissions: net ? "require_escalated" : "use_default"})')], [], unsure],
+    ['permission decided when run', [script('s', 'await tools.exec_command({cmd:"make a",sandbox_permissions: net ? "require_escalated" : "use_default"})')], [], asks('make a')],
     ['only mentioned in a command', [script('s', run('grep \'sandbox_permissions:"require_escalated"\' src'))], [], running],
     ['a function kept for later', [script('s', `store("run", \`async(cmd)=>tools.exec_command({cmd,${ESC}})\`); ${run('ls')}`)], [], running],
     ['a kept function is used', [script('s', 'const run=eval(load("run")); await run("make a");')], [], unsure],
@@ -777,10 +778,27 @@ test('a Codex script is followed step by step, also in the background', async (t
     // Names and rare forms
     ['line break in a finished command', [script('s', escalated("printf 'x\\n' > f") + B), endedCommand('exec-1', "printf 'x\\n' > f")], [['exec-1', 60]], asks('make b')],
     ['tab in a finished command', [script('s', escalated("printf 'x\ty'") + B), endedCommand('exec-1', "printf 'x\ty'")], [['exec-1', 60]], asks('make b')],
-    ['variable in a finished command', [script('s', template + B), endedCommand('exec-1', 'make /x')], [['exec-1', 60]], asks('make b')],
+    ['variable in a finished command', [script('s', template + B), endedCommand('exec-1', 'make /x')], [['exec-1', 60]], asks('exec')],
     ['method called twice', [script('s', `const o={run(cmd){return tools.exec_command({cmd,${ESC}})}}; await Promise.all([o.run("a"),o.run("b")])`)], [['exec-1', 60]], unsure],
-    ['renamed function called twice', [script('s', `const run=tools.exec_command; await Promise.all([run({cmd:"a",${ESC}}),run({cmd:"b",${ESC}})])`)], [['exec-1', 60]], asks('exec')],
+    ['renamed function called twice', [script('s', `const run=tools.exec_command; await Promise.all([run({cmd:"a",${ESC}}),run({cmd:"b",${ESC}})])`)], [['exec-1', 60]], unsure],
     ['quotes in a regular expression', [script('s', `const q=/don't/.test(x); ${B}`)], [], asks('make b')],
+    ['a quote replaced inside a command', [script('s', "await tools.exec_command({cmd:`rg '${q.replace(/'/g, \"x\")}'`," + ESC + '});')], [], ['attention', null]],
+    ['a quote matched in a helper', [script('s', `const bad=(s)=>{ return /'/.test(s); };\n${B}`)], [], asks('make b')],
+    // Started together, written apart
+    ['a plain command beside it ended', [script('s', `const a=${call('make a', true)};const b=${call('npm test')};await Promise.all([a,b]);`), endedCommand('exec-1', 'npm test')], [], asks('make a')],
+    ['the other request ended', [script('s', `const a=${call('make a', true)};const b=${call('make b', true)};await Promise.all([a,b]);`), endedCommand('exec-1', 'make b')], [['exec-1', 60]], asks('make a')],
+    ['both answered and running', [script('s', `const a=${call('make a', true)};const b=${call('make b', true)};await Promise.all([a,b]);`)], [['exec-1', 60], ['exec-2', 50]], running],
+    // Left over from a closed script
+    ['a leftover process ends', [script('a', run('make b'), 100), completed('a', 90), script('s', B, 80), endedCommand('exec-0', 'make b')], [], asks('make b')],
+    ['a leftover process ends, command in a variable', [script('a', run('npm run dev'), 100), completed('a', 90), script('s', `const cmd="git push";await tools.exec_command({cmd,${ESC}});`, 80), endedCommand('exec-0', 'npm run dev')], [], asks('exec')],
+    ['a closed script was answered, this one waits', [script('a', A, 100), completed('a', 65), script('s', B, 58)], [['exec-1', 80]], asks('make b')],
+    // Other things around the request
+    ['another kind of tool first', [script('s', `await tools.write_stdin({session_id:1,chars:"q"});${B}`)], [], asks('make b')],
+    ['a helper with a condition', [script('s', `const show=(r)=>text(r.output||"");${A}${run('npm test')}`)], [], asks('make a')],
+    ['a helper with options', [script('s', `const sh=(cmd,o={})=>tools.exec_command({cmd,...o});await sh("make a",{${ESC}});`)], [], asks('exec')],
+    ['work after the only request', [script('s', `${A}[1].map((x)=>x);${run('npm test')}`), endedCommand('exec-1', 'make a')], [['exec-1', 60]], running],
+    ['an error ends the script', [script('s', A, 100), event('error', { message: 'stream' }), script('p', run('ls'), 60)], [], running],
+    ['a patch that contains a script', [at({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'p', name: 'apply_patch', input: `*** Begin Patch\n+${A}` } }, 90)], [], running],
   ]) {
     const homeDir = codexHome(t, [...start, ...records], 40);
     logAnswers(homeDir, answers.map(([id, ago]) => ['x', id, ago]));
@@ -790,9 +808,9 @@ test('a Codex script is followed step by step, also in the background', async (t
 });
 
 test('reading a Codex script stays fast on unusual input', () => {
-  for (const part of ['exec_command(', '`${', '=>(', 'a=>', 'f(a,', "'", '{', '=/[', 'for(', 'run(a){', 'tools.exec_command({...a', '\\', '/*']) {
+  for (const part of ['exec_command(', 'cmd:"', 'cmd:`x', 'cmd:"a","require_escalated",', '`${', '=>(', 'a=>', 'f(a,', "'", '{', '=/[', 'for(', 'run(a){', 'tools.exec_command({...a', '\\', '/*', 'store("a",`x', 'store(', '\n  ']) {
     const started = performance.now();
-    scriptSteps(part.repeat(Math.ceil(200000 / part.length)) + 'require_escalated');
+    readScript(part.repeat(Math.ceil(200000 / part.length)) + 'require_escalated');
     assert.ok(performance.now() - started < 1500, part);
   }
 });

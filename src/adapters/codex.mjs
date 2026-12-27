@@ -18,9 +18,9 @@ import {
   formatLogTime,
 } from './utils.mjs';
 import {
-  answeredApprovals, callClosed, callStarted, commandEnded, commandLedger, describeEscalations, judgeApprovals, mayStillAsk,
+  answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
+  judgeApprovals, mayStillAsk,
 } from './codex-approvals.mjs';
-import { commandFromInput } from './codex-script.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
@@ -256,6 +256,7 @@ function parseCodexRollout(rolloutPath) {
           result.hasError = true;
           if (p.type === 'turn_aborted') result.turnCompleted = true;
           openTools.clear();
+          result.commands = commandLedger();
           const rawMsg = p.message || p.reason || p.type;
           result.rawLastAssistant = rawMsg;
           const msg = truncate(stripMarkdown(rawMsg), 160);
@@ -364,7 +365,7 @@ function parseCodexRollout(rolloutPath) {
 
 const ASK_AFTER_MS = 15 * 1000;
 
-const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.steps);
+const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.script);
 
 function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };

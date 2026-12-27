@@ -1,11 +1,54 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fits, oneLine, scriptSteps } from './codex-script.mjs';
 
-/** Everything a turn has run from scripts, to tell whose answer an answer is. */
+// Codex can run several commands from one JavaScript tool call. The order in which they run is not
+// guessed: a script that can still ask counts as waiting unless an answer in Codex's log says otherwise.
+
+const oneLine = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+const COMMAND_RE = /(\bcmd["']?\s*:\s*)(["'`])((?:\\[^]|(?!\2)[^\\])+)\2/g;
+const unescape = (text) => oneLine(text.replace(/\\([^])/g, (_, c) => ('ntr\n'.includes(c) ? ' ' : c)));
+
+/** The first command written in a script, for display. */
+export function commandFromInput(input) {
+  const [m] = String(input || '').slice(0, 20000).matchAll(COMMAND_RE);
+  return m ? unescape(m[3]) : '';
+}
+
+// Text that this script does not run: whole-line comments and functions kept for a later script.
+const INERT_RE = /^[ \t]*\/\/.*$|\bstore\s*\(\s*["'][^"'\n]*["']\s*,\s*`(?:\\[^]|[^\\`])*`/gm;
+const ESCALATED_RE = /["'`]require_escalated["'`]/g;
+// Anything through which one written request can run more than once: a loop or function that opens
+// before it, or options and functions that are passed on.
+const REPEATED_RE = /=>|\b(?:function|for|while|do)\b|[,{]\s*\w+\s*\([^()]*\)\s*\{/;
+const REUSED_RE = /\.\.\.|\beval\b|\bexec_command\b(?!\s*\(\s*\{)/;
+
+/** How many approvals a script can ask for (`asks`), and the commands they are for. */
+export function readScript(src) {
+  const commands = [];
+  const code = src.replace(INERT_RE, '').replace(COMMAND_RE, (_, key, quote, text) => `${key}"#${commands.push(text) - 1}"`);
+  const mentions = [...code.matchAll(ESCALATED_RE)];
+  if (mentions.length === 0) {
+    // Functions kept as text by an earlier script can contain anything.
+    const stored = /\bload\s*\(/.test(code) && /\b(?:eval|Function)\s*\(/.test(code);
+    return { asks: stored ? Infinity : 0, unclear: stored, names: [] };
+  }
+  const direct = code.match(/\bsandbox_permissions["']?\s*:\s*["'`]require_escalated["'`]/g)?.length;
+  const names = mentions.map(({ index }) => {
+    // The command is in the same object, usually before the permission.
+    const before = /^[^]*cmd["']?\s*:\s*"#(\d+)"([^]*)$/.exec(code.slice(Math.max(0, index - 2000), index));
+    const after = /^[^}]{0,2000}?cmd["']?\s*:\s*"#(\d+)"/.exec(code.slice(index, index + 2100));
+    const found = before && !before[2].includes('}') ? before : after;
+    const command = commands.length === 1 ? commands[0] : found && commands[found[1]];
+    return command ? unescape(command) : '';
+  });
+  const once = direct === mentions.length && !REUSED_RE.test(code) && !REPEATED_RE.test(code.slice(0, mentions.at(-1).index));
+  return { asks: once ? direct : Infinity, unclear: false, names };
+}
+
+/** The scripts and finished commands of a turn, to tell whose answer an answer is. */
 export function commandLedger() {
-  return { scripts: [], ended: new Map(), ties: new Set() };
+  return { scripts: [], ended: new Map() };
 }
 
 /** What a tool call may ask the user. */
@@ -13,108 +56,77 @@ export function describeEscalations(input, name) {
   let args = input;
   if (typeof input === 'string') {
     try { args = JSON.parse(input); } catch {
-      if (name !== 'exec' && !/\btools\s*\./.test(input)) return { steps: null, escalated: false }; // a patch, for example
-      const steps = scriptSteps(input);
-      return { steps, escalated: steps.some((step) => step.asks !== 'no') };
+      if (name === 'apply_patch') return { escalated: false };
+      const script = readScript(input);
+      return { script, escalated: script.asks > 0 };
     }
   }
-  return { steps: null, escalated: args?.sandbox_permissions === 'require_escalated', cell: args?.cell_id };
+  return { escalated: args?.sandbox_permissions === 'require_escalated', cell: args?.cell_id };
 }
 
 export function callStarted(ledger, tool) {
-  if (tool.steps) ledger.scripts.push(Object.assign(tool, { live: true, done: new Set() }));
+  if (tool.script) ledger.scripts.push(Object.assign(tool, { live: true }));
 }
 
 /** A script goes on in the background when its output says so, until a later wait ends it. */
 export function callClosed(ledger, tool, output, ts) {
   const text = typeof output === 'string' ? output : Array.isArray(output) ? output.map((o) => o?.text || '').join('\n') : '';
   const cell = /^Script running with cell ID (\S+)/.exec(text)?.[1];
-  const script = tool?.steps ? tool : ledger.scripts.find((s) => s.live && s.background === String(tool?.cell));
+  const script = tool?.script ? tool : ledger.scripts.find((s) => s.live && s.background === String(tool?.cell));
   if (!script) return;
-  if (cell) {
-    script.background = cell;
-  } else {
-    script.live = false;
-    // Its last answer can still be on the way to a command that has not been seen to end.
-    script.closedAt = /^Script (completed|failed|terminated)/.test(text) ? ts : 0;
-  }
+  if (cell) script.background = cell;
+  else Object.assign(script, { live: false, closedAt: ts });
 }
-
-const unended = (script) => script.steps.filter((step) => step.repeats || !script.done.has(step));
 
 export function commandEnded(ledger, item) {
-  // Commands outside a script use the id of their call and are matched by it.
-  if (!String(item.id).startsWith('exec-')) return;
-  const command = oneLine(Array.isArray(item.command) ? item.command.at(-1) : item.command);
-  ledger.ended.set(item.id, command);
-  let best = { score: 0 };
-  let others = false;
-  for (const script of ledger.scripts) {
-    if (!script.live && script.closedAt) continue;
-    const step = unended(script).map((s) => ({ script, step: s, score: fits(s, command) }))
-      .reduce((a, b) => (b.score > a.score ? b : a), { score: 0 });
-    if (step.score && step.score === best.score) others = true;
-    if (step.score > best.score) { best = step; others = false; }
-  }
-  if (!best.score) return;
-  best.script.done.add(best.step);
-  // The same command in two scripts: which one ended is only known once both have.
-  if (others) ledger.ties.add(command);
-  else ledger.ties.delete(command);
+  ledger.ended.set(item.id, oneLine(Array.isArray(item.command) ? item.command.at(-1) : item.command));
 }
 
-export const mayStillAsk = (script) => script.live && unended(script).some((step) => step.asks !== 'no');
-
-/** 'no', 'maybe', or the step that certainly waits. `running` counts answered, unfinished commands. */
-function judgeScript(script, running, shared, tied) {
-  const { steps, done } = script;
-  const lastDone = steps.findLastIndex((step) => done.has(step) && !step.repeats);
-  const rest = steps.filter((step, i) => step.repeats || (i > lastDone && !done.has(step)) ||
-    (lastDone >= 0 && step.stage === steps[lastDone].stage && !done.has(step)));
-  if (!rest.some((step) => step.asks !== 'no')) return 'no';
-  // A command that ran long may have been left in the background with its answer still counted.
-  const passed = steps.filter((step) => !rest.includes(step) && !done.has(step) && step.asks !== 'no').length;
-  const active = Math.max(0, running - passed);
-
-  // Plain steps are taken in order. From the first one that may be skipped or repeated, any can be next.
-  const ordered = !rest[0].loose && !rest.some((step) => step.repeats && steps.indexOf(step) < steps.indexOf(rest[0]));
-  const next = ordered ? rest.filter((step) => step.stage === rest[0].stage && !step.loose) : rest;
-  const asking = next.filter((step) => step.asks === 'yes');
-  const certain = ordered ? asking.length > 0 : asking.length === next.length;
-  const later = rest.some((step) => step.asks !== 'no' && !asking.includes(step));
-  if (!certain || shared || tied) return 'maybe';
-  if (active === 0) return ordered || next.length === 1 ? asking[0] : { text: '' };
-  if (ordered && active < asking.length && rest.every((step) => next.includes(step))) return { text: '' };
-  return active >= asking.length && !later && !asking.some((step) => step.repeats) ? 'no' : 'maybe';
-}
+export const mayStillAsk = (tool) => tool.live && tool.script.asks > 0;
 
 /**
  * Do open calls still wait for the user? `tools` are the open calls outside scripts that need it.
- * Returns the command to name when one certainly waits, or `unknown` when it cannot be told.
+ * Returns the command to name when one waits, or `unknown` when an answered command is still
+ * running and it cannot be told whether another one waits beside it.
  */
 export function judgeApprovals(tools, ledger, answered = new Map()) {
   // A plain call is answered under its own id, so another command's answer never applies to it.
   const direct = tools.find((tool) => !answered.has(tool.id));
   if (direct) return { waiting: direct.label };
 
-  const running = new Map();
-  const shared = new Set();
-  for (const [id, ts] of answered) {
-    if (!id.startsWith('exec-') || ledger.ended.has(id)) continue;
+  const asking = ledger.scripts.filter((tool) => tool.script.asks > 0);
+  const own = new Map(asking.map((tool) => [tool, 0]));
+  const busy = new Set();
+  let count = 0;
+  for (const [id, ts] of [...answered].sort((a, b) => a[1] - b[1])) {
+    if (!id.startsWith('exec-')) continue;
     // An answer names its command, not the script. Log times are whole seconds.
-    const owners = ledger.scripts.filter((script) => script.startedAt && ts >= Math.floor(script.startedAt / 1000) &&
-      (script.live || !script.closedAt || ts <= script.closedAt / 1000) &&
-      unended(script).some((step) => step.asks !== 'no'));
-    if (owners.length === 1) running.set(owners[0], (running.get(owners[0]) || 0) + 1);
-    else for (const script of owners) shared.add(script);
+    const owners = asking.filter((tool) => own.get(tool) < tool.script.asks &&
+      tool.startedAt && ts >= Math.floor(tool.startedAt / 1000) && (tool.live || ts <= tool.closedAt / 1000));
+    if (owners.length > 0) count++;
+    if (owners.length === 1) own.set(owners[0], own.get(owners[0]) + 1);
+    if (!ledger.ended.has(id)) for (const tool of owners) busy.add(tool);
   }
+  // As many answers as there can be requests: nothing is left, whichever answer was whose.
+  if (count >= asking.reduce((sum, tool) => sum + tool.script.asks, 0)) return {};
   let unknown = false;
-  for (const script of ledger.scripts.filter(mayStillAsk)) {
-    const tied = [...ledger.ties].some((command) => script.steps.some((step) => fits(step, command)));
-    const state = judgeScript(script, running.get(script) || 0, shared.has(script), tied);
-    if (state === 'maybe') unknown = true;
-    else if (state !== 'no') return { waiting: state.text || script.name };
+  let waiting = null;
+  const finished = new Set(ledger.ended.values());
+  for (const tool of asking.filter(mayStillAsk)) {
+    const { asks, unclear, names } = tool.script;
+    if (own.get(tool) >= asks) continue; // every request it can make has been answered
+    if (unclear || busy.has(tool)) unknown = true;
+    else {
+      const left = names.filter((name) => !finished.has(name));
+      // With a command that is only known when it runs, it cannot be told which one is left.
+      const vague = left.length > 1 && own.get(tool) > 0 && left.some((name) => !name || name.includes('${'));
+      const name = (!vague && (left.find(Boolean) || names[0])) || tool.name;
+      // A script whose command has not been seen to end is the likelier one.
+      if (left.length > 0) return { waiting: name };
+      waiting ||= name;
+    }
   }
+  if (waiting) return { waiting };
   return unknown ? { unknown } : {};
 }
 
