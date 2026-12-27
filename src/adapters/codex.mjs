@@ -18,8 +18,9 @@ import {
   formatLogTime,
 } from './utils.mjs';
 import {
-  answeredApprovals, commandEnded, commandFromInput, commandLedger, describeEscalations, judgeApprovals, scriptClosed,
+  answeredApprovals, callClosed, callStarted, commandEnded, commandLedger, describeEscalations, judgeApprovals, mayStillAsk,
 } from './codex-approvals.mjs';
+import { commandFromInput } from './codex-script.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
@@ -168,6 +169,7 @@ function parseCodexRollout(rolloutPath) {
     turnStarted: false, // true only when the record marks where turns begin and end
     openTools: [],
     commands: commandLedger(),
+    asksUser: false,
     unreadable: false,
     cachedShare: 0,
   };
@@ -227,7 +229,10 @@ function parseCodexRollout(rolloutPath) {
     result.lastToolDetail = '';
     result.currentTurnSummary = '';
     // A message sent while a command runs steers the same turn; the command goes on.
-    if (!hasBoundaries) openTools.clear();
+    if (!hasBoundaries) {
+      openTools.clear();
+      result.commands = commandLedger();
+    }
   }
 
   for (const obj of tail.records) {
@@ -266,6 +271,7 @@ function parseCodexRollout(rolloutPath) {
           result.turnStarted = true;
           result.turnCompleted = false;
           openTools.clear();
+          result.commands = commandLedger();
         } else if (p.type === 'agent_message' || (p.type === 'item_completed' && p.item?.type === 'AgentMessage')) {
           const text = p.item ? itemText(p.item) : p.message;
           if (text?.trim()) {
@@ -299,14 +305,15 @@ function parseCodexRollout(rolloutPath) {
           if (p.call_id) {
             const closed = openTools.get(p.call_id);
             openTools.delete(p.call_id);
-            scriptClosed(result.commands, closed, [...openTools.values()], ts);
+            callClosed(result.commands, closed, p.output, ts);
           }
           else if ([...openTools.keys()].every((id) => id.startsWith('#'))) openTools.clear();
         } else if (isCall(p)) {
           const name = p.name || p.type.replace(/_call$/, '');
           const input = p.arguments ?? p.input;
-          const tool = { name, label: name, id: p.call_id, startedAt: ts, ...describeEscalations(input) };
+          const tool = { name, label: name, id: p.call_id, startedAt: ts, ...describeEscalations(input, name) };
           openTools.set(p.call_id || `#${openTools.size}`, tool);
+          callStarted(result.commands, tool);
           result.hasError = false; // still working after a retried error
           result.lastToolName = name;
           result.lastToolDetail = '';
@@ -335,10 +342,12 @@ function parseCodexRollout(rolloutPath) {
     }
   }
 
+  if (result.turnCompleted) result.commands = commandLedger();
+  result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
     tool.approval = !policy || !reviewer ? 'unknown'
-      : tool.escalations && reviewer === 'user' && policy !== 'never' ? 'user' : 'none';
+      : tool.escalated && result.asksUser ? 'user' : 'none';
   }
   result.openTools = [...openTools.values()];
   const approvable = result.openTools.find((tool) => !CODEX_NON_APPROVAL_TOOLS.has(tool.name));
@@ -355,6 +364,8 @@ function parseCodexRollout(rolloutPath) {
 
 const ASK_AFTER_MS = 15 * 1000;
 
+const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.steps);
+
 function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
   const finished = () => ({ status: rollout.hasError || hasUnread ||
@@ -363,8 +374,7 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
 
   const hasOpenTool = rollout.openTools.length > 0;
   if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
-    const asking = rollout.openTools.filter((tool) => tool.approval === 'user');
-    const { waiting, unknown } = judgeApprovals(asking, rollout.commands, answered);
+    const { waiting, unknown } = rollout.asksUser ? judgeApprovals(plainAsks(rollout), rollout.commands, answered) : {};
     if (waiting) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${truncate(waiting, 100)}` };
     if (unknown) return { status: 'running', statusBasis: 'estimate', turnActive: true };
   }
@@ -405,9 +415,11 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   for (const row of threads) {
     const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
     if (row.archived || (updatedAt && updatedAt < cutoffMs)) continue;
-    const { openTools, turnCompleted, lastActivityMs } = extractCodexRolloutSummary(row.rollout_path);
+    const rollout = extractCodexRolloutSummary(row.rollout_path);
+    const { turnCompleted, lastActivityMs } = rollout;
     const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
-    const asked = openTools.filter((tool) => tool.approval === 'user' && tool.startedAt);
+    const asked = (rollout.asksUser ? [...plainAsks(rollout), ...rollout.commands.scripts.filter(mayStillAsk)] : [])
+      .filter((tool) => tool.startedAt);
     if (turnCompleted || !asked.length || age >= DAY_MS) continue;
     waiting.set(row.id, Math.floor(Math.min(...asked.map((tool) => tool.startedAt)) / 1000));
   }

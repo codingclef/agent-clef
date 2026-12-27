@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { fetchClaudeTasks, extractClaudeUsage } from '../src/adapters/claude.mjs';
 import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
 import { fetchCodexTasks } from '../src/adapters/codex.mjs';
+import { scriptSteps } from '../src/adapters/codex-script.mjs';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { readTokenUsage, tokenBudget } from '../src/adapters/token-usage.mjs';
 
@@ -616,7 +617,7 @@ test('an answered Codex approval is running, one that was not answered is still 
     ['script, answer before this call', SCRIPT(1), [], [['x', 'exec-0', 300]], 'attention', null],
     ['script, second command waits', SCRIPT(2), ['exec-1'], [['x', 'exec-1', 60]], 'attention', null],
     ['script, one of two running', SCRIPT(2), [], [['x', 'exec-1', 60]], 'running', 'estimate'],
-    ['script, all answered and ended', SCRIPT(1), ['exec-1'], [['x', 'exec-1', 60]], 'running', 'estimate'],
+    ['script, all answered and ended', SCRIPT(1), ['exec-1'], [['x', 'exec-1', 60]], 'running', null],
   ]) {
     const homeDir = codexHome(t, [...start, at(exec('c', input), 90), ...done.map(ended)], 40);
     logAnswers(homeDir, answers);
@@ -655,7 +656,7 @@ test('a Codex answer is not credited to another command that still waits', async
     ['other script answered and closed', [a, b, endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a'], wait('make b')],
     ['other script closed before its command ended', [a, b, at(output('a'), 50)], ['exec-a'], ['running', 'estimate']],
     ['both answered, other one closed', [a, b, endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a', 'exec-b'], ['running', null]],
-    ['this one ended, other one closed later', [a, b, endedCommand('exec-b', 'make b'), endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a', 'exec-b'], ['running', 'estimate']],
+    ['this one ended, other one closed later', [a, b, endedCommand('exec-b', 'make b'), endedCommand('exec-a', 'make a'), at(output('a'), 50)], ['exec-a', 'exec-b'], ['running', null]],
     ['plain call next to a running script', [direct, b], ['exec-b'], wait('git push')],
     ['plain call next to a closed script', [direct, b, endedCommand('exec-b', 'make b'), at(output('b'), 50)], ['exec-b'], wait('git push')],
     ['plain call answered, script waits', [direct, b], ['d'], wait('make b')],
@@ -721,4 +722,77 @@ test('Codex records older than the period shown are not read', async (t) => {
   t.mock.method(fs, 'openSync', (...args) => { opened.push(args[0]); return open(...args); });
   assert.deepEqual((await fetchCodexTasks({ homeDir })).tasks, []);
   assert.ok(!opened.includes(file));
+});
+
+test('a Codex script is followed step by step, also in the background', async (t) => {
+  const start = [event('task_started'), context('user'), item('UserMessage', '해줘')];
+  const ESC = 'sandbox_permissions:"require_escalated"';
+  const run = (cmd) => `await tools.exec_command({cmd:${JSON.stringify(cmd)}});`;
+  const script = (id, input, ago = 90) => at(exec(id, input), ago);
+  const said = (id, text, ago) => at({ type: 'response_item', payload: { type: 'function_call_output', call_id: id, output: text } }, ago);
+  const background = (id, cell, ago = 80) => said(id, `Script running with cell ID ${cell}\nWall time 10.0 seconds\nOutput:\n`, ago);
+  const completed = (id, ago) => said(id, 'Script completed\nWall time 1.0 seconds\nOutput:\n', ago);
+  const wait = (id, cell, ago = 79) => at({ type: 'response_item', payload: { type: 'function_call', call_id: id, name: 'wait', arguments: JSON.stringify({ cell_id: cell }) } }, ago);
+  const A = escalated('make a');
+  const B = escalated('make b');
+  const testThenB = run('npm test') + B;
+  const template = 'const d="/x";await tools.exec_command({cmd:`make ${d}`,' + ESC + '});';
+  const asks = (cmd) => ['attention', null, `실행 승인 대기 중: ${cmd}`];
+  const unsure = ['running', 'estimate'];
+  const running = ['running', null];
+  for (const [label, records, answers, expected] of [
+    // In the background
+    ['asks after it went to the background', [script('a', testThenB), background('a', 1), wait('w', '1'), endedCommand('exec-0', 'npm test')], [], asks('make b')],
+    ['nothing else open', [script('a', testThenB), background('a', 1), endedCommand('exec-0', 'npm test')], [], asks('make b')],
+    ['still testing', [script('a', testThenB), background('a', 1), wait('w', '1')], [], unsure],
+    ['answered in the background', [script('a', testThenB), background('a', 1), wait('w', '1'), endedCommand('exec-0', 'npm test')], [['exec-b', 60]], running],
+    ['a wait that returns leaves it open', [script('a', testThenB), background('a', 1), wait('w', '1'), background('w', 1, 70), endedCommand('exec-0', 'npm test')], [], asks('make b')],
+    ['a wait that ends it closes it', [script('a', testThenB), background('a', 1), wait('w', '1'), completed('w', 70), script('p', run('ls'), 60)], [], running],
+    // Two scripts
+    ['answer after going to the background', [script('a', A), script('b', B), background('a', 1)], [['exec-a', 60]], unsure],
+    ['other script opened later', [script('a', testThenB, 100), background('a', 1, 90), script('b', A, 85)], [['exec-1', 60]], unsure],
+    ['background one ended', [script('a', A, 100), background('a', 1, 90), script('b', B, 85), endedCommand('exec-a', 'make a')], [['exec-a', 60]], asks('make b')],
+    ['same command without approval first', [script('a', run('make a') + A), script('b', B), endedCommand('exec-0', 'make a'), background('a', 1, 50)], [['exec-a', 60]], unsure],
+    ['template answered, other script closes', [script('a', A), script('b', template + run('npm test')), endedCommand('exec-b', 'make /x'), endedCommand('exec-a', 'make a'), completed('a', 50)], [['exec-a', 70], ['exec-b', 60]], running],
+    ['same command in both', [script('a', A), script('b', A + run('npm test')), endedCommand('exec-b', 'make a'), endedCommand('exec-a', 'make a'), completed('a', 50)], [['exec-a', 70], ['exec-b', 60]], running],
+    ['same command in both, one ended', [script('a', A), script('b', A), endedCommand('exec-b', 'make a')], [['exec-b', 60]], unsure],
+    // Order within a script
+    ['plain command between', [script('s', A + run('npm test') + B), endedCommand('exec-1', 'make a')], [['exec-1', 60]], unsure],
+    ['plain command first', [script('s', testThenB)], [], unsure],
+    ['plain command ended', [script('s', testThenB), endedCommand('exec-0', 'npm test')], [], asks('make b')],
+    ['only if it passed', [script('s', 'const r=' + run('npm test') + 'if(r.exit_code===0){' + B + '}'), endedCommand('exec-0', 'npm test')], [], asks('make b')],
+    ['one branch done, tests running', [script('s', `if(x){${A}}else{${B}}${run('npm test')}`), endedCommand('exec-1', 'make a')], [['exec-1', 60]], unsure],
+    ['another tool first', [script('s', `await tools.apply_patch("x");${B}`)], [], unsure],
+    ['a plan update first', [script('s', `await tools.update_plan({plan:[]});${B}`)], [], asks('make b')],
+    ['two together, one answered', [script('s', `await Promise.all([tools.exec_command({cmd:"make a",${ESC}}),tools.exec_command({cmd:"make b",${ESC}})]);`)], [['exec-1', 60]], asks('exec')],
+    ['two together, one ended', [script('s', `await Promise.all([tools.exec_command({cmd:"make a",${ESC}}),tools.exec_command({cmd:"make b",${ESC}})]);`), endedCommand('exec-1', 'make b')], [['exec-1', 60]], asks('make a')],
+    // How the permission is written
+    ['permission in a constant', [script('s', 'const p="require_escalated";await tools.exec_command({cmd:"make a",sandbox_permissions:p})')], [], asks('make a')],
+    ['shared options', [script('s', `const o={${ESC}};await tools.exec_command({cmd:"make a",...o});`)], [], asks('make a')],
+    ['permission decided when run', [script('s', 'await tools.exec_command({cmd:"make a",sandbox_permissions: net ? "require_escalated" : "use_default"})')], [], unsure],
+    ['only mentioned in a command', [script('s', run('grep \'sandbox_permissions:"require_escalated"\' src'))], [], running],
+    ['a function kept for later', [script('s', `store("run", \`async(cmd)=>tools.exec_command({cmd,${ESC}})\`); ${run('ls')}`)], [], running],
+    ['a kept function is used', [script('s', 'const run=eval(load("run")); await run("make a");')], [], unsure],
+    ['only mentioned in a comment', [script('s', `// ${ESC}\n${run('ls')}`)], [], running],
+    // Names and rare forms
+    ['line break in a finished command', [script('s', escalated("printf 'x\\n' > f") + B), endedCommand('exec-1', "printf 'x\\n' > f")], [['exec-1', 60]], asks('make b')],
+    ['tab in a finished command', [script('s', escalated("printf 'x\ty'") + B), endedCommand('exec-1', "printf 'x\ty'")], [['exec-1', 60]], asks('make b')],
+    ['variable in a finished command', [script('s', template + B), endedCommand('exec-1', 'make /x')], [['exec-1', 60]], asks('make b')],
+    ['method called twice', [script('s', `const o={run(cmd){return tools.exec_command({cmd,${ESC}})}}; await Promise.all([o.run("a"),o.run("b")])`)], [['exec-1', 60]], unsure],
+    ['renamed function called twice', [script('s', `const run=tools.exec_command; await Promise.all([run({cmd:"a",${ESC}}),run({cmd:"b",${ESC}})])`)], [['exec-1', 60]], asks('exec')],
+    ['quotes in a regular expression', [script('s', `const q=/don't/.test(x); ${B}`)], [], asks('make b')],
+  ]) {
+    const homeDir = codexHome(t, [...start, ...records], 40);
+    logAnswers(homeDir, answers.map(([id, ago]) => ['x', id, ago]));
+    const { tasks: [task] } = await fetchCodexTasks({ homeDir });
+    assert.deepEqual([task.status, task.statusBasis, task.actionHighlight].slice(0, expected.length), expected, label);
+  }
+});
+
+test('reading a Codex script stays fast on unusual input', () => {
+  for (const part of ['exec_command(', '`${', '=>(', 'a=>', 'f(a,', "'", '{', '=/[', 'for(', 'run(a){', 'tools.exec_command({...a', '\\', '/*']) {
+    const started = performance.now();
+    scriptSteps(part.repeat(Math.ceil(200000 / part.length)) + 'require_escalated');
+    assert.ok(performance.now() - started < 1500, part);
+  }
 });
