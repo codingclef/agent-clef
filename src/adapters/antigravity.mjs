@@ -237,7 +237,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const tasks = [];
   const budget = tokenBudget();
   let unreadable = 0;
-  let readError = '';
+  const readErrors = [];
 
   for (const item of entries) {
     if (tasks.length >= 40) break;
@@ -253,7 +253,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const headLines = readHeadLines(item.path, 32768, 15);
     if (headLines.length === 0) {
       try { fs.accessSync(item.path, fs.constants.R_OK); } catch (err) {
-        if (err.code !== 'ENOENT') readError = err.code;
+        if (err.code !== 'ENOENT') readErrors.push(err.code);
       }
       continue;
     }
@@ -473,7 +473,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       (isDbRunning || !summaryMeta);
 
     let status = 'done';
-    if (tail.failed) readError = tail.failed;
+    if (tail.failed) readErrors.push(tail.failed);
     const isUnreadable = (tail.unreadable || tail.failed) && ageMs < DAY_MS;
     if (isUnreadable) {
       if (!tail.failed) unreadable++;
@@ -542,6 +542,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       lastUserPrompt,
       recentTurns: recentTurns.slice(-6),
       status,
+      readFailed: Boolean(isUnreadable && tail.failed),
       statusBasis: status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
       repo: gitInfo.repo,
       branch: gitInfo.branch,
@@ -556,8 +557,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   }
 
   return {
-    available: true, state: unreadable || readError || summariesError ? 'partial' : 'ok', unreadable,
-    reasonCode: summariesError?.reasonCode || (readError && 'permission'), reason: summariesError?.reason || readError,
+    available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
+    readFailed: readErrors.length, readError: readErrors[0],
+    reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
     source: 'brain/*/transcript.jsonl', tasks,
   };
 }

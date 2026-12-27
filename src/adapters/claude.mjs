@@ -354,9 +354,10 @@ function classifyClaude(s, ageMs, cli, cliAbsent) {
 export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
   let found;
-  let readError = '';
+  let folderError = '';
+  const readErrors = [];
   try {
-    found = collectJsonlFiles(projectsDir, [], 0, (code) => { readError = code; });
+    found = collectJsonlFiles(projectsDir, [], 0, (code) => { folderError = code; });
   } catch (err) {
     return err.code === 'ENOENT'
       ? { available: false, state: 'missing', reason: '~/.claude/projects not found', tasks: [] }
@@ -382,7 +383,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   for (const file of files) {
     const s = cachedByFile(file.path, parseClaudeTranscript);
     if (s.failed === 'ENOENT') continue; // deleted since it was listed
-    if (s.failed) readError = s.failed;
+    if (s.failed) readErrors.push(s.failed);
     const { cwd, gitBranch, title, summary, logs, hasError, progress } = s;
     if (!title && !summary && logs.length === 0 && !s.unreadable && !s.failed) continue;
 
@@ -448,6 +449,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       status,
       statusBasis: state.statusBasis || null,
       turnActive: Boolean(state.turnActive),
+      readFailed: Boolean(state.unreadable && s.failed),
       cli: cli?.status ? cli : null,
       cliAbsent,
       repo: gitInfo.repo !== 'unknown' ? gitInfo.repo : path.basename(path.dirname(file.path)),
@@ -462,6 +464,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     });
   }
 
-  return { available: true, state: unreadable || readError ? 'partial' : 'ok', unreadable, version,
-    ...(readError && { reasonCode: 'permission', reason: readError }), source: 'projects/*.jsonl', tasks };
+  return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
+    readFailed: readErrors.length, readError: readErrors[0],
+    ...(folderError && { reasonCode: 'permission', reason: folderError }), source: 'projects/*.jsonl', tasks };
 }

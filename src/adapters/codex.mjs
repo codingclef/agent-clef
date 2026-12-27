@@ -17,6 +17,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { answeredApprovals } from './codex-approvals.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
@@ -146,13 +147,14 @@ function commandFromInput(input) {
 }
 
 // Look at the parameter itself, not at command text that merely mentions it.
-function isEscalated(input) {
+function countEscalations(input) {
   if (typeof input === 'string') {
     try { input = JSON.parse(input); } catch {
-      return /\bsandbox_permissions["']?\s*:\s*["'`]require_escalated/.test(input.replace(COMMAND_RE, ''));
+      return input.replace(new RegExp(COMMAND_RE, 'g'), '')
+        .match(/\bsandbox_permissions["']?\s*:\s*["'`]require_escalated/g)?.length || 0;
     }
   }
-  return input?.sandbox_permissions === 'require_escalated';
+  return input?.sandbox_permissions === 'require_escalated' ? 1 : 0;
 }
 
 export function extractCodexRolloutSummary(rolloutPath) {
@@ -201,7 +203,7 @@ function parseCodexRollout(rolloutPath) {
   const hasBoundaries = longTurn || tail.records.some(isTurnBoundary);
   result.turnStarted = longTurn;
   const parsedLogs = [];
-  const openTools = new Map(); // call_id -> { name, label, escalated }
+  const openTools = new Map(); // call_id -> { name, label, escalations, ... }
   let policy = '';
   let reviewer = '';
 
@@ -272,6 +274,8 @@ function parseCodexRollout(rolloutPath) {
         } else if (p.type === 'token_count') {
           const usage = p.info?.total_token_usage;
           if (usage?.total_tokens > 0) result.cachedShare = (usage.cached_input_tokens || 0) / usage.total_tokens;
+        } else if (p.type === 'item_completed' && p.item?.type === 'CommandExecution') {
+          for (const tool of openTools.values()) tool.finished.push(p.item.id);
         } else if (p.type === 'task_started') {
           result.turnStarted = true;
           result.turnCompleted = false;
@@ -311,7 +315,7 @@ function parseCodexRollout(rolloutPath) {
         } else if (isCall(p)) {
           const name = p.name || p.type.replace(/_call$/, '');
           const input = p.arguments ?? p.input;
-          const tool = { name, label: name, escalated: isEscalated(input) };
+          const tool = { name, label: name, id: p.call_id, startedAt: ts, escalations: countEscalations(input), finished: [] };
           openTools.set(p.call_id || `#${openTools.size}`, tool);
           result.hasError = false; // still working after a retried error
           result.lastToolName = name;
@@ -344,7 +348,7 @@ function parseCodexRollout(rolloutPath) {
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
     tool.approval = !policy || !reviewer ? 'unknown'
-      : tool.escalated && reviewer === 'user' && policy !== 'never' ? 'user' : 'none';
+      : tool.escalations && reviewer === 'user' && policy !== 'never' ? 'user' : 'none';
   }
   result.openTools = [...openTools.values()];
   const approvable = result.openTools.find((tool) => !CODEX_NON_APPROVAL_TOOLS.has(tool.name));
@@ -359,15 +363,35 @@ function parseCodexRollout(rolloutPath) {
   return result;
 }
 
-function classifyCodex(rollout, ageMs, hasUnread) {
+const ASK_AFTER_MS = 15 * 1000;
+
+/** Is this escalated call still waiting for the user? 'yes', 'no' or 'unknown'. */
+function isWaitingForUser(tool, needed, answered) {
+  if (answered.has(tool.id)) return 'no';
+  // One call can run a script with several commands. Each has its own id, which also appears in
+  // the transcript when that command ends.
+  const ids = [...answered].filter(([id, ts]) => id.startsWith('exec-') && ts >= Math.floor(tool.startedAt / 1000))
+    .map(([id]) => id);
+  const running = ids.some((id) => !tool.finished.includes(id));
+  if (ids.length < needed) return running ? 'unknown' : 'yes';
+  return running ? 'no' : 'unknown'; // a loop may ask again
+}
+
+function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
   const finished = () => ({ status: rollout.hasError || hasUnread ||
     (rollout.lastRole === 'assistant' && ageMs < DAY_MS) ? 'attention' : 'done' });
   if (rollout.turnCompleted || rollout.hasError) return finished();
 
   const hasOpenTool = rollout.openTools.length > 0;
-  if (rollout.openTools.some((tool) => tool.approval === 'user') && ageMs >= 15 * 1000 && ageMs < DAY_MS) {
-    return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${rollout.pendingToolLabel}` };
+  if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
+    const mayWait = rollout.openTools.filter((tool) => tool.approval === 'user');
+    // Script answers do not name their call, so calls that are open together are counted together.
+    const needed = mayWait.reduce((sum, tool) => sum + (answered.has(tool.id) ? 0 : tool.escalations), 0);
+    const asking = mayWait.map((tool) => ({ tool, waiting: isWaitingForUser(tool, needed, answered) }));
+    const open = asking.find((a) => a.waiting === 'yes');
+    if (open) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${open.tool.label}` };
+    if (asking.some((a) => a.waiting === 'unknown')) return { status: 'running', statusBasis: 'estimate', turnActive: true };
   }
   const mayAsk = rollout.lastEntryIsPendingTool && rollout.openTools.some((tool) => tool.approval === 'unknown');
   // Older records do not mark turn boundaries, so a reply there may already be the final one.
@@ -399,7 +423,18 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const tasks = [];
   let unreadable = 0;
-  let readError = '';
+  const readErrors = [];
+
+  const waiting = new Map();
+  for (const row of threads) {
+    if (row.archived) continue;
+    const { openTools, turnCompleted, lastActivityMs } = extractCodexRolloutSummary(row.rollout_path);
+    const age = now - Math.max(normalizeTimestampMs(row.updated_at), lastActivityMs || 0);
+    const asked = openTools.filter((tool) => tool.approval === 'user' && tool.startedAt);
+    if (turnCompleted || !asked.length || age < ASK_AFTER_MS || age >= DAY_MS) continue;
+    waiting.set(row.id, Math.floor(Math.min(...asked.map((tool) => tool.startedAt)) / 1000));
+  }
+  const answers = await answeredApprovals(homeDir, waiting);
 
   for (const row of threads) {
     const createdAt = normalizeTimestampMs(row.created_at);
@@ -421,9 +456,9 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     const sourceArchived = Boolean(row.archived);
 
-    const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread);
+    const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
     let { status } = state;
-    if (rollout.failed) readError = rollout.failed;
+    if (rollout.failed) readErrors.push(rollout.failed);
     else if (state.unreadable) unreadable++;
 
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
@@ -475,6 +510,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       status,
       statusBasis: state.statusBasis || null,
       turnActive: Boolean(state.turnActive),
+      readFailed: Boolean(state.unreadable && rollout.failed),
       repo: gitInfo.repo,
       branch,
       cwd: row.cwd || '',
@@ -487,6 +523,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     });
   }
 
-  return { available: true, state: unreadable || readError ? 'partial' : 'ok', unreadable,
-    ...(readError && { reasonCode: 'permission', reason: readError }), source: path.basename(dbPath), tasks };
+  return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
+    readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }

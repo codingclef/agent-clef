@@ -455,21 +455,21 @@ test('an unreadable folder or file is reported and recovers', { skip: process.ge
   const file = path.join(homeDir, 'projects', 'p', 's.jsonl');
   write(file, [user('시작'), reply('끝')], 60);
   const look = async () => {
-    const { state, reasonCode, unreadable, tasks } = await fetchClaudeTasks({ homeDir, agents: null });
-    return [state, reasonCode, unreadable, tasks[0]?.actionType];
+    const { state, reasonCode, readFailed, readError, unreadable, tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+    return [state, reasonCode || readError, unreadable, tasks[0]?.actionType, readFailed, tasks[0]?.readFailed];
   };
   fs.chmodSync(file, 0);
-  assert.deepEqual(await look(), ['partial', 'permission', 0, 'unreadable']);
+  assert.deepEqual(await look(), ['partial', 'EACCES', 0, 'unreadable', 1, true]);
   fs.chmodSync(file, 0o600);
-  assert.deepEqual(await look(), ['ok', undefined, 0, 'review'], 'the failure is not cached');
+  assert.deepEqual(await look(), ['ok', undefined, 0, 'review', 0, false], 'the failure is not cached');
   fs.chmodSync(path.join(homeDir, 'projects'), 0);
-  try { assert.deepEqual(await look(), ['error', 'permission', undefined, undefined]); }
+  try { assert.deepEqual(await look(), ['error', 'permission', undefined, undefined, undefined, undefined]); }
   finally { fs.chmodSync(path.join(homeDir, 'projects'), 0o700); }
 
   const codex = codexHome(t, [event('task_started'), item('UserMessage', 'q'), item('AgentMessage', '답'), event('task_complete')], 60);
   fs.chmodSync(path.join(codex, 'r.jsonl'), 0);
   const bad = await fetchCodexTasks({ homeDir: codex });
-  assert.deepEqual([bad.state, bad.reasonCode, bad.tasks[0].actionType], ['partial', 'permission', 'unreadable']);
+  assert.deepEqual([bad.state, bad.readError, bad.readFailed, bad.tasks[0].actionType, bad.tasks[0].readFailed], ['partial', 'EACCES', 1, 'unreadable', true]);
   fs.chmodSync(path.join(codex, 'r.jsonl'), 0o600);
   assert.equal((await fetchCodexTasks({ homeDir: codex })).tasks[0].actionType, 'review');
 });
@@ -586,4 +586,54 @@ test('only processes started by the dashboard count as its own', { skip: process
     stopFollowUp('claude:own');
     process.env.PATH = saved;
   }
+});
+
+// ---------- Codex approvals ----------
+const at = (record, agoSec) => ({ ...record, timestamp: new Date(Date.now() - agoSec * 1000).toISOString() });
+const ended = (id) => event('item_completed', { item: { type: 'CommandExecution', id } });
+const SCRIPT = (n) => Array.from({ length: n }, (_, i) =>
+  `await tools.exec_command({cmd:"step ${i}",sandbox_permissions:"require_escalated"});`).join('\n');
+
+// Same shape as Codex 0.180: the answer is logged with the id of the command, not of the script.
+function logAnswers(homeDir, rows, table = 'logs') {
+  execFileSync('python3', ['-c', `import json,sqlite3,sys,time
+c=sqlite3.connect(sys.argv[1]);t=sys.argv[3]
+c.execute('drop table if exists logs');c.execute('create table '+t+'(id integer primary key,ts integer,target text,feedback_log_body text,thread_id text)')
+for thread,id,ago in json.loads(sys.argv[2]):
+    c.execute('insert into '+t+'(ts,target,feedback_log_body,thread_id) values(?,?,?,?)',(int(time.time())-ago,'codex_core::session::handlers','session_loop: Submission operation="exec_approval" op=ExecApproval { id: "'+id+'", turn_id: Some("t"), decision: approved }',thread))
+c.commit()`, path.join(homeDir, 'logs_2.sqlite'), JSON.stringify(rows), table]);
+}
+
+test('an answered Codex approval is running, one that was not answered is still the user\'s turn', async (t) => {
+  const start = [event('task_started'), context('user'), item('UserMessage', '해줘')];
+  const direct = JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' });
+  for (const [label, input, done, answers, status, basis] of [
+    ['no answer', direct, [], [], 'attention', null],
+    ['answered', direct, [], [['x', 'c', 60]], 'running', null],
+    ['another command', direct, [], [['x', 'other', 60]], 'attention', null],
+    ['another thread', direct, [], [['y', 'c', 60]], 'attention', null],
+    ['script, answered and running', SCRIPT(1), [], [['x', 'exec-1', 60]], 'running', null],
+    ['script, answer before this call', SCRIPT(1), [], [['x', 'exec-0', 300]], 'attention', null],
+    ['script, second command waits', SCRIPT(2), ['exec-1'], [['x', 'exec-1', 60]], 'attention', null],
+    ['script, one of two running', SCRIPT(2), [], [['x', 'exec-1', 60]], 'running', 'estimate'],
+    ['script, all answered and ended', SCRIPT(1), ['exec-1'], [['x', 'exec-1', 60]], 'running', 'estimate'],
+  ]) {
+    const homeDir = codexHome(t, [...start, at(exec('c', input), 90), ...done.map(ended)], 40);
+    logAnswers(homeDir, answers);
+    const { tasks: [task] } = await fetchCodexTasks({ homeDir });
+    assert.deepEqual([task.status, task.statusBasis], [status, basis], label);
+  }
+});
+
+test('a Codex answer is remembered after its log row is gone, and an unknown log changes nothing', async (t) => {
+  const homeDir = codexHome(t, [event('task_started'), context('user'), item('UserMessage', '해줘'),
+    at(exec('c', JSON.stringify({ cmd: 'x', sandbox_permissions: 'require_escalated' })), 90)], 40);
+  const status = async () => (await fetchCodexTasks({ homeDir })).tasks[0].status;
+  logAnswers(homeDir, [], 'renamed');
+  assert.equal(await status(), 'attention');
+  fs.rmSync(path.join(homeDir, 'logs_2.sqlite'));
+  logAnswers(homeDir, [['x', 'c', 60]]);
+  assert.equal(await status(), 'running');
+  logAnswers(homeDir, []);
+  assert.equal(await status(), 'running');
 });

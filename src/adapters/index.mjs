@@ -24,7 +24,8 @@ function describeAdapter(a) {
   return {
     available: a.available, count: a.tasks.length, source: a.source || a.reason,
     state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
-    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0, version: a.version || '',
+    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
+    readFailed: a.readFailed || 0, readError: a.readError || '', version: a.version || '',
   };
 }
 

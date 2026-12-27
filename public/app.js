@@ -395,6 +395,7 @@ function describeSourceIssues() {
       if (info.reasonCode) {
         lines.push(`${t('source_titles', { name })} ${t(`source_${info.reasonCode}`, { reason: info.reason || '' })}`);
       }
+      if (info.readFailed) lines.push(t('source_files', { name, n: info.readFailed, reason: info.readError }));
       if (info.unreadable) {
         const version = info.version ? ` (CLI ${info.version})` : '';
         lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
@@ -531,7 +532,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_estimate')}</span>`;
   } else if (task.status === 'attention') {
     if (isUnreadable) {
-      actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_unreadable')}</span>`;
+      actionBadgeHtml = `<span class="badge badge-unsure">${t(task.readFailed ? 'badge_read_failed' : 'badge_unreadable')}</span>`;
     } else if (task.actionType === 'blocked') {
       actionBadgeHtml = `<span class="badge badge-blocked">${t('badge_blocked')}</span>`;
     } else if (task.actionType === 'decision') {
@@ -549,7 +550,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   if (isUnreadable) {
     calloutLabel = t('callout_unreadable');
     calloutVariant = 'unsure';
-    calloutText = t('unreadable_text');
+    calloutText = t(task.readFailed ? 'read_failed_text' : 'unreadable_text');
   } else if (task.status === 'attention') {
     if (task.actionType === 'blocked') {
       calloutLabel = t('callout_blocked');
