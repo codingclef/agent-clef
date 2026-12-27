@@ -160,6 +160,13 @@ export class ModelCatalog {
     for (const finish of [...this.active]) finish(new Error('Server is closing'));
   }
 
+  // Claude runs the haiku alias on Sonnet in plan mode (readonly); the full ID is honored.
+  resolveModel(agent, model, permissionMode) {
+    if (agent !== 'Claude' || model !== 'haiku' || permissionMode !== 'readonly') return model;
+    const full = this.entries.get(agent)?.result?.models.find(m => m.value === model)?.detail;
+    return isSafeModelId(full) ? full : model;
+  }
+
   checkEffort(agent, effort, model = '') {
     const clean = String(effort || '').trim().toLowerCase();
     if (!clean) return '';

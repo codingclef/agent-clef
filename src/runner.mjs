@@ -566,7 +566,7 @@ export function sanitizeReasoningEffort(agent, effort, model = '') {
   return modelCatalog.checkEffort(agent, effort, model);
 }
 
-export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '' } = {}) {
+export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '', permissionMode = 'default' } = {}) {
   const cleanModel = sanitizeModelOption(model);
   const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort, cleanModel);
   const args = [];
@@ -575,7 +575,7 @@ export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort 
     if (cleanModel) args.push('-m', cleanModel);
     if (cleanEffort) args.push('-c', `model_reasoning_effort="${cleanEffort}"`);
   } else if (agent === 'Claude') {
-    if (cleanModel) args.push('--model', cleanModel);
+    if (cleanModel) args.push('--model', modelCatalog.resolveModel(agent, cleanModel, permissionMode));
     if (cleanEffort) args.push('--effort', cleanEffort);
   }
 
@@ -644,7 +644,7 @@ export function startFollowUp(
   const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const permArgs = buildPermissionArgs(task.agent, permissionMode);
-  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort, permissionMode });
   const args =
     task.agent === 'Codex'
       ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, safeId, '-']
@@ -707,7 +707,7 @@ export async function startNewTask(
     throw err;
   }
 
-  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
   const expandedCwd = expandHome(cwd);
   if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {

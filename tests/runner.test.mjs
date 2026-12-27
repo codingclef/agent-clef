@@ -5,6 +5,7 @@ import {
   sanitizeModelOption,
   sanitizeReasoningEffort,
 } from '../src/runner.mjs';
+import { modelCatalog } from '../src/models.mjs';
 
 test('buildModelAndReasoningArgs returns empty args when omitted', () => {
   assert.deepEqual(buildModelAndReasoningArgs('Codex', {}), {
@@ -49,6 +50,21 @@ test('sanitizeReasoningEffort blocks option injection even before a model list i
   }
   assert.equal(sanitizeReasoningEffort('Claude', 'MAX'), 'max');
   assert.equal(sanitizeReasoningEffort('Codex', 'ultra'), 'ultra');
+});
+
+test('readonly Claude runs send the full Haiku ID and still record the chosen alias', () => {
+  const build = (agent, model, permissionMode) => buildModelAndReasoningArgs(agent, { model, permissionMode });
+  modelCatalog.entries.clear();
+  assert.deepEqual(build('Claude', 'haiku', 'readonly').args, ['--model', 'haiku']);
+  modelCatalog.entries.set('Claude', { result: { status: 'ok', defaultEfforts: [], models: [
+    { value: 'haiku', detail: 'claude-haiku-9', efforts: [] }, { value: 'opus', detail: 'claude-opus-9', efforts: [] }] } });
+  assert.deepEqual(build('Claude', 'haiku', 'readonly'), { args: ['--model', 'claude-haiku-9'], model: 'haiku', reasoningEffort: '' });
+  assert.deepEqual(build('Claude', 'haiku', 'default').args, ['--model', 'haiku']);
+  assert.deepEqual(build('Claude', 'opus', 'readonly').args, ['--model', 'opus']);
+  assert.deepEqual(build('Codex', 'haiku', 'readonly').args, ['-m', 'haiku']);
+  modelCatalog.entries.get('Claude').result.models[0].detail = '--unsafe';
+  assert.deepEqual(build('Claude', 'haiku', 'readonly').args, ['--model', 'haiku']);
+  modelCatalog.entries.clear();
 });
 
 test('sanitizeModelOption rejects flag-like or unsafe model strings', () => {
