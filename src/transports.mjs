@@ -132,7 +132,6 @@ export function claudeTransport(io) {
         if (r.subtype !== 'can_use_tool' || !r.tool_name || !r.input) {
           throw new Error('터미널에서 요청을 확인해 주세요.');
         }
-        endedByUser = false;
         const respond = response => io.write({ type: 'control_response', response: {
           subtype: 'success', request_id: msg.request_id, response } });
         if (['AskUserQuestion','ExitPlanMode'].includes(r.tool_name)) {
@@ -142,7 +141,7 @@ export function claudeTransport(io) {
           io.interact(msg.request_id, view, answer => resolveInteraction(view, r.input, answer), outcome => {
             if (outcome.keep) {
               endedByUser = true;
-              io.keepPlan(view.plan);
+              io.keepPlan();
             }
             respond(outcome.response);
           });
@@ -158,8 +157,10 @@ export function claudeTransport(io) {
         io.bind(msg.session_id);
         io.started();
       }
-      // Keeping the plan interrupts the turn; the CLI reports that as an error result.
-      if (msg.type === 'result' && endedByUser) return io.finish(null);
+      // Keeping the plan interrupts the turn, which the CLI reports as an aborted, failed result.
+      // Any other result is a real outcome and must stay visible.
+      if (msg.type === 'result' && endedByUser && msg.subtype === 'error_during_execution' &&
+          /^(aborted|$)/.test(msg.terminal_reason || '')) return io.finish(null);
       io.claude(msg);
       if (msg.type === 'result') io.finish(msg.is_error ? msg.result || msg.subtype : null);
     },

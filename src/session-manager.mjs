@@ -133,10 +133,9 @@ export class SessionManager {
         s.approvals.set(id, { view: { ...content, token: randomUUID(), cwd: spec.cwd }, resolve, reply });
         this.publish(s);
       },
-      keepPlan: plan => {
+      keepPlan: () => {
         // The CLI stays in plan mode; only a read-only session may reuse it.
         if (s.turn.spec.permissionMode !== 'readonly') s.dirty = true;
-        s.turn.plan(plan);
       },
       clear: id => { if (s.approvals.delete(id)) this.publish(s); },
     };
@@ -162,16 +161,17 @@ export class SessionManager {
     // An invalid answer throws here, leaving the request open for another try.
     const outcome = first[1].resolve ? first[1].resolve(answer) : answer;
     s.approvals.delete(first[0]);
+    try { first[1].reply(outcome); } catch (err) {
+      this.retire(s, err.message);
+      throw conflict('CLI 연결이 끊겨 답변을 전달하지 못했습니다.');
+    }
     if (outcome.permissionMode) {
       s.turn.spec.permissionMode = outcome.permissionMode;
       // The process leaves plan mode for good, so a later read-only turn must not reuse it.
       s.key = sessionKey(s.turn.spec);
       s.turn.permission(outcome.permissionMode);
     }
-    try { first[1].reply(outcome); } catch (err) {
-      this.retire(s, err.message);
-      throw err;
-    }
+    s.turn.answered?.(token);
     this.publish(s);
   }
 

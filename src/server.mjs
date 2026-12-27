@@ -19,7 +19,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript,
+  stopFollowUp, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -195,7 +195,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
-    task.interactive = own && task.liveRun?.interactive !== false;
+    task.interactive = own && residentAvailable(task.agent);
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
@@ -564,7 +564,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/approval')) {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/approval'.length));
-      const { token, allow, answer } = await readJsonBody(req, 64 * 1024);
+      const { token, allow, answer } = (await readJsonBody(req, 64 * 1024)) || {};
       answerApproval(taskId, token, answer ?? allow);
       return sendJson(res, 200, { ok: true });
     }

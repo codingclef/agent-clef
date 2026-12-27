@@ -56,7 +56,9 @@ function resolvePlan(view, input, answer) {
   if (answer.step !== 'approve') throw invalid('다음 단계를 선택해 주세요.');
   if (!view.canApprove) throw invalid('계획 전문을 확인할 수 없어 승인할 수 없습니다.');
   if (!view.modes.includes(answer.permissionMode)) throw invalid('구현에 사용할 권한을 선택해 주세요.');
-  const response = { behavior: 'allow', updatedInput: input };
+  // The panel does not show allowedPrompts, so approving the plan must not accept them.
+  const { allowedPrompts, ...updatedInput } = input;
+  const response = { behavior: 'allow', updatedInput };
   // Leaving read-only always names the new mode. A default run instead returns to the mode it had before planning.
   if (view.readonly || answer.permissionMode !== 'default') {
     response.updatedPermissions = [{ type: 'setMode', mode: CLI_MODES[answer.permissionMode], destination: 'session' }];

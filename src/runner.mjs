@@ -77,14 +77,21 @@ export function shutdown() {
   return pool.shutdown();
 }
 
+const oneShotOnly = new Set(); // commands whose CLI lacks the needed options
 async function canStay(cmd) {
   if (!supported.has(cmd)) {
     const claude = cmd === 'claude';
     supported.set(cmd, execFileAsync(cmd, claude ? ['--help'] : ['app-server','--help'])
       .then(({stdout}) => claude ? stdout.includes('--input-format') && stdout.includes('--permission-prompt-tool')
-        : stdout.includes('stdio://')).catch(() => false));
+        : stdout.includes('stdio://')).catch(() => false)
+      .then(ok => { if (!ok) oneShotOnly.add(cmd); return ok; }));
   }
   return supported.get(cmd);
+}
+
+/** False once it is known that every prompt for this agent runs as a one-shot process. */
+export function residentAvailable(agent) {
+  return pool.max > 0 && !oneShotOnly.has(agent.toLowerCase());
 }
 
 function launch(record, cmd, args, imagePaths, options, callbacks) {
@@ -115,7 +122,6 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   }
   function once() {
     checkedFolder(record.cwd);
-    record.interactive = false;
     const child = spawn(cmd, args, { cwd: record.cwd, stdio: 'pipe', detached: process.platform !== 'win32' });
     record.child = child;
     attachProcessListeners(record, child, cmd, callbacks);
@@ -129,7 +135,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     bind: id => bindSessionIfNeeded(record, id, onSessionBound),
     approval: view => { record.approval = view; onUpdate?.(serializeRun(record)); },
     permission: mode => { record.permissionMode = mode; },
-    plan: text => { record.plan = text; },
+    answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
     log: (line, final) => {
       if (final) record.lastMessage = line;
@@ -141,6 +147,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
       update();
     },
   };
+  record.answered = [];
   runs.set(record.taskId, record);
   async function start() {
     const resident = owned && await canStay(cmd);
@@ -377,8 +384,7 @@ export function serializeRun(record) {
     model: record.model,
     reasoningEffort: record.reasoningEffort,
     approval: record.approval || null,
-    plan: record.plan || null,
-    interactive: record.interactive !== false,
+    answered: record.answered || [],
     prompt: record.prompt,
     status: record.status,
     startedAt: record.startedAt,
