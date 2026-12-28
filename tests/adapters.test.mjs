@@ -790,6 +790,10 @@ test('only machine envelopes are removed from user instructions', async () => {
     assert.equal(instruction(raw), raw);
   }
   assert.equal(instruction('<system-reminder>meta</system-reminder>\nFix this'), 'Fix this');
+  const note = '<system-reminder>meta</system-reminder>';
+  assert.equal(instruction(note + ' Fix this\n' + note), 'Fix this');
+  assert.equal(instruction(note + 'Fix this\nand that\n' + note), 'Fix this\nand that');
+  assert.equal(instruction(note + '<task-notification>done</task-notification>'), '');
   assert.equal(instruction('<USER_REQUEST>Fix</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>'), 'Fix');
   assert.equal(workerState('done', {}, true, false).status, 'done');
   assert.equal(workerState('attention', {}, true, false).actionType, 'blocked');
@@ -801,4 +805,57 @@ test('wrapped replies show answers and omit conversation metadata', async () => 
   assert.equal(instruction('<send_user_message_question_reply>' + reply + '</send_user_message_question_reply>'), 'First\nNext');
   assert.equal(instruction('<USER_REQUEST>Fix</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>config</USER_SETTINGS_CHANGE>'), 'Fix');
   assert.equal(instruction('Explain <USER_REQUEST>Fix</USER_REQUEST>'), 'Explain <USER_REQUEST>Fix</USER_REQUEST>');
+});
+
+test('a CI event, a mixed notification and a submitted reminder resume Claude, a passive reminder does not', async t => {
+  const { resumesTurn } = await import('../src/adapters/family.mjs');
+  const homeDir = makeTempDir('clef-events-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const note = '<system-reminder>info</system-reminder>';
+  const done = '<task-notification>finished</task-notification>';
+  const cases = {
+    ci: [{ message: { content: '<ci-monitor-event>failed</ci-monitor-event>' } }, 'running'],
+    before: [{ message: { content: note + '\n' + done } }, 'running'],
+    after: [{ message: { content: done + '\n' + note } }, 'running'],
+    submitted: [{ promptSource: 'sdk', message: { content: [{ type: 'text', text: note }] } }, 'running'],
+    passive: [{ message: { content: note } }, 'attention'],
+    meta: [{ isMeta: true, promptSource: 'sdk', message: { content: note } }, 'attention'],
+  };
+  for (const [id, [entry]] of Object.entries(cases)) {
+    writeJsonl(path.join(homeDir, 'projects', 'demo', id + '.jsonl'), [
+      { type: 'user', message: { content: 'Run tests' } },
+      { type: 'assistant', message: { content: 'Done' } },
+      { type: 'user', ...entry },
+    ]);
+  }
+  const { tasks } = await fetchClaudeTasks({ homeDir });
+  assert.equal(tasks.length, Object.keys(cases).length);
+  for (const item of tasks) {
+    assert.equal(item.status, cases[item.rawId][1], item.rawId);
+    assert.equal(item.lastUserPrompt, 'Run tests', item.rawId);
+  }
+  assert.equal(resumesTurn('<system-reminder>\n' + done + '\n</system-reminder>'), false);
+  assert.equal(resumesTurn(done + '\nFix this'), false);
+});
+
+test('a live Codex descendant stays visible when the sessions between it and the root expired', async t => {
+  const homeDir = makeTempDir('clef-chain-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const { execFileSync } = await import('node:child_process');
+  const file = path.join(homeDir, 'live.jsonl');
+  writeJsonl(file, [{ type: 'event_msg', payload: { type: 'task_started' } }]);
+  execFileSync('python3', ['-c', `
+import sqlite3,sys,time
+db = sqlite3.connect(sys.argv[1])
+now = time.time()
+sub = '{"subagent":{}}'
+db.execute("create table threads(id, title, updated_at, source, rollout_path)")
+db.execute("create table thread_spawn_edges(parent_thread_id, child_thread_id)")
+db.executemany("insert into thread_spawn_edges values (?,?)", [('root','old1'), ('old1','old2'), ('old2','live')])
+db.executemany("insert into threads values (?,?,?,?,?)", [('root','Root',now,None,None),
+  ('old1','Old',now-30*86400,sub,None), ('old2','Old',now-30*86400,sub,None), ('live','Live',now,sub,sys.argv[2])])
+db.commit()`, path.join(homeDir, 'state_5.sqlite'), file]);
+  const { tasks } = await fetchCodexTasks({ homeDir });
+  assert.deepEqual(tasks.map(task => task.id), ['codex:root']);
+  assert.deepEqual(tasks[0].workers.map(w => [w.id, w.parentId, w.status]), [['codex:live', 'codex:root', 'running']]);
 });

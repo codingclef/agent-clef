@@ -63,6 +63,15 @@ function promptText(content) {
   return parts.map(part => instruction(extractTextContent([part]))).filter(Boolean).join('\n');
 }
 
+// A record without a human prompt still starts a turn when an event resumed the session, or when
+// the CLI says it was submitted as a prompt. Reminders it adds by itself are marked isMeta.
+function startsTurn(obj, content) {
+  if (obj.isCompactSummary) return false;
+  const texts = (Array.isArray(content) ? content : [content])
+    .map(part => extractTextContent([part])).filter(text => text.trim());
+  return texts.some(resumesTurn) || (texts.length > 0 && !obj.isMeta && Boolean(obj.promptSource));
+}
+
 function isUserPrompt(obj) {
   if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
   const text = promptText(obj.message?.content ?? obj.content);
@@ -306,8 +315,7 @@ function parseClaudeTranscript(filePath) {
           // Escape, or a plan that was closed from the dashboard: the turn is over, not failed.
           openTools.clear();
           turnEnded = true;
-        } else if (isUserPrompt(obj) || (!obj.isCompactSummary && !txt &&
-          (Array.isArray(content) ? content : [content]).some(part => resumesTurn(extractTextContent([part]))))) {
+        } else if (isUserPrompt(obj) || (!txt && startsTurn(obj, content))) {
           openTools.clear();
           turnEnded = false;
           lastRole = 'user';

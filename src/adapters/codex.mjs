@@ -445,6 +445,18 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       return false;
     }
   });
+  // An expired session in between is not shown, but its live descendants move up to the nearest one that is.
+  const kept = new Set(threads.map(row => row.id));
+  const parentOf = new Map(rows.map(row => [row.id, row.parent_thread_id]));
+  for (const row of threads) {
+    const seen = new Set([row.id]);
+    let parent = row.parent_thread_id;
+    while (parent && !kept.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      parent = parentOf.get(parent);
+    }
+    if (parent && kept.has(parent)) row.parent_thread_id = parent;
+  }
   const tasks = [];
   const workers = [];
   let unreadable = 0;

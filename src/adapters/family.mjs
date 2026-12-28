@@ -1,5 +1,7 @@
 import { stripMarkdown, truncate } from './utils.mjs';
 
+const ENVELOPES = /^(?:[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>)+[ \t]*/gim;
+
 // Remove known machine envelopes only. A real instruction may itself contain markup.
 export function instruction(raw) {
   if (typeof raw !== 'string') return '';
@@ -20,14 +22,18 @@ export function instruction(raw) {
   if (/^<USER_REQUEST>/i.test(text)) {
     text = text.replace(/>\s*(?=<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>)/gi, '>\n');
   }
-  // Require a complete standalone block, not a tag quoted inside a sentence.
-  const cleaned = text.replace(/^[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?=\r?$|<)/gim, '').trim();
+  // Remove complete blocks that open a line, never a tag quoted inside a sentence.
+  // Each block ends at its own closing tag, so text written after it survives.
+  const cleaned = text.replace(ENVELOPES, '').trim();
   return cleaned.match(/^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>$/i)?.[1].trim() ?? cleaned;
 }
 
-// A completed background task can start another turn without a human prompt.
+// A finished background task or a CI event can start another turn without a human
+// prompt, also when reminders are attached to it.
 export function resumesTurn(raw) {
-  return typeof raw === 'string' && /^\s*<task-notification>[\s\S]*<\/task-notification>\s*$/i.test(raw);
+  if (typeof raw !== 'string' || instruction(raw)) return false;
+  const event = raw.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '');
+  return /^\s*<(task-notification|ci-monitor-event)\b[^>]*>[\s\S]*<\/\1>/i.test(event);
 }
 
 export function sessionTitle(...candidates) {
