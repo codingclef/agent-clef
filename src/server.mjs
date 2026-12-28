@@ -69,6 +69,9 @@ let latestSnapshot = {
 
 const prevStatuses = new Map();
 const sseClients = new Set();
+const sockets = new Set();
+const openResponses = new Set();
+let closing = false;
 const hookSignals = new Map(); // taskId -> { status, actionType, actionHighlight, receivedAt }
 
 function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }) {
@@ -509,6 +512,9 @@ function parseRequestUrl(raw) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (closing) return; // it follows a request still being answered, whose connection then closes
+  openResponses.add(res);
+  res.once('close', () => openResponses.delete(res));
   if (
     !isAllowedLocalRequest({
       method: req.method,
@@ -845,6 +851,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('connection', (socket) => {
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
+});
+
 await refreshState({ notifyTransitions: false });
 
 const pollTimer = setInterval(() => {
@@ -864,9 +875,22 @@ server.listen(PORT, '127.0.0.1', async () => {
 });
 
 function closeServer() {
+  closing = true;
   clearInterval(pollTimer);
   server.close();
-  for (const client of sseClients) client.end();
+  // close() leaves kept connections open, and a page would reconnect to this server through them.
+  // Ending a stream would also keep its connection, so it is cut. Other answers are finished first.
+  for (const client of sseClients) {
+    openResponses.delete(client);
+    client.destroy();
+  }
+  const answering = new Set();
+  for (const res of openResponses) {
+    answering.add(res.req.socket);
+    if (!res.headersSent) res.setHeader('Connection', 'close');
+    res.once('finish', () => { const { socket } = res.req; socket.end(() => socket.destroy()); });
+  }
+  for (const socket of sockets) if (!answering.has(socket)) socket.destroy();
   modelCatalog.shutdown();
   closePicker();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);

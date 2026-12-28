@@ -5,7 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AgentClef</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/base.css" />
+  <link rel="stylesheet" href="/styles/board.css" />
+  <link rel="stylesheet" href="/styles/drawer.css" />
+  <link rel="stylesheet" href="/styles/dialogs.css" />
+  <!-- Runs after the page is read. Until then nothing is drawn, so the saved theme and language never flash. -->
+  <script type="module" blocking="render" src="/app.js"></script>
 </head>
 <body>
   <div id="toast-container" class="toast-container"></div>
@@ -473,10 +479,8 @@
   </div>
 
   <dialog id="schedules" class="schedule-pane" aria-labelledby="schedule-heading"></dialog>
-  <script type="module" src="/schedule-ui.js"></script>
 
   <script src="/i18n.js"></script>
   <script src="/changelog.js"></script>
-  <script src="/app.js"></script>
 </body>
 </html>

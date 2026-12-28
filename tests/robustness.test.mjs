@@ -34,8 +34,8 @@ function copyApp(t) {
   return dir;
 }
 
-async function startServer(t, dir, { args = [], bin } = {}) {
-  const probe = net.createServer().listen(0, '127.0.0.1');
+async function startServer(t, dir, { args = [], bin, reuse = 0 } = {}) {
+  const probe = net.createServer().listen(reuse, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
@@ -557,4 +557,58 @@ test('a conversation is read by task ID only, and a failed read is not an empty 
   assert.equal((await state()).settings.readOnly, true);
   assert.equal((await request('claude:quiet')).status, 503);
   fs.chmodSync(store, 0o600);
+});
+
+test('a stopped server drops kept connections, finishes a running save and hands the page to the next server', { timeout: 30000 }, async (t) => {
+  const dir = copyApp(t);
+  const { child, port } = await startServer(t, dir);
+  const agent = new http.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  const open = (options) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, agent, ...options }, resolve).on('error', reject);
+  });
+  const text = async (res) => { let all = ''; for await (const d of res.setEncoding('utf8')) all += d; return all; };
+
+  const stream = await open({ path: '/api/stream' });
+  stream.on('error', () => {}).resume();
+  const stalled = await open({ path: '/api/stream' }); // a page that stopped reading
+  stalled.on('error', () => {});
+  await text(await open({ path: '/api/state' })); // leaves an idle connection
+
+  // The save has reached the server, but half of its body is still on the way.
+  const body = JSON.stringify({ name: '종료 중 저장', color: '#123456' });
+  const save = http.request({ host: '127.0.0.1', port, agent, path: '/api/epics', method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } });
+  const answered = once(save, 'response');
+  save.write(body.slice(0, 5));
+  await sleep(200);
+
+  const exited = once(child, 'exit');
+  const cut = new Promise((resolve) => stream.once('close', resolve)); // once() would reject on the abort
+  child.kill('SIGTERM');
+  await cut;
+  assert.equal(child.exitCode, null, 'the running save keeps the server until it is answered');
+  await assert.rejects(open({ path: '/api/stream' }), 'the old server takes no new stream');
+  save.end(body.slice(5));
+  save.socket.write(`GET /api/stream HTTP/1.1\r\nHost: localhost:${port}\r\n\r\n`); // on the same connection
+  const [saved] = await answered;
+  assert.equal(saved.statusCode, 201);
+  assert.equal(saved.headers.connection, 'close');
+  await text(saved);
+  const late = await Promise.race([exited, sleep(3000, 'late', { ref: false })]);
+  assert.notEqual(late, 'late', 'the server ends without waiting for the keep-alive timeout');
+  assert.deepEqual(late, [0, null]);
+
+  const next = await startServer(t, dir, { reuse: port });
+  const again = await open({ path: '/api/stream' });
+  again.on('error', () => {}).setEncoding('utf8');
+  let seen = '';
+  again.on('data', (d) => { seen += d; });
+  const change = await fetch(`http://127.0.0.1:${next.port}/api/settings`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notifyMacOS: false }),
+  });
+  assert.equal(change.status, 200);
+  for (let i = 0; i < 40 && !seen.includes('"notifyMacOS":false'); i++) await sleep(50);
+  assert.match(seen, /"notifyMacOS":false/, 'the page follows changes of the next server');
+  assert.match(seen, /종료 중 저장/, 'the save made during the stop is kept');
 });
