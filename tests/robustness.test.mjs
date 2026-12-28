@@ -477,7 +477,7 @@ test('a conversation is read by task ID only, and a failed read is not an empty 
     assert.equal(status, 200);
     assert.deepEqual(turns.map(x => [x.role, x.text]), [['user', '질문'], ['assistant', long]], id);
   }
-  assert.deepEqual(await request('claude:quiet'), { status: 200, turns: [] });
+  assert.deepEqual(await request('claude:quiet'), { status: 200, turns: [], partial: false });
   for (const id of ['claude:none', '../secret', 'claude:../../../secret']) {
     assert.equal((await request(id, '?file=' + encodeURIComponent(path.join(dir, 'secret.jsonl')))).status, 404, id);
   }

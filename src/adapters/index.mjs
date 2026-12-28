@@ -50,10 +50,11 @@ export async function collectAllTasks({ lookbackDays = 14 } = {}) {
 
 const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };
 
-/** Recent messages of a collected task in full: { turns, failed }. */
+/** Recent messages of a collected task in full: { turns, failed, partial }. */
 export function readConversation(task) {
   const file = task[Symbol.for('clef.transcript')];
-  if (file) return readers[task.agent](file);
+  const read = file ? readers[task.agent](file) : { turns: [], failed: null };
+  if (read.failed || read.turns.length) return read;
   // A session that has just started, or a scheduled one no longer listed, is known only by its run.
   const run = task.liveRun;
   const turns = run ? [fullTurn('user', run.prompt, run.startedAt), fullTurn('assistant', run.lastMessage, run.endedAt)] : [];

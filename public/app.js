@@ -1944,8 +1944,9 @@ async function loadConversation() {
   };
   say('conversation_loading');
   let turns;
+  let partial;
   try {
-    ({ turns } = await api(`/api/tasks/${encodeURIComponent(view.id)}/conversation`));
+    ({ turns, partial } = await api(`/api/tasks/${encodeURIComponent(view.id)}/conversation`));
   } catch {
     if (request === conversationRequest) say(view.loaded ? 'conversation_refresh_failed' : 'conversation_failed');
     return;
@@ -1953,7 +1954,7 @@ async function loadConversation() {
   // The window was closed, opened for another task or refreshed again in the meantime.
   if (request !== conversationRequest) return;
   view.loaded = turns.length > 0;
-  say(view.loaded ? '' : 'conversation_empty');
+  say(!view.loaded ? 'conversation_empty' : partial ? 'conversation_partial' : '');
   document.getElementById('conversation-subtitle').textContent =
     view.loaded ? `${view.title} · ${t('timeline_count', { n: turns.length })}` : view.title;
   if (!view.loaded) return;

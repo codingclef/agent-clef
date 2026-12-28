@@ -370,16 +370,18 @@ export function readClaudeConversation(filePath) {
   // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
   // conversation, unless the file holds nothing else.
   let ownTurns = false;
-  const read = (messages) => readFullTurns(filePath, {
-    messages, isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
-    isBroken: (obj) => isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj)),
+  const read = (included) => readFullTurns(filePath, {
+    messages: (obj) => (included(obj) ? claudeMessages(obj) : []),
+    isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
+    isBroken: (obj) => included(obj) && (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))),
   });
   const main = read((obj) => {
-    if (obj.isSidechain) return [];
+    if (obj.isSidechain) return false;
     ownTurns ||= isTurn(obj);
-    return claudeMessages(obj);
+    return true;
   });
-  return main.failed || main.turns.length || ownTurns ? main : read(claudeMessages);
+  const nothingFound = main.turns.length === 0 && (!main.failed || main.failed === 'format');
+  return nothingFound && !ownTurns ? read(() => true) : main;
 }
 
 /** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */

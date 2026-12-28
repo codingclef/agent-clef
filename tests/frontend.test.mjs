@@ -1160,4 +1160,16 @@ test('a late conversation never appears in the window of another task', async (t
   await page.settle();
   assert.match(page.text('#conversation-list'), /newest B/);
   assert.doesNotMatch(page.text('#conversation-list'), /older B/);
+
+  // A late failure is as foreign to the window as a late answer.
+  await page.click('#btn-refresh-conversation');
+  await page.click('#btn-refresh-conversation');
+  answers['claude:b'][3]({ turns: [turn('user', 'last B')], partial: true });
+  await page.settle();
+  const note = page.text('#conversation-note');
+  assert.ok(note, 'missing messages are mentioned');
+  answers['claude:b'][2](new Error('late'));
+  await page.settle();
+  assert.match(page.text('#conversation-list'), /last B/);
+  assert.equal(page.text('#conversation-note'), note);
 });
