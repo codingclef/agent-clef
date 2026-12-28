@@ -11,6 +11,7 @@ import {
   describeQueryError,
   openTurnStatus,
   readTailRecords,
+  readFullTurns,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -401,6 +402,28 @@ function parseCodexRollout(rolloutPath) {
   result.logs = parsedLogs.slice(-8);
   result.recentTurns = result.recentTurns.slice(-6);
   return result;
+}
+
+function codexMessages(obj) {
+  const p = obj.payload;
+  if (obj.type === 'response_item' && p?.type === 'message' && p.role === 'assistant') {
+    const text = itemText(p);
+    return text.trim() ? [{ role: 'assistant', text }] : [];
+  }
+  if (obj.type !== 'event_msg' || !p) return [];
+  const item = p.type === 'item_completed' ? p.item : null;
+  const raw = item ? itemText(item) : p.message;
+  if (p.type === 'agent_message' || item?.type === 'AgentMessage') {
+    return raw?.trim() ? [{ role: 'assistant', text: raw }] : [];
+  }
+  if (p.type !== 'user_message' && item?.type !== 'UserMessage') return [];
+  const text = instruction(raw);
+  return text ? [{ role: 'user', text }] : [];
+}
+
+export function readCodexConversation(rolloutPath) {
+  // The same message can be recorded as an event, as an item and as a response.
+  return readFullTurns(rolloutPath, { messages: codexMessages, isKnown: isCodexTurn, copies: 3 });
 }
 
 const ASK_AFTER_MS = 15 * 1000;

@@ -10,6 +10,7 @@ import {
   openTurnStatus,
   readHeadLines,
   readTailRecords,
+  readFullTurns,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -354,6 +355,31 @@ function parseClaudeTranscript(filePath) {
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress };
+}
+
+function claudeMessages(obj) {
+  if (!isTurn(obj) || isBrokenTurn(obj) || obj.isApiErrorMessage) return [];
+  const content = obj.message?.content ?? obj.content;
+  if (obj.type === 'user') return isUserPrompt(obj) ? [{ role: 'user', text: promptText(content) }] : [];
+  return (Array.isArray(content) ? withPlanText(content) : [{ type: 'text', text: content }])
+    .filter((block) => block?.type === 'text' && block.text?.trim())
+    .map((block) => ({ role: 'assistant', text: block.text }));
+}
+
+export function readClaudeConversation(filePath) {
+  // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
+  // conversation, unless the file holds nothing else.
+  let ownTurns = false;
+  const read = (messages) => readFullTurns(filePath, {
+    messages, isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
+    isBroken: (obj) => isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj)),
+  });
+  const main = read((obj) => {
+    if (obj.isSidechain) return [];
+    ownTurns ||= isTurn(obj);
+    return claudeMessages(obj);
+  });
+  return main.failed || main.turns.length || ownTurns ? main : read(claudeMessages);
 }
 
 /** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */

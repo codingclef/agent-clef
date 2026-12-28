@@ -1073,3 +1073,91 @@ test('the epic view lists a child under its own epic without changing the counts
   assert.match(page.$$('.family-toggle')[0].textContent, /1/);
   assert.match(page.$$('.family-toggle')[1].textContent, /2/);
 });
+
+const turn = (role, text, over) => ({ role, text, time: '10:00:00', ...over });
+const talk = (id, over) => task(id, { recentTurns: [turn('user', 'short')], ...over });
+
+test('the conversation window shows full text safely and only changes on refresh', async (t) => {
+  const id = 'claude:a';
+  const route = `GET ${url(id, '/conversation')}`;
+  let answer;
+  const page = await openPage(t, { snapshot: snap([talk(id)]), routes: { [route]: () => new Promise((resolve) => { answer = resolve; }) } });
+  await page.click(card(id));
+  page.$('#conversation-list').scrollHeight = 900;
+  await page.click('#btn-open-conversation');
+  assert.equal(page.isVisible('#conversation-modal'), true);
+  assert.equal(page.document.activeElement.id, 'btn-close-conversation');
+  const loading = page.text('#conversation-list').trim();
+  assert.ok(loading);
+
+  answer({ turns: [turn('user', 'line 1\n\n  line 2'), turn('assistant', '<img src=x onerror=1>', { truncated: true })] });
+  await page.settle();
+  assert.deepEqual(page.$$('#conversation-list .conversation-text').map((el) => el.textContent), ['line 1\n\n  line 2', '<img src=x onerror=1>']);
+  assert.equal(page.$$('#conversation-list img').length, 0);
+  assert.equal(page.$$('#conversation-list .conversation-cut').length, 1);
+  assert.match(page.text('#conversation-subtitle'), new RegExp(`Title ${id}.*2`));
+  assert.equal(page.$('#conversation-list').scrollTop, 900, 'the latest message is in view');
+
+  page.$('#conversation-list').scrollTop = 100;
+  await page.push(snap([talk(id, { title: 'New title', recentTurns: [turn('user', 'newer')] })]));
+  assert.equal(page.$('#conversation-list').scrollTop, 100);
+  assert.match(page.text('#conversation-list'), /line 1/);
+  assert.equal(page.sent('GET', '/conversation').length, 1);
+
+  await page.click('#btn-refresh-conversation');
+  assert.match(page.text('#conversation-list'), /line 1/, 'the text stays while refreshing');
+  answer(new Error('no'));
+  await page.settle();
+  assert.match(page.text('#conversation-list'), /line 1/);
+  assert.equal(page.isVisible('#conversation-note'), true);
+  assert.notEqual(page.text('#conversation-note'), loading);
+
+  await page.click('#btn-refresh-conversation');
+  answer({ turns: [turn('user', 'fresh')] });
+  await page.settle();
+  assert.deepEqual(page.$$('#conversation-list .conversation-text').map((el) => el.textContent), ['fresh']);
+  assert.equal(page.isVisible('#conversation-note'), false);
+
+  await page.click('#conversation-backdrop');
+  assert.equal(page.isVisible('#conversation-modal'), false);
+  assert.equal(page.isVisible('#detail-drawer'), true);
+  assert.equal(page.document.activeElement.id, 'btn-open-conversation');
+});
+
+test('loading, no messages and a failed read are told apart, and a failure can be retried', async (t) => {
+  const id = 'claude:a';
+  const route = `GET ${url(id, '/conversation')}`;
+  const page = await openPage(t, { snapshot: snap([talk(id)]), routes: { [route]: new Error('no') } });
+  await page.click(card(id));
+  await page.click('#btn-open-conversation');
+  const failed = page.text('#conversation-list').trim();
+  page.routes[route] = { turns: [] };
+  await page.click('#btn-refresh-conversation');
+  const empty = page.text('#conversation-list').trim();
+  page.routes[route] = () => new Promise(() => {});
+  await page.click('#btn-refresh-conversation');
+  const loading = page.text('#conversation-list').trim();
+  assert.equal(new Set([failed, empty, loading, '']).size, 4);
+});
+
+test('a late conversation never appears in the window of another task', async (t) => {
+  const answers = {};
+  const wait = (id) => ({ [`GET ${url(id, '/conversation')}`]: () => new Promise((resolve) => { (answers[id] ||= []).push(resolve); }) });
+  const page = await openPage(t, { snapshot: snap([talk('claude:a'), talk('claude:b')]), routes: { ...wait('claude:a'), ...wait('claude:b') } });
+  await page.click(card('claude:a'));
+  await page.click('#btn-open-conversation');
+  await page.click('#btn-close-conversation');
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  await page.click('#btn-open-conversation');
+  answers['claude:a'][0]({ turns: [turn('user', 'from A')] });
+  await page.settle();
+  assert.doesNotMatch(page.text('#conversation-modal'), /from A|claude:a/);
+  await page.click('#btn-refresh-conversation');
+  answers['claude:b'][1]({ turns: [turn('user', 'newest B')] });
+  await page.settle();
+  answers['claude:b'][0]({ turns: [turn('user', 'older B')] });
+  await page.settle();
+  assert.match(page.text('#conversation-list'), /newest B/);
+  assert.doesNotMatch(page.text('#conversation-list'), /older B/);
+});

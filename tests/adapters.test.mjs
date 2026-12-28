@@ -13,10 +13,11 @@ import {
   stripMarkdown,
   truncate,
 } from '../src/adapters/utils.mjs';
-import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
-import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+import { readConversation } from '../src/adapters/index.mjs';
+import { fetchAntigravityTasks, readAntigravityConversation } from '../src/adapters/antigravity.mjs';
+import { fetchClaudeTasks, readClaudeConversation } from '../src/adapters/claude.mjs';
 import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
-import { fetchCodexTasks, extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
+import { fetchCodexTasks, extractCodexRolloutSummary, readCodexConversation } from '../src/adapters/codex.mjs';
 import {
   getSystemMetrics,
   getTaskGitFileDiff,
@@ -1018,4 +1019,84 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
   assert.match(titles.files, /^Fix it now/);
   assert.doesNotMatch(titles.only, /AGENTS|INSTRUCTIONS|rule/);
   assert.equal(tasks.find(item => item.rawId === 'rules').workers.length, 300);
+});
+
+// How each source records a prompt and a reply.
+const at = '2026-01-02T03:04:05Z';
+const SOURCES = {
+  Claude: { read: readClaudeConversation,
+    user: (text) => ({ type: 'user', timestamp: at, message: { role: 'user', content: text } }),
+    reply: (text) => ({ type: 'assistant', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text }] } }) },
+  Codex: { read: readCodexConversation,
+    user: (message) => ({ type: 'event_msg', timestamp: at, payload: { type: 'user_message', message } }),
+    reply: (message) => ({ type: 'event_msg', timestamp: at, payload: { type: 'agent_message', message } }) },
+  Antigravity: { read: readAntigravityConversation,
+    user: (text) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: at, content: `<USER_REQUEST>${text}</USER_REQUEST>` }),
+    reply: (content) => ({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: at, content }) },
+};
+
+for (const [name, { read, user, reply }] of Object.entries(SOURCES)) {
+  test(`${name} conversation keeps full text and line breaks, the latest 50 messages and the length limit`, (t) => {
+    const dir = makeTempDir('clef-conversation-');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'log.jsonl');
+    const long = '제목\n\n- 하나\n    들여쓴 줄\n```js\nconst a = "<b>";\n```\n' + '끝 '.repeat(300) + '.';
+    writeJsonl(file, [user('첫째\n둘째'), reply(long + '\n<!-- clef:status=review | summary=x -->'), reply('```\nonly code\n```')]);
+    let { turns, failed } = read(file);
+    assert.equal(failed, null);
+    assert.deepEqual(turns.map((x) => [x.role, x.text]),
+      [['user', '첫째\n둘째'], ['assistant', long], ['assistant', '```\nonly code\n```']]);
+    assert.match(turns[0].time, /^\d\d:\d\d:\d\d$/);
+
+    // The limit falls inside an emoji, which must not be cut in half.
+    writeJsonl(file, [reply('a'.repeat(20000)), reply('a'.repeat(19999) + '😀 tail')]);
+    ({ turns } = read(file));
+    assert.deepEqual(turns.map((x) => [x.text.length, Boolean(x.truncated)]), [[20000, false], [19999, true]]);
+
+    writeJsonl(file, Array.from({ length: 70 }, (_, i) => (i % 2 ? reply : user)(`m${i} ` + 'x'.repeat(3000))));
+    ({ turns } = read(file));
+    assert.equal(turns.length, 50);
+    assert.deepEqual([turns[0], turns[49]].map((x) => x.text.split(' ')[0]), ['m20', 'm69']);
+
+    assert.equal(read(path.join(dir, 'gone.jsonl')).failed, 'ENOENT');
+    fs.writeFileSync(file, '');
+    assert.deepEqual(read(file), { turns: [], failed: null });
+    writeJsonl(file, Array.from({ length: 12 }, () => ({ kind: 'new-format' })));
+    assert.equal(read(file).failed, 'format', 'an unknown format is not an empty conversation');
+  });
+}
+
+test('conversations follow the same rules as the card: no machine prompts, subagents, tools or copies', (t) => {
+  const dir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'log.jsonl');
+  const texts = (name, records) => {
+    writeJsonl(file, records);
+    return SOURCES[name].read(file).turns.map((x) => x.text);
+  };
+  const { Claude, Codex, Antigravity } = SOURCES;
+
+  const sidechain = { ...Claude.reply('subagent'), isSidechain: true };
+  const plan = { type: 'assistant', message: { id: 'm', content: [{ type: 'tool_use', id: 't', name: 'ExitPlanMode', input: { plan: '# Plan\n1. a' } }] } };
+  assert.deepEqual(texts('Claude', [Claude.user('ask'), { ...Claude.user('reminder'), isMeta: true }, sidechain,
+    Claude.user('<task-notification>done</task-notification>'), Claude.user('[Request interrupted by user]'),
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't', content: 'output' }] } }, plan]), ['ask', '# Plan\n1. a']);
+  assert.deepEqual(texts('Claude', [sidechain]), ['subagent'], 'a file of its own shows its turns');
+  writeJsonl(file, [{ type: 'assistant', message: { content: 42 } }]);
+  assert.equal(Claude.read(file).failed, 'format');
+
+  const copies = [Codex.reply('same\ntext'),
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', content: [{ text: 'same\ntext' }] } } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'same\ntext' }] } }];
+  assert.deepEqual(texts('Codex', [Codex.user('ask'), Codex.user('<environment_context>x</environment_context>'),
+    { type: 'response_item', payload: { type: 'function_call_output', output: 'output' } }, ...copies]), ['ask', 'same\ntext']);
+
+  assert.deepEqual(texts('Antigravity', [Antigravity.user('ask'),
+    { type: 'GENERIC', source: 'MODEL', content: 'tool output' }, Antigravity.reply('answer')]), ['ask', 'answer']);
+});
+
+test('a task that has no transcript yet shows what its run knows', () => {
+  const run = { prompt: 'do\nthis', startedAt: Date.now(), lastMessage: '' };
+  assert.deepEqual(readConversation({ agent: 'Claude', liveRun: run }).turns.map((x) => [x.role, x.text]), [['user', 'do\nthis']]);
+  assert.deepEqual(readConversation({ agent: 'Codex' }), { turns: [], failed: null });
 });

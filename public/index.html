@@ -246,7 +246,10 @@
       <div id="drawer-timeline-section" class="drawer-section">
         <div class="field-label-row">
           <span class="field-label" data-i18n="label_recent_turns">최근 대화</span>
-          <span id="drawer-timeline-count" class="mono muted" style="font-size:11px;"></span>
+          <div class="timeline-tools">
+            <span id="drawer-timeline-count" class="mono muted" style="font-size:11px;"></span>
+            <button type="button" id="btn-open-conversation" class="btn btn-ghost btn-sm" data-i18n="btn_conversation">크게 보기</button>
+          </div>
         </div>
         <div id="drawer-timeline" class="timeline-box"></div>
       </div>
@@ -424,6 +427,23 @@
         <button type="submit" class="btn btn-primary" data-i18n="btn_create_epic">Epic 생성</button>
       </div>
     </form>
+  </div>
+
+  <!-- Conversation Modal -->
+  <div id="conversation-backdrop" class="backdrop conversation-backdrop hidden"></div>
+  <div id="conversation-modal" class="modal conversation-modal hidden" role="dialog" aria-modal="true" aria-labelledby="conversation-title">
+    <div class="modal-header">
+      <div class="conversation-heading">
+        <h2 id="conversation-title" data-i18n="modal_conversation_title">대화 크게 보기</h2>
+        <div id="conversation-subtitle" class="conversation-subtitle truncate"></div>
+      </div>
+      <div class="conversation-actions">
+        <button id="btn-refresh-conversation" type="button" class="btn btn-ghost" data-i18n="btn_conversation_refresh">↻ 새로고침</button>
+        <button id="btn-close-conversation" type="button" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+      </div>
+    </div>
+    <div id="conversation-list" class="conversation-list" tabindex="0" role="region" aria-labelledby="conversation-title"></div>
+    <div id="conversation-note" class="conversation-note hidden" role="status"></div>
   </div>
 
   <!-- Release Notes Modal -->

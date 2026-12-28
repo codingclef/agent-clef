@@ -1905,6 +1905,70 @@ function closeVersionModal() {
   document.getElementById('btn-version').focus();
 }
 
+// The window shows what was loaded when it was opened or refreshed. Live updates leave it alone,
+// so the text does not move while it is being read.
+let conversation = null; // { id, agent, title, loaded }
+let conversationRequest = 0;
+
+function openConversation() {
+  const task = state.tasks.find((item) => item.id === state.selectedTaskId);
+  if (!task) return;
+  conversation = { id: task.id, agent: task.agent, title: task.title, loaded: false };
+  document.getElementById('conversation-subtitle').textContent = task.title;
+  document.getElementById('conversation-backdrop').classList.remove('hidden');
+  document.getElementById('conversation-modal').classList.remove('hidden');
+  document.getElementById('btn-close-conversation').focus();
+  loadConversation();
+}
+
+function closeConversation() {
+  conversation = null;
+  conversationRequest++;
+  document.getElementById('conversation-list').innerHTML = '';
+  document.getElementById('conversation-backdrop').classList.add('hidden');
+  document.getElementById('conversation-modal').classList.add('hidden');
+  document.getElementById('btn-open-conversation').focus();
+}
+
+async function loadConversation() {
+  const view = conversation;
+  if (!view) return;
+  const request = ++conversationRequest;
+  const listEl = document.getElementById('conversation-list');
+  // Once there is something to read, messages go below it instead of replacing it.
+  const say = (key) => {
+    const noteEl = document.getElementById('conversation-note');
+    noteEl.classList.toggle('hidden', !view.loaded || !key);
+    noteEl.textContent = view.loaded && key ? t(key) : '';
+    if (!view.loaded) listEl.innerHTML = `<div class="conversation-empty" role="status">${t(key)}</div>`;
+  };
+  say('conversation_loading');
+  let turns;
+  try {
+    ({ turns } = await api(`/api/tasks/${encodeURIComponent(view.id)}/conversation`));
+  } catch {
+    if (request === conversationRequest) say(view.loaded ? 'conversation_refresh_failed' : 'conversation_failed');
+    return;
+  }
+  // The window was closed, opened for another task or refreshed again in the meantime.
+  if (request !== conversationRequest) return;
+  view.loaded = turns.length > 0;
+  say(view.loaded ? '' : 'conversation_empty');
+  document.getElementById('conversation-subtitle').textContent =
+    view.loaded ? `${view.title} · ${t('timeline_count', { n: turns.length })}` : view.title;
+  if (!view.loaded) return;
+  listEl.innerHTML = turns.map((turn) => `
+    <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+      <div class="timeline-turn-meta">
+        <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(view.agent)}`}</strong>
+        <span class="mono">${escapeHtml(turn.time || '')}</span>
+      </div>
+      <div class="conversation-text">${escapeHtml(turn.text)}</div>
+      ${turn.truncated ? `<div class="conversation-cut">${t('conversation_cut')}</div>` : ''}
+    </div>`).join('');
+  listEl.scrollTop = listEl.scrollHeight;
+}
+
 function openNewTaskModal() {
   const repoSelect = document.getElementById('new-task-repo-select');
   const customInput = document.getElementById('new-task-cwd-custom');
@@ -2483,6 +2547,11 @@ document.getElementById('new-task-prompt').addEventListener('keydown', (e) => {
     submitNewTaskForm();
   }
 });
+
+document.getElementById('btn-open-conversation').addEventListener('click', openConversation);
+document.getElementById('btn-refresh-conversation').addEventListener('click', loadConversation);
+document.getElementById('btn-close-conversation').addEventListener('click', closeConversation);
+document.getElementById('conversation-backdrop').addEventListener('click', closeConversation);
 
 document.getElementById('btn-version').addEventListener('click', openVersionModal);
 document.getElementById('btn-close-version').addEventListener('click', closeVersionModal);

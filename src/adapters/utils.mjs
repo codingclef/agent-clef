@@ -115,6 +115,49 @@ export function readTailRecords(filePath, { relevant, isPrompt = () => true, isB
   }
 }
 
+const CONVERSATION_TURNS = 50;
+const TURN_CHARS = 20000;
+
+/** One message in full, with its line breaks. Null when nothing is left to show. */
+export function fullTurn(role, raw, ts) {
+  const text = stripClefTags(raw).replace(/\r\n?/g, '\n');
+  if (!text) return null;
+  const time = ts ? formatLogTime(ts) : '';
+  if (text.length <= TURN_CHARS) return { role, text, time };
+  // Do not cut a character in half.
+  const end = /[\uD800-\uDBFF]/.test(text[TURN_CHARS - 1]) ? TURN_CHARS - 1 : TURN_CHARS;
+  return { role, text: text.slice(0, end), time, truncated: true };
+}
+
+/**
+ * The latest messages of a transcript in full, for a reader who asked for them. They are too large
+ * for the task list, which is sent on every update and keeps its short `recentTurns`.
+ * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
+ * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
+ */
+export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, copies = 1 }) {
+  const safely = (obj) => { try { return messages(obj); } catch { return []; } };
+  const tail = readTailRecords(filePath, {
+    relevant: (obj) => safely(obj).length > 0, want: CONVERSATION_TURNS * copies, maxBytes: 32 * 1024 * 1024,
+  });
+  if (tail.failed) return { turns: [], failed: tail.failed };
+  const turns = [];
+  let last = '';
+  for (const obj of tail.records) {
+    for (const { role, text } of safely(obj)) {
+      const key = `${role}:${text.replace(/\s+/g, '')}`;
+      if (copies > 1 && key === last) continue;
+      const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at));
+      if (!turn) continue;
+      last = key;
+      turns.push(turn);
+    }
+  }
+  const unreadable = turns.length === 0 &&
+    (tail.capped || tail.records.some(isBroken) || (tail.complete && tail.lines >= 10 && !tail.records.some(isKnown)));
+  return { turns: turns.slice(-CONVERSATION_TURNS), failed: unreadable ? 'format' : null };
+}
+
 const MINUTE = 60 * 1000;
 export const DAY_MS = 24 * 60 * MINUTE;
 
