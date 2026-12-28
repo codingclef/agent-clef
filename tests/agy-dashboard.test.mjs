@@ -169,7 +169,7 @@ Scheduler.prototype.protectedTask = function (...args) { return fs.existsSync(pr
   const { port } = probe.address();
   probe.close();
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
+    env: { AGENTCLEF_NOTIFY: 'off', HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
   t.after(async () => { if (child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); } });
   const call = async (target, body) => {
     const res = await fetch(`http://127.0.0.1:${port}${target}`, body && { method: 'POST',

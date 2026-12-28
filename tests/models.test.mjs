@@ -248,7 +248,7 @@ test('/api/models serves the list, never looks up on its own and refuses foreign
   probe.close();
   await once(probe, 'close');
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir,
-    env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_POLL_MS: '100' } });
+    env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_POLL_MS: '100', AGENTCLEF_NOTIFY: 'off' } });
   stop = async () => {
     if (child.exitCode != null || child.signalCode) return;
     child.kill('SIGKILL');
