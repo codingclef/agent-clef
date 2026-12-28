@@ -78,8 +78,8 @@ select_cols = [c for c in wanted if c in cols]
 # A prompt can be very long. The request may follow project instructions (32 KB by default), so read past them.
 LONG = ("title", "first_user_message")
 
-def field(col, table="threads"):
-    return f"substr({table}.{col}, 1, 40000) AS {col}" if col in LONG else f"{table}.{col}"
+def field(col):
+    return f"substr(threads.{col}, 1, 40000) AS {col}" if col in LONG else f"threads.{col}"
 
 fields = ", ".join(field(c) for c in select_cols)
 
@@ -99,18 +99,26 @@ if "thread_spawn_edges" in tables:
     edge_cols = {r[1] for r in cur.execute("PRAGMA table_info(thread_spawn_edges)")}
     if {"parent_thread_id", "child_thread_id"}.issubset(edge_cols):
         roots = [row["id"] for row in rows]
-        child_fields = ", ".join(field(c, "t") for c in select_cols)
         if roots:
             query = f"""
               WITH RECURSIVE family(id) AS (
                 SELECT id FROM threads WHERE id IN ({','.join('?' for _ in roots)})
                 UNION SELECT child_thread_id FROM thread_spawn_edges JOIN family ON parent_thread_id=family.id
               )
-              SELECT {child_fields}, e.parent_thread_id FROM thread_spawn_edges e
+              SELECT t.id, e.parent_thread_id FROM thread_spawn_edges e
               JOIN threads t ON t.id=e.child_thread_id JOIN family ON family.id=e.parent_thread_id
               ORDER BY t.updated_at DESC LIMIT 1000
             """
-            workers = [dict(r) for r in cur.execute(query, roots)]
+            # Only ids are joined and sorted: with the prompts, SQLite copies megabytes of text through temporary files.
+            links = cur.execute(query, roots).fetchall()
+            ids = list(dict.fromkeys(r["id"] for r in links))
+            found = {}
+            for start in range(0, len(ids), 500):  # older SQLite versions accept 999 parameters
+                part = ids[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for r in cur.execute(f"SELECT {fields} FROM threads WHERE id IN ({marks})", part):
+                    found[r["id"]] = r
+            workers = [{**dict(found[r["id"]]), "parent_thread_id": r["parent_thread_id"]} for r in links if r["id"] in found]
             nested = {r["id"] for r in workers}
             rows = [r for r in rows if r["id"] not in nested]
 
