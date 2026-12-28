@@ -42,6 +42,8 @@ const copy=()=>({
   restart:tr('서버 재시작','Server restarted','サーバー再起動'),user:tr('사용자 중지','Stopped by user','手動停止'),
   shutdown:tr('서버 종료','Server shutdown','サーバー停止'),disconnected:tr('CLI 연결 끊김','CLI disconnected','CLI 切断'),
   unresolved:tr('이전 실행 확인 필요','Review previous run','前回の実行を確認してください'),
+  occupied:tr('실행 중인 예약이 있습니다. 끝난 뒤 다시 실행하세요.','A scheduled run is in progress. Try again when it ends.','実行中の予約があります。終了後にもう一度実行してください。'),
+  run:tr('▶ 지금 실행','▶ Run now','▶ 今すぐ実行'),manual:tr('직접 실행','Started by you','手動実行'),
   timeout:tr('30분 시간 초과','30 minute timeout','30 分経過'),expired:tr('승인 만료','Approval expired','承認期限切れ'),
 });
 const word=k=>copy()[k]||k||'—';
@@ -85,13 +87,14 @@ function tabs() {
   return row('<div class="view-tabs">'+['list','history'].map(k=>'<button class="view-tab '+(k===view?'active':'')+
     '" data-action="'+k+'">'+word(k)+'</button>').join('')+'</div>',btn('new','+ '+word('new'),'primary',!!data.problem));
 }
+const runButton=(j,strong)=>btn('run:'+j.id,word('run'),strong?'primary':'ghost',!!data.problem||j.moved);
 function list() {
   const count=data.jobs.filter(j=>j.enabled).length;
   const cards=data.jobs.map(j=>box(
     row(bold(esc(j.name)),status(j.enabled?'active':'inactive')),
     hint(esc(j.agent+'　·　'+j.cwd.split('/').pop()+'　·　'+rep(j)+' · '+j.zone)),
     row(j.nextAt?word('next')+' '+esc(date(j.nextAt,j.zone)):'—',hint(word('recent')+'　'+status(j.last?.status))),
-    row(btn('runs:'+j.id,word('history')),group(btn('duplicate:'+j.id,word('duplicate'),'ghost',!!data.problem),
+    row(btn('runs:'+j.id,word('history')),group(runButton(j,j.last?.status==='skipped'),btn('duplicate:'+j.id,word('duplicate'),'ghost',!!data.problem),
       btn('edit:'+j.id,word('edit'),'ghost',!!data.problem),btn((j.enabled?'pause:':'resume:')+j.id,
       word(j.enabled?'pause':'resume'),'ghost',!!data.problem||j.moved))),
     j.moved?hint(word('moved')):'')).join('');
@@ -111,20 +114,27 @@ function runs(more) {
       const task=r.taskId||r.tempId;
       const remaining=r.approveBy?Math.max(0,Math.ceil((r.approveBy-data.now)/1000)):0;
       const stop=!r.end?btn('stop:'+r.id,tr('이번 실행 중지','Stop this run','今回の実行を中止'),'danger',!!data.problem):'';
+      // Only the latest missed run, so one that was made up for no longer asks for it.
+      const missed=r.status==='skipped' && data.jobs.find(j=>j.last?.id===r.id);
       return '<section class="entry">'+row(bold(esc(r.name)),status(r.checked?'checked':r.status))+
         hint(esc(date(r.due,r.zone)+' · '+r.zone+' · '+r.agent+(r.count>1?' × '+r.count:'')))+
-        (r.reason?hint(esc(word(r.reason))):'')+
+        (r.reason?hint(esc(word(r.reason))):'')+(r.manual?hint(word('manual')):'')+
         (r.approveBy?hint(tr('승인까지 ','Approval expires in ','承認期限まで ')+Math.floor(remaining/60)+':'+String(remaining%60).padStart(2,'0')):'')+
-        row(group(btn('detail:'+r.id,word('detail')),stop),task && state.tasks.some(t=>t.id===task)?
+        row(group(btn('detail:'+r.id,word('detail')),stop,missed?runButton(missed,true):''),task && state.tasks.some(t=>t.id===task)?
           btn('task:'+task,tr('Task 열기','Open Task','Task を開く'),remaining?'primary':'ghost'):'')+'</section>';
     }).join('')+hint(tr('응답 완료는 에이전트가 답변을 마쳤다는 뜻입니다. 결과는 Task에서 확인하세요.','Review completed responses in the Task.','応答完了後は Task で結果を確認してください。'));
 }
-async function refresh() {
+// An automatic refresh replaces the content only, so a notice stays and is not read out again.
+async function refresh(auto=false) {
   const n=++epoch;
   const [d,h]=await Promise.all([api(base),view==='history'?api(base+'/history?'+new URLSearchParams({job:jobId,status:filter,offset})):null]);
   if(n!==epoch) return;
   data=d;history=h?.rows||[];
-  display(label(),(data.problem?status(data.problem):'')+(view==='list'?list():runs(h.more)));
+  const body=(data.problem?status(data.problem):'')+(view==='list'?list():runs(h.more));
+  if(!auto) return display(label(),body);
+  const el=pane.querySelector('.modal-body'),scroll=el.scrollTop,key=document.activeElement?.dataset?.action;
+  el.innerHTML=body;el.scrollTop=scroll;
+  if(key) [...pane.querySelectorAll('button')].find(b=>b.dataset.action===key)?.focus({preventScroll:true});
 }
 async function environment() {
   const n=++epoch;
@@ -290,6 +300,10 @@ async function handle(action) {
   if(key==='new'||key==='edit'||key==='duplicate')return editor(id,key==='duplicate');
   if(key==='task') {pane.close();openDrawer(id);return;}
   if(key==='stop'||key==='check')await post('/runs/'+id+'/'+key);
+  if(key==='run') {
+    await post('/'+id+'/run',{version:data.jobs.find(j=>j.id===id).version});
+    return navigate('history',view==='history'?jobId:'');
+  }
   if(key==='pause'||key==='resume') {
     const j=data.jobs.find(j=>j.id===id);
     if(key==='resume' && !confirm([j.name,rep(j),j.zone,j.cwd,j.branch,word(j.mode==='edit'?'editMode':'readonly')].join('\n')))return;
@@ -335,7 +349,13 @@ pane.addEventListener('cancel',e=>{
 });
 document.addEventListener('modelcatalog',()=>{if(info('form'))modelOptions();});
 pane.addEventListener('close',()=>{epoch++;pane.replaceChildren();});
+let offline='';
 setInterval(()=>{
-  if(pane.open && !pane.classList.contains('editor') && !pane.querySelector('.notice')?.textContent &&
-    !busy && document.activeElement?.tagName!=='SELECT')refresh().catch(error);
+  if(!pane.open || pane.classList.contains('editor') || busy || document.activeElement?.tagName==='SELECT')return;
+  const notice=pane.querySelector('.notice');
+  refresh(true).then(()=>{
+    // Only a failed refresh clears by itself. The answer to a click stays.
+    if(offline && notice.textContent===offline)notice.textContent='';
+    offline='';
+  }).catch(e=>{if(!notice.textContent){error(e);offline=notice.textContent;}});
 },5000);

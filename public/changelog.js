@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.8.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '예약 봇: 건너뛴 예약이나 원하는 예약을 지금 실행 버튼으로 바로 한 번 실행',
+        ja: '予約ボット：スキップされた予約や任意の予約を「今すぐ実行」で一度だけ実行',
+        en: 'Scheduled bots: run a missed schedule, or any other, once right away with Run now',
+      },
+    ],
+  },
+  {
     version: '0.7.1',
     date: '2026-12-28',
     changes: [

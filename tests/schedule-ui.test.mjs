@@ -87,3 +87,65 @@ test('an effort the model no longer supports is reset with a notice', async t =>
   await page.choose(field('reasoningEffort'), 'low');
   assert.equal(page.text('#schedules .notice'), '');
 });
+
+test('run now is offered on schedules and on their latest missed run only', async t => {
+  const missed = { ...job, id: 'job-1', last: { id: 'r2', status: 'skipped', due: 2 } };
+  const fine = { ...job, id: 'job-2', name: 'Weekly', last: { id: 'r3', status: 'done', due: 3 } };
+  const moved = { ...job, id: 'job-3', name: 'Moved', moved: true };
+  const entry = (id, jobId, status, extra) => ({ ...job, id, jobId, status, due: 2, end: 3, ...extra });
+  const rows = [entry('r3', 'job-2', 'done'), entry('r2', 'job-1', 'skipped', { reason: 'late', count: 3 }),
+    entry('r1', 'job-1', 'skipped', { reason: 'late' }), entry('r0', 'deleted', 'skipped', { reason: 'late' })];
+  const page = await openEditor(t, { codex: list(), jobs: [missed, fine, moved] });
+  await page.click('#schedules [data-action="cancel"]');
+  const run = id => page.$$(`#schedules [data-action="run:${id}"]`);
+  assert.ok(run('job-1')[0].classList.contains('btn-primary'));
+  assert.ok(run('job-2')[0].classList.contains('btn-ghost'));
+  assert.equal(run('job-3')[0].disabled, true);
+
+  page.routes['GET /api/schedules/history?job=&status=&offset=0'] = { rows, more: false };
+  await page.click('#schedules [data-action="history"]');
+  assert.equal(run('job-1').length, 1);
+  assert.equal(run('job-2').length, 0);
+  assert.equal(run('deleted').length, 0);
+
+  page.routes['POST /api/schedules/job-1/run'] = new Error('occupied');
+  await page.click('#schedules [data-action="run:job-1"]');
+  assert.match(page.text('#schedules .notice'), /실행 중인 예약/);
+
+  page.routes['POST /api/schedules/job-1/run'] = { id: 'r4' };
+  page.routes['GET /api/schedules'] = { problem: null, limit: 24, used: 1, now: 4, capacity: 5, zone: 'UTC',
+    jobs: [{ ...missed, last: { id: 'r4', status: 'running', due: 4 } }, fine, moved] };
+  page.routes['GET /api/schedules/history?job=&status=&offset=0'] = {
+    rows: [entry('r4', 'job-1', 'running', { end: undefined, manual: true }), ...rows], more: false };
+  await page.click('#schedules [data-action="run:job-1"]');
+  assert.deepEqual(page.sent('POST', '/api/schedules/job-1/run').map(r => r.body.version), [3, 3]);
+  assert.match(page.$$('#schedules .entry')[0].textContent, /직접 실행/);
+  assert.ok(page.$('#schedules [data-action="stop:r4"]'));
+  assert.equal(run('job-1').length, 0);
+});
+
+test('the open list keeps refreshing under a notice, and only a refresh error clears itself', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  await page.click('#schedules [data-action="cancel"]');
+  const notice = () => page.text('#schedules .notice');
+  const answer = (extra, change) => { page.routes['GET /api/schedules'] = { problem: null, limit: 24, used: 0, now: 1,
+    capacity: 5, zone: 'UTC', jobs: [{ ...job, ...change }], ...extra }; };
+  page.routes['POST /api/schedules/job-1/run'] = new Error('occupied');
+  await page.click('#schedules [data-action="run:job-1"]');
+  const text = notice();
+  assert.match(text, /실행 중인 예약/);
+  answer({}, { name: 'Renamed' });
+  await page.advance(5000);
+  assert.match(page.text('#schedules'), /Renamed/);
+  assert.equal(notice(), text);
+
+  await page.click('#schedules [data-action="list"]');
+  assert.equal(notice(), '');
+  page.routes['GET /api/schedules'] = new Error('storage');
+  await page.advance(5000);
+  assert.notEqual(notice(), '');
+  answer({ problem: 'storage' });
+  await page.advance(5000);
+  assert.equal(notice(), '');
+  assert.equal(page.$('#schedules [data-action="run:job-1"]').disabled, true);
+});
