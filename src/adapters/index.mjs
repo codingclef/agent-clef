@@ -1,9 +1,10 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { DAY_MS, fullTurn } from './utils.mjs';
-import { fetchCodexTasks, readCodexConversation } from './codex.mjs';
-import { fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
+import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn } from './utils.mjs';
+import { CODEX_HOME, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
+import { CLAUDE_HOME, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
 
 const AGY_HOME = path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -124,6 +125,41 @@ export async function collectAllTasks({ lookbackDays = 14 } = {}) {
       },
     },
   };
+}
+
+/**
+ * Changes when a shown session goes on or a new one appears. It only looks at file times, so it is
+ * cheap enough to ask often. An old session outside of `tasks` that goes on is not noticed here.
+ */
+export function sourceStamp(tasks) {
+  const parts = [];
+  const add = (read) => {
+    try { parts.push(read()); } catch (err) { parts.push(err.code || 'error'); }
+  };
+  const file = (name) => add(() => {
+    const stat = fs.statSync(name, { throwIfNoEntry: false });
+    return stat ? `${stat.size}:${stat.mtimeMs}` : '-';
+  });
+  for (const task of tasks) {
+    const transcript = task[Symbol.for('clef.transcript')];
+    if (transcript) file(transcript);
+  }
+  add(() => {
+    const db = findLatestStateDb(CODEX_HOME);
+    return db ? dbStamp(db).key : '-';
+  });
+  // A new Claude session is a new file in the folder of its project.
+  const projects = path.join(CLAUDE_HOME, 'projects');
+  file(projects);
+  add(() => {
+    for (const name of fs.readdirSync(projects)) file(path.join(projects, name));
+    return '';
+  });
+  for (const home of [ANTIGRAVITY_HOME, AGY_HOME]) {
+    file(path.join(home, 'brain'));
+    add(() => dbStamp(path.join(home, 'conversation_summaries.db')).key);
+  }
+  return parts.join('|');
 }
 
 const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };
