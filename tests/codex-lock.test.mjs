@@ -176,6 +176,10 @@ test('the notice keeps the text, offers no way to force, and sends on a retry af
   assert.deepEqual(retry(), ['다시 시도', false]);
   assert.match(page.text('#drawer-locked-checked'), /^아직 열려 있습니다 · \d\d:\d\d:\d\d 확인$/);
   assert.equal(page.isVisible('#drawer-locked-checked'), true);
+  const nodes = () => ['#btn-locked-retry', '#drawer-locked-checked'].map((x) => page.$(x).childNodes[0]);
+  const before = nodes();
+  await page.push(page.snapshot);
+  nodes().forEach((node, i) => assert.ok(node === before[i], 'a live update does not rewrite the alert'));
   await page.choose('#lang-select', 'en');
   assert.match(page.text('#drawer-locked-checked'), /^Still open · checked \d\d:/);
   assert.equal(retry()[0], 'Try Again');
@@ -201,9 +205,20 @@ test('the notice keeps the text, offers no way to force, and sends on a retry af
   page.routes[send] = locked;
   await page.click('#btn-send-prompt');
 
+  page.routes[send] = () => new Promise((resolve) => { answer = () => resolve({}); });
+  await page.click('#btn-locked-retry');
+  await page.type('#drawer-prompt-input', 'next one');
+  answer();
+  await sleep(20);
+  assert.equal(page.$('#drawer-prompt-input').value, 'next one', 'text typed while sending is kept');
+  await page.type('#drawer-prompt-input', 'go on');
+  page.routes[send] = locked;
+  await page.push(page.snapshot);
+  await page.click('#btn-send-prompt');
+
   page.routes[send] = {};
   await page.click('#btn-locked-retry');
   assert.deepEqual(shown(), [false, false, true]);
   assert.equal(page.$('#drawer-prompt-input').value, '');
-  assert.deepEqual(page.sent('POST', '/prompt').map((r) => (r.body.force ?? JSON.parse(r.body).force)), [false, false, false, false, true, false, false, false]);
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => (r.body.force ?? JSON.parse(r.body).force)), [false, false, false, false, true, false, false, false, false, false]);
 });

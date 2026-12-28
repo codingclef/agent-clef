@@ -2462,10 +2462,12 @@ function renderSendBlock() {
   document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
   const retry = document.getElementById('btn-locked-retry');
   retry.disabled = checking;
-  retry.textContent = t(checking ? 'btn_checking' : 'btn_try_again');
+  // Written only when it changes: the notice is an alert, and live updates would have it read out again.
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  setText(retry, t(checking ? 'btn_checking' : 'btn_try_again'));
   const note = document.getElementById('drawer-locked-checked');
   note.classList.toggle('hidden', !checkedAt || checking);
-  note.textContent = checkedAt ? t('locked_still', { time: new Date(checkedAt).toTimeString().slice(0, 8) }) : '';
+  setText(note, checkedAt ? t('locked_still', { time: new Date(checkedAt).toTimeString().slice(0, 8) }) : '');
 }
 
 const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
@@ -2486,6 +2488,8 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   }
 
   const sendBtn = document.getElementById('btn-send-prompt');
+  const retry = document.getElementById('btn-locked-retry');
+  const retryFocused = document.activeElement === retry;
   sendingPrompts.add(taskId);
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
@@ -2505,7 +2509,7 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     });
     if (state.selectedTaskId === taskId) {
       setSendBlock(null);
-      input.value = '';
+      if (input.value.trim() === prompt) input.value = ''; // keep what was typed while it was being sent
       state.drawerImages = [];
       renderImageChips('drawerImages', 'drawer-image-list');
     }
@@ -2525,6 +2529,8 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   } finally {
     sendingPrompts.delete(taskId);
     renderSendBlock();
+    // Disabling the button dropped the keyboard focus; hidden elements ignore this.
+    if (retryFocused && state.selectedTaskId === taskId && document.activeElement === document.body) retry.focus();
   }
 }
 
