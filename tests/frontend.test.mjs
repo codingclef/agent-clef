@@ -1342,3 +1342,30 @@ test('without a preview the drawer still offers the full conversation, and nothi
   await page.click(card('new:c'));
   isEmpty('a task that has just started');
 });
+
+test('a scheduled task never claims to have no preview while its details are on the way', async (t) => {
+  const id = 'claude:s';
+  const listed = (over) => snap([task(id, { scheduleRunId: 'r1', ...over })]); // the list leaves the content out
+  const full = (text) => task(id, { scheduleRunId: 'r1', recentTurns: [turn('user', text)] });
+  const route = `GET ${url(id, '/detail')}`;
+  const page = await openPage(t, { snapshot: listed(), routes: { [route]: full('first') } });
+  const shows = (text) => {
+    assert.match(page.text('#drawer-timeline'), new RegExp(text));
+    assert.equal(page.$$('#drawer-timeline .timeline-empty').length, 0);
+  };
+  page.$('#drawer-timeline').scrollHeight = 500;
+  await page.click(card(id));
+  shows('first');
+  assert.equal(page.$('#drawer-timeline').scrollTop, 500, 'the latest message is in view');
+
+  let answer;
+  page.routes[route] = () => new Promise((resolve) => { answer = resolve; });
+  await page.push(listed({ updatedAt: T0 + 1 }));
+  shows('first');
+  answer(full('second'));
+  await page.settle();
+  shows('second');
+  page.routes[route] = new Error('no');
+  await page.push(listed({ updatedAt: T0 + 2 }));
+  shows('second');
+});

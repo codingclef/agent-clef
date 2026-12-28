@@ -1831,8 +1831,6 @@ async function openDrawer(taskId) {
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
 
-  renderTimeline(task);
-
   document.getElementById('drawer-backdrop').classList.remove('hidden');
   const drawerEl = document.getElementById('detail-drawer');
   drawerEl.classList.add('open');

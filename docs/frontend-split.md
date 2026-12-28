@@ -40,7 +40,7 @@
 ### 중복
 
 - 서버 상태를 `state`로 복사하는 코드 3곳. 내용이 같다.
-- 최근 대화 렌더링 2곳. `openDrawer`가 `renderDrawerDynamic`을 부른 뒤 같은 내용을 다시 그린다. 보관 버튼 문구와 Worktree 버튼 표시도 똑같이 반복한다. `openDrawer` 쪽을 지우면 된다.
+- 보관 버튼 문구와 Worktree 버튼 표시 2곳. `openDrawer`가 `renderDrawerDynamic`을 부른 뒤 같은 내용을 다시 그린다. `openDrawer` 쪽을 지우면 된다.
 
 ## 2. 목표 구조
 
