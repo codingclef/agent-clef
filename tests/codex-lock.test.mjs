@@ -63,7 +63,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
   }
 });`;
 
-async function serve(t, { lsof = true } = {}) {
+async function serve(t, { lsof = true, delay = 0 } = {}) {
   const dir = tempDir(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   const bin = path.join(dir, 'bin');
@@ -71,7 +71,7 @@ async function serve(t, { lsof = true } = {}) {
   fs.writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
   fs.writeFileSync(path.join(bin, 'codex'), FAKE_CODEX, { mode: 0o755 });
   // Stands in for lsof, which not every test machine has.
-  fs.writeFileSync(path.join(bin, 'lsof'), lsof ? `#!/bin/sh\ncat '${bin}/holder' 2>/dev/null` : '#!/bin/sh\nexit 1', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'lsof'), lsof ? `#!/bin/sh\nsleep ${delay}\ncat '${bin}/holder' 2>/dev/null` : '#!/bin/sh\nexit 1', { mode: 0o755 });
   const codex = path.join(dir, '.codex');
   fs.mkdirSync(path.join(codex, 'thread-writer-locks'), { recursive: true });
   const at = Date.now() - 60000;
@@ -140,6 +140,12 @@ test('when the holder cannot be told, the prompt is sent as before', async (t) =
   assert.equal((await s.prompt('app')).status, 202);
 });
 
+test('a holder that takes seconds to find on a busy computer is still found', async (t) => {
+  const s = await serve(t, { delay: 4 });
+  s.hold(process.pid);
+  assert.deepEqual(await s.prompt('app'), { status: 409, code: 'codex_locked' });
+});
+
 test('the notice keeps the text, offers no way to force, and sends on a retry after release', async (t) => {
   const id = 'codex:a';
   const send = 'POST /api/tasks/codex%3Aa/prompt';
@@ -157,9 +163,33 @@ test('the notice keeps the text, offers no way to force, and sends on a retry af
   await page.push(page.snapshot);
   assert.deepEqual(shown(), [true, false, false], 'a live update keeps the notice');
 
+  const retry = () => { const b = page.$('#btn-locked-retry'); return [b.textContent, b.disabled]; };
+  assert.equal(page.isVisible('#drawer-locked-checked'), false, 'the first refusal has nothing to compare with');
+  let answer;
+  page.routes[send] = () => new Promise((_, reject) => { answer = () => reject(locked); });
+  await page.click('#btn-locked-retry');
+  assert.deepEqual(retry(), ['확인 중...', true]);
+  await page.push(page.snapshot);
+  assert.deepEqual(retry(), ['확인 중...', true], 'a live update does not enable it again');
+  answer();
+  await sleep(20);
+  assert.deepEqual(retry(), ['다시 시도', false]);
+  assert.match(page.text('#drawer-locked-checked'), /^아직 열려 있습니다 · \d\d:\d\d:\d\d 확인$/);
+  assert.equal(page.isVisible('#drawer-locked-checked'), true);
+  const nodes = () => ['#btn-locked-retry', '#drawer-locked-checked'].map((x) => page.$(x).childNodes[0]);
+  const before = nodes();
+  await page.push(page.snapshot);
+  nodes().forEach((node, i) => assert.ok(node === before[i], 'a live update does not rewrite the alert'));
+  await page.choose('#lang-select', 'en');
+  assert.match(page.text('#drawer-locked-checked'), /^Still open · checked \d\d:/);
+  assert.equal(retry()[0], 'Try Again');
+  await page.choose('#lang-select', 'ko');
+  page.routes[send] = locked;
+
   await page.click('#btn-locked-close');
   assert.deepEqual(shown(), [false, false, true]);
   await page.click('#btn-send-prompt');
+  assert.equal(page.isVisible('#drawer-locked-checked'), false, 'closing forgets the earlier result');
   page.routes[send] = Object.assign(new Error('busy'), { code: 'external_active' });
   await page.click('#btn-locked-retry');
   assert.deepEqual(shown(), [false, true, false], 'the notice follows the current reason');
@@ -175,9 +205,20 @@ test('the notice keeps the text, offers no way to force, and sends on a retry af
   page.routes[send] = locked;
   await page.click('#btn-send-prompt');
 
+  page.routes[send] = () => new Promise((resolve) => { answer = () => resolve({}); });
+  await page.click('#btn-locked-retry');
+  await page.type('#drawer-prompt-input', 'next one');
+  answer();
+  await sleep(20);
+  assert.equal(page.$('#drawer-prompt-input').value, 'next one', 'text typed while sending is kept');
+  await page.type('#drawer-prompt-input', 'go on');
+  page.routes[send] = locked;
+  await page.push(page.snapshot);
+  await page.click('#btn-send-prompt');
+
   page.routes[send] = {};
   await page.click('#btn-locked-retry');
   assert.deepEqual(shown(), [false, false, true]);
   assert.equal(page.$('#drawer-prompt-input').value, '');
-  assert.deepEqual(page.sent('POST', '/prompt').map((r) => (r.body.force ?? JSON.parse(r.body).force)), [false, false, false, true, false, false, false]);
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => (r.body.force ?? JSON.parse(r.body).force)), [false, false, false, false, true, false, false, false, false, false]);
 });
