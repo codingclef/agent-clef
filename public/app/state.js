@@ -23,6 +23,18 @@ export const state = {
   newTaskImages: [],
 };
 
+// The only place that takes over what the server sent.
+export function applySnapshot(snap) {
+  state.schedules = !!snap.schedules;
+  state.tasks = snap.tasks || [];
+  state.epics = snap.epics || [];
+  state.knownRepos = snap.knownRepos || [];
+  state.adapters = snap.adapters || {};
+  state.system = snap.system || null;
+  state.setup = snap.setup || null;
+  state.settings = snap.settings || { notifyMacOS: true };
+}
+
 export function childState(task) {
   if (task.status !== 'attention') return task.status;
   return ['decision', 'blocked', 'unreadable'].includes(task.actionType) ? task.actionType : 'review';

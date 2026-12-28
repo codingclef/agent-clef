@@ -1,5 +1,6 @@
 import {
-  awaitsApproval, childState, EPIC_COLORS, filterTasks, getActiveTasks, getArchivedTasks, state,
+  applySnapshot, awaitsApproval, childState, EPIC_COLORS, filterTasks, getActiveTasks, getArchivedTasks,
+  state,
 } from './app/state.js';
 
 const I18N = window.AGENTCLEF_I18N || { ko: {} };
@@ -2603,13 +2604,7 @@ async function submitNewTaskForm() {
     showToast(t('toast_task_started_offline', { agent }));
     return;
   }
-  state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
-  state.epics = snap.epics || [];
-  state.knownRepos = snap.knownRepos || [];
-  state.adapters = snap.adapters || {};
-  state.system = snap.system || null;
-  state.setup = snap.setup || null;
-  state.settings = snap.settings || { notifyMacOS: true };
+  applySnapshot(snap);
   renderBoard();
   openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === res.run.taskId)?.id || res.run.taskId);
 }
@@ -2774,13 +2769,7 @@ function connectStream() {
   es.onmessage = (event) => {
     let snap;
     try { snap = JSON.parse(event.data); } catch { return; } // the next update is complete again
-    state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
-    state.epics = snap.epics || [];
-    state.knownRepos = snap.knownRepos || [];
-    state.adapters = snap.adapters || {};
-    state.system = snap.system || null;
-    state.setup = snap.setup || null;
-    state.settings = snap.settings || { notifyMacOS: true };
+    applySnapshot(snap);
     // A new session got its real ID: what was typed under the temporary one goes along.
     for (const { id, liveRun } of state.tasks) {
       const entry = liveRun?.temporaryId !== id && pendingNotes.get(liveRun?.temporaryId);
@@ -2812,13 +2801,7 @@ function connectStream() {
 // Initial fetch + SSE
 const loadBoard = () => api('/api/state')
   .then((snap) => {
-    state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
-    state.epics = snap.epics || [];
-    state.knownRepos = snap.knownRepos || [];
-    state.adapters = snap.adapters || {};
-    state.system = snap.system || null;
-    state.setup = snap.setup || null;
-    state.settings = snap.settings || { notifyMacOS: true };
+    applySnapshot(snap);
     restoreRequests();
     renderBoard();
     connectStream();
