@@ -244,7 +244,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     if (agy && run.status === 'running') {
       const summary = run.lastMessage || 'Antigravity CLI';
       next = { ...next, summary, fullSummary: summary, actionHighlight: '', actionType: null };
-    } else if (agy && run.status === 'done' && run.lastMessage && next.updatedAt <= run.endedAt) {
+    } else if (agy && run.status === 'done' && !run.declined && run.lastMessage && next.updatedAt <= run.endedAt) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
     if (run.approval) {

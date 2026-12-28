@@ -1110,6 +1110,10 @@ window.AGENTCLEF_SERVER_TEXT = {
     ja: 'ターミナルへの引き継ぎはmacOSのみ対応しています。',
     en: 'Handing off to Terminal works on macOS only.',
   },
+  '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.': {
+    ja: '拒否したリクエストは実行していません。続けるには次の指示を送ってください。',
+    en: 'The declined request was not run. Send the next instruction to continue.',
+  },
   '결과 미확인 · 이전 실행을 확인해 주세요.': {
     ja: '結果未確認 · 前回の実行を確認してください。',
     en: 'Result unknown · Check the previous run.',

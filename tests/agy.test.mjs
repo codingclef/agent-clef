@@ -60,6 +60,40 @@ test('ACP accepts once, rejects once and cancels without persistent grants',()=>
   assert.equal(sent.at(-1).result.outcome.outcome,'cancelled');
 });
 
+test('a declined request that ends without an answer is not a result',()=>{
+  // [what comes after the request, how the turn ends, what the run becomes]
+  for(const [after,reason,expected] of [
+    [[false],'end_turn','declined'], [[false],'cancelled','declined'], [[false,'OK, I left it.'],'end_turn','done'],
+    [[false,'\n'],'end_turn','declined'], [[false,true],'end_turn','done'], [[true],'end_turn','done'],
+  ]){
+    const {read,events,io,acp}=fixture('abc');
+    read({id:2,result:{modes:{currentModeId:'default'}}});
+    const say=text=>read({method:'session/update',params:{sessionId:'abc',update:{
+      sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}});
+    say('I will delete it.');
+    for(const step of after){
+      if(typeof step==='string'){ say(step); continue; }
+      read({id:'ask',method:'session/request_permission',params:{sessionId:'abc',toolCall:{title:'Shell',rawInput:{command:'rm x'}},
+        options:[{kind:'allow_once',optionId:'1'},{kind:'reject_once',optionId:'2'}]}});
+      io.permission[4](step);
+    }
+    read({id:3,result:{stopReason:reason}});
+    assert.equal(events.at(-1),expected,JSON.stringify(after));
+    // It says nothing about the next turn, and a stop by the user stays a stop.
+    acp.start({text:'again'});
+    read({id:4,result:{stopReason:'end_turn'}});
+    assert.equal(events.at(-1),'done');
+  }
+  const {read,events,io,acp}=fixture('abc');
+  read({id:2,result:{modes:{currentModeId:'default'}}});
+  read({id:'ask',method:'session/request_permission',params:{sessionId:'abc',toolCall:{title:'Shell',rawInput:{command:'rm x'}},
+    options:[{kind:'allow_once',optionId:'1'},{kind:'reject_once',optionId:'2'}]}});
+  io.permission[4](false);
+  acp.interrupt();
+  read({id:3,result:{stopReason:'cancelled'}});
+  assert.equal(events.at(-1),'stopped');
+});
+
 test('CLI failure on auth, missing session or quota does not replay or report success',()=>{
   for(const code of [-32000,-32002]){
     const {read,sent}=fixture('abc');

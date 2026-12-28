@@ -37,6 +37,7 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
     const failed = a.state === 'running' || a.state === 'error';
     const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
       a.state === 'error' ? 'Antigravity CLI 실행 오류' :
+      a.state === 'declined' ? '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.' :
       a.state === 'stopped' ? '중단됨' : null;
     const useLocalMessage = !newer && localMessage != null;
     const summary = useLocalMessage ? localMessage : record?.summary || 'Antigravity CLI';
@@ -45,8 +46,9 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       agent:'Gemini', title:meta.customTitle || 'Antigravity CLI', cwd:a.cwd, repo:a.repo, branch:a.branch,
       createdAt:a.createdAt, updatedAt, summary, fullSummary:useLocalMessage ? summary : record?.fullSummary || summary,
       status: newer || finished ? record.status :
-        a.state === 'stopped' || (a.state === 'done' && !recent) ? 'done' : 'attention',
-      actionType: newer || finished ? record.actionType : failed ? 'blocked' : a.state === 'stopped' || !recent ? null : record?.actionType || 'review',
+        a.state === 'stopped' || (['done', 'declined'].includes(a.state) && !recent) ? 'done' : 'attention',
+      actionType: newer || finished ? record.actionType : failed ? 'blocked' : a.state === 'stopped' || !recent ? null :
+        a.state === 'declined' ? 'decision' : record?.actionType || 'review',
       actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
       logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
     });

@@ -183,6 +183,9 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   };
   function finish(error, outcome) {
     if (record.status !== 'running') return;
+    // The run itself ended normally, but nothing it wrote answers the prompt.
+    record.declined = outcome === 'declined';
+    if (record.declined) outcome = 'done';
     clearTimeout(timer);
     if (record.resident) record.resident.stamp = record.resident.file ?
       transcriptStamp(record.resident.file) : undefined;
@@ -192,14 +195,14 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     record.status = outcome || (record.stoppedByUser && (!record.agy || !record.sent) ? 'stopped' : error ? 'error' : 'done');
     if (record.agy && record.rawId) {
       try {
-        markAgy('agy:' + record.rawId, { state: record.status, time: record.endedAt });
+        markAgy('agy:' + record.rawId, { state: record.declined ? 'declined' : record.status, time: record.endedAt });
       } catch {
         record.status = 'error';
         error = 'Antigravity 실행 결과를 저장하지 못했습니다.';
       }
     }
     if (record.status === 'error') record.error = String(error);
-    pushLog(record, record.status === 'stopped' ? '⏹ 중단됨' : error || '✅ 응답 완료');
+    pushLog(record, record.status === 'stopped' ? '⏹ 중단됨' : error || (record.declined ? '⏹ 요청을 거절해 끝남' : '✅ 응답 완료'));
     onComplete?.(serializeRun(record));
   }
   function once() {
@@ -490,6 +493,7 @@ export function serializeRun(record) {
     exitCode: record.exitCode,
     logs: record.logs,
     lastMessage: shownAnswer(record),
+    declined: record.declined,
     error: record.error,
   };
 }

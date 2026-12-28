@@ -53,7 +53,7 @@ function hasDetail(value) {
 
 export function agyTransport(io) {
   let seq = 0, sessionId, active = false, cancelling = false, text = '';
-  let prefix = '', afterTool = false, refused = null;
+  let prefix = '', afterTool = false, refused = null, declined = false;
   const pending = new Map();
   const send = data => io.write({ jsonrpc: '2.0', ...data });
   function rpc(method, params, done) {
@@ -68,6 +68,7 @@ export function agyTransport(io) {
     prefix = '';
     afterTool = false;
     refused = null;
+    declined = false;
     io.started();
     io.sent();
     rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: spec.text }] }, result => {
@@ -75,6 +76,8 @@ export function agyTransport(io) {
       const reason = result.stopReason;
       if (text) io.log(text, true);
       if (/^\s*⚠\s*(?:Individual )?quota reached/i.test(prefix)) io.finish('Antigravity CLI 사용량 한도에 도달했습니다.');
+      // After a decline the CLI may end without a word. What it wrote before that is not the result.
+      else if (declined && !cancelling && !refused && ['end_turn', 'cancelled'].includes(reason)) io.finish(null, 'declined');
       else if (reason === 'end_turn') io.finish(null, 'done');
       else if (reason === 'cancelled' && refused && !cancelling) io.finish(refused);
       else if (reason === 'cancelled') io.finish(null, 'stopped');
@@ -130,6 +133,7 @@ export function agyTransport(io) {
     if (detail.length > 65536) return refuse('승인할 내용이 너무 커서 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.');
     io.ask(id, String(call.title).slice(0, 512), detail, io.cwd, decision => {
       const optionId = decision ? allow : deny;
+      declined = !decision;
       if (!optionId) return cancel();
       send({id,result:{outcome:{outcome:'selected', optionId}}});
     }, cancel);
@@ -169,6 +173,7 @@ export function agyTransport(io) {
         // Answers before and after a tool are separate messages.
         if (afterTool && text && !text.endsWith('\n')) text += '\n\n';
         afterTool = false;
+        if (u.content.text.trim()) declined = false;
         text += u.content.text;
         if (text.length > 65536) {
           const tail = text.slice(-65532).replace(/^[\uDC00-\uDFFF]/, '');

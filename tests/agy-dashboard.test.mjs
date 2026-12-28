@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
-import { mergeAgyTasks } from '../src/adapters/index.mjs';
+import { mergeAgyTasks, readConversation } from '../src/adapters/index.mjs';
 import { openPage } from './helpers/page.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -53,6 +53,7 @@ test('CLI conversations keep their child tasks, and each history keeps its own t
   for (const taskMeta of [{}, { 'agy:parent': { origin: 'agent-clef', agy: { cwd: dir, time: 1, state: 'done' } } }]) {
     const [task] = mergeAgyTasks({ taskMeta }, c.tasks, 14);
     assert.equal(task.id, 'agy:parent');
+    assert.deepEqual(readConversation(task).turns.map((turn) => turn.text), ['please', 'answer']);
     assert.deepEqual(task.workers.map((w) => [w.id, w.parentId, w.title]), [['agy:child', 'agy:parent', 'CLI child']]);
   }
   // Titles that cannot be read any more stay, whichever history was read last.
@@ -122,6 +123,13 @@ if (!/--version|--help/.test(process.argv.join())) require('node:readline').crea
     return send({ id: 'ask', method: 'session/request_permission', params: { sessionId: 'abc',
       options: [{ kind: 'allow_once', optionId: '1' }, { kind: 'reject_once', optionId: '2' }],
       toolCall: { title: 'Write', rawInput: { text: 'x'.repeat(70000) } } } });
+  }
+  if (params.prompt[0].text === 'delete') {
+    asked = id;
+    send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'I will delete it.' } } } });
+    return send({ id: 'ask', method: 'session/request_permission', params: { sessionId: 'abc',
+      options: [{ kind: 'allow_once', optionId: '1' }, { kind: 'reject_once', optionId: '2' }],
+      toolCall: { title: 'Shell', rawInput: { command: 'rm x' } } } });
   }
   if (params.prompt[0].text === 'tag') {
     const say = text => send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
@@ -238,6 +246,25 @@ test('the status tag at the end of an answer is never shown', { skip }, async (t
   }
 });
 
+test('a declined request leaves the next step, not an earlier answer', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create();
+  const at = (check) => s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun && check(x.liveRun)));
+  await at((run) => run.status === 'done');
+  await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'delete' });
+  const { liveRun } = await at((run) => run.approval);
+  await s.call('/api/tasks/agy%3Aabc/approval', { token: liveRun.approval.token, allow: false });
+  const task = await at((run) => run.endedAt);
+  const text = '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.';
+  assert.deepEqual([task.status, task.actionType, task.summary, task.fullSummary, task.actionHighlight],
+    ['attention', 'decision', text, text, text]);
+  assert.match(task.liveRun.logs.at(-1), /요청을 거절해 끝남/);
+  // The next answer takes its place.
+  await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'x' });
+  const next = await at((run) => run.endedAt && run.prompt === 'x');
+  assert.deepEqual([next.actionType, next.summary], ['review', 'hello']);
+});
+
 test('a request too large to show is cancelled and the card says so', { skip }, async (t) => {
   const s = await startServer(t);
   await s.create({ prompt: 'big' });
@@ -294,6 +321,15 @@ test('a finished CLI task follows its transcript and leaves "my turn" after a da
   const unseen = merged({ state: 'done', time: recent }, { status: 'done', actionType: null, updatedAt: recent - 1000 });
   assert.deepEqual([unseen.status, unseen.actionType], ['attention', 'review']);
   assert.deepEqual([merged({ state: 'done', time: recent }).status, merged({ state: 'error', time }).status], ['attention', 'attention']);
+});
+
+test('a declined request is still shown after a restart, until something newer or a day passes', () => {
+  const time = Date.now() - HOUR;
+  const record = { status: 'attention', actionType: 'review', summary: 'Earlier answer', updatedAt: time };
+  const card = (agy, over) => { const x = merged({ state: 'declined', time, ...agy }, { ...record, ...over }); return [x.status, x.actionType, x.summary.slice(0, 7)]; };
+  assert.deepEqual(card(), ['attention', 'decision', '거절한 요청은']);
+  assert.deepEqual(card({}, { summary: 'Newer', updatedAt: time + 60_000 }), ['attention', 'review', 'Newer']);
+  assert.deepEqual(card({ time: time - 72 * HOUR }, { updatedAt: time - 72 * HOUR }), ['done', null, '거절한 요청은']);
 });
 
 // ---------- The page ----------
