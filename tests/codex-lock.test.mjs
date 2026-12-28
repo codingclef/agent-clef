@@ -14,9 +14,18 @@ import { openPage } from './helpers/page.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const servers = new Map(); // app copy -> child
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-lock 한글-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  // One hook: a server that still writes would make the removal fail and then outlive the test.
+  t.after(async () => {
+    const child = servers.get(dir);
+    if (child && child.exitCode == null && !child.signalCode) {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+    }
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
   return dir;
 }
 
@@ -87,7 +96,7 @@ c.executemany('insert into threads values (?,?,?,?,?,?)', json.loads(sys.argv[2]
   await once(probe, 'close');
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:${process.env.PATH}` } });
-  t.after(async () => { if (child.exitCode == null) { child.kill(); await once(child, 'exit'); } });
+  servers.set(dir, child);
   const url = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
     try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
