@@ -15,35 +15,52 @@ export function commandFromInput(input) {
   return m ? unescape(m[3]) : '';
 }
 
-// Text that this script does not run: whole-line comments and functions kept for a later script.
-const INERT_RE = /^[ \t]*\/\/.*$|\bstore\s*\(\s*["'][^"'\n]*["']\s*,\s*`(?:\\[^]|[^\\`])*`/gm;
-const ESCALATED_RE = /["'`]require_escalated["'`]/g;
-// Anything through which one written request can run more than once: a loop or function that opens
-// before it, or options and functions that are passed on.
-const REPEATED_RE = /=>|\b(?:function|for|while|do)\b|[,{]\s*\w+\s*\([^()]*\)\s*\{/;
-const REUSED_RE = /\.\.\.|\beval\b|\bexec_command\b(?!\s*\(\s*\{)/;
+// Functions kept for a later script are not run by this one.
+const STORED_RE = /\bstore\s*\(\s*["'][^"'\n]*["']\s*,\s*`(?:\\[^]|[^\\`])*`/g;
+const COMMENT_RE = /^[ \t]*\/\/[^`\n]*$/gm;
+const ESCALATED_RE = /["'`]require_escalated\\*["'`]/g;
+const DIRECT_RE = /\bsandbox_permissions["']?\s*:\s*["'`]require_escalated["'`]/g;
+const CONDITION_RE = /\b(?:if|switch|catch)\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*\{/g;
+const count = (text, re) => text.match(re)?.length || 0;
+
+/** Is every request written out in full, at a place that runs at most once? Doubt means no. */
+function runsOnce(code, lastRequest) {
+  if (count(code, /\bsandbox_permissions\b/g) !== count(code, DIRECT_RE)) return false;
+  // Options and functions that are passed on can be used again.
+  if (/\.\.\.|\beval\b|\bFunction\b|\bload\b|\bexec_command\b(?!\s*\(\s*\{)/.test(code)) return false;
+  const before = code.slice(0, lastRequest);
+  if (/=>|\b(?:function|for|while|do)\b/.test(before)) return false;
+  // Any other block after a parameter list is a method.
+  return count(before, /\)\s*\{/g) === count(before, CONDITION_RE);
+}
+
+/** The command that the request at `index` is for, or '' when it is only known when it runs. */
+function commandAt(code, commands, index) {
+  // It is in the same object, usually before the permission.
+  const before = /^[^]*cmd["']?\s*:\s*"#(\d+)"([^]*)$/.exec(code.slice(Math.max(0, index - 2000), index));
+  const after = /^[^}]{0,2000}?cmd["']?\s*:\s*"#(\d+)"/.exec(code.slice(index, index + 2100));
+  const between = before?.[2].replace(/\{[^{}]*\}/g, '');
+  const only = commands.length === 1 && count(code, /\bexec_command\b/g) === 1 && !/[{,]\s*cmd\s*[,}]/.test(code) ? 0 : undefined;
+  const found = before && !between.includes('}') ? before[1] : after?.[1] ?? only;
+  return found === undefined ? '' : unescape(commands[found]);
+}
 
 /** How many approvals a script can ask for (`asks`), and the commands they are for. */
 export function readScript(src) {
   const commands = [];
-  const code = src.replace(INERT_RE, '').replace(COMMAND_RE, (_, key, quote, text) => `${key}"#${commands.push(text) - 1}"`);
-  const mentions = [...code.matchAll(ESCALATED_RE)];
-  if (mentions.length === 0) {
+  const code = src.replace(STORED_RE, '')
+    .replace(COMMAND_RE, (_, key, quote, text) => `${key}"#${commands.push(text) - 1}"`).replace(COMMENT_RE, '');
+  const requests = [...code.matchAll(ESCALATED_RE)].map((m) => m.index);
+  if (requests.length === 0) {
     // Functions kept as text by an earlier script can contain anything.
-    const stored = /\bload\s*\(/.test(code) && /\b(?:eval|Function)\s*\(/.test(code);
+    const stored = /\bload\s*\(/.test(code) && /\b(?:eval|\w*Function)\b/.test(code);
     return { asks: stored ? Infinity : 0, unclear: stored, names: [] };
   }
-  const direct = code.match(/\bsandbox_permissions["']?\s*:\s*["'`]require_escalated["'`]/g)?.length;
-  const names = mentions.map(({ index }) => {
-    // The command is in the same object, usually before the permission.
-    const before = /^[^]*cmd["']?\s*:\s*"#(\d+)"([^]*)$/.exec(code.slice(Math.max(0, index - 2000), index));
-    const after = /^[^}]{0,2000}?cmd["']?\s*:\s*"#(\d+)"/.exec(code.slice(index, index + 2100));
-    const found = before && !before[2].includes('}') ? before : after;
-    const command = commands.length === 1 ? commands[0] : found && commands[found[1]];
-    return command ? unescape(command) : '';
-  });
-  const once = direct === mentions.length && !REUSED_RE.test(code) && !REPEATED_RE.test(code.slice(0, mentions.at(-1).index));
-  return { asks: once ? direct : Infinity, unclear: false, names };
+  return {
+    asks: runsOnce(code, requests.at(-1)) && count(code, DIRECT_RE) === requests.length ? requests.length : Infinity,
+    unclear: false,
+    names: requests.map((index) => commandAt(code, commands, index)),
+  };
 }
 
 /** The scripts and finished commands of a turn, to tell whose answer an answer is. */
@@ -109,10 +126,12 @@ export function commandEnded(ledger, item) {
 
 export const mayStillAsk = (tool) => tool.live && tool.script.asks > 0;
 
+const isKnown = (name) => name && !name.includes('${');
+const mayRun = (script, command) => script.names.includes(command) || !script.names.length || !script.names.every(isKnown);
+
 /**
  * Do open calls still wait for the user? `tools` are the open calls outside scripts that need it.
- * Returns the command to name when one waits, or `unknown` when an answered command is still
- * running and it cannot be told whether another one waits beside it.
+ * Returns the command to name when one waits, or `unknown` when it cannot be told.
  */
 export function judgeApprovals(tools, ledger, answered = new Map()) {
   // A plain call is answered under its own id, so another command's answer never applies to it.
@@ -121,39 +140,49 @@ export function judgeApprovals(tools, ledger, answered = new Map()) {
 
   const asking = ledger.scripts.filter((tool) => tool.script.asks > 0);
   const own = new Map(asking.map((tool) => [tool, 0]));
+  const left = (tool) => tool.script.asks - own.get(tool);
+  const shared = []; // answers that several scripts could have got
   const busy = new Set();
-  let count = 0;
+  let total = 0;
   for (const [id, ts] of [...answered].sort((a, b) => a[1] - b[1])) {
     if (!id.startsWith('exec-')) continue;
     // An answer names its command, not the script. Log times are whole seconds.
-    const owners = asking.filter((tool) => own.get(tool) < tool.script.asks &&
-      tool.startedAt && ts >= Math.floor(tool.startedAt / 1000) && (tool.live || ts <= tool.closedAt / 1000));
-    if (owners.length > 0) count++;
-    if (owners.length === 1) own.set(owners[0], own.get(owners[0]) + 1);
-    if (!ledger.ended.has(id)) for (const tool of owners) busy.add(tool);
+    let owners = asking.filter((tool) => left(tool) > 0 && tool.startedAt &&
+      ts >= Math.floor(tool.startedAt / 1000) && (tool.live || ts <= tool.closedAt / 1000));
+    if (!owners.length) continue;
+    total++;
+    const command = ledger.ended.get(id);
+    if (command === undefined) for (const tool of owners) busy.add(tool);
+    // Once it has ended its text is known, which rules out the scripts that cannot have run it.
+    const able = command === undefined ? [] : owners.filter((tool) => mayRun(tool.script, command));
+    // A text that no script names exactly may be one that was read wrongly, so it settles nothing.
+    const certain = owners.length === 1 || able.some((tool) => tool.script.names.includes(command));
+    if (able.length) owners = able;
+    if (certain && owners.length === 1) own.set(owners[0], own.get(owners[0]) + 1);
+    else shared.push(owners);
   }
   let unknown = Boolean(ledger.unseen);
   // As many answers as there can be requests: nothing is left, whichever answer was whose.
-  if (count >= asking.reduce((sum, tool) => sum + tool.script.asks, 0)) return unknown ? { unknown } : {};
-  let waiting = null;
-  const finished = new Set(ledger.ended.values());
-  for (const tool of asking.filter(mayStillAsk)) {
-    const { asks, unclear, names } = tool.script;
-    if (own.get(tool) >= asks) continue; // every request it can make has been answered
+  if (total >= asking.reduce((sum, tool) => sum + tool.script.asks, 0)) return unknown ? { unknown } : {};
+  const waiting = [];
+  for (const tool of asking.filter((t) => mayStillAsk(t) && left(t) > 0)) {
     // A script of an earlier turn may have ended unnoticed, unless Codex waits for it now.
-    if (unclear || busy.has(tool) || (tool.carried && !tool.awaited)) unknown = true;
-    else {
-      const left = names.filter((name) => !finished.has(name));
-      // With a command that is only known when it runs, it cannot be told which one is left.
-      const vague = left.length > 1 && own.get(tool) > 0 && left.some((name) => !name || name.includes('${'));
-      const name = (!vague && (left.find(Boolean) || names[0])) || tool.name;
-      // A script whose command has not been seen to end is the likelier one.
-      if (left.length > 0) return { waiting: name };
-      waiting ||= name;
-    }
+    if (tool.script.unclear || busy.has(tool) || (tool.carried && !tool.awaited)) unknown = true;
+    else waiting.push(tool);
   }
-  if (waiting) return { waiting };
-  return unknown ? { unknown } : {};
+  if (!waiting.length) return unknown ? { unknown } : {};
+  // The answers in doubt may have been for exactly these scripts.
+  const doubtful = shared.filter((owners) => owners.some((tool) => waiting.includes(tool))).length;
+  if (doubtful >= waiting.reduce((sum, tool) => sum + left(tool), 0)) return { unknown: true };
+
+  const finished = new Set(ledger.ended.values());
+  const unfinished = (tool) => tool.script.names.filter((name) => !finished.has(name));
+  // A script whose command has not been seen to end is the likelier one.
+  const tool = waiting.find((t) => unfinished(t).length > 0) || waiting[0];
+  const names = unfinished(tool);
+  // With a command that is only known when it runs, it cannot be told which one is left.
+  const vague = names.length > 1 && own.get(tool) > 0 && !names.every(isKnown);
+  return { waiting: (!vague && (names.find(Boolean) || tool.script.names[0])) || tool.name };
 }
 
 // Codex does not write approvals to its transcript. The answer (not the request) does appear in its

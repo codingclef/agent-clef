@@ -257,7 +257,7 @@ function parseCodexRollout(rolloutPath) {
           result.hasError = true;
           if (p.type === 'turn_aborted') result.turnCompleted = true;
           openTools.clear();
-          result.commands = commandLedger();
+          result.commands = p.type === 'error' ? nextTurn(result.commands, ts) : commandLedger();
           const rawMsg = p.message || p.reason || p.type;
           result.rawLastAssistant = rawMsg;
           const msg = truncate(stripMarkdown(rawMsg), 160);
@@ -344,7 +344,6 @@ function parseCodexRollout(rolloutPath) {
     }
   }
 
-  if (result.turnCompleted) result.commands = commandLedger();
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -379,7 +378,8 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
     const { waiting, unknown } = rollout.asksUser ? judgeApprovals(plainAsks(rollout), rollout.commands, answered) : {};
     if (waiting) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${truncate(waiting, 100)}` };
-    if (unknown) return { status: 'running', statusBasis: 'estimate', turnActive: true };
+    // Scripts in the background say nothing about a turn that stopped without an open tool.
+    if (unknown && (hasOpenTool || ageMs < 5 * 60 * 1000)) return { status: 'running', statusBasis: 'estimate', turnActive: true };
   }
   const mayAsk = rollout.lastEntryIsPendingTool && rollout.openTools.some((tool) => tool.approval === 'unknown');
   // Older records do not mark turn boundaries, so a reply there may already be the final one.
