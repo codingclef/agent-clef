@@ -1526,6 +1526,30 @@ function renderApproval(task) {
   }
 }
 
+// The last few turns, shortened. Without any, the full record may still hold a conversation: tool
+// output can fill the part the preview is made from, and a new task has no record yet.
+function renderTimeline(task) {
+  const timelineEl = document.getElementById('drawer-timeline');
+  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
+  document.getElementById('drawer-timeline-count').textContent = turns.length ? t('timeline_count', { n: turns.length }) : '';
+  timelineEl.innerHTML = turns.length === 0
+    ? `<span class="timeline-empty">${t('timeline_empty')}</span>`
+    : turns
+      .map(
+        (turn) => `
+        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+          <div class="timeline-turn-meta">
+            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <span class="mono">${escapeHtml(turn.time || '')}</span>
+          </div>
+          <div>${escapeHtml(turn.text)}</div>
+        </div>
+      `
+      )
+      .join('');
+  timelineEl.scrollTop = timelineEl.scrollHeight;
+}
+
 let detailRequest = 0;
 function renderDrawerDynamic(task, detailed = false) {
   if (task.scheduleRunId && !detailed) {
@@ -1567,28 +1591,7 @@ function renderDrawerDynamic(task, detailed = false) {
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
 
-  // Recent conversation mini-timeline (last 3~5 turns)
-  const timelineSec = document.getElementById('drawer-timeline-section');
-  const timelineEl = document.getElementById('drawer-timeline');
-  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
-  timelineSec.classList.toggle('hidden', turns.length === 0);
-  if (turns.length > 0) {
-    document.getElementById('drawer-timeline-count').textContent = t('timeline_count', { n: turns.length });
-    timelineEl.innerHTML = turns
-      .map(
-        (turn) => `
-        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
-          <div class="timeline-turn-meta">
-            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
-            <span class="mono">${escapeHtml(turn.time || '')}</span>
-          </div>
-          <div>${escapeHtml(turn.text)}</div>
-        </div>
-      `
-      )
-      .join('');
-    timelineEl.scrollTop = timelineEl.scrollHeight;
-  }
+  renderTimeline(task);
 
   // Follow-up prompt UI
   const canPrompt = task.agent === 'Codex' || task.agent === 'Claude';
@@ -1828,28 +1831,7 @@ async function openDrawer(taskId) {
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
 
-  // Recent conversation mini-timeline (last 3~5 turns)
-  const timelineSec = document.getElementById('drawer-timeline-section');
-  const timelineEl = document.getElementById('drawer-timeline');
-  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
-  timelineSec.classList.toggle('hidden', turns.length === 0);
-  if (turns.length > 0) {
-    document.getElementById('drawer-timeline-count').textContent = t('timeline_count', { n: turns.length });
-    timelineEl.innerHTML = turns
-      .map(
-        (turn) => `
-        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
-          <div class="timeline-turn-meta">
-            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
-            <span class="mono">${escapeHtml(turn.time || '')}</span>
-          </div>
-          <div>${escapeHtml(turn.text)}</div>
-        </div>
-      `
-      )
-      .join('');
-    timelineEl.scrollTop = timelineEl.scrollHeight;
-  }
+  renderTimeline(task);
 
   document.getElementById('drawer-backdrop').classList.remove('hidden');
   const drawerEl = document.getElementById('detail-drawer');

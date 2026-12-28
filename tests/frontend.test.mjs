@@ -1292,3 +1292,53 @@ test('a schedule that was cut off says why on its card', async (t) => {
   assert.match(page.text(card('claude:e')), /승인 대기 시간이 지나 중지했습니다/);
   assert.doesNotMatch(page.text(card('claude:f')), /중지했습니다/);
 });
+
+test('without a preview the drawer still offers the full conversation, and nothing old stays behind', async (t) => {
+  const PROMPT = 'PROMPT OF THE RUN';
+  const started = (id) => task(id, { recentTurns: undefined, status: 'running' });
+  const page = await openPage(t, {
+    snapshot: snap([talk('claude:a'), task('claude:b'), started('new:c')]),
+    routes: { [`GET ${url('claude:b', '/conversation')}`]: { turns: [turn('user', PROMPT)] } },
+  });
+  const isEmpty = (label) => {
+    assert.equal(page.isVisible('#drawer-timeline-section'), true, label);
+    assert.equal(page.isVisible('#btn-open-conversation'), true, label);
+    assert.equal(page.text('#drawer-timeline-count'), '', label);
+    assert.equal(page.$$('#drawer-timeline .timeline-turn').length, 0, label);
+    assert.equal(page.$$('#drawer-timeline .timeline-empty').length, 1, label);
+    return page.text('#drawer-timeline').trim();
+  };
+  const isFilled = (text) => {
+    assert.match(page.text('#drawer-timeline'), new RegExp(text));
+    assert.match(page.text('#drawer-timeline-count'), /1/);
+    assert.equal(page.$$('#drawer-timeline .timeline-empty').length, 0);
+  };
+  await page.click(card('claude:a'));
+  isFilled('short');
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  const hint = isEmpty('another task');
+  assert.ok(hint);
+
+  await page.click('#btn-open-conversation');
+  assert.match(page.text('#conversation-list'), new RegExp(PROMPT));
+  await page.click('#btn-close-conversation');
+
+  // Tool output can push the last messages out of the preview, and a reply brings one back.
+  await page.push(snap([talk('claude:a'), task('claude:b', { recentTurns: [turn('assistant', 'arrived')] }), started('new:c')]));
+  isFilled('arrived');
+  await page.push(snap([talk('claude:a'), task('claude:b'), started('new:c')]));
+  assert.equal(isEmpty('after an update'), hint);
+
+  const hints = new Set([hint]);
+  for (const lang of ['en', 'ja']) {
+    await page.choose('#lang-select', lang);
+    hints.add(isEmpty(lang));
+    assert.doesNotMatch(page.text('#drawer-timeline'), HANGUL);
+  }
+  assert.equal(hints.size, 3);
+
+  await page.click('#btn-close-drawer');
+  await page.click(card('new:c'));
+  isEmpty('a task that has just started');
+});
