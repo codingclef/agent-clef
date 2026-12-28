@@ -895,3 +895,21 @@ test('a stale or failed batch does not show an undo offer', async t => {
   assert.match(page.text('#toast-container'), /Could not save/);
   assert.equal(page.$('.bulk-review').disabled, false);
 });
+
+test('the epic view lists a child under its own epic without changing the counts', async t => {
+  const parent = task('claude:root', { status: 'running', epicId: 'e2' });
+  const child = task('claude:child', { parentId: parent.id, epicId: 'e1', status: 'attention', actionType: 'review' });
+  const snapshot = snap([parent, child, task('claude:leaf', { parentId: child.id }), task('claude:same', { parentId: parent.id, epicId: 'e2' }),
+    task('claude:gone', { parentId: parent.id, epicId: 'deleted' })],
+    { epics: [{ id: 'e1', name: 'Billing', color: '#123456' }, { id: 'e2', name: 'Search', color: '#654321' }] });
+  const page = await openPage(t, { snapshot });
+  assert.deepEqual(board(page), [parent.id]);
+  const before = kpis(page);
+  await page.click('[data-view="epic"]');
+  assert.deepEqual(board(page), [child.id, parent.id]);
+  assert.deepEqual(kpis(page), before);
+  assert.match(page.$$('.section-group')[0].textContent, /Billing/);
+  assert.ok(page.$$('.section-group')[0].querySelector(card(child.id)));
+  assert.match(page.$$('.family-toggle')[0].textContent, /1/);
+  assert.match(page.$$('.family-toggle')[1].textContent, /2/);
+});

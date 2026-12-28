@@ -489,7 +489,8 @@ function childState(task) {
 
 // Group only within the current archive partition. A missing parent must never
 // hide a selectable task, and the original task stays intact for the drawer.
-function groupFamilies(tasks) {
+// With `byEpic`, a child that was given another Epic starts its own group there.
+function groupFamilies(tasks, { byEpic = false } = {}) {
   const byId = new Map(tasks.map(task => [task.id, task]));
   const roots = new Map();
   for (const task of tasks) {
@@ -498,6 +499,7 @@ function groupFamilies(tasks) {
     while (byId.has(root.parentId)) {
       const parent = byId.get(root.parentId);
       if (parent.agent !== task.agent || seen.has(parent.id)) { root = task; break; }
+      if (byEpic && root.epicId !== parent.epicId && state.epics.some(epic => epic.id === root.epicId)) break;
       seen.add(parent.id);
       root = parent;
     }
@@ -573,8 +575,8 @@ function familyMarkup(task) {
   </section>`;
 }
 
-function getActiveTasks() {
-  return groupFamilies(state.tasks.filter((t) => !t.archived));
+function getActiveTasks(options) {
+  return groupFamilies(state.tasks.filter((t) => !t.archived), options);
 }
 
 function getArchivedTasks() {
@@ -906,7 +908,8 @@ function renderBoard() {
     return;
   }
 
-  const items = filterTasks(active);
+  // The counts above stay the same in every view.
+  const items = filterTasks(state.view === 'epic' ? getActiveTasks({ byEpic: true }) : active);
   if (items.length === 0) {
     root.innerHTML = `
       <div class="empty-state">

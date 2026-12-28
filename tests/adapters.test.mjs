@@ -859,3 +859,136 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite'), file]);
   assert.deepEqual(tasks.map(task => task.id), ['codex:root']);
   assert.deepEqual(tasks[0].workers.map(w => [w.id, w.parentId, w.status]), [['codex:live', 'codex:root', 'running']]);
 });
+
+test('instructions the user wrote with markup or a familiar heading are kept, real preambles are not', async t => {
+  const { instruction } = await import('../src/adapters/family.mjs');
+  const homeDir = makeTempDir('clef-markup-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const typed = ['<instructions>\nRefactor the parser\n</instructions>', '<instructions>\nDelete nothing\n</instructions>\nGo ahead',
+    '# AGENTS.md instructions are wrong, fix them', '# Files mentioned by the user:\nplease tidy this list'];
+  typed.forEach((text, i) => {
+    assert.equal(instruction(text), text);
+    writeJsonl(path.join(homeDir, 'projects', 'demo', i + '.jsonl'), [
+      { type: 'user', message: { content: 'First job' } }, { type: 'assistant', message: { content: 'Done.' } },
+      { type: 'user', message: { content: text } },
+    ]);
+  });
+  const { tasks } = await fetchClaudeTasks({ homeDir });
+  assert.equal(tasks.length, typed.length);
+  for (const item of tasks) {
+    assert.equal(item.status, 'running', item.rawId);
+    assert.notEqual(item.lastUserPrompt, 'First job', item.rawId);
+  }
+  const preamble = '# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nBe brief\n</INSTRUCTIONS>';
+  assert.equal(instruction(preamble), '');
+  assert.equal(instruction(preamble + '\n<environment_context>x</environment_context>'), '');
+  assert.equal(instruction('# Files mentioned by the user:\n\n## a.js: /a.js\n\n## My request for Codex:\nFix it\n## My request:\nkeep this'),
+    'Fix it\n## My request:\nkeep this');
+});
+
+test('long input with tags that never close is cleaned quickly', async () => {
+  const { instruction } = await import('../src/adapters/family.mjs');
+  for (const line of ['<system-reminder\n', '<system-reminder>\n', '<system-reminder>\n<task-notification>\n']) {
+    const text = line.repeat(20000);
+    const start = performance.now();
+    assert.equal(instruction(text), text.trim());
+    assert.ok(performance.now() - start < 1000, JSON.stringify(line));
+  }
+});
+
+test('Antigravity shows only the wrapped request, whatever surrounds it', async t => {
+  const homeDir = makeTempDir('clef-wrapped-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const request = '<USER_REQUEST>\nFix login\n</USER_REQUEST>';
+  const cases = { after: request + '\n<ACTIVE_DOCUMENT>\n/x.js\n</ACTIVE_DOCUMENT>', before: 'Context line\n' + request };
+  for (const [id, content] of Object.entries(cases)) {
+    writeJsonl(path.join(homeDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), [{ type: 'USER_INPUT', content }]);
+  }
+  const { tasks } = await fetchAntigravityTasks({ homeDir });
+  assert.deepEqual(tasks.map(item => [item.title, item.lastUserPrompt]), [['Fix login', 'Fix login'], ['Fix login', 'Fix login']]);
+});
+
+test('an unreadable subagents folder is reported without hiding any session', { skip: process.getuid?.() === 0 }, async t => {
+  const homeDir = makeTempDir('clef-locked-');
+  const dir = path.join(homeDir, 'projects', 'demo');
+  const locked = path.join(dir, 'a', 'subagents');
+  t.after(() => { fs.chmodSync(locked, 0o755); fs.rmSync(homeDir, { recursive: true, force: true }); });
+  for (const id of ['a', 'b', 'c']) writeJsonl(path.join(dir, id + '.jsonl'), [{ type: 'user', message: { content: 'Go' } }]);
+  fs.mkdirSync(locked, { recursive: true });
+  fs.chmodSync(locked, 0);
+  fs.mkdirSync(path.join(dir, 'b'));
+  fs.writeFileSync(path.join(dir, 'b', 'subagents'), 'a file, not a folder');
+  const result = await fetchClaudeTasks({ homeDir });
+  assert.equal(result.tasks.length, 3);
+  assert.equal(result.state, 'partial');
+  assert.equal(result.reasonCode, 'permission');
+});
+
+test('refreshing more files than the cache limit does not parse them all again', async t => {
+  const { cachedByFile } = await import('../src/adapters/utils.mjs');
+  const dir = makeTempDir('clef-cache-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const files = Array.from({ length: 450 }, (_, i) => path.join(dir, String(i)));
+  for (const file of files) fs.writeFileSync(file, 'x');
+  let parsed = 0;
+  const refresh = () => {
+    parsed = 0;
+    for (const file of files) cachedByFile(file, () => ({ n: ++parsed }));
+    return parsed;
+  };
+  assert.equal(refresh(), 450);
+  assert.equal(refresh(), 0);
+  const later = Date.now() + 3600000;
+  t.mock.method(Date, 'now', () => later);
+  cachedByFile(files[449], () => ({}));
+  assert.ok(refresh() > 0, 'files nobody asked for are dropped again');
+});
+
+test('an Antigravity child is not running forever on a stale summary', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const homeDir = makeTempDir('clef-flags-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const write = (id, hours) => {
+    const file = path.join(homeDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    writeJsonl(file, [{ type: 'USER_INPUT', content: 'Go' }, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Done' }]);
+    const date = new Date(Date.now() - hours * 3600000);
+    fs.utimesSync(file, date, date);
+  };
+  write('old', 120);
+  write('expired', 480);
+  write('recent', 0.1);
+  execFileSync('python3', ['-c', `
+import sqlite3,sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table conversation_summaries(conversation_id, title, workspace_uris, status, parent_conversation_id, nesting_depth, not_fully_idle)")
+db.executemany("insert into conversation_summaries values (?,?,'[]',?,?,?,?)", [
+  ('old','Old','CASCADE_RUN_STATUS_IDLE','',0,0), ('recent','Recent','CASCADE_RUN_STATUS_IDLE','',0,0),
+  ('missing','A','CASCADE_RUN_STATUS_RUNNING','old',1,1), ('expired','B','CASCADE_RUN_STATUS_IDLE','old',1,1),
+  ('starting','C','CASCADE_RUN_STATUS_RUNNING','recent',1,1)])
+db.commit()`, path.join(homeDir, 'conversation_summaries.db')]);
+  const { tasks } = await fetchAntigravityTasks({ homeDir });
+  const states = id => tasks.find(item => item.rawId === id).workers.map(w => w.status);
+  assert.deepEqual(states('old'), ['unknown', 'unknown']);
+  assert.deepEqual(states('recent'), ['running']);
+});
+
+test('many Codex descendants with very long prompts do not fail the source', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const homeDir = makeTempDir('clef-long-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  execFileSync('python3', ['-c', `
+import sqlite3,sys,time
+db = sqlite3.connect(sys.argv[1])
+now = time.time()
+db.execute("create table threads(id, title, first_user_message, updated_at, source)")
+db.execute("create table thread_spawn_edges(parent_thread_id, child_thread_id)")
+db.execute("insert into threads values ('root','Root','x',?,null)", (now,))
+for i in range(300):
+  db.execute("insert into thread_spawn_edges values ('root',?)", (str(i),))
+  db.execute("insert into threads values (?,?,?,?,?)", (str(i), 'Child', 'z' * 30000, now - (0 if i == 7 else 90*86400), '{"subagent":{}}'))
+db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
+  const { state, tasks } = await fetchCodexTasks({ homeDir });
+  assert.equal(state, 'ok');
+  assert.deepEqual(tasks.map(item => item.id), ['codex:root']);
+  assert.deepEqual(tasks[0].workers.map(w => w.id), ['codex:7']);
+});

@@ -17,13 +17,14 @@ export function markResults(tasks, store) {
   }
 }
 
-// Only traverse the active family named by the button. Internal workers have
+// Only traverse the active family named by the button, which can be a branch of a larger one when
+// the Epic view shows a child in its own Epic. Internal workers have
 // no independent controls, so they live inside their owner's snapshot.
 function familyMembers(tasks, rootId) {
   const children = new Map();
   const active = tasks.filter(t => !t.archived);
   const root = active.find(t => t.id === rootId);
-  if (!root || active.some(t => t.id === root.parentId && t.agent === root.agent)) return [];
+  if (!root) return [];
   for (const task of active) {
     if (!task.parentId || task.agent !== root.agent) continue;
     if (!children.has(task.parentId)) children.set(task.parentId, []);

@@ -457,7 +457,14 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
 
     const workerDir = path.join(path.dirname(file.path), sessionId, 'subagents');
     if (fs.existsSync(workerDir)) {
-      const files = collectJsonlFiles(workerDir).filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
+      // One folder that cannot be read must not take the other sessions down.
+      let found = [];
+      try {
+        found = collectJsonlFiles(workerDir, [], 0, (code) => { folderError = code; });
+      } catch (err) {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') folderError = err.code || err.message;
+      }
+      const files = found.filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
       for (const child of files) {
         const detail = cachedByFile(child.path, parseClaudeTranscript);
         const childAge = now - child.mtimeMs;

@@ -35,12 +35,19 @@ const IGNORED_PATH_PREFIXES = [
   path.join(HOME_DIR, '.agents'),
 ];
 
+// Antigravity wraps what the user typed and may put context before or after the wrapper.
+function requestText(raw) {
+  const start = raw.indexOf('<USER_REQUEST>');
+  const end = start < 0 ? -1 : raw.indexOf('</USER_REQUEST>', start);
+  return end < 0 ? raw : raw.slice(start + '<USER_REQUEST>'.length, end);
+}
+
 function isUserEntry(obj) {
   return obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT' || obj.role === 'user';
 }
 
 function isPrompt(obj) {
-  return isUserEntry(obj) && Boolean(instruction(extractTextFromEntry(obj)));
+  return isUserEntry(obj) && Boolean(instruction(requestText(extractTextFromEntry(obj))));
 }
 
 function extractTextFromEntry(obj) {
@@ -203,7 +210,7 @@ function readHead(file) {
         String(obj.role || '').toLowerCase() === 'user';
 
       if (!head.title && isUser && txt) {
-        const cleaned = instruction(txt);
+        const cleaned = instruction(requestText(txt));
         if (cleaned) head.title = truncate(cleaned, 100);
       }
     } catch {
@@ -240,6 +247,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const entries = [];
+  const activity = new Map(); // conversation id -> last write, also outside the lookback window
 
   try {
     for (const dirEntry of fs.readdirSync(brainDir, { withFileTypes: true })) {
@@ -254,6 +262,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       if (!fs.existsSync(transcriptPath)) continue;
       try {
         const stat = fs.statSync(transcriptPath);
+        activity.set(dirEntry.name, stat.mtimeMs);
         if (stat.mtimeMs >= cutoffMs) {
           entries.push({
             id: dirEntry.name,
@@ -344,8 +353,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         }
 
         if (isUserEntry(obj)) {
-          const cleaned = instruction(txt);
-          if (!cleaned && !resumesTurn(txt)) continue;
+          const request = requestText(txt || '');
+          const cleaned = instruction(request);
+          if (!cleaned && !resumesTurn(request)) continue;
           lastRole = 'user';
           lastPlannerHasTools = false;
           pendingToolCount = 0;
@@ -569,6 +579,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     });
   }
 
+  // The summary may keep saying "running" after a crash. Without a transcript that confirms it,
+  // believe it only as long as the parent does: while the child or its parent was written recently.
+  for (const [id, worker] of workers) {
+    if (worker.updatedAt || worker.status !== 'running') continue;
+    const last = Math.max(activity.get(id) || 0, activity.get(worker.parentId.slice('antigravity:'.length)) || 0);
+    if (now - last >= 30 * 60 * 1000) worker.status = 'unknown';
+  }
   attachWorkers(tasks, [...workers.values()]);
   return {
     available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,

@@ -73,15 +73,22 @@ wanted = [
     "archived_at", "git_sha", "git_branch", "git_origin_url"
 ]
 select_cols = [c for c in wanted if c in cols]
+# Only the start of these is shown, and a prompt can be very long.
+LONG = ("title", "first_user_message")
+
+def field(col, table="threads"):
+    return f"substr({table}.{col}, 1, 8000) AS {col}" if col in LONG else f"{table}.{col}"
+
+fields = ", ".join(field(c) for c in select_cols)
 
 if "source" in cols:
     rows = cur.execute(
-        f"SELECT {', '.join(select_cols)} FROM threads WHERE source IS NULL OR source NOT LIKE ? ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT {fields} FROM threads WHERE source IS NULL OR source NOT LIKE ? ORDER BY threads.updated_at DESC LIMIT ?",
         ('{"subagent"%', limit)
     ).fetchall()
 else:
     rows = cur.execute(
-        f"SELECT {', '.join(select_cols)} FROM threads ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT {fields} FROM threads ORDER BY threads.updated_at DESC LIMIT ?",
         (limit,)
     ).fetchall()
 
@@ -90,15 +97,16 @@ if "thread_spawn_edges" in tables:
     edge_cols = {r[1] for r in cur.execute("PRAGMA table_info(thread_spawn_edges)")}
     if {"parent_thread_id", "child_thread_id"}.issubset(edge_cols):
         roots = [row["id"] for row in rows]
-        fields = ", ".join("t." + col for col in select_cols)
+        child_fields = ", ".join(field(c, "t") for c in select_cols)
         if roots:
             query = f"""
               WITH RECURSIVE family(id) AS (
                 SELECT id FROM threads WHERE id IN ({','.join('?' for _ in roots)})
                 UNION SELECT child_thread_id FROM thread_spawn_edges JOIN family ON parent_thread_id=family.id
               )
-              SELECT {fields}, e.parent_thread_id FROM thread_spawn_edges e
+              SELECT {child_fields}, e.parent_thread_id FROM thread_spawn_edges e
               JOIN threads t ON t.id=e.child_thread_id JOIN family ON family.id=e.parent_thread_id
+              ORDER BY t.updated_at DESC LIMIT 1000
             """
             workers = [dict(r) for r in cur.execute(query, roots)]
             nested = {r["id"] for r in workers}
@@ -126,7 +134,7 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
     execFile(
       'python3',
       ['-c', PY_QUERY_SCRIPT, dbPath, String(lookbackDays), String(limit)],
-      { timeout: 4000, maxBuffer: 8 * 1024 * 1024 },
+      { timeout: 4000, maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err || !stdout) return resolve({ error: describeQueryError(err, stderr) });
         try {

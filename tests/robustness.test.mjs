@@ -293,6 +293,10 @@ test('one family batch protects approvals, errors and later results and only und
   assert.equal((await request('reviews/undo', first)).count, 0);
   assert.equal((await request('reviews/undo', second)).count, 1);
   assert.equal((await state()).root.status, 'attention');
+  // The Epic view can show the child as a card of its own; its button stays within that branch.
+  const branch = await request('reviews/ack', { rootId: child.id, keys: [review.reviewKey, fresh.root.reviewKey] });
+  assert.equal(branch.count, 1);
+  assert.equal((await state()).root.status, 'attention');
 });
 
 test('bulk acknowledgements outlive process-local run details but never suppress a different state', async () => {

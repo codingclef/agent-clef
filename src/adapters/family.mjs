@@ -1,14 +1,49 @@
 import { stripMarkdown, truncate } from './utils.mjs';
 
-const ENVELOPES = /^(?:[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>)+[ \t]*/gim;
+const ENVELOPE_START = /[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification)\b[^>\n]*>/iy;
+
+// Remove complete blocks that open a line, never a tag quoted inside a sentence. Each block ends at
+// its own closing tag, so text written after it survives. A tag found to have no closing tag is not
+// searched for again, which keeps long unusual input fast.
+function stripEnvelopes(text) {
+  const unclosed = new Set();
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    ENVELOPE_START.lastIndex = pos;
+    const open = ENVELOPE_START.exec(text);
+    const name = open?.[1].toLowerCase();
+    if (open && !unclosed.has(name)) {
+      const close = new RegExp('</' + name + '>', 'ig');
+      close.lastIndex = ENVELOPE_START.lastIndex;
+      if (close.test(text)) {
+        pos = close.lastIndex;
+        continue;
+      }
+      unclosed.add(name);
+    }
+    const end = text.indexOf('\n', pos);
+    const next = end < 0 ? text.length : end + 1;
+    out += text.slice(pos, next);
+    pos = next;
+  }
+  return out;
+}
+
+// Codex puts project instructions or a file list before the request. Without that exact shape the
+// heading was typed by the user.
+function stripPreamble(text) {
+  if (!/^# (?:AGENTS\.md instructions|Files mentioned by the user:)/.test(text)) return text;
+  const body = text.replace(/^# AGENTS\.md instructions[^\n]*\s*<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/, '');
+  const request = body.match(/^## My request(?: for Codex)?:[ \t]*/im);
+  return (request ? body.slice(request.index + request[0].length) : body).trim();
+}
 
 // Remove known machine envelopes only. A real instruction may itself contain markup.
 export function instruction(raw) {
   if (typeof raw !== 'string') return '';
   let text = raw.trim();
-  if (/^# (?:AGENTS\.md instructions|Files mentioned by the user:)/i.test(text)) {
-    text = text.split(/^## My request(?: for Codex)?:\s*/im)[1] || '';
-  }
+  text = stripPreamble(text);
   const reply = text.match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/i);
   if (reply) {
     try {
@@ -22,9 +57,7 @@ export function instruction(raw) {
   if (/^<USER_REQUEST>/i.test(text)) {
     text = text.replace(/>\s*(?=<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>)/gi, '>\n');
   }
-  // Remove complete blocks that open a line, never a tag quoted inside a sentence.
-  // Each block ends at its own closing tag, so text written after it survives.
-  const cleaned = text.replace(ENVELOPES, '').trim();
+  const cleaned = stripEnvelopes(text).trim();
   return cleaned.match(/^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>$/i)?.[1].trim() ?? cleaned;
 }
 
