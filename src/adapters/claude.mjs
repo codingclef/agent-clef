@@ -1,3 +1,4 @@
+import { instruction, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,9 +58,14 @@ function isBrokenTurn(obj) {
     block?.type === 'tool_use' && (!block.name || (obj.message?.id && !block.id)));
 }
 
+function promptText(content) {
+  const parts = Array.isArray(content) ? content : [content];
+  return parts.map(part => instruction(extractTextContent([part]))).filter(Boolean).join('\n');
+}
+
 function isUserPrompt(obj) {
   if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
-  const text = extractTextContent(obj.message?.content ?? obj.content).trim();
+  const text = promptText(obj.message?.content ?? obj.content);
   return Boolean(text) && !text.startsWith('<local-command-') && !text.startsWith('<command-name>') &&
     !text.startsWith('<bash-') &&
     !text.startsWith('[Request interrupted');
@@ -119,7 +125,7 @@ function withPlanText(content) {
 }
 
 function parseClaudeTranscript(filePath) {
-  const headLines = readHeadLines(filePath, 24576, 15);
+  const headLines = readHeadLines(filePath, 65536, 50);
   // Older versions wrote subagent turns into the parent transcript; look past them.
   const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj), want: 25 });
   let tail = read((obj) => isTurn(obj) && !obj.isSidechain);
@@ -129,12 +135,25 @@ function parseClaudeTranscript(filePath) {
   let gitBranch = '';
   let title = '';
   let summaryTitle = '';
+  let custom = '';
+  let generated = '';
+  let parentId;
+  function metadata(obj) {
+    if (obj.sessionId && obj.sessionId !== path.basename(filePath, '.jsonl')) return;
+    if (obj.type === 'custom-title') custom = instruction(obj.customTitle);
+    if (obj.type === 'ai-title') generated = instruction(obj.aiTitle);
+    if (obj.type === 'derived-from' && Array.isArray(obj.sessions)) {
+      const launch = obj.sessions.find(item => item?.via === 'launch' && item.type === 'claude_code_session');
+      if (typeof launch?.id === 'string' && launch.id) parentId = 'claude:' + launch.id;
+    }
+  }
   let createdAt = Infinity;
   let version = '';
 
   for (const line of headLines) {
     try {
       const obj = JSON.parse(line);
+      metadata(obj);
       if (!cwd && obj.cwd) cwd = obj.cwd;
       if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
       const ts = normalizeTimestampMs(obj.timestamp);
@@ -143,7 +162,7 @@ function parseClaudeTranscript(filePath) {
         summaryTitle = obj.summary.trim();
       }
       if (!title && !obj.isMeta && !obj.isCompactSummary && (obj.type === 'user' || (isUnknownTurn(obj) && obj.message.role === 'user'))) {
-        const txt = extractTextContent(obj.message?.content ?? obj.content);
+        const txt = promptText(obj.message?.content ?? obj.content);
         if (txt && !txt.startsWith('<')) {
           title = truncate(txt, 100);
         }
@@ -176,6 +195,7 @@ function parseClaudeTranscript(filePath) {
   for (const obj of tail.records) {
     if (obj.isSidechain && inlineSubagents) continue;
     try {
+      metadata(obj);
       if (obj.version) version = obj.version;
       if (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))) {
         unreadable++;
@@ -276,7 +296,7 @@ function parseClaudeTranscript(filePath) {
         }
       } else if (obj.type === 'user') {
         const content = obj.message?.content ?? obj.content;
-        const txt = extractTextContent(content);
+        const txt = promptText(content);
         for (const block of Array.isArray(content) ? content : []) {
           if (block?.type !== 'tool_result') continue;
           if (block.tool_use_id) openTools.delete(block.tool_use_id);
@@ -320,7 +340,7 @@ function parseClaudeTranscript(filePath) {
     unreadableLast = true;
   }
 
-  return { cwd, gitBranch, title: summaryTitle || title, createdAt, version, logs: logs.slice(-8),
+  return { cwd, gitBranch, parentId, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress };
@@ -380,6 +400,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     .slice(0, 40);
 
   const tasks = [];
+  const workers = [];
   const budget = tokenBudget();
   let unreadable = 0;
   let version = '';
@@ -424,15 +445,33 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       lastToolDetail: s.lastToolDetail,
     });
 
+    const workerDir = path.join(path.dirname(file.path), sessionId, 'subagents');
+    if (fs.existsSync(workerDir)) {
+      const files = collectJsonlFiles(workerDir).filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
+      for (const child of files) {
+        const detail = cachedByFile(child.path, parseClaudeTranscript);
+        const phase = classifyClaude(detail, now - child.mtimeMs, null, null);
+        const report = analyzeAssistantMessage(detail.rawLastAssistant, { forcedQuestion: phase.question || '' });
+        const unknown = detail.failed || detail.unreadableLast || (!detail.lastRole && !detail.openTools.length && !detail.hasError);
+        workers.push({
+          id: 'worker:' + sessionId + ':' + path.basename(child.path), parentId: 'claude:' + sessionId,
+          title: detail.title || detail.lastUserPrompt || 'Claude',
+          ...workerState(phase.status, report, detail.hasError, unknown),
+          updatedAt: child.mtimeMs,
+          actionHighlight: phase.question || detail.progress?.currentStep || report.actionHighlight || detail.summary,
+          progress: detail.progress, lastUserPrompt: detail.lastUserPrompt,
+        });
+      }
+    }
     const usage = readTokenUsage(file.path, '"usage"', extractClaudeUsage, budget);
 
     tasks.push({
       [Symbol.for('clef.transcript')]: file.path,
       id: `claude:${sessionId}`,
       rawId: sessionId,
+      parentId: s.parentId,
       agent: 'Claude',
-      title:
-        truncate(stripMarkdown(title), 100) ||
+      title: title ||
         `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       fullSummary: s.fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
@@ -472,6 +511,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     });
   }
 
+  attachWorkers(tasks, workers);
   return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
     readFailed: readErrors.length, readError: readErrors[0],
     ...(folderError && { reasonCode: 'permission', reason: folderError }), source: 'projects/*.jsonl', tasks };

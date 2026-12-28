@@ -16,7 +16,7 @@ import {
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
 import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
-import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
+import { fetchCodexTasks, extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
 import {
   getSystemMetrics,
   getTaskGitFileDiff,
@@ -608,6 +608,16 @@ conn.close()
     assert.equal(agRes.tasks.length, 1);
     assert.equal(agRes.tasks[0].status, 'running');
     assert.match(agRes.tasks[0].actionHighlight, /하위 에이전트 대기 중 · Diff Reviewer/);
+    assert.equal(agRes.tasks[0].workers[0].title, 'Diff Reviewer');
+    assert.equal(agRes.tasks[0].workers[0].status, 'running');
+    writeJsonl(path.join(tmpHome, 'brain', 'child-1', '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'SYSTEM_MESSAGE' },
+      { type: 'USER_INPUT', parts: [{ text: '<system-reminder>notice</system-reminder>' }, { text: 'Review diff' }] },
+      ...Array.from({ length: 125 }, () => ({ type: 'USER_INPUT', content: '<system-reminder>notice</system-reminder>' })),
+    ]);
+    const refreshed = await fetchAntigravityTasks({ homeDir: tmpHome });
+    assert.equal(refreshed.tasks.length, 1);
+    assert.equal(refreshed.tasks[0].workers[0].lastUserPrompt, 'Review diff');
 
     // 2) Claude: Task subagent running for 60s stays running (not awaiting approval)
     const claudeDir = path.join(tmpHome, 'claude', 'projects', 'demo');
@@ -639,4 +649,72 @@ conn.close()
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('Claude links launch records and prefers the latest saved title over system messages', async t => {
+  const homeDir = makeTempDir('clef-linked-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const dir = path.join(homeDir, 'projects', 'demo');
+  writeJsonl(path.join(dir, 'child.jsonl'), [
+    { type: 'derived-from', sessions: [{ type: 'claude_code_session', via: 'launch', id: 'parent' }] },
+    { type: 'custom-title', customTitle: 'Old' },
+    { type: 'user', message: { content: [{ type: 'text', text: '<system-reminder>Linked sessions</system-reminder>' },
+      { type: 'text', text: 'Check PR' }] } },
+    { type: 'user', message: { content: '<ci-monitor-event>Bot</ci-monitor-event>' } },
+    { type: 'custom-title', customTitle: 'Review' },
+  ]);
+  writeJsonl(path.join(dir, 'child', 'subagents', 'agent-1.jsonl'), [
+    { type: 'user', isSidechain: true, message: { content: 'Build' } },
+  ]);
+  const { tasks } = await fetchClaudeTasks({ homeDir });
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].parentId, 'claude:parent');
+  assert.equal(tasks[0].title, 'Review');
+  assert.equal(tasks[0].lastUserPrompt, 'Check PR');
+  assert.equal(tasks[0].workers[0].title, 'Build');
+});
+
+test('Codex reads spawn edges without exposing internal tasks or machine prompts', async t => {
+  const homeDir = makeTempDir('clef-edges-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const { execFileSync } = await import('node:child_process');
+  const file = path.join(homeDir, 'child.jsonl');
+  writeJsonl(file, [
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Check tests' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'Choose A or B? <!-- clef:status=decision | action=Choose -->' } },
+    { type: 'event_msg', payload: { type: 'task_complete' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: '<subagent_notification>ok</subagent_notification>' } },
+  ]);
+  execFileSync('python3', ['-c', `
+import sqlite3,sys,time
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table threads(id, name, title, updated_at, source, rollout_path)")
+db.execute("create table thread_spawn_edges(parent_thread_id, child_thread_id)")
+db.execute("insert into thread_spawn_edges values ('p','c')")
+db.execute("insert into threads values ('p','Parent','old',?,null,null)", (time.time(),))
+db.execute("insert into threads values ('c',null,'<environment_context>meta</environment_context>',?,?,?)", (time.time(),'{"subagent":{}}',sys.argv[2]))
+db.commit()`, path.join(homeDir, 'state_5.sqlite'), file]);
+  const { tasks } = await fetchCodexTasks({ homeDir });
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].title, 'Parent');
+  const [worker] = tasks[0].workers;
+  assert.equal(worker.title, 'Check tests');
+  assert.equal(worker.lastUserPrompt, 'Check tests');
+  assert.equal(worker.actionType, 'decision');
+});
+
+test('explicit worker states survive grouping and acknowledgement only covers the observed update', async () => {
+  const { workerState } = await import('../src/adapters/family.mjs');
+  const { applyTaskMeta } = await import('../src/adapters/index.mjs');
+  for (const key of ['decision', 'blocked', 'review', 'waiting']) {
+    const state = workerState('attention', analyzeAssistantMessage(`<!-- clef:status=${key} | action=Example -->`));
+    assert.equal(state.status, key === 'waiting' ? 'waiting' : 'attention');
+    assert.equal(state.actionType, key);
+    const store = { taskMeta: { child: { acknowledgedAt: 10 } } };
+    const task = { id: 'root', workers: [{ id: 'child', ...state, updatedAt: 10 }] };
+    assert.equal(applyTaskMeta(task, store).workers[0].status, 'done');
+    task.workers[0].updatedAt++;
+    assert.equal(applyTaskMeta(task, store).workers[0].status, state.status);
+  }
+  assert.equal(workerState('done', {}, false, true).status, 'unknown');
 });

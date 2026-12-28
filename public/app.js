@@ -478,21 +478,115 @@ async function api(path, options = {}) {
   return res.json();
 }
 
+const expandedFamilies = new Set();
+const foldedSearchResults = new Set();
+
+function childState(task) {
+  if (task.status !== 'attention') return task.status;
+  return ['decision', 'blocked', 'unreadable'].includes(task.actionType) ? task.actionType : 'review';
+}
+
+// Group only within the current archive partition. A missing parent must never
+// hide a selectable task, and the original task stays intact for the drawer.
+function groupFamilies(tasks) {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const roots = new Map();
+  for (const task of tasks) {
+    let root = task;
+    const seen = new Set([root.id]);
+    while (byId.has(root.parentId)) {
+      const parent = byId.get(root.parentId);
+      if (parent.agent !== task.agent || seen.has(parent.id)) { root = task; break; }
+      seen.add(parent.id);
+      root = parent;
+    }
+    if (!roots.has(root.id)) roots.set(root.id, { ...root, children: [] });
+    const family = roots.get(root.id);
+    if (root !== task) family.children.push({ ...task, selectable: true, depth: seen.size - 1 });
+    const pending = (task.workers || []).map(worker => ({ worker, depth: seen.size }));
+    while (pending.length) {
+      const { worker, depth } = pending.shift();
+      family.children.push({ ...worker, parentId: worker.parentId || task.id, depth });
+      for (const nested of worker.workers || []) pending.push({ worker: nested, depth: depth + 1 });
+    }
+  }
+  for (const family of roots.values()) {
+    const rank = child => ({ decision: 0, blocked: 1, unreadable: 2, running: 3, review: 4 }[childState(child)] ?? 5);
+    // Keep descendants beside their immediate parent. Promote the whole
+    // branch when one of its descendants needs a decision.
+    const groups = new Map();
+    for (const child of family.children) {
+      if (!groups.has(child.parentId)) groups.set(child.parentId, []);
+      groups.get(child.parentId).push(child);
+    }
+    function branches(id) {
+      return (groups.get(id) || []).map(child => {
+        const nested = child.id ? branches(child.id) : [];
+        return { rank: Math.min(rank(child), nested[0]?.rank ?? 5),
+          rows: [child, ...nested.flatMap(branch => branch.rows)] };
+      }).sort((a, b) => a.rank - b.rank);
+    }
+    family.children = branches(family.id).flatMap(branch => branch.rows);
+    const members = [family, ...family.children];
+    family.groupStatus = ['attention', 'running', 'waiting'].find(status => members.some(m => m.status === status)) || family.status;
+    family.priority = members.some(m => childState(m) === 'blocked') ? 0 : members.some(m => childState(m) === 'decision') ? 1 : 2;
+  }
+  return [...roots.values()];
+}
+
+function familyMarkup(task) {
+  if (!task.children?.length) return '';
+  const open = state.search.trim() ? !foldedSearchResults.has(task.id) : expandedFamilies.has(task.id);
+  const decisions = task.children.filter(child => childState(child) === 'decision');
+  const first = decisions[0];
+  const counts = new Map();
+  const rows = task.children.map(child => {
+    const key = childState(child);
+    const label = t('child_' + key);
+    counts.set(label, (counts.get(label) || 0) + 1);
+    const detail = child.actionHighlight || child.summary || '';
+    const prompt = child.lastUserPrompt;
+    const steps = child.progress;
+    const tag = child.selectable ? 'button' : 'div';
+    const target = child.selectable ? `type="button" data-child-id="${escapeHtml(child.id)}"` : '';
+    return `<${tag} ${target} class="family-child child-${escapeHtml(key)}" style="--level:${Math.min(child.depth - 1, 4)}">
+      <span class="family-copy"><strong>${escapeHtml(child.title)}</strong>
+        ${detail ? `<span class="muted">${escapeHtml(detail)}</span>` : ''}
+        ${prompt && prompt !== child.title && prompt !== detail ? `<span class="muted">${t('recent_prompt_prefix')} ${escapeHtml(prompt)}</span>` : ''}
+      </span>
+      ${steps?.total > 0 ? `<span class="family-steps"><progress value="${Number(steps.done)}" max="${Number(steps.total)}"></progress> ${escapeHtml(t('step_progress',steps))}</span>` : ''}
+      <span class="family-state">● ${escapeHtml(label)}</span>
+      ${!child.selectable && child.status === 'attention' && child.updatedAt
+        ? `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(child.id)}">${t('btn_ack')}</button>` : ''}
+    </${tag}>`;
+  }).join('');
+  return `<section class="family">
+    ${first && !open ? `<button type="button" class="family-alert"><b>●　${t('child_alert', { n: decisions.length })}</b>
+      <span>${escapeHtml([first.title, first.actionHighlight || first.summary].filter(Boolean).join(' · '))}</span>
+      <strong>${t('child_view')} ›</strong></button>` : ''}
+    <button type="button" class="family-toggle" aria-expanded="${open}">
+      ${t('child_count', { n: task.children.length })}
+      <span>${escapeHtml([...counts].map(([label, n]) => label + ' ' + n).join('　·　'))}</span>
+    </button>
+    ${open ? rows : ''}
+  </section>`;
+}
+
 function getActiveTasks() {
-  return state.tasks.filter((t) => !t.archived);
+  return groupFamilies(state.tasks.filter((t) => !t.archived));
 }
 
 function getArchivedTasks() {
-  return state.tasks.filter((t) => t.archived);
+  return groupFamilies(state.tasks.filter((t) => t.archived));
 }
 
 function filterTasks(list) {
   const q = state.search.trim().toLowerCase();
   return list.filter((t) => {
     if (state.agentFilter !== 'all' && t.agent !== state.agentFilter) return false;
-    if (state.view !== 'archive' && state.statusFilter && t.status !== state.statusFilter) return false;
+    if (state.view !== 'archive' && state.statusFilter && t.groupStatus !== state.statusFilter) return false;
     if (q) {
-      const hay = `${t.title} ${t.repo} ${t.branch} ${t.summary} ${t.note || ''}`.toLowerCase();
+      const hay = [t, ...t.children].map(m => [m.title, m.repo, m.branch, m.summary, m.note, m.lastUserPrompt, m.actionHighlight].join(' ')).join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -522,13 +616,12 @@ function describeSourceIssues() {
   return lines;
 }
 
-function updateHeaderAndKpis() {
-  const active = getActiveTasks();
-  const archived = getArchivedTasks();
+function updateHeaderAndKpis(active, archived) {
+
 
   const counts = { attention: 0, running: 0, waiting: 0, done: 0 };
   active.forEach((t) => {
-    if (counts[t.status] !== undefined) counts[t.status]++;
+    if (counts[t.groupStatus] !== undefined) counts[t.groupStatus]++;
   });
 
   document.getElementById('kpi-attention').textContent = counts.attention;
@@ -734,7 +827,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
         : '';
 
   return `
-    <article class="task-card is-${task.status} ${task.actionType === 'blocked' ? 'is-blocked' : task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
+    <article class="task-card is-${task.status} ${task.children?.some(c => childState(c) === 'decision') ? 'has-decision' : ''} ${task.actionType === 'blocked' ? 'is-blocked' : task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
       <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
         <div class="card-top">
           <div class="badge-row">
@@ -743,7 +836,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
               ${st.label}
             </span>
             ${actionBadgeHtml}
-            <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
+            <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent === 'Gemini' && task.children?.length ? 'Gemini · Antigravity' : task.agent)}</span>
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
           </div>
@@ -768,6 +861,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
         </div>
       </div>
 
+      ${familyMarkup(task)}
       <div class="card-footer">
         <span class="truncate" style="flex:1;min-width:0;">
           ${showRecentPrompt
@@ -781,11 +875,13 @@ function renderTaskCard(task, { showRepo = true } = {}) {
 }
 
 function renderBoard() {
-  updateHeaderAndKpis();
+  const active = getActiveTasks();
+  const archived = getArchivedTasks();
+  updateHeaderAndKpis(active, archived);
   const root = document.getElementById('board-root');
 
   if (state.view === 'archive') {
-    const items = filterTasks(getArchivedTasks());
+    const items = filterTasks(archived);
     if (items.length === 0) {
       root.innerHTML = `<div class="empty-state">${t('empty_archive')}</div>`;
       return;
@@ -806,7 +902,7 @@ function renderBoard() {
     return;
   }
 
-  const items = filterTasks(getActiveTasks());
+  const items = filterTasks(active);
   if (items.length === 0) {
     root.innerHTML = `
       <div class="empty-state">
@@ -821,10 +917,10 @@ function renderBoard() {
     const order = ['attention', 'running', 'waiting', 'done'];
     root.innerHTML = order
       .map((key) => {
-        const groupItems = items.filter((item) => item.status === key);
+        const groupItems = items.filter((item) => item.groupStatus === key);
         if (groupItems.length === 0) return '';
         if (key === 'attention') {
-          const pri = (tItem) => (tItem.actionType === 'blocked' ? 0 : tItem.actionType === 'decision' ? 1 : 2);
+          const pri = (tItem) => tItem.priority;
           groupItems.sort((a, b) => {
             const diff = pri(a) - pri(b);
             if (diff !== 0) return diff;
@@ -854,8 +950,8 @@ function renderBoard() {
       .map((repo) => {
         const groupItems = items
           .filter((item) => item.repo === repo)
-          .sort((a, b) => getStatusMeta(a.status).order - getStatusMeta(b.status).order);
-        const needCount = groupItems.filter((item) => item.status === 'attention' || item.status === 'blocked').length;
+          .sort((a, b) => getStatusMeta(a.groupStatus).order - getStatusMeta(b.groupStatus).order);
+        const needCount = groupItems.filter((item) => item.groupStatus === 'attention' || item.groupStatus === 'blocked').length;
         return `
           <div class="section-group group-box">
             <div class="section-header">
@@ -874,7 +970,7 @@ function renderBoard() {
     const sections = state.epics.map((epic) => {
       const groupItems = items
         .filter((item) => item.epicId === epic.id)
-        .sort((a, b) => getStatusMeta(a.status).order - getStatusMeta(b.status).order);
+        .sort((a, b) => getStatusMeta(a.groupStatus).order - getStatusMeta(b.groupStatus).order);
       return `
         <div class="section-group group-box">
           <div class="section-header">
@@ -925,13 +1021,27 @@ function renderBoard() {
 
 function bindCardClicks() {
   document.querySelectorAll('.task-card').forEach((el) => {
-    el.addEventListener('click', () => openDrawer(el.dataset.taskId));
+    el.addEventListener('click', (e) => {
+      const child = e.target.closest('[data-child-id]');
+      if (child) return openDrawer(child.dataset.childId);
+      if (e.target.closest('.family-toggle') || e.target.closest('.family-alert')) {
+        const id = el.dataset.taskId;
+        const toggles = state.search.trim() ? foldedSearchResults : expandedFamilies;
+        if (toggles.has(id)) toggles.delete(id);
+        else toggles.add(id);
+        renderBoard();
+        [...document.querySelectorAll('.task-card')].find(card => card.dataset.taskId === id)?.querySelector('.family-toggle')?.focus();
+        return;
+      }
+      if (!e.target.closest('.family')) openDrawer(el.dataset.taskId);
+    });
   });
   document.querySelectorAll('.btn-ack').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const taskId = btn.dataset.ackId;
-      const task = state.tasks.find((t) => t.id === taskId);
+      const task = state.tasks.find(t => t.id === taskId) ||
+        [...getActiveTasks(), ...getArchivedTasks()].flatMap(group => group.children).find(child => child.id === taskId);
       if (!task) return;
       const prev = {
         acknowledgedAt: task.acknowledgedAt ?? null,
@@ -958,7 +1068,7 @@ function bindCardClicks() {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const taskId = btn.dataset.waitId;
-      const task = state.tasks.find((t) => t.id === taskId);
+      const task = state.tasks.find(t => t.id === taskId);
       if (!task) return;
       const prev = {
         acknowledgedAt: task.acknowledgedAt ?? null,
@@ -1298,7 +1408,7 @@ function renderDrawerDynamic(task) {
   const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
-    <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent)}</span>
+    <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent === 'Gemini' && task.children?.length ? 'Gemini · Antigravity' : task.agent)}</span>
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
     ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
   `;
@@ -1769,6 +1879,7 @@ document.querySelectorAll('.chip').forEach((chip) => {
 });
 
 document.getElementById('search-input').addEventListener('input', (e) => {
+  foldedSearchResults.clear();
   state.search = e.target.value;
   renderBoard();
 });

@@ -806,3 +806,53 @@ test('sending to a session open elsewhere asks first, then sends the chosen mode
   assertBody(requests[1], { force: true, prompt: 'go on', model: 'big', reasoningEffort: 'ultra' });
   assert.equal(page.isVisible('#drawer-external'), false);
 });
+
+test('linked sessions share one urgent slot, keep their disclosure and open the correct drawer', async t => {
+  const parent = task('claude:root', { status: 'running' });
+  const child = task('claude:child', { parentId: parent.id, status: 'attention', actionType: 'decision',
+    title: 'Confirm <merge>', actionHighlight: 'Merge PR?', lastUserPrompt: 'Check green tests' });
+  const snapshot = snap([child, parent, task('claude:leaf', { parentId: child.id })]);
+  const page = await openPage(t, { snapshot });
+  assert.deepEqual(board(page), [parent.id]);
+  assert.deepEqual(kpis(page), [1, 0, 0, 0]);
+  assert.match(page.text('.family-alert'), /Merge PR/);
+  await page.click('.family-alert');
+  await page.push(snapshot);
+  assert.equal(page.$$('.family-child').length, 2);
+  assert.match(page.text('.family'), /Check green tests/);
+  await page.click('.family-toggle');
+  assert.ok(page.$('.family-alert'));
+  await page.type('#search-input', 'green tests');
+  assert.deepEqual(board(page), [parent.id]);
+  await page.click('.family-toggle');
+  assert.ok(page.$('.family-alert'));
+  await page.click('.family-alert');
+  await page.click('[data-child-id="claude:child"]');
+  assert.equal(page.text('#drawer-title-text'), child.title);
+});
+
+test('internal agents stay under their parent and do not expose resume controls', async t => {
+  const workers = [{ status: 'running', title: 'Verify', progress: { done: 2, total: 5 } },
+    { status: 'unknown', title: 'Layout' }];
+  const page = await openPage(t, { snapshot: snap([task('codex:a', { agent: 'Codex', workers }),
+    task('claude:orphan', { parentId: 'claude:missing' })]) });
+  assert.deepEqual(board(page), ['codex:a', 'claude:orphan']);
+  await page.click('.family-toggle');
+  assert.match(page.text('.family'), /2\/5/);
+  assert.equal(page.$$('[data-child-id]').length, 0);
+  await page.click('[data-view="repo"]');
+  assert.equal(page.$$('.family-child').length, 2);
+});
+
+test('a decision moves its branch with it and internal results can be acknowledged', async t => {
+  const parent = task('claude:root', { status: 'running' });
+  const nested = task('claude:branch', { parentId: parent.id, workers: [
+    { id: 'worker:one', parentId: 'claude:branch', title: 'Question', updatedAt: T0, status: 'attention', actionType: 'decision' },
+  ] });
+  const snapshot = snap([parent, task('claude:other', { parentId: parent.id, status: 'running' }), nested]);
+  const page = await openPage(t, { snapshot });
+  await page.click('.family-alert');
+  assert.deepEqual(page.$$('.family-child').map(el => el.dataset.childId), [nested.id, undefined, 'claude:other']);
+  await page.click('[data-ack-id="worker:one"]');
+  assertBody(page.requests.find(req => req.method === 'PATCH'), { acknowledgedAt: T0 });
+});
