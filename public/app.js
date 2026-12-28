@@ -960,7 +960,7 @@ function renderBoard() {
           });
         }
         const meta = getStatusMeta(key);
-        const gridClass = key === 'attention' ? 'card-grid wide' : 'card-grid';
+        const gridClass = key === 'done' ? 'card-grid' : 'card-grid wide';
         return `
           <div class="section-group">
             <div class="section-header">
