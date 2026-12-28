@@ -322,7 +322,7 @@ body {
 
 /* Toast */
 .toast-container {
-  /* placeToast() in app.js sets left, top and max-width. */
+  /* placeToast() in app/common.js sets left, top and max-width. */
   position: fixed;
   z-index: 9999;
   width: max-content;

@@ -1,10 +1,10 @@
 # `public/app.js`와 `public/styles.css` 분리 설계
 
-기준 커밋: `3430e9d` (2026-12-28, 0.10.0). 처음 설계는 `8a9fd5e`에서 썼고, 병합된 작업에 맞춰 다시 조사했다. 그 뒤 병합된 PR #28(Codex 잠금 안내)도 반영했다. `styles.css`는 나눴고 결과는 5장에 있다. `app.js`는 4장 순서대로 나눈다.
+기준 커밋: `3430e9d` (2026-12-28, 0.10.0). 처음 설계는 `8a9fd5e`에서 썼고, 병합된 작업에 맞춰 다시 조사했다. 그 뒤 병합된 PR #28(Codex 잠금 안내)도 반영했다. `styles.css`와 `app.js` 모두 나눴다. 결과는 4장과 5장에 있다. 1장과 7장은 나누기 전 기준 커밋의 기록이다.
 
 지켜야 할 것: 화면과 동작은 그대로 둔다. npm 패키지, 프레임워크, 빌드 과정을 추가하지 않는다.
 
-## 1. 지금 구조
+## 1. 나누기 전 구조
 
 `app.js` 2,933줄은 함수 91개와 최상위 실행 코드로 되어 있다. `i18n.js`, `changelog.js` 다음에 일반 script로 불러온다. 예약 봇 창인 `schedule-ui.js` 361줄은 모듈이다.
 
@@ -57,20 +57,20 @@
 
 ## 2. 목표 구조
 
-브라우저가 기본 지원하는 ES 모듈을 쓴다. 크기는 기준 커밋에서 어림한 값이다.
+브라우저가 기본 지원하는 ES 모듈을 쓴다. 크기는 나눈 뒤의 실제 줄 수다.
 
 | 파일 | 내용 | 가져오는 파일 | 크기 |
 |---|---|---|---|
 | `public/i18n.js`, `public/changelog.js` | 번역 문구, 변경 내역. 일반 script로 유지 | 없음 | 그대로 |
-| `public/app/state.js` | `state`, `applySnapshot`, 하위 세션 묶기, 활성·보관 목록, 필터 | 없음 | 130줄 |
-| `public/app/common.js` | `t`, 서버 문구 번역, 상태 이름, 이스케이프, 시간 표시, `api`, `trySave`, `showToast` | state | 230줄 |
-| `public/app/controls.js` | 모델·추론 선택과 모델 목록 조회, 이미지 첨부. 상세 창과 새 작업 창이 함께 쓴다 | state, common | 360줄 |
-| `public/app/request.js` | Claude 질문·계획 응답 | state, common | 270줄 |
-| `public/app/drawer.js` | 상세 창, 승인, Git, 권한 선택, 후속 지시, 상세 창 이벤트 | state, common, controls, request | 920줄 |
-| `public/app/board.js` | 상단 수치, 카드, 하위 세션 목록, 보드 보기, 확인·대기 | state, common, request, drawer | 620줄 |
-| `public/app/dialogs.js` | 새 작업 창, Epic 창, 대화 창, 변경 내역 창과 그 이벤트 | state, common, controls, board, drawer | 460줄 |
-| `public/schedule-ui.js` | 예약 봇 창. 위치와 이름을 유지한다 | state, common, controls, drawer, schedule-clock | 361줄 |
-| `public/app.js` | 시작점. 상단 이벤트, 언어·테마, 첫 조회, SSE | 위 전부 | 270줄 |
+| `public/app/state.js` | `state`, `applySnapshot`, 하위 세션 묶기, 활성·보관 목록, 필터 | 없음 | 118줄 |
+| `public/app/common.js` | `t`, 서버 문구 번역, 상태 이름, 이스케이프, 시간 표시, `api`, `trySave`, `showToast` | state | 197줄 |
+| `public/app/controls.js` | 모델·추론 선택과 모델 목록 조회, 이미지 첨부. 상세 창과 새 작업 창이 함께 쓴다 | state, common | 356줄 |
+| `public/app/request.js` | Claude 질문·계획 응답 | state, common | 265줄 |
+| `public/app/drawer.js` | 상세 창, 승인, Git, 권한 선택, 후속 지시, 상세 창 이벤트 | state, common, controls, request | 866줄 |
+| `public/app/board.js` | 상단 수치, 카드, 하위 세션 목록, 보드 보기, 확인·대기 | state, common, request, drawer | 602줄 |
+| `public/app/dialogs.js` | 새 작업 창, Epic 창, 대화 창, 변경 내역 창과 그 이벤트 | state, common, controls, board, drawer | 382줄 |
+| `public/schedule-ui.js` | 예약 봇 창. 위치와 이름을 유지한다 | state, common, controls, drawer, schedule-clock | 371줄 |
+| `public/app.js` | 시작점. 상단 이벤트, 언어·테마, 첫 조회, SSE | 위 전부 | 226줄 |
 
 - 대화 창(80줄)과 변경 내역 창(35줄)은 작아서 파일을 따로 만들지 않고 `dialogs.js`에 둔다. CSS도 `dialogs.css`에 있어 짝이 맞는다. 이보다 더 나누지 않는다.
 - `board.js`는 카드에 질문 요약을 쓰려고 `request.js`의 `requestCardText`도 가져온다.
@@ -89,7 +89,9 @@
 
 ### `i18n.js`와 로딩 순서
 
-`i18n.js`와 `changelog.js`는 일반 script로 두고 `app.js`만 `<script type="module" src="/app.js">`로 바꾼다. 일반 script가 먼저 실행되고 모듈은 문서를 다 읽은 뒤 실행되므로 번역이 항상 먼저 준비된다. 번역을 고치는 다른 작업에도 영향이 없다. `tests/translations.test.mjs`는 `app.js`만 읽으므로 `public/app/`의 파일도 함께 읽게 바꾼다.
+`i18n.js`와 `changelog.js`는 일반 script로 두고 `app.js`만 `<script type="module" src="/app.js">`로 바꾼다. 일반 script가 먼저 실행되고 모듈은 문서를 다 읽은 뒤 실행되므로 번역이 항상 먼저 준비된다. 번역을 고치는 다른 작업에도 영향이 없다. `tests/translations.test.mjs`는 `app.js`와 `public/app/`의 파일을 함께 읽는다.
+
+일반 script는 첫 화면을 그리기 전에 실행됐지만 모듈은 그 뒤에 실행될 수 있다. 그러면 저장된 밝은 테마나 다른 언어 대신 기본값인 어두운 테마와 한국어가 먼저 보인다. 요청마다 40ms 지연을 준 Chrome에서 14번 중 14번 나타났다. 그래서 `app.js`를 `<head>`에서 `blocking="render"`로 불러온다. 실행이 끝난 뒤 첫 화면을 그리므로 14번 중 0번이 됐다. Firefox는 아직 이 속성을 지원하지 않아 잠깐 보일 수 있다.
 
 모듈 안의 함수는 `window`에서 보이지 않는다. 현재 HTML의 인라인 코드는 PR 링크의 `event.stopPropagation()`뿐이라 문제없다.
 
@@ -117,6 +119,24 @@
 8. `board.js`를 옮긴다.
 9. `renderAgyAvailability` 호출을 `renderBoard`에서 떼어 낸 뒤 `dialogs.js`를 옮긴다.
 10. `schedule-ui.js`의 최상위 실행 코드를 `initSchedules()`로 감싸 `app.js`가 부르게 하고, `index.html`의 별도 script를 지운다. `app.js`에 시작 코드만 남았는지 확인한다.
+
+### 결과
+
+10단계를 모두 했다. 설계와 다른 점은 세 가지다.
+
+- `renderAgyAvailability`를 `renderBoard`에서 떼는 일을 9단계에서 8단계 앞으로 옮겼다. 그대로 두면 `board.js`가 `app.js`를 거꾸로 가져온다.
+- 임시 ID 전환을 함수로 묶는 커밋(`carryPendingNotes`, `refreshDrawer`)을 7단계의 옮기는 커밋과 나눴다.
+- 마지막에 `blocking="render"` 커밋을 더했다. 이유는 2장에 있다.
+
+PR #28까지 병합된 `b856ef7`과 비교한 결과다.
+
+| 확인 | 결과 |
+|---|---|
+| DOM 대역에서 화면 상태와 서버 요청 152가지(한국어, 영어) | 차이 0건. 단계마다 할 때는 148가지였고 역시 0건 |
+| Chrome 화면 16개를 1280px와 390px, 라이트와 다크로 찍은 64장 | 픽셀까지 같음 |
+| Chrome에서 같은 조작을 한 뒤 기록 비교(상세 창, Codex 잠금 안내, 보드와 새 작업, 예약 봇) | 차이 0건 |
+
+Chrome 조작에는 갱신 중 입력·커서·스크롤 유지, 조합 중인 한글(Chrome 디버깅 명령으로 흉내 냄), 이미지 붙여넣기·끌어 놓기·4장 제한, Tab 순서, 언어·테마 변경, Epic 삭제, 예약 만들기·수정·복제·삭제, 서버 재시작 뒤 재연결이 들어 있다. 폴더·터미널 열기, Worktree 정리, 예약 실행 중지는 보낸 요청만 확인했다.
 
 ### 단계마다 확인할 것
 
@@ -209,7 +229,7 @@ PR #28까지 병합된 `b856ef7`의 CSS와 비교한 결과다. 잠금 안내의
 
 ## 6. 테스트
 
-`tests/frontend.test.mjs`가 실제 `index.html`, `i18n.js`, `app.js`를 불러와 사용자처럼 누르고 입력한 뒤 화면 내용과 서버 요청을 확인한다. `tests/helpers/page.mjs`가 이를 위한 작은 DOM 대역이다. `npm test`에 포함된다.
+`tests/frontend.test.mjs`가 실제 `index.html`과 그 안의 script, 모듈을 불러와 사용자처럼 누르고 입력한 뒤 화면 내용과 서버 요청을 확인한다. `tests/helpers/page.mjs`가 이를 위한 작은 DOM 대역이다. `npm test`에 포함된다.
 
 ### 방법 비교
 
