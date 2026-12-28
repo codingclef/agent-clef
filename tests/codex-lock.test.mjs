@@ -66,7 +66,6 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
 async function serve(t, { lsof = true } = {}) {
   const dir = tempDir(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'src', 'notify.mjs'), 'export async function sendMacNotification() { return {}; }');
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
@@ -95,7 +94,7 @@ c.executemany('insert into threads values (?,?,?,?,?,?)', json.loads(sys.argv[2]
   probe.close();
   await once(probe, 'close');
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { HOME: dir, PORT: String(port), PATH: `${bin}:${process.env.PATH}` } });
+    env: { HOME: dir, PORT: String(port), PATH: `${bin}:${process.env.PATH}`, AGENTCLEF_NOTIFY: 'off' } });
   servers.set(dir, child);
   const url = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
