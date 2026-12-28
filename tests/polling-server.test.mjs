@@ -1,0 +1,253 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function tempDir(t, stop) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef 폴링-'));
+  t.after(async () => {
+    await stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  return dir;
+}
+
+async function serve(t, { env = {}, setup = () => {} } = {}) {
+  let child;
+  const dir = tempDir(t, async () => {
+    if (!child || child.exitCode != null || child.signalCode) return;
+    child.kill('SIGKILL');
+    await once(child, 'exit');
+  });
+  for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'notify.mjs'), `import fs from 'node:fs';
+export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringify(path.join(dir, 'notes.log'))}, n.title + '\\n'); return {}; }`);
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  // Every collection asks the CLI once, so its calls show when the server collected.
+  fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh
+if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Print\\n'; else cat "${dir}/agents"; echo x >> "${dir}/calls"; fi\n`, { mode: 0o755 });
+  const setStatus = (status, sessionId = 's') => fs.writeFileSync(path.join(dir, 'agents'),
+    JSON.stringify([{ sessionId, pid: 1, status, waitingFor: 'permission' }]));
+  setStatus('idle');
+  const append = (name, record) => {
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...record }) + '\n');
+    return file;
+  };
+  const add = (type, content, id = 's') => append(`.claude/projects/p/${id}.jsonl`, { type, uuid: 'u', cwd: dir, message: { role: type, content } });
+  /** A Claude session whose last turn ended `age` ago. */
+  const finished = (id, age) => {
+    add('user', '시작', id);
+    const old = new Date(Date.now() - age);
+    fs.utimesSync(add('assistant', [{ type: 'text', text: '끝' }], id), old, old);
+  };
+  finished('s', 3600_000);
+  await setup({ dir, bin, append, add, finished });
+
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  probe.close();
+  await once(probe, 'close');
+  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+    env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
+  const url = `http://127.0.0.1:${port}`;
+  for (let i = 0; ; i++) {
+    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
+  }
+  const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
+  const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  return { url, dir, append, add, setStatus, post, read, calls: () => read('calls').length / 2, notes: () => read('notes.log') };
+}
+
+async function until(check, ms) {
+  const end = Date.now() + ms;
+  while (!check() && Date.now() < end) await sleep(100);
+  return check();
+}
+
+/** Returns right after the first tick, which always collects. The next collection is then 28 seconds away. */
+async function settle(s) {
+  const calls = s.calls();
+  assert.ok(await until(() => s.calls() > calls, 15_000));
+  await sleep(1500);
+}
+
+/** Follows the live stream of a page: its latest snapshot is in `latest`. */
+async function watch(t, s) {
+  const abort = new AbortController();
+  t.after(() => abort.abort());
+  const page = { latest: { tasks: [] } };
+  const { body } = await fetch(s.url + '/api/stream', { signal: abort.signal });
+  (async () => {
+    const decoder = new TextDecoder();
+    let text = '';
+    for await (const chunk of body) {
+      const events = (text + decoder.decode(chunk, { stream: true })).split('\n\n');
+      text = events.pop();
+      if (events.length) page.latest = JSON.parse(events.at(-1).slice('data: '.length));
+    }
+  })().catch(() => {});
+  return page;
+}
+
+const NOTICED = 14_000; // several ticks, but well before the next collection of an idle server
+const DAYS = 24 * 3600_000;
+const AGY_ID = '11111111-1111-4111-8111-111111111111';
+const python = (...args) => execFileSync('python3', ['-c', 'import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()', ...args]);
+
+function claudeAsks(id, { hook = false } = {}) {
+  return {
+    id: `claude:${id}`,
+    resume(s) { s.setStatus('busy', id); s.add('user', '이어서', id); },
+    async ask(s) {
+      if (hook) await s.post('/api/hook', { agent: 'claude', sessionId: id, event: 'PermissionRequest', toolName: 'Bash' });
+      else s.setStatus('waiting', id);
+    },
+  };
+}
+function agyAsks(home, prefix) {
+  const file = `.gemini/${home}/brain/${AGY_ID}/.system_generated/logs/transcript.jsonl`;
+  return {
+    id: `${prefix}:${AGY_ID}`,
+    setup: ({ dir }) => fs.mkdirSync(path.join(dir, '.gemini', home, 'brain'), { recursive: true }),
+    async resume(s) {
+      fs.mkdirSync(path.dirname(path.join(s.dir, file)), { recursive: true });
+      await sleep(5500); // the collection that the new folder caused finds no record yet
+      s.append(file, { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '새 대화' });
+    },
+    ask: (s) => s.append(file, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: '',
+      tool_calls: [{ name: 'ask_question', args: { questions: [{ question: '진행할까요?' }] } }] }),
+  };
+}
+const codexThread = (dir) => path.join(dir, '.codex', 'state_5.sqlite');
+const WITHOUT_CARD = {
+  'a Claude file without a conversation': { ...claudeAsks('x'), setup: ({ add }) => {
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(add('user', '<command-name>/clear</command-name>', 'x'), old, old);
+  } },
+  'a Claude session older than the period shown': { ...claudeAsks('x'), setup: ({ finished }) => finished('x', 20 * DAYS) },
+  'a Claude session behind the 40 shown': { ...claudeAsks('x'), setup: ({ finished }) => {
+    finished('x', 3 * DAYS);
+    for (let i = 0; i < 40; i++) finished(`n${i}`, 2 * DAYS);
+  } },
+  'an old Claude session that asks through a hook': { ...claudeAsks('x', { hook: true }), setup: ({ finished }) => finished('x', 20 * DAYS) },
+  'an Antigravity conversation whose record comes after its folder': agyAsks('antigravity', 'antigravity'),
+  'an Antigravity CLI conversation whose record comes after its folder': agyAsks('antigravity-cli', 'agy'),
+  'a Codex thread older than the period shown': {
+    id: 'codex:x',
+    setup({ dir, append }) {
+      const rollout = append('.codex/r.jsonl', { type: 'event_msg', payload: { type: 'task_complete' } });
+      const old = Math.floor((Date.now() - 20 * DAYS) / 1000);
+      fs.utimesSync(rollout, old, old);
+      python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title);
+        insert into threads values('x','${rollout}',${old},${old},'t')`);
+    },
+    resume(s) {
+      for (const payload of [{ type: 'task_started' }, { type: 'user_message', message: '이어서' }]) s.append('.codex/r.jsonl', { type: 'event_msg', payload });
+      python(codexThread(s.dir), `update threads set updated_at=${Math.floor(Date.now() / 1000)}`);
+    },
+    ask(s) {
+      s.append('.codex/r.jsonl', { type: 'turn_context', payload: { approval_policy: 'on-request', approvals_reviewer: 'user' } });
+      s.append('.codex/r.jsonl', { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'a',
+        arguments: JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' }) } });
+    },
+  },
+};
+
+// Mostly waiting for the next tick, so they run side by side.
+describe('a server that collects less often while idle', { concurrency: true, skip: process.platform === 'win32' }, () => {
+  test('a session without a card is noticed while idle, so its request notifies', { concurrency: true }, async (t) => {
+    await Promise.all(Object.entries(WITHOUT_CARD).map(([name, { id, setup, resume, ask }]) => t.test(name, async (t) => {
+      const s = await serve(t, { setup });
+      const page = await watch(t, s);
+      await settle(s);
+      const card = () => page.latest.tasks.find((task) => task.id === id);
+      assert.equal(card(), undefined, 'no card at first');
+      await resume(s);
+      assert.ok(await until(() => card()?.status === 'running', NOTICED), 'it is running');
+      assert.equal(s.notes(), '');
+      await ask(s);
+      // Codex says nothing when it asks, which takes 15 seconds to conclude.
+      assert.ok(await until(() => /내 차례/.test(s.notes()), NOTICED + 15_000), 'the request notifies');
+    })));
+  });
+
+  test('an idle server stops schedules soon after store.json cannot be read, and returns', { skip: process.getuid?.() === 0 }, async (t) => {
+    const s = await serve(t);
+    const page = await watch(t, s);
+    const problem = async () => (await (await fetch(s.url + '/api/schedules')).json()).problem;
+    await settle(s);
+    assert.equal(await problem(), null);
+    const store = path.join(s.dir, 'data', 'store.json');
+    const before = fs.readFileSync(store, 'utf8');
+    fs.chmodSync(store, 0);
+    assert.ok(await until(() => page.latest.settings?.readOnly, NOTICED), 'read-only');
+    assert.equal(await problem(), 'storage', 'no schedule starts');
+    fs.chmodSync(store, 0o600);
+    assert.ok(await until(() => !page.latest.settings?.readOnly, NOTICED), 'writable again');
+    assert.equal(await problem(), null);
+    assert.equal(fs.readFileSync(store, 'utf8'), before);
+  });
+
+  test('pages that connect together share one collection', async (t) => {
+    // This database is never understood, so every collection asks python3 once. It takes a second.
+    const s = await serve(t, { setup: ({ dir, bin }) => {
+      fs.mkdirSync(path.join(dir, '.codex'));
+      fs.writeFileSync(codexThread(dir), 'x');
+      fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho x >> "${dir}/queries"\nsleep 1\necho '{}'\n`, { mode: 0o755 });
+    } });
+    await settle(s);
+    await sleep(5000); // by now a page that connects gets a fresh state
+    const queries = () => s.read('queries').length / 2;
+    const before = queries();
+    await Promise.all(Array.from({ length: 8 }, () => watch(t, s)));
+    assert.ok(await until(() => queries() > before, 8000));
+    await sleep(2500);
+    assert.equal(queries() - before, 1);
+  });
+
+  test('an idle server waits, a session that goes on is noticed at the next tick and still notifies', async (t) => {
+    const s = await serve(t);
+    await settle(s);
+    const idle = s.calls();
+    await sleep(9000);
+    assert.equal(s.calls(), idle, 'nothing is collected while nothing happens');
+
+    // Opening the live stream refreshes at once, and the open page keeps getting the load of this Mac.
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+    const stream = await fetch(s.url + '/api/stream', { signal: abort.signal });
+    let events = 0;
+    (async () => { for await (const chunk of stream.body) events += Buffer.from(chunk).toString().split('data: ').length - 1; })().catch(() => {});
+    assert.ok(await until(() => s.calls() > idle, 8000), 'a new page refreshes');
+    const seen = events;
+    const calls = s.calls();
+    assert.ok(await until(() => events > seen + 1, 10_000), 'the page is still updated');
+    assert.equal(s.calls(), calls);
+
+    s.setStatus('busy');
+    s.add('user', '계속');
+    assert.ok(await until(() => s.calls() > calls, 6000), 'the transcript changed');
+    s.setStatus('waiting'); // this leaves no trace in any file
+    assert.ok(await until(() => /내 차례/.test(s.notes()), 10_000), 'the approval notifies at the usual pace');
+  });
+
+  test('an interval set by the user is used all the time', async (t) => {
+    const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '3500' } });
+    await sleep(1000);
+    const before = s.calls();
+    await sleep(11_000);
+    assert.ok(s.calls() >= before + 2, String(s.calls() - before));
+  });
+});

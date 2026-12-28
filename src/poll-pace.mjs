@@ -1,9 +1,10 @@
 const RECENT_MS = 2 * 60 * 1000;
+const NEEDS_CHANGE = new Set(['no_python', 'schema']);
 
 /** Can a card change without anything being written, or is more activity likely right now? */
 export function isBusy({ tasks = [], adapters = {} }, now = Date.now()) {
-  // A database that could not be read is tried again soon.
-  if (Object.values(adapters).some((a) => a.reasonCode === 'db')) return true;
+  // What could not be read is tried again soon, unless only a changed file can help.
+  if (Object.values(adapters).some((a) => a.readFailed || (a.reasonCode && !NEEDS_CHANGE.has(a.reasonCode)))) return true;
   return tasks.some((task) => task.turnActive || task.liveRun?.status === 'running' || task.liveRun?.approval ||
     // A state the user chose by hand stays until it is changed by hand.
     (task.status === 'running' && !task.statusOverride) ||

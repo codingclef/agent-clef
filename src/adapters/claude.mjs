@@ -92,7 +92,7 @@ export function extractClaudeUsage(obj) {
     total: n(u.input_tokens) + n(u.cache_creation_input_tokens) + cached + n(u.output_tokens) };
 }
 
-function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
+export function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
   if (depth > 3) return out;
   try {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

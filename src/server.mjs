@@ -576,7 +576,8 @@ const server = http.createServer(async (req, res) => {
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
       // A page that reconnects does not ask for the state first.
-      if (Date.now() - latestSnapshot.updatedAt >= 4000) poll().catch(() => {});
+      // One collection under way is enough: its result goes to every page.
+      if (!polling && Date.now() - latestSnapshot.updatedAt >= 4000) poll().catch(() => {});
       return;
     }
 
@@ -861,15 +862,23 @@ server.on('connection', (socket) => {
 await refreshState({ notifyTransitions: false });
 
 const pace = new PollPace({ base: POLL_INTERVAL_MS, idle: IDLE_POLL_MS });
+let polling = 0;
+// Reading the store also holds the schedules back at once when it cannot be read.
+const currentStamp = () => JSON.stringify(dashboardStore()) + sourceStamp(latestSnapshot.tasks);
 
 async function poll() {
-  // Taken first: what changes while collecting must count as a change at the next tick.
-  pace.started(sourceStamp(latestSnapshot.tasks));
-  pace.finished(await refreshState({ notifyTransitions: true }));
+  polling++;
+  try {
+    // Taken first: what changes while collecting must count as a change at the next tick.
+    pace.started(currentStamp());
+    pace.finished(await refreshState({ notifyTransitions: true }));
+  } finally {
+    polling--;
+  }
 }
 
 async function tick() {
-  if (pace.isDue(latestSnapshot, () => sourceStamp(latestSnapshot.tasks))) return poll();
+  if (pace.isDue(latestSnapshot, currentStamp)) return poll();
   if (!sseClients.size) return;
   // Nothing to collect, but an open page shows the load of this Mac live.
   const system = await getSystemMetrics();

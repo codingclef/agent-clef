@@ -74,8 +74,11 @@ const DB_SETTLE_MS = 2000;
 
 /** Changes with every write to a SQLite database, also one that is still only in its -wal file. */
 export function dbStamp(dbPath) {
-  const stamps = [dbPath, `${dbPath}-wal`].map((file) => {
-    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  let file = dbPath;
+  // Behind a symbolic link, SQLite keeps the -wal file next to the real one.
+  try { file = fs.realpathSync(dbPath); } catch { /* missing */ }
+  const stamps = [file, `${file}-wal`].map((name) => {
+    const stat = fs.statSync(name, { bigint: true, throwIfNoEntry: false });
     // Readers may create an empty -wal file. It says as little as a missing one.
     return stat?.size ? { key: [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'), at: Number(stat.ctimeMs) } : { key: '-', at: 0 };
   });

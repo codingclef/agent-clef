@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -17,12 +16,9 @@ import { PollPace, isBusy } from '../src/poll-pace.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SETTLE = 2100; // a file that changed less than two seconds ago is always read again
 
-function tempDir(t, stop = () => {}) {
+function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef 폴링-'));
-  t.after(async () => {
-    await stop();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 }
 
@@ -85,6 +81,33 @@ test('a query result is reused until the database, its -wal file or an argument 
   await sleep(SETTLE);
   await read([1]);
   assert.equal(runs, 7);
+});
+
+test('a database behind a symbolic link is read again after a commit in the -wal file', async (t) => {
+  const python = countPython(t);
+  const real = path.join(tempDir(t), 'real.sqlite');
+  const homeDir = tempDir(t);
+  const now = Math.floor(Date.now() / 1000);
+  const run = await walWriter(t, python.real, real,
+    `create table threads(id,created_at,updated_at,title); insert into threads values('x',${now},${now},'처음')`);
+  fs.symlinkSync(real, path.join(homeDir, 'state_5.sqlite'));
+  const title = async () => (await fetchCodexTasks({ homeDir })).tasks[0].title;
+  await sleep(SETTLE);
+  assert.deepEqual([await title(), await title()], ['처음', '처음']);
+  assert.equal(python.count(), 1);
+  await run("update threads set title='바뀜'"); // SQLite writes it next to the real file
+  assert.equal(await title(), '바뀜');
+});
+
+test('a python3 that appears is noticed', (t) => {
+  const dir = tempDir(t);
+  const script = `import fs from 'node:fs';
+    import { sourceStamp } from './src/adapters/index.mjs';
+    const stamps = [sourceStamp([]), sourceStamp([])];
+    fs.writeFileSync(${JSON.stringify(path.join(dir, 'python3'))}, 'x');
+    console.log(stamps[0] === stamps[1], stamps[0] === sourceStamp([]));`;
+  assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', script],
+    { cwd: ROOT, env: { HOME: dir, PATH: dir }, encoding: 'utf8' }).trim(), 'true false');
 });
 
 test('a failed query is not kept', async (t) => {
@@ -178,7 +201,12 @@ test('the pace slows down only when nothing can change unnoticed, and returns at
     ['recent activity', [{ ...old, updatedAt: now - 60_000 }], {}, true],
     ['nested worker runs', [{ ...old, workers: [{ status: 'done', workers: [{ status: 'running' }] }] }], {}, true],
     ['database unreadable', [old], { Codex: { reasonCode: 'db' } }, true],
+    ['database query timed out', [old], { Codex: { reasonCode: 'timeout' } }, true],
+    ['folder unreadable', [old], { Claude: { reasonCode: 'permission' } }, true],
+    ['one record unreadable', [old], { Claude: { reasonCode: null, readFailed: 1 } }, true],
+    // Only a new file can end these two, and that is noticed.
     ['python missing', [old], { Codex: { reasonCode: 'no_python' } }, false],
+    ['unknown database', [old], { Codex: { reasonCode: 'schema' } }, false],
   ]) assert.equal(isBusy({ tasks, adapters }, now), busy, label);
 
   const pace = new PollPace({ base: 4000, idle: 30_000 });
@@ -202,85 +230,4 @@ test('the pace slows down only when nothing can change unnoticed, and returns at
   chosen.started('a', now);
   chosen.finished(quiet, now);
   assert.equal(chosen.isDue(quiet, () => 'a', now), true, 'an interval the user set is used as it is');
-});
-
-// ---------- Server ----------
-async function serve(t, env = {}) {
-  let child;
-  const dir = tempDir(t, async () => {
-    if (!child || child.exitCode != null || child.signalCode) return;
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-  });
-  for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'src', 'notify.mjs'), `import fs from 'node:fs';
-export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringify(path.join(dir, 'notes.log'))}, n.title + '\\n'); return {}; }`);
-  const bin = path.join(dir, 'bin');
-  fs.mkdirSync(bin);
-  // Every collection asks the CLI once, so its calls show when the server collected.
-  fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh
-if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Print\\n'; else echo x >> "${dir}/calls"; cat "${dir}/agents"; fi\n`, { mode: 0o755 });
-  const setStatus = (status) => fs.writeFileSync(path.join(dir, 'agents'), JSON.stringify([{ sessionId: 's', pid: 1, status, waitingFor: 'permission' }]));
-  setStatus('idle');
-  const transcript = path.join(dir, '.claude', 'projects', 'p', 's.jsonl');
-  fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  const add = (type, content) => fs.appendFileSync(transcript, JSON.stringify({ type, uuid: 'u', cwd: dir, message: { role: type, content } }) + '\n');
-  add('user', '시작');
-  add('assistant', [{ type: 'text', text: '끝' }]);
-  const old = new Date(Date.now() - 3600_000);
-  fs.utimesSync(transcript, old, old);
-
-  const probe = net.createServer().listen(0, '127.0.0.1');
-  await once(probe, 'listening');
-  const { port } = probe.address();
-  probe.close();
-  await once(probe, 'close');
-  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
-  const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
-  }
-  const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
-  return { url, add, setStatus, calls: () => read('calls').length / 2, notes: () => read('notes.log') };
-}
-
-async function until(check, ms) {
-  const end = Date.now() + ms;
-  while (!check() && Date.now() < end) await sleep(100);
-  return check();
-}
-
-test('an idle server waits, a session that goes on is noticed at the next tick and still notifies', { skip: process.platform === 'win32' }, async (t) => {
-  const s = await serve(t);
-  await sleep(6000); // the first tick always collects
-  const idle = s.calls();
-  await sleep(9000);
-  assert.equal(s.calls(), idle, 'nothing is collected while nothing happens');
-
-  // Opening the live stream refreshes at once, and the open page keeps getting the load of this Mac.
-  const abort = new AbortController();
-  t.after(() => abort.abort());
-  const stream = await fetch(s.url + '/api/stream', { signal: abort.signal });
-  let events = 0;
-  (async () => { for await (const chunk of stream.body) events += Buffer.from(chunk).toString().split('data: ').length - 1; })().catch(() => {});
-  assert.ok(await until(() => s.calls() > idle, 2000), 'a new page refreshes');
-  const seen = events;
-  const calls = s.calls();
-  assert.ok(await until(() => events > seen + 1, 10_000), 'the page is still updated');
-  assert.equal(s.calls(), calls);
-
-  s.setStatus('busy');
-  s.add('user', '계속');
-  assert.ok(await until(() => s.calls() > calls, 6000), 'the transcript changed');
-  s.setStatus('waiting'); // this leaves no trace in any file
-  assert.ok(await until(() => /내 차례/.test(s.notes()), 10_000), 'the approval notifies at the usual pace');
-});
-
-test('an interval set by the user is used all the time', { skip: process.platform === 'win32' }, async (t) => {
-  const s = await serve(t, { AGENTCLEF_POLL_MS: '3500' });
-  await sleep(1000);
-  const before = s.calls();
-  await sleep(11_000);
-  assert.ok(s.calls() >= before + 2, String(s.calls() - before));
 });
