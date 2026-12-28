@@ -11,7 +11,7 @@ import { setImmediate as flush, setTimeout as sleep } from 'node:timers/promises
 import { fileURLToPath } from 'node:url';
 import { Scheduler, scheduleApi, publicTask } from '../src/scheduler.mjs';
 import { ScheduleStore, withFileLock } from '../src/schedule-store.mjs';
-import { claudeArgs, codexArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
+import { supportedVersion, claudeArgs, codexArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
 import { claudeTransport } from '../src/transports.mjs';
 import { SessionManager } from '../src/session-manager.mjs';
 import { modelCatalog } from '../src/models.mjs';
@@ -49,6 +49,13 @@ async function other(t) {
   await new Promise(resolve=>child.once('spawn',resolve));
   return child.pid;
 }
+
+test('Claude patch updates are accepted while other versions wait for a check',()=>{
+  const accepted=(agent,list)=>list.filter(v=>supportedVersion(agent,v));
+  assert.deepEqual(accepted('Claude',['2.1.350','2.1.351','2.1.358','2.1.1000','2.2.0','2.10.400','3.1.400','12.1.400','',undefined]),
+    ['2.1.351','2.1.358','2.1.1000']);
+  assert.deepEqual(accepted('Codex',['0.174.0','0.180.0','0.180.1','0.181.0',undefined]),['0.180.0']);
+});
 
 test('launch options keep both CLIs restricted',()=>{
   for (const flag of ['--safe-mode','--restricted','--strict-mcp-config']) assert.ok(claudeArgs.includes(flag));

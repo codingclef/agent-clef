@@ -6,13 +6,20 @@ import path from 'node:path';
 import os from 'node:os';
 
 const exec=promisify(execFile);
-const versions={Claude:['2.1.351'],Codex:['0.180.0']};
+// Claude reports its effective mode, permissions, hooks, MCP servers and tools, and every run checks
+// them before the prompt is sent, so its patch updates are accepted. Codex reports read-only even
+// when an allow rule lifts the sandbox, so each of its versions needs a real write test first.
+export function supportedVersion(agent,version='') {
+  if (agent==='Codex') return version==='0.180.0';
+  const [,patch]=version.match(/^2\.1\.(\d+)$/) || [];
+  return Number(patch)>=351;
+}
 export const readProfile='agentclef-scheduled';
 const disabled=['hooks','plugins','apps','multi_agent','multi_agent_v2','in_app_browser','shell_snapshot',
   'skill_mcp_dependency_install','remote_plugin','web_search_request','mcp_connection_sharing'];
 // An "always allow" rule in ~/.codex/rules or the repository runs its command outside a plain
 // read-only sandbox. Codex keeps the sandbox when the profile also denies reads, so the denied
-// paths below are what makes read-only hold. Verified per CLI version: see `versions`.
+// paths below are what makes read-only hold. Verified per CLI version: see `supportedVersion`.
 const codexHome=process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
 const denied=[path.join(codexHome,'auth.json'),path.join(os.homedir(),'.ssh')];
 const readAccess='{'+[':root',...denied].map((p,i)=>JSON.stringify(p)+'='+(i?'"deny"':'"read"')).join(',')+'}';
@@ -55,7 +62,7 @@ export async function capability(agent) {
     const claude=agent==='Claude';
     const {stdout}=await exec(bin,['--version'],opts);
     result.version=stdout.match(/\d+\.\d+\.\d+/)?.[0];
-    if (!versions[agent].includes(result.version)) return {...result,reason:'version'};
+    if (!supportedVersion(agent,result.version)) return {...result,reason:'version'};
     const help=await exec(bin,claude?['--help']:['app-server','--help'],opts);
     const flags=claude?['--safe-mode','--restricted','--strict-mcp-config','--tools','--permission-prompt-tool','manual']:['--listen','--disable'];
     if (!flags.every(flag=>(help.stdout+help.stderr).includes(flag))) return {...result,reason:'unsupported'};
