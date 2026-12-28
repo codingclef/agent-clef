@@ -138,7 +138,7 @@ for r in rows:
 print(json.dumps(out, default=str))
 `;
 
-let lastSummaries = { homeDir: '', map: {} };
+const lastSummaries = new Map(); // home folder -> titles and parents of its conversations
 
 // On failure the previous map keeps subagent transcripts recognizable.
 function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
@@ -150,11 +150,12 @@ function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
       { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
-        const failed = (error) => resolve({ map: lastSummaries.homeDir === homeDir ? lastSummaries.map : {}, error });
+        const failed = (error) => resolve({ map: lastSummaries.get(homeDir) || {}, error });
         if (err || !stdout) return failed(describeQueryError(err, stderr));
         try {
-          lastSummaries = { homeDir, map: JSON.parse(stdout) };
-          resolve({ map: lastSummaries.map });
+          const map = JSON.parse(stdout);
+          lastSummaries.set(homeDir, map);
+          resolve({ map });
         } catch (e) {
           failed({ reasonCode: 'db', reason: e.message });
         }
@@ -235,10 +236,10 @@ function readHead(file) {
   return head;
 }
 
-export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME } = {}) {
+export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME, prefix = 'antigravity' } = {}) {
   const brainDir = path.join(homeDir, 'brain');
   if (!fs.existsSync(brainDir)) {
-    return { available: false, state: 'missing', reason: '~/.gemini/antigravity/brain not found', tasks: [] };
+    return { available: false, state: 'missing', reason: `~/.gemini/${path.basename(homeDir)}/brain not found`, tasks: [] };
   }
 
   const { map: summariesMap, error: summariesError } = await loadConversationSummaries(homeDir);
@@ -250,7 +251,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const childRunning =
       meta.status === 'CASCADE_RUN_STATUS_RUNNING' || Boolean(meta.not_fully_idle);
     workers.set(meta.conversation_id, {
-      id: 'antigravity:' + meta.conversation_id, parentId: 'antigravity:' + parentId,
+      id: `${prefix}:${meta.conversation_id}`, parentId: `${prefix}:${parentId}`,
       title: sessionTitle(meta.title) || 'Antigravity',
       status: childRunning ? 'running' : 'unknown',
     });
@@ -555,7 +556,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
-      id: `antigravity:${item.id}`,
+      id: `${prefix}:${item.id}`,
       rawId: item.id,
       [Symbol.for('clef.transcript')]: item.path,
       agent: 'Gemini',
@@ -599,7 +600,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   // believe it only as long as the parent does: while the child or its parent was written recently.
   for (const [id, worker] of workers) {
     if (worker.updatedAt || worker.status !== 'running') continue;
-    const last = Math.max(activity.get(id) || 0, activity.get(worker.parentId.slice('antigravity:'.length)) || 0);
+    const last = Math.max(activity.get(id) || 0, activity.get(worker.parentId.slice(prefix.length + 1)) || 0);
     if (now - last >= 30 * 60 * 1000) worker.status = 'unknown';
   }
   attachWorkers(tasks, [...workers.values()]);

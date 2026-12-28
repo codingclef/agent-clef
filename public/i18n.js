@@ -161,6 +161,20 @@ window.AGENTCLEF_I18N = {
     approve_once: '이번만 승인',
     decline_once: '거절',
     followup_hint: '이 세션에 이어서 메시지를 보냅니다 (⌘+Enter)',
+    agy_missing: "서버에서 agy를 찾지 못했습니다. 앱 세션은 계속 볼 수 있습니다.",
+    agy_unsupported: "현재 agy의 ACP 지원을 확인할 수 없습니다.",
+    agy_disclosure: "지시와 코드가 모델 제공자에게 전송될 수 있습니다. CLI에서 허용한 작업은 추가 승인 없이 실행되며, 설정된 훅과 외부 도구도 동작할 수 있습니다.",
+    agy_default: "CLI 기본값",
+    agy_permission: "기본 · Antigravity 권한 규칙 적용",
+    agy_new: "Antigravity CLI에 맡길 작업을 입력하세요. (⌘+Enter 실행)",
+    agy_continue: "같은 CLI 대화에 이어서 보낼 지시를 입력하세요. (⌘+Enter 전송)",
+    agy_hint: "CLI 기본 모델과 권한 규칙이 적용됩니다. 이미 허용된 작업은 바로 실행될 수 있습니다.",
+    agy_terminal: "▶ 터미널에서 agy 이어하기",
+    agy_external: "외부 CLI 대화입니다. 원래 터미널에서 이어서 작업하세요.",
+    agy_handed: "터미널에서 이어서 작업 중",
+    agy_wait: "터미널에서 이 대화를 종료한 뒤 다시 연결하세요. 두 곳에서 동시에 작업하면 변경 사항이 충돌할 수 있습니다.",
+    agy_reclaim: "터미널 종료 확인 후 다시 연결",
+    agy_image: "Antigravity CLI는 현재 이미지 첨부를 지원하지 않습니다.",
     approval_banner_title: '⚠️ 실행 승인 대기 중',
     modal_new_task_title: '새 Task 시작',
     label_agent: '에이전트',
@@ -491,6 +505,20 @@ window.AGENTCLEF_I18N = {
     approve_once: '今回だけ許可',
     decline_once: '拒否',
     followup_hint: 'このセッションに続けてメッセージを送信します (⌘+Enter)',
+    agy_missing: "サーバーで agy が見つかりません。アプリの履歴は引き続き表示できます。",
+    agy_unsupported: "現在の agy で ACP を確認できません。",
+    agy_disclosure: "指示とコードがモデル提供者に送信される場合があります。許可済みの操作は追加確認なしで実行され、フックや外部ツールが動作することがあります。",
+    agy_default: "CLI の既定値",
+    agy_permission: "既定 · Antigravity の権限設定を適用",
+    agy_new: "Antigravity CLI への指示 (⌘+Enter で実行)",
+    agy_continue: "この CLI 会話への追加指示 (⌘+Enter で送信)",
+    agy_hint: "CLI の既定モデルと権限が適用されます。許可済みの操作はすぐに実行されます。",
+    agy_terminal: "▶ ターミナルで agy を再開",
+    agy_external: "外部 CLI の会話です。元のターミナルで続けてください。",
+    agy_handed: "ターミナルで作業中",
+    agy_wait: "ターミナルで会話を終了してから再接続してください。同時に操作すると競合する場合があります。",
+    agy_reclaim: "終了を確認して再接続",
+    agy_image: "画像の添付は未対応です。",
     approval_banner_title: '⚠️ 実行承認待ち',
     modal_new_task_title: '新規タスクを開始',
     label_agent: 'エージェント',
@@ -821,6 +849,20 @@ window.AGENTCLEF_I18N = {
     approve_once: 'Allow once',
     decline_once: 'Decline',
     followup_hint: 'Send a message to continue this session (⌘+Enter)',
+    agy_missing: "Server cannot find agy. App sessions remain visible.",
+    agy_unsupported: "Cannot confirm ACP support in this agy version.",
+    agy_disclosure: "Instructions and code may go to your model provider. Preapproved actions can run without asking. Configured hooks and external tools may run.",
+    agy_default: "CLI default",
+    agy_permission: "Default · Antigravity permission rules",
+    agy_new: "Enter instructions for Antigravity CLI (⌘+Enter to run)",
+    agy_continue: "Continue this CLI conversation (⌘+Enter to send)",
+    agy_hint: "CLI defaults apply. Preapproved actions may run immediately.",
+    agy_terminal: "▶ Resume agy in Terminal",
+    agy_external: "External CLI conversation. Continue in the original terminal.",
+    agy_handed: "Handed off to Terminal",
+    agy_wait: "End this conversation in Terminal before reconnecting to avoid conflicting changes.",
+    agy_reclaim: "Confirm Terminal ended and reconnect",
+    agy_image: "Images are not supported for Antigravity CLI.",
     approval_banner_title: '⚠️ Awaiting Execution Approval',
     modal_new_task_title: 'Start New Task',
     label_agent: 'Agent',
@@ -996,6 +1038,110 @@ window.AGENTCLEF_I18N = {
 // Messages the server sends, by their Korean text ({x} stands for a changing part).
 // tests/translations.test.mjs fails when the server gains a message that is missing here.
 window.AGENTCLEF_SERVER_TEXT = {
+  '승인할 내용이 너무 커서 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.': {
+    ja: '承認内容が大きすぎるため自動的にキャンセルしました。ターミナルで続けてください。',
+    en: 'The request was too large to show, so it was cancelled. Continue in Terminal.',
+  },
+  '승인 내용을 확인할 수 없어 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.': {
+    ja: '承認内容を確認できないため自動的にキャンセルしました。ターミナルで続けてください。',
+    en: 'The request could not be shown clearly, so it was cancelled. Continue in Terminal.',
+  },
+  'Antigravity ACP 세션 재개를 지원하지 않습니다.': {
+    ja: 'このAntigravity ACPはセッションの再開に対応していません。',
+    en: 'This Antigravity ACP version cannot resume sessions.',
+  },
+  'Antigravity ACP 요청 실패': {
+    ja: 'Antigravity ACPへの要求に失敗しました。',
+    en: 'The Antigravity ACP request failed.',
+  },
+  'Antigravity ACP 응답 오류': {
+    ja: 'Antigravity ACPの応答エラーです。',
+    en: 'Antigravity ACP sent an invalid response.',
+  },
+  'Antigravity ACP 프레임 오류': {
+    ja: 'Antigravity ACPの通信エラーです。',
+    en: 'Antigravity ACP sent unreadable data.',
+  },
+  'Antigravity CLI 기본 옵션만 지원합니다.': {
+    ja: 'Antigravity CLIは既定のオプションのみ対応しています。',
+    en: 'Antigravity CLI supports its default options only.',
+  },
+  'Antigravity CLI 대화를 찾을 수 없습니다.': {
+    ja: 'Antigravity CLIの会話が見つかりません。',
+    en: 'The Antigravity CLI conversation was not found.',
+  },
+  'Antigravity CLI 로그인이 필요합니다.': {
+    ja: 'Antigravity CLIへのログインが必要です。',
+    en: 'Sign in to Antigravity CLI first.',
+  },
+  'Antigravity CLI 사용량 한도에 도달했습니다.': {
+    ja: 'Antigravity CLIの使用量上限に達しました。',
+    en: 'Antigravity CLI has reached its usage limit.',
+  },
+  'Antigravity CLI 실행 오류': {
+    ja: 'Antigravity CLIの実行エラー',
+    en: 'The Antigravity CLI run failed',
+  },
+  'Antigravity 권한 모드가 변경되었습니다.': {
+    ja: 'Antigravityの権限モードが変更されました。',
+    en: 'The Antigravity permission mode changed.',
+  },
+  'Antigravity 세션 ID 오류': {
+    ja: 'AntigravityのセッションIDエラーです。',
+    en: 'Antigravity returned a wrong session ID.',
+  },
+  'Antigravity 세션 또는 폴더 상태가 변경되었습니다.': {
+    ja: 'Antigravityのセッションまたはフォルダの状態が変わりました。',
+    en: 'The Antigravity session or its folder has changed.',
+  },
+  'Antigravity 실행 결과를 저장하지 못했습니다.': {
+    ja: 'Antigravityの実行結果を保存できませんでした。',
+    en: 'The result of the Antigravity run could not be saved.',
+  },
+  'Antigravity 응답이 완료되지 않았습니다.': {
+    ja: 'Antigravityの応答が完了しませんでした。',
+    en: 'Antigravity did not finish its answer.',
+  },
+  'Codex, Claude 또는 Antigravity CLI를 선택해 주세요.': {
+    ja: 'Codex、Claude、Antigravity CLIのいずれかを選んでください。',
+    en: 'Choose Codex, Claude or Antigravity CLI.',
+  },
+  'macOS에서만 터미널 인계를 지원합니다.': {
+    ja: 'ターミナルへの引き継ぎはmacOSのみ対応しています。',
+    en: 'Handing off to Terminal works on macOS only.',
+  },
+  '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.': {
+    ja: '拒否したリクエストは実行していません。続けるには次の指示を送ってください。',
+    en: 'The declined request was not run. Send the next instruction to continue.',
+  },
+  '결과 미확인 · 이전 실행을 확인해 주세요.': {
+    ja: '結果未確認 · 前回の実行を確認してください。',
+    en: 'Result unknown · Check the previous run.',
+  },
+  '등록되지 않은 Antigravity CLI 세션입니다.': {
+    ja: '登録されていないAntigravity CLIセッションです。',
+    en: 'This Antigravity CLI session is not registered.',
+  },
+  '외부 CLI 세션은 조회만 가능합니다.': {
+    ja: '外部のCLIセッションは閲覧のみ可能です。',
+    en: 'External CLI sessions are view only.',
+  },
+  '중단됨': {
+    ja: '中断しました',
+    en: 'Stopped',
+  },
+  '터미널에서 사용 중인 폴더입니다.': {
+    ja: 'ターミナルで使用中のフォルダです。',
+    en: 'This folder is in use in Terminal.',
+  },
+  '서버에서 agy를 찾지 못했습니다.': {
+    ja: 'サーバーでagyが見つかりません。',
+    en: 'The server cannot find agy.',
+  },
+  '현재 agy의 ACP 지원을 확인할 수 없습니다.': {
+    ja: '現在のagyでACPを確認できません。',
+    en: 'Cannot confirm ACP support in this agy version.',
+  },
   'Finder에서 작업 폴더를 열었습니다.': {
     ja: 'Finderで作業フォルダを開きました。',
     en: 'Opened the folder in Finder.',
