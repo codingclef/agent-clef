@@ -1,0 +1,58 @@
+/* Live Demo Top Banner */
+.demo-banner {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--primary) 18%, var(--surface)),
+    color-mix(in srgb, var(--running) 14%, var(--surface))
+  );
+  border-bottom: 1px solid color-mix(in srgb, var(--primary) 42%, var(--border));
+  font-size: 12.5px;
+}
+
+.demo-banner-inner {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 8px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.demo-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.demo-badge {
+  display: inline-flex;
+  align-items: center;
+  background: var(--primary);
+  color: var(--primary-fg);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.demo-banner-desc {
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.demo-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.demo-banner-actions a.btn {
+  text-decoration: none;
+}

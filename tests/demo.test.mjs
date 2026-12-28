@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { webcrypto } from 'node:crypto';
+import { buildDemo } from '../scripts/build-demo.mjs';
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'agentclef-demo-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, '.vercel-static');
+  buildDemo(output);
+  return output;
+}
+
+test('Vercel publishes the static landing page and current browser dashboard only', t => {
+  const config = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url)));
+  assert.equal(config.framework, null);
+  assert.equal(config.buildCommand, 'node scripts/build-demo.mjs');
+  assert.equal(config.outputDirectory, '.vercel-static');
+  for (const path of ['/demo', '/demo/']) {
+    assert.equal(config.rewrites.find(r => r.source === path)?.destination, '/demo.html');
+  }
+  const output = fixture(t);
+  const read = name => readFileSync(join(output, name), 'utf8');
+  const landing = read('index.html');
+  const demo = read('demo.html');
+  assert.match(landing, /href="\/demo"/);
+  assert.match(landing, /href="\/styles\/tokens.css"/);
+  assert.match(demo, /type="module" src="\/demo-mock.js"[\s\S]+src="\/app.js"/);
+  assert.doesNotMatch(readFileSync('public/index.html', 'utf8'), /demo-mock/);
+  assert.equal(read('app.js'), readFileSync('public/app.js', 'utf8'));
+  for (const [, file] of (landing + demo).matchAll(/(?:src|href)="\/([^"]+\.[a-z0-9]+)"/g)) {
+    assert.ok(read(file).length, file);
+  }
+  for (const name of ['src', 'data', 'api', 'tests', 'scripts', '.git', 'package.json']) {
+    assert.ok(!readdirSync(output).includes(name), name);
+  }
+});
+
+test('demo entry handles state, stream, conversations, models, reviews and schedules offline', async t => {
+  const output = fixture(t);
+  // Load the actual browser modules in this test file's isolated Node process.
+  writeFileSync(join(output, 'package.json'), '{"type":"module"}');
+  globalThis.window = { location: { origin: 'https://demo.invalid' } };
+  globalThis.document = { readyState: 'loading', addEventListener() {} };
+  globalThis.localStorage = globalThis.sessionStorage = { getItem: () => null };
+  globalThis.crypto ??= webcrypto;
+  t.mock.method(globalThis, 'setInterval', () => {});
+  await import(pathToFileURL(join(output, 'demo-mock.js')));
+  async function api(path, data, method = data ? 'POST' : 'GET') {
+    const response = await window.fetch('/api/' + path, { method, body: JSON.stringify(data) });
+    assert.equal(response.status, 200, path);
+    return response.json();
+  }
+  const { tasks, knownRepos } = await api('state');
+  assert.ok(tasks.length);
+  const id = encodeURIComponent(tasks[0].id);
+  assert.ok((await api('tasks/' + id + '/conversation')).turns.length);
+  assert.equal((await api('tasks/' + id + '/detail')).id, tasks[0].id);
+  assert.ok((await api('models?agent=Codex')).models.length);
+  assert.equal((await api('pick-folder', {})).path, knownRepos[0].cwd);
+  const stream = new window.EventSource('/api/stream');
+  let snapshot;
+  stream.onmessage = event => { snapshot = JSON.parse(event.data); };
+  const task = tasks.find(t => t.reviewKey);
+  const { batch, count } = await api('reviews/ack', { rootId: task.id, keys: [task.reviewKey] });
+  assert.equal(count, 1);
+  assert.equal(snapshot.tasks.find(t => t.id === task.id).status, 'done');
+  assert.equal((await api('reviews/undo', { batch })).count, 1);
+  stream.close();
+  await api('schedules', { name: 'sample', zone: 'UTC', repeat: 'daily', time: '09:00', enabled: true });
+  const [job] = (await api('schedules')).jobs;
+  assert.ok(job.nextAt > Date.now());
+  await api('schedules/' + job.id + '/run', {});
+  assert.equal((await api('schedules/history')).rows[0].jobId, job.id);
+  assert.equal((await window.fetch('/api/unknown')).status, 404);
+});
