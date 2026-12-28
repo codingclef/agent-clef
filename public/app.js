@@ -34,36 +34,158 @@ function applyStaticTranslations() {
 
 const EPIC_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#a855f7', '#ec4899'];
 
-const AGENT_MODEL_OPTIONS = {
-  Codex: [
-    { value: 'gpt-5.4', label: 'gpt-5.4' },
-    { value: 'gpt-5.4-mini', label: 'gpt-5.4-mini' },
-    { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
-    { value: 'gpt-5.2-codex', label: 'gpt-5.2-codex' },
-    { value: 'o3', label: 'o3' },
-  ],
+// Shown only while the installed CLI has not reported its own list.
+const FALLBACK_MODELS = {
+  Codex: [],
   Claude: [
-    { value: 'sonnet', label: 'Sonnet', longLabel: 'Sonnet (최신)' },
-    { value: 'opus', label: 'Opus', longLabel: 'Opus (최신)' },
-    { value: 'haiku', label: 'Haiku', longLabel: 'Haiku (최신)' },
+    { value: 'opus', label: 'Opus' },
+    { value: 'sonnet', label: 'Sonnet' },
+    { value: 'haiku', label: 'Haiku' },
   ],
 };
+const FALLBACK_EFFORTS = {
+  Codex: ['low', 'medium', 'high', 'xhigh'],
+  Claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+};
+const MODEL_PANELS = {
+  'new-task-model': { customInputId: 'new-task-model-custom', effortSelectId: 'new-task-effort', compact: false },
+  'drawer-model': { customInputId: 'drawer-model-custom', effortSelectId: 'drawer-effort', compact: true },
+};
+const modelCatalogs = {};
 
-const AGENT_EFFORT_OPTIONS = {
-  Codex: [
-    { value: 'low', label: 'Low' },
-    { value: 'medium', label: 'Medium' },
-    { value: 'high', label: 'High' },
-    { value: 'xhigh', label: 'xhigh', longLabel: 'Extra High (xhigh)' },
-  ],
-  Claude: [
-    { value: 'low', label: 'Low' },
-    { value: 'medium', label: 'Medium' },
-    { value: 'high', label: 'High' },
-    { value: 'xhigh', label: 'xhigh', longLabel: 'Extra High (xhigh)' },
-    { value: 'max', label: 'Max' },
-  ],
-};
+function getModelCatalog(agent) {
+  return modelCatalogs[agent] || { status: 'loading', models: [], defaultEfforts: [] };
+}
+
+// An alias and the full ID it stands for describe the same model.
+function findListedModel(models, id) {
+  return models.find((m) => m.value === id) || models.find((m) => m.detail === id);
+}
+
+function getModelPanelTask(modelSelectId) {
+  return modelSelectId === 'drawer-model' ? state.tasks.find((x) => x.id === state.selectedTaskId) : null;
+}
+
+function getModelPanelAgent(modelSelectId) {
+  return modelSelectId === 'drawer-model' ? getModelPanelTask(modelSelectId)?.agent : state.newTaskAgent;
+}
+
+async function loadModelCatalog(agent, { refresh = false } = {}) {
+  if (!FALLBACK_MODELS[agent]) return;
+  const before = getModelCatalog(agent);
+  if (before.busy) return;
+  modelCatalogs[agent] = { ...before, busy: true };
+  if (refresh) renderModelNotes(agent);
+  let next;
+  try {
+    next = await api(`/api/models?agent=${agent}`, refresh ? { method: 'POST' } : {});
+  } catch {
+    next = { ...before, status: 'error' };
+  }
+  modelCatalogs[agent] = next;
+  const unchanged = JSON.stringify([before.status, before.models]) === JSON.stringify([next.status, next.models]);
+  if (unchanged) return renderModelNotes(agent);
+  for (const [modelSelectId, panel] of Object.entries(MODEL_PANELS)) {
+    if (getModelPanelAgent(modelSelectId) === agent) {
+      populateAgentModelControls({ agent, modelSelectId, ...panel, preserveValue: true });
+    }
+  }
+}
+
+function getModelEfforts(agent, model, wanted) {
+  const { models, defaultEfforts } = getModelCatalog(agent);
+  if (!models.length) {
+    // Nothing to check against yet, so an earlier choice must survive.
+    return [...new Set([...(FALLBACK_EFFORTS[agent] || []), ...(wanted ? [wanted] : [])])];
+  }
+  if (!model) return defaultEfforts;
+  return findListedModel(models, model)?.efforts || [...new Set(models.flatMap((m) => m.efforts))];
+}
+
+function effortLabel(effort) {
+  return effort === 'xhigh' ? 'Extra High (xhigh)' : effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
+// Returns a warning when the wanted effort had to be dropped.
+function renderEffortOptions({ agent, model, effortSelect, compact, wanted }) {
+  const efforts = getModelEfforts(agent, model, wanted);
+  const known = findListedModel(getModelCatalog(agent).models, model);
+  const prefix = compact ? `${t('effort_short_prefix')}: ` : '';
+  effortSelect.innerHTML = [
+    `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
+    ...efforts.map((e) => {
+      const text = compact && e === 'xhigh' ? e : effortLabel(e);
+      const mark = !compact && known?.defaultEffort === e ? ` · ${t('effort_model_default')}` : '';
+      return `<option value="${escapeHtml(e)}">${escapeHtml(prefix + text + mark)}</option>`;
+    }),
+  ].join('');
+  effortSelect.disabled = !efforts.length;
+  const ok = !wanted || efforts.includes(wanted);
+  effortSelect.value = ok ? wanted : '';
+  if (ok) return null;
+  return { key: efforts.length ? 'model_note_effort_reset' : 'model_note_no_effort',
+    model: known?.label || model, effort: effortLabel(wanted) };
+}
+
+function renderModelNote(modelSelectId, warning = null) {
+  const el = document.getElementById(`${modelSelectId}-note`);
+  if (!el) return;
+  const agent = getModelPanelAgent(modelSelectId);
+  const { status, models, busy } = getModelCatalog(agent);
+  const { compact, customInputId } = MODEL_PANELS[modelSelectId];
+  el.modelWarning = warning;
+
+  const lines = [];
+  if (warning) {
+    const text = t(warning.key, { model: warning.model || t('opt_cli_default'), effort: warning.effort });
+    lines.push(`<div class="model-note-warn">${escapeHtml(text)}</div>`);
+  }
+  const model = readModelControlValue(modelSelectId, customInputId);
+  if (status === 'ok' && model && model === getModelPanelTask(modelSelectId)?.liveRun?.model &&
+      !findListedModel(models, model)) {
+    lines.push(`<div class="model-note-warn">${escapeHtml(t('model_note_previous_missing', { model }))}</div>`);
+  }
+  if (FALLBACK_MODELS[agent]) {
+    let text = '';
+    let action = 'model_note_retry';
+    const failed = status === 'error' && !(busy && !models.length);
+    if (status !== 'ok' && !failed) text = t('model_note_loading');
+    else if (failed) {
+      text = t(models.length ? 'model_note_stale' : FALLBACK_MODELS[agent].length ? 'model_note_failed_alias' : 'model_note_failed');
+    } else if (!compact) {
+      text = t('model_note_source', { agent, count: models.length });
+      action = 'model_note_refresh';
+    }
+    const button = status === 'loading' ? ''
+      : ` <button type="button" class="model-note-btn"${busy ? ' aria-disabled="true"' : ''}>${escapeHtml(t(action))}</button>`;
+    if (text) lines.push(`<div${failed ? ' class="model-note-warn"' : ''}>${escapeHtml(text)}${button}</div>`);
+  }
+  el.onclick = (e) => { if (e.target.closest('button')) loadModelCatalog(agent, { refresh: true }); };
+  // Rewriting identical text would drop focus and repeat it to screen readers.
+  const html = lines.join('');
+  if (el.modelNoteHtml === html) return;
+  const focused = el.contains(document.activeElement);
+  el.innerHTML = el.modelNoteHtml = html;
+  el.classList.toggle('hidden', !html);
+  if (focused) el.querySelector('button')?.focus();
+}
+
+function renderModelNotes(agent) {
+  for (const id of Object.keys(MODEL_PANELS)) {
+    if (getModelPanelAgent(id) === agent) renderModelNote(id, document.getElementById(`${id}-note`)?.modelWarning);
+  }
+}
+
+function handleModelChange(modelSelectId) {
+  const { effortSelectId, compact, customInputId } = MODEL_PANELS[modelSelectId];
+  const effortSelect = document.getElementById(effortSelectId);
+  const model = readModelControlValue(modelSelectId, customInputId) ||
+    (document.getElementById(modelSelectId).value === '__custom__' ? '__custom__' : '');
+  const warning = renderEffortOptions({
+    agent: getModelPanelAgent(modelSelectId), model, effortSelect, compact, wanted: effortSelect.value,
+  });
+  renderModelNote(modelSelectId, warning);
+}
 
 function populateAgentModelControls({
   agent,
@@ -74,7 +196,6 @@ function populateAgentModelControls({
   preserveValue = false,
   previousRun,
 }) {
-  const safeAgent = agent;
   const modelSelect = document.getElementById(modelSelectId);
   const customInput = document.getElementById(customInputId);
   const effortSelect = document.getElementById(effortSelectId);
@@ -82,48 +203,42 @@ function populateAgentModelControls({
   if (modelSelectId === 'new-task-model') {
     if (!preserveValue) document.getElementById('new-task-permission').value = 'default';
   }
+  if (!preserveValue) loadModelCatalog(agent);
 
-  const prevModel = preserveValue ? modelSelect.value : previousRun?.model || '';
+  const typing = preserveValue && modelSelect.value === '__custom__' &&
+    (!customInput.value.trim() || document.activeElement === customInput);
+  const prevModel = preserveValue ? readModelControlValue(modelSelectId, customInputId) : previousRun?.model || '';
   const prevEffort = preserveValue ? effortSelect.value : previousRun?.reasoningEffort || '';
 
-  const models = AGENT_MODEL_OPTIONS[safeAgent] || [];
-  const efforts = AGENT_EFFORT_OPTIONS[safeAgent] || [];
+  const { status, models: listed } = getModelCatalog(agent);
+  const models = [...(listed.length ? listed : FALLBACK_MODELS[agent] || [])];
+  // Until the list arrives we cannot say the earlier model is missing from it.
+  if (status === 'loading' && prevModel && !typing && !models.some((m) => m.value === prevModel)) {
+    models.push({ value: prevModel, label: prevModel });
+  }
 
-  const modelPrefix = t('model_short_prefix');
-  const effortPrefix = t('effort_short_prefix');
-  const defaultLabel = compact ? `${modelPrefix}: ${t('short_default')}` : t('opt_cli_default');
-  const effortDefaultLabel = compact ? `${effortPrefix}: ${t('short_default')}` : t('opt_cli_default');
-
+  const prefix = compact ? `${t('model_short_prefix')}: ` : '';
   modelSelect.innerHTML = [
-    `<option value="">${escapeHtml(defaultLabel)}</option>`,
+    `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
     ...models.map((m) => {
-      const text = compact
-        ? `${modelPrefix}: ${m.label}`
-        : (state.lang === 'ko' && m.longLabel ? m.longLabel : m.label);
+      const text = prefix + m.label + (!compact && m.detail ? ` · ${m.detail}` : '');
       return `<option value="${escapeHtml(m.value)}">${escapeHtml(text)}</option>`;
     }),
     `<option value="__custom__">${escapeHtml(t('opt_custom_model'))}</option>`,
   ].join('');
 
-  effortSelect.innerHTML = [
-    `<option value="">${escapeHtml(effortDefaultLabel)}</option>`,
-    ...efforts.map((ef) => {
-      const text = compact ? `${effortPrefix}: ${ef.label}` : (ef.longLabel || ef.label);
-      return `<option value="${escapeHtml(ef.value)}">${escapeHtml(text)}</option>`;
-    }),
-  ].join('');
-
-  const validModelValues = new Set(['', '__custom__', ...models.map((m) => m.value)]);
-  modelSelect.value = validModelValues.has(prevModel) ? prevModel : '__custom__';
-
-  const validEffortValues = new Set(['', ...efforts.map((ef) => ef.value)]);
-  effortSelect.value = validEffortValues.has(prevEffort) ? prevEffort : '';
-
+  const custom = typing || (prevModel && !models.some((m) => m.value === prevModel));
+  modelSelect.value = custom ? '__custom__' : prevModel;
   if (customInput) {
-    const showCustom = modelSelect.value === '__custom__';
-    customInput.classList.toggle('hidden', !showCustom);
-    if (!preserveValue) customInput.value = showCustom ? prevModel : '';
+    customInput.classList.toggle('hidden', !custom);
+    if (!typing) customInput.value = custom ? prevModel : '';
   }
+
+  const warning = renderEffortOptions({
+    agent, model: prevModel || (custom ? '__custom__' : ''), effortSelect, compact, wanted: prevEffort,
+  });
+  const shown = document.getElementById(`${modelSelectId}-note`)?.modelWarning;
+  renderModelNote(modelSelectId, warning || (preserveValue ? shown : null));
 }
 
 function readModelControlValue(selectId, customInputId) {
@@ -356,7 +471,7 @@ async function api(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `HTTP ${res.status}`);
+    throw Object.assign(new Error(err.error || `HTTP ${res.status}`), { code: err.code });
   }
   return res.json();
 }
@@ -382,6 +497,29 @@ function filterTasks(list) {
   });
 }
 
+function describeSourceIssues() {
+  const lines = [];
+  for (const [name, info] of Object.entries(state.adapters || {})) {
+    if (info.state === 'error') {
+      const cause = t(`source_${info.reasonCode || 'db'}`, { reason: info.reason || '' });
+      const kept = info.lastReadAt
+        ? t('source_kept', { ago: formatRelativeTime(info.lastReadAt) })
+        : t('source_none_kept');
+      lines.push(`${t('source_error', { name })} ${cause} ${kept}`);
+    } else if (info.state === 'partial') {
+      if (info.reasonCode) {
+        lines.push(`${t('source_titles', { name })} ${t(`source_${info.reasonCode}`, { reason: info.reason || '' })}`);
+      }
+      if (info.readFailed) lines.push(t('source_files', { name, n: info.readFailed, reason: info.readError }));
+      if (info.unreadable) {
+        const version = info.version ? ` (CLI ${info.version})` : '';
+        lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
+      }
+    }
+  }
+  return lines;
+}
+
 function updateHeaderAndKpis() {
   const active = getActiveTasks();
   const archived = getArchivedTasks();
@@ -405,8 +543,12 @@ function updateHeaderAndKpis() {
   const pillsEl = document.getElementById('adapter-pills');
   pillsEl.innerHTML = Object.entries(state.adapters || {})
     .map(([name, info]) => {
-      const cls = info.available ? 'adapter-pill' : 'adapter-pill off';
-      const label = info.available ? `${name} ${info.count}` : t('adapter_off', { name });
+      const failed = info.state === 'error';
+      const partial = info.state === 'partial';
+      const cls = failed ? 'adapter-pill is-error' : partial ? 'adapter-pill is-partial'
+        : info.available ? 'adapter-pill' : 'adapter-pill off';
+      const label = failed ? `⚠ ${t('adapter_error', { name })}` : partial ? `⚠ ${name} ${info.count}`
+        : info.available ? `${name} ${info.count}` : t('adapter_off', { name });
       return `<span class="${cls}" title="${escapeHtml(info.source || '')}">${label}</span>`;
     })
     .join('');
@@ -459,6 +601,13 @@ function updateHeaderAndKpis() {
     chip.classList.toggle('active', chip.dataset.agent === state.agentFilter);
   });
 
+  // Sources that could not be read, or only partly understood
+  const issues = describeSourceIssues();
+  const sourceBanner = document.getElementById('source-banner');
+  sourceBanner.classList.toggle('hidden', issues.length === 0);
+  const issueHtml = issues.map((line) => `<div>⚠️ ${escapeHtml(line)}</div>`).join('');
+  if (sourceBanner.innerHTML !== issueHtml) sourceBanner.innerHTML = issueHtml;
+
   // Setup banner (auto-detect missing global rules on a new MacBook)
   const setupBanner = document.getElementById('setup-banner');
   const missingAgents = state.setup?.missing || [];
@@ -491,9 +640,15 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   const prLinks = Array.isArray(task.prLinks) ? task.prLinks : [];
 
   // Action sub-badge for attention tasks
+  const isUnreadable = task.status === 'attention' && task.actionType === 'unreadable';
+  const isEstimate = task.status === 'running' && task.statusBasis === 'estimate';
   let actionBadgeHtml = '';
-  if (task.status === 'attention') {
-    if (task.actionType === 'blocked') {
+  if (isEstimate) {
+    actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_estimate')}</span>`;
+  } else if (task.status === 'attention') {
+    if (isUnreadable) {
+      actionBadgeHtml = `<span class="badge badge-unsure">${t(task.readFailed ? 'badge_read_failed' : 'badge_unreadable')}</span>`;
+    } else if (task.actionType === 'blocked') {
       actionBadgeHtml = `<span class="badge badge-blocked">${t('badge_blocked')}</span>`;
     } else if (task.actionType === 'decision') {
       actionBadgeHtml = `<span class="badge badge-decision">${t('badge_decision')}</span>`;
@@ -508,7 +663,11 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   const pendingRequest = task.liveRun?.approval;
   let calloutText = pendingRequest?.kind ? requestCardText(pendingRequest) : task.actionHighlight || task.summary || '-';
 
-  if (task.status === 'attention') {
+  if (isUnreadable) {
+    calloutLabel = t('callout_unreadable');
+    calloutVariant = 'unsure';
+    calloutText = t(task.readFailed ? 'read_failed_text' : 'unreadable_text');
+  } else if (task.status === 'attention') {
     if (task.actionType === 'blocked') {
       calloutLabel = t('callout_blocked');
       calloutVariant = 'blocked';
@@ -555,6 +714,11 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     task.lastUserPrompt.length > 4 &&
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
+  const quietSec = Math.max(0, Math.floor((Date.now() - task.updatedAt) / 1000));
+  const estimateNote = isEstimate
+    ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`
+    : '';
+
   const quickActionsHtml =
     !task.archived && task.status === 'attention'
       ? `<div class="card-footer-actions">
@@ -598,6 +762,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             ${progressHtml}
           </div>
           <p class="callout-text">${escapeHtml(calloutText)}</p>
+          ${estimateNote}
         </div>
       </div>
 
@@ -837,7 +1002,9 @@ function writeRequestDraft({ taskId, run, request }, draft) {
 
 function restoreRequests() {
   let keys = [];
-  try { keys = Object.keys(sessionStorage).filter((key) => key.startsWith(REQUEST_DRAFT)); } catch { return; }
+  try {
+    keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i)).filter((key) => key.startsWith(REQUEST_DRAFT));
+  } catch { return; }
   for (const key of keys) {
     let saved = null;
     try { saved = JSON.parse(sessionStorage.getItem(key)); } catch { /* damaged entry is dropped below */ }
@@ -1135,7 +1302,10 @@ function renderDrawerDynamic(task) {
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
-  document.getElementById('drawer-tokens').textContent = task.tokensUsed ? task.tokensUsed.toLocaleString() : '-';
+  document.getElementById('drawer-tokens').innerHTML = task.tokensUsed
+    ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
+      ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
+    : '-';
   document.getElementById('drawer-summary').textContent = task.fullSummary || task.summary || '-';
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
@@ -1191,6 +1361,10 @@ function renderDrawerDynamic(task) {
   unsupportedEl.classList.toggle('hidden', canPrompt);
   renderPromptHint();
 
+
+  const confirming = state.externalConfirmId === task.id;
+  document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
+  sendBtn.classList.toggle('hidden', confirming);
 
   const run = task.liveRun;
   if (run) {
@@ -1348,6 +1522,7 @@ function openDrawer(taskId) {
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
+    setExternalConfirm(null);
     document.getElementById('drawer-permission-mode').value =
       task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
     renderPromptHint();
@@ -1799,8 +1974,15 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
-async function submitFollowUpPrompt() {
+function setExternalConfirm(taskId) {
+  state.externalConfirmId = taskId;
+  document.getElementById('drawer-external').classList.toggle('hidden', !taskId);
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(taskId));
+}
+
+async function submitFollowUpPrompt({ force = false } = {}) {
   if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
@@ -1819,22 +2001,28 @@ async function submitFollowUpPrompt() {
       sendBtn.textContent = '전송';
       return;
     }
-    await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/prompt`, {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         prompt,
+        force,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
         model,
         reasoningEffort,
         images: state.drawerImages.map((img) => img.path),
       }),
     });
-    input.value = '';
-    state.drawerImages = [];
-    renderImageChips('drawerImages', 'drawer-image-list');
+    if (state.selectedTaskId === taskId) {
+      setExternalConfirm(null);
+      input.value = '';
+      state.drawerImages = [];
+      renderImageChips('drawerImages', 'drawer-image-list');
+    }
     showToast('후속 지시를 전송했습니다.');
   } catch (err) {
-    showToast(`전송 실패: ${err.message}`);
+    // The prompt stays in the box, so cancelling loses nothing.
+    if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
+    else showToast(`전송 실패: ${err.message}`);
     sendBtn.disabled = false;
     sendBtn.textContent = '전송';
   }
@@ -1846,6 +2034,8 @@ document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => 
 });
 
 document.getElementById('drawer-permission-mode').addEventListener('change', renderPromptHint);
+document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
+document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1911,15 +2101,23 @@ document.getElementById('new-task-model').addEventListener('change', (e) => {
   const customInput = document.getElementById('new-task-model-custom');
   const isCustom = e.target.value === '__custom__';
   customInput.classList.toggle('hidden', !isCustom);
+  handleModelChange('new-task-model');
   if (isCustom) customInput.focus();
 });
+document.getElementById('new-task-model-custom').addEventListener('input', () => renderModelNote('new-task-model'));
+document.getElementById('new-task-model-custom').addEventListener('change', () => handleModelChange('new-task-model'));
+document.getElementById('new-task-effort').addEventListener('change', () => renderModelNote('new-task-model'));
 
 document.getElementById('drawer-model').addEventListener('change', (e) => {
   const customInput = document.getElementById('drawer-model-custom');
   const isCustom = e.target.value === '__custom__';
   customInput.classList.toggle('hidden', !isCustom);
+  handleModelChange('drawer-model');
   if (isCustom) customInput.focus();
 });
+document.getElementById('drawer-model-custom').addEventListener('input', () => renderModelNote('drawer-model'));
+document.getElementById('drawer-model-custom').addEventListener('change', () => handleModelChange('drawer-model'));
+document.getElementById('drawer-effort').addEventListener('change', () => renderModelNote('drawer-model'));
 
 document.getElementById('new-task-repo-select').addEventListener('change', (e) => {
   const customInput = document.getElementById('new-task-cwd-custom');

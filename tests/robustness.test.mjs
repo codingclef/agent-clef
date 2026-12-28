@@ -12,10 +12,22 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const servers = new Map(); // app copy -> child
+async function stopServer(dir) {
+  const child = servers.get(dir);
+  if (!child || child.exitCode != null || child.signalCode) return;
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+}
+
 // A disposable copy keeps the developer's data/ directory and home out of the tests.
 function copyApp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-robust-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // One hook: a server that still writes would make the removal fail and then outlive the test.
+  t.after(async () => {
+    await stopServer(dir);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
   for (const name of ['src', 'public', 'package.json']) {
     fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   }
@@ -36,11 +48,7 @@ async function startServer(t, dir) {
   let output = '';
   child.stdout.on('data', (d) => { output += d; });
   child.stderr.on('data', (d) => { output += d; });
-  t.after(async () => {
-    if (child.exitCode != null || child.signalCode) return;
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-  });
+  servers.set(dir, child);
   for (let i = 0; i < 100 && !output.includes('running at') && child.exitCode == null; i++) await sleep(50);
   assert.match(output, /running at/, output);
 
@@ -181,6 +189,17 @@ test('existing stores gain a backup on first load', async (t) => {
   fs.writeFileSync(file, JSON.stringify({ epics: [{ id: 'e', name: '기존' }] }));
   assert.equal(store.loadStore().epics[0].name, '기존');
   assert.equal(JSON.parse(fs.readFileSync(backup, 'utf8')).epics[0].name, '기존');
+});
+
+test('a missing store is restored from its backup, and bad settings keep the old value', async (t) => {
+  const { store, file, backup } = await openStore(t);
+  store.createEpic({ name: '보존' });
+  fs.rmSync(file);
+  assert.equal(store.loadStore().epics[0].name, '보존');
+  store.updateSettings({ lookbackDays: 30 });
+  assert.equal(JSON.parse(fs.readFileSync(backup, 'utf8')).epics.length, 1);
+  for (const bad of ['abc', null, '', []]) assert.equal(store.updateSettings({ lookbackDays: bad }).lookbackDays, 30);
+  assert.equal(store.updateSettings({ lookbackDays: '7' }).lookbackDays, 7);
 });
 
 test('without a usable backup the store starts empty and both damaged files are kept', async (t) => {

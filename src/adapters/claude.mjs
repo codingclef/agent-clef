@@ -4,8 +4,11 @@ import path from 'node:path';
 import {
   getGitInfo,
   normalizeTimestampMs,
+  cachedByFile,
+  DAY_MS,
+  openTurnStatus,
   readHeadLines,
-  readTailLines,
+  readTailRecords,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -13,9 +16,13 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { claudeAgents } from './claude-status.mjs';
+import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
 const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const CLAUDE_SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
+// These tools always wait for the user, however quickly they were called.
+const CLAUDE_USER_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 const CLAUDE_NON_APPROVAL_TOOLS = new Set([
   'TodoWrite',
   'Task',
@@ -28,14 +35,54 @@ const CLAUDE_NON_APPROVAL_TOOLS = new Set([
   'WebFetch',
 ]);
 
-function collectJsonlFiles(dir, out = [], depth = 0) {
-  if (depth > 3 || !fs.existsSync(dir)) return out;
+// Record kinds without conversation. Used only to tell "nothing said yet" from "format unknown".
+const CLAUDE_META_TYPES = new Set(['system', 'summary', 'attachment', 'progress', 'file-history-snapshot',
+  'queue-operation', 'last-prompt', 'custom-title', 'ai-title', 'agent-name', 'mode', 'permission-mode',
+  'worktree-state', 'pr-link', 'derived-from', 'relocated', 'session-owner', 'cost-state', 'tools-used',
+  'call-started', 'data-flow-records', 'atis-latch', 'api-request', 'api-request-route',
+  'api-request-shape', 'api-request-blob']);
+
+const listedSessions = new Set(); // sessions the CLI has reported while this process runs
+
+const isTurn = (obj) => obj.type === 'assistant' || obj.type === 'user';
+// New bookkeeping kinds appear often and are harmless. A record that has a place in the
+// conversation (uuid) and a speaker (message.role) is conversation, whatever its type is called.
+const isUnknownTurn = (obj) => !isTurn(obj) && Boolean(obj.uuid) && !CLAUDE_META_TYPES.has(obj.type) &&
+  (obj.message?.role === 'assistant' || obj.message?.role === 'user');
+
+function isBrokenTurn(obj) {
+  const content = obj.message?.content ?? obj.content;
+  if (typeof content !== 'string' && !Array.isArray(content)) return true;
+  return Array.isArray(content) && content.some((block) =>
+    block?.type === 'tool_use' && (!block.name || (obj.message?.id && !block.id)));
+}
+
+function isUserPrompt(obj) {
+  if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
+  const text = extractTextContent(obj.message?.content ?? obj.content).trim();
+  return Boolean(text) && !text.startsWith('<local-command-') && !text.startsWith('<command-name>') &&
+    !text.startsWith('<bash-') &&
+    !text.startsWith('[Request interrupted');
+}
+
+export function extractClaudeUsage(obj) {
+  const u = obj.type === 'assistant' && !obj.isSidechain && obj.message?.usage;
+  if (!u) return null;
+  const n = (v) => (Number.isFinite(v) ? v : 0);
+  const cached = n(u.cache_read_input_tokens);
+  // One response is written once per content block, each repeating the same usage.
+  return { id: obj.message.id, cached,
+    total: n(u.input_tokens) + n(u.cache_creation_input_tokens) + cached + n(u.output_tokens) };
+}
+
+function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
+  if (depth > 3) return out;
   try {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (entry.name === 'subagents') continue;
-        collectJsonlFiles(full, out, depth + 1);
+        collectJsonlFiles(full, out, depth + 1, onError);
       } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
         try {
           const stat = fs.statSync(full);
@@ -45,8 +92,9 @@ function collectJsonlFiles(dir, out = [], depth = 0) {
         }
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    if (depth === 0) throw err;
+    if (err.code !== 'ENOENT') onError(err.code);
   }
   return out;
 }
@@ -70,236 +118,313 @@ function withPlanText(content) {
     ? [block, { type: 'text', text: block.input.plan, isPlan: true }] : [block]));
 }
 
-export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME } = {}) {
+function parseClaudeTranscript(filePath) {
+  const headLines = readHeadLines(filePath, 24576, 15);
+  // Older versions wrote subagent turns into the parent transcript; look past them.
+  const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj), want: 25 });
+  let tail = read((obj) => isTurn(obj) && !obj.isSidechain);
+  if (tail.found === 0 && tail.records.some(isTurn)) tail = read(isTurn);
+
+  let cwd = '';
+  let gitBranch = '';
+  let title = '';
+  let summaryTitle = '';
+  let createdAt = Infinity;
+  let version = '';
+
+  for (const line of headLines) {
+    try {
+      const obj = JSON.parse(line);
+      if (!cwd && obj.cwd) cwd = obj.cwd;
+      if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
+      const ts = normalizeTimestampMs(obj.timestamp);
+      if (ts && ts < createdAt) createdAt = ts;
+      if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
+        summaryTitle = obj.summary.trim();
+      }
+      if (!title && !obj.isMeta && !obj.isCompactSummary && (obj.type === 'user' || (isUnknownTurn(obj) && obj.message.role === 'user'))) {
+        const txt = extractTextContent(obj.message?.content ?? obj.content);
+        if (txt && !txt.startsWith('<')) {
+          title = truncate(txt, 100);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const logs = [];
+  const recentTurns = [];
+  let lastRole = null;
+  // Parallel calls finish one by one, so each call is tracked until its own result arrives.
+  const openTools = new Map(); // tool_use id -> { name, label }
+  let openMessageId;
+  let turnEnded = true;
+  let unreadable = 0;
+  let unreadableLast = false;
+  let hasError = false;
+  let summary = '';
+  let currentTurnSummary = '';
+  let fullSummary = '';
+  let rawLastAssistant = '';
+  let lastUserPrompt = '';
+  let lastToolName = '';
+  let lastToolDetail = '';
+  let progress = null;
+
+  const inlineSubagents = tail.records.some((obj) => isTurn(obj) && !obj.isSidechain);
+  for (const obj of tail.records) {
+    if (obj.isSidechain && inlineSubagents) continue;
+    try {
+      if (obj.version) version = obj.version;
+      if (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))) {
+        unreadable++;
+        unreadableLast = true;
+        continue;
+      }
+      if (isTurn(obj)) unreadableLast = false;
+      if (!cwd && obj.cwd) cwd = obj.cwd;
+      if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
+      const ts = normalizeTimestampMs(obj.timestamp);
+      const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
+
+      if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
+        summaryTitle = obj.summary.trim();
+        continue;
+      }
+      if (obj.isApiErrorMessage && (obj.type === 'system' || obj.type === 'assistant')) {
+        openTools.clear();
+        turnEnded = true;
+        hasError = true;
+        const rawErr = extractTextContent(obj.message?.content ?? obj.content) || 'Claude API 오류';
+        rawLastAssistant = rawErr;
+        const msg = truncate(stripMarkdown(rawErr), 160);
+        logs.push(`${timeTag} ❌ ${msg}`.trim());
+        summary = msg;
+        fullSummary = truncatePreserveLines(rawErr, 2000);
+      } else if (obj.type === 'assistant') {
+        lastRole = 'assistant';
+        hasError = false;
+        const messageId = obj.message?.id;
+        if (!messageId || messageId !== openMessageId) openTools.clear();
+        openMessageId = messageId;
+        const content = withPlanText(obj.message?.content ?? obj.content);
+        const stop = obj.message?.stop_reason;
+        turnEnded = stop
+          ? stop !== 'tool_use' && stop !== 'pause_turn'
+          : !(Array.isArray(content) && content.some((b) => b?.type === 'tool_use'));
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (block?.type === 'tool_use' && block.name) {
+              lastToolName = block.name;
+              const fileArg = block.input?.file_path || block.input?.path || '';
+              const descArg = block.input?.description || block.input?.pattern || block.input?.command || '';
+              if (typeof fileArg === 'string' && fileArg.trim()) {
+                lastToolDetail = path.basename(fileArg.trim()) || fileArg.trim();
+              } else if (typeof descArg === 'string' && descArg.trim()) {
+                lastToolDetail = truncate(descArg, 60);
+              }
+              const question = block.name === 'AskUserQuestion' && block.input?.questions?.[0]?.question;
+              openTools.set(block.id || `${openTools.size}`, {
+                name: block.name,
+                label: truncate(String(question || block.input?.description || block.input?.command || block.name), 100),
+              });
+              if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
+                const todos = block.input.todos;
+                const doneCount = todos.filter((t) => t.status === 'completed').length;
+                const active = todos.find((t) => t.status === 'in_progress') || todos.find((t) => t.status === 'pending');
+                progress = {
+                  done: doneCount,
+                  total: todos.length,
+                  currentStep: active?.content ? truncate(active.content, 100) : '',
+                };
+              }
+              logs.push(`${timeTag} 🔧 ${block.name}`.trim());
+            } else if (block?.type === 'text' && block.text && block.text.trim()) {
+              rawLastAssistant = block.text;
+              const plainModel = stripMarkdown(block.text);
+              const msg = truncate(plainModel, 160);
+              if (msg) {
+                logs.push(`${timeTag} ${msg}`.trim());
+                summary = msg;
+                currentTurnSummary = msg;
+                fullSummary = truncatePreserveLines(block.text, block.isPlan ? 65536 : 2000);
+                recentTurns.push({
+                  role: 'assistant',
+                  text: truncate(plainModel, 280),
+                  time: ts ? formatLogTime(ts) : '',
+                });
+              }
+            }
+          }
+        } else {
+          const rawText = extractTextContent(content);
+          const plainModel = stripMarkdown(rawText);
+          const msg = truncate(plainModel, 160);
+          if (msg) {
+            rawLastAssistant = rawText;
+            logs.push(`${timeTag} ${msg}`.trim());
+            summary = msg;
+            currentTurnSummary = msg;
+            fullSummary = truncatePreserveLines(rawText, 2000);
+            recentTurns.push({
+              role: 'assistant',
+              text: truncate(plainModel, 280),
+              time: ts ? formatLogTime(ts) : '',
+            });
+          }
+        }
+      } else if (obj.type === 'user') {
+        const content = obj.message?.content ?? obj.content;
+        const txt = extractTextContent(content);
+        for (const block of Array.isArray(content) ? content : []) {
+          if (block?.type !== 'tool_result') continue;
+          if (block.tool_use_id) openTools.delete(block.tool_use_id);
+          else openTools.clear();
+        }
+        if (txt.trim().startsWith('[Request interrupted')) {
+          // Escape, or a plan that was closed from the dashboard: the turn is over, not failed.
+          openTools.clear();
+          turnEnded = true;
+        } else if (isUserPrompt(obj)) {
+          openTools.clear();
+          turnEnded = false;
+          lastRole = 'user';
+          hasError = false;
+          progress = null;
+          lastToolName = '';
+          lastToolDetail = '';
+          currentTurnSummary = '';
+          const plainUser = truncate(stripMarkdown(txt), 260);
+          lastUserPrompt = truncate(plainUser, 100);
+          if (plainUser) {
+            recentTurns.push({
+              role: 'user',
+              text: plainUser,
+              time: ts ? formatLogTime(ts) : '',
+            });
+          }
+          logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Records exist but none of them can be placed: neither conversation nor known bookkeeping.
+  const nothingKnown = tail.complete && tail.lines >= 10 &&
+    !tail.records.some((obj) => isTurn(obj) || CLAUDE_META_TYPES.has(obj.type));
+  if (nothingKnown || tail.capped) {
+    unreadable = Math.max(1, unreadable);
+    unreadableLast = true;
+  }
+
+  return { cwd, gitBranch, title: summaryTitle || title, createdAt, version, logs: logs.slice(-8),
+    recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
+    failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
+    lastUserPrompt, lastToolName, lastToolDetail, progress };
+}
+
+/** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */
+function classifyClaude(s, ageMs, cli, cliAbsent) {
+  const finished = () => {
+    if (ageMs >= DAY_MS) return { status: 'done' };
+    if (s.unreadableLast || s.failed) return { status: 'attention', unreadable: true };
+    return { status: s.hasError || s.rawLastAssistant ? 'attention' : 'done' };
+  };
+  const userTool = s.openTools.find((tool) => CLAUDE_USER_TOOLS.has(tool.name));
+  const approvable = s.openTools.find((tool) => !CLAUDE_NON_APPROVAL_TOOLS.has(tool.name));
+  const label = (userTool || approvable || s.openTools[0])?.label || s.lastToolName || '도구 실행';
+  const ask = userTool?.name === 'AskUserQuestion' ? `답변 대기 중: ${label}` : `실행 승인 대기 중: ${label}`;
+
+  if (cli?.status === 'waiting') {
+    const approval = /permission|sandbox|worker/.test(cli.waitingFor);
+    return { status: 'attention', turnActive: true,
+      question: userTool || approval ? ask : '세션에서 입력을 기다리고 있습니다.' };
+  }
+  if (cli?.status === 'busy') return { status: 'running', turnActive: true };
+  // A prompt is written slightly before the CLI reports that it is busy.
+  if (cli?.status === 'idle' && ageMs >= 5000) return finished();
+
+  if (s.failed || s.unreadableLast || s.hasError || (s.turnEnded && s.openTools.length === 0)) return finished();
+  // The CLI lists every live session, so a quiet one it does not know has been closed mid-turn.
+  if (cliAbsent && ageMs >= (cliAbsent.closed ? 1 : 10) * 60 * 1000) return finished();
+  if (userTool && ageMs < DAY_MS) return { status: 'attention', turnActive: true, question: ask };
+
+  const subagentsOnly = s.openTools.length > 0 && s.openTools.every((tool) => CLAUDE_SUBAGENT_TOOLS.has(tool.name));
+  const quietAfter = approvable ? 15 * 1000 : subagentsOnly ? 30 * 60 * 1000 : 5 * 60 * 1000;
+  const open = openTurnStatus({ ageMs, hasOpenTool: s.openTools.length > 0, quietAfter });
+  if (open.status === 'stalled') return finished();
+  return { ...open, turnActive: open.status === 'running' && ageMs < 30 * 60 * 1000 };
+}
+
+export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
-  if (!fs.existsSync(projectsDir)) {
-    return { available: false, reason: '~/.claude/projects not found', tasks: [] };
+  let found;
+  let folderError = '';
+  const readErrors = [];
+  try {
+    found = collectJsonlFiles(projectsDir, [], 0, (code) => { folderError = code; });
+  } catch (err) {
+    return err.code === 'ENOENT'
+      ? { available: false, state: 'missing', reason: '~/.claude/projects not found', tasks: [] }
+      : { available: false, state: 'error', reasonCode: 'permission', reason: err.code || err.message, tasks: [] };
   }
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
-  const files = collectJsonlFiles(projectsDir)
+  const files = found
     .filter((f) => f.mtimeMs >= cutoffMs)
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
     .slice(0, 40);
 
   const tasks = [];
+  const budget = tokenBudget();
+  let unreadable = 0;
+  let version = '';
+  // Another home (tests, other accounts) is unknown to the default CLI, and old files need no lookup.
+  if (agents === undefined) {
+    agents = homeDir === CLAUDE_HOME && files.some((f) => now - f.mtimeMs < DAY_MS) ? await claudeAgents() : null;
+  }
 
   for (const file of files) {
-    const headLines = readHeadLines(file.path, 24576, 15);
-    const tailLines = readTailLines(file.path, 65536, 25);
-
-    let cwd = '';
-    let gitBranch = '';
-    let title = '';
-    let summaryTitle = '';
-    let createdAt = file.birthtimeMs || file.mtimeMs;
-
-    for (const line of headLines) {
-      try {
-        const obj = JSON.parse(line);
-        if (!cwd && obj.cwd) cwd = obj.cwd;
-        if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
-        const ts = normalizeTimestampMs(obj.timestamp);
-        if (ts && ts < createdAt) createdAt = ts;
-        if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
-          summaryTitle = obj.summary.trim();
-        }
-        if (!title && obj.type === 'user') {
-          const txt = extractTextContent(obj.message?.content ?? obj.content);
-          if (txt && !txt.startsWith('<')) {
-            title = truncate(txt, 100);
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    const logs = [];
-    const recentTurns = [];
-    let lastRole = null;
-    let lastAssistantHasToolUse = false;
-    let lastEntryIsPendingTool = false;
-    let lastEntryIsSubagentWait = false;
-    let pendingToolLabel = '';
-    let hasError = false;
-    let summary = '';
-    let currentTurnSummary = '';
-    let fullSummary = '';
-    let rawLastAssistant = '';
-    let lastUserPrompt = '';
-    let lastToolName = '';
-    let lastToolDetail = '';
-    let progress = null;
-
-    for (const line of tailLines) {
-      try {
-        const obj = JSON.parse(line);
-        if (!cwd && obj.cwd) cwd = obj.cwd;
-        if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
-        const ts = normalizeTimestampMs(obj.timestamp);
-        const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
-
-        if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
-          summaryTitle = obj.summary.trim();
-          continue;
-        }
-        if (obj.type === 'assistant') {
-          lastRole = 'assistant';
-          lastAssistantHasToolUse = false;
-          lastEntryIsPendingTool = false;
-          lastEntryIsSubagentWait = false;
-          pendingToolLabel = '';
-          const content = withPlanText(obj.message?.content ?? obj.content);
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (block?.type === 'tool_use' && block.name) {
-                lastAssistantHasToolUse = true;
-                lastToolName = block.name;
-                const fileArg = block.input?.file_path || block.input?.path || '';
-                const descArg = block.input?.description || block.input?.pattern || block.input?.command || '';
-                if (typeof fileArg === 'string' && fileArg.trim()) {
-                  lastToolDetail = path.basename(fileArg.trim()) || fileArg.trim();
-                } else if (typeof descArg === 'string' && descArg.trim()) {
-                  lastToolDetail = truncate(descArg, 60);
-                }
-                if (CLAUDE_SUBAGENT_TOOLS.has(block.name)) {
-                  lastEntryIsSubagentWait = true;
-                } else if (!CLAUDE_NON_APPROVAL_TOOLS.has(block.name)) {
-                  lastEntryIsPendingTool = true;
-                  const label = block.input?.description || block.input?.command || block.name;
-                  pendingToolLabel = truncate(String(label), 100);
-                }
-                if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
-                  const todos = block.input.todos;
-                  const doneCount = todos.filter((t) => t.status === 'completed').length;
-                  const active = todos.find((t) => t.status === 'in_progress') || todos.find((t) => t.status === 'pending');
-                  progress = {
-                    done: doneCount,
-                    total: todos.length,
-                    currentStep: active?.content ? truncate(active.content, 100) : '',
-                  };
-                }
-                logs.push(`${timeTag} 🔧 ${block.name}`.trim());
-              } else if (block?.type === 'text' && block.text && block.text.trim()) {
-                rawLastAssistant = block.text;
-                const plainModel = stripMarkdown(block.text);
-                const msg = truncate(plainModel, 160);
-                if (msg) {
-                  logs.push(`${timeTag} ${msg}`.trim());
-                  summary = msg;
-                  currentTurnSummary = msg;
-                  fullSummary = truncatePreserveLines(block.text, block.isPlan ? 65536 : 2000);
-                  recentTurns.push({
-                    role: 'assistant',
-                    text: truncate(plainModel, 280),
-                    time: ts ? formatLogTime(ts) : '',
-                  });
-                }
-              }
-            }
-          } else {
-            const rawText = extractTextContent(content);
-            const plainModel = stripMarkdown(rawText);
-            const msg = truncate(plainModel, 160);
-            if (msg) {
-              rawLastAssistant = rawText;
-              logs.push(`${timeTag} ${msg}`.trim());
-              summary = msg;
-              currentTurnSummary = msg;
-              fullSummary = truncatePreserveLines(rawText, 2000);
-              recentTurns.push({
-                role: 'assistant',
-                text: truncate(plainModel, 280),
-                time: ts ? formatLogTime(ts) : '',
-              });
-            }
-          }
-        } else if (obj.type === 'user') {
-          lastEntryIsPendingTool = false;
-          lastEntryIsSubagentWait = false;
-          pendingToolLabel = '';
-          const txt = extractTextContent(obj.message?.content ?? obj.content);
-          if (txt && txt.trim() && !txt.trim().startsWith('<local-command-') && !txt.trim().startsWith('<command-name>') &&
-              !txt.trim().startsWith('[Request interrupted')) {
-            lastRole = 'user';
-            lastAssistantHasToolUse = false;
-            hasError = false;
-            progress = null;
-            lastToolName = '';
-            lastToolDetail = '';
-            currentTurnSummary = '';
-            const plainUser = truncate(stripMarkdown(txt), 260);
-            lastUserPrompt = truncate(plainUser, 100);
-            if (plainUser) {
-              recentTurns.push({
-                role: 'user',
-                text: plainUser,
-                time: ts ? formatLogTime(ts) : '',
-              });
-            }
-            logs.push(`${timeTag} 👤 ${truncate(txt, 110)}`.trim());
-          }
-        } else if (obj.type === 'system' && obj.isApiErrorMessage) {
-          lastEntryIsPendingTool = false;
-          lastEntryIsSubagentWait = false;
-          pendingToolLabel = '';
-          hasError = true;
-          const rawErr = obj.content || 'Claude API 오류';
-          rawLastAssistant = rawErr;
-          const msg = truncate(stripMarkdown(rawErr), 160);
-          logs.push(`${timeTag} ❌ ${msg}`.trim());
-          summary = msg;
-          fullSummary = truncatePreserveLines(rawErr, 2000);
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    if (!title && !summary && logs.length === 0) continue;
+    const s = cachedByFile(file.path, parseClaudeTranscript);
+    if (s.failed === 'ENOENT') continue; // deleted since it was listed
+    if (s.failed) readErrors.push(s.failed);
+    const { cwd, gitBranch, title, summary, logs, hasError, progress } = s;
+    if (!title && !summary && logs.length === 0 && !s.unreadable && !s.failed) continue;
 
     const ageMs = now - file.mtimeMs;
-    const isSubagentRunning = lastEntryIsSubagentWait && ageMs < 30 * 60 * 1000;
-    const isAwaitingApproval =
-      !isSubagentRunning &&
-      lastEntryIsPendingTool &&
-      ageMs >= 15 * 1000 &&
-      ageMs < 24 * 60 * 60 * 1000;
-
-    let status = 'done';
-    if (isAwaitingApproval) {
-      status = 'attention';
-    } else if (
-      isSubagentRunning ||
-      (ageMs < 45 * 1000 && (lastRole === 'user' || lastAssistantHasToolUse))
-    ) {
-      status = 'running';
-    } else if (hasError) {
-      status = 'attention';
-    } else if (lastRole === 'assistant' && ageMs < 24 * 60 * 60 * 1000) {
-      status = 'attention';
+    const sessionId = path.basename(file.path, '.jsonl');
+    const listed = agents?.get(sessionId);
+    if (listed) listedSessions.add(file.path);
+    // An older report of "idle" says nothing about a turn that was written after it.
+    const cli = listed?.status === 'idle' && file.mtimeMs > listed.checkedAt + 1000 ? null : listed;
+    const cliAbsent = agents && !listed
+      ? { checkedAt: agents.checkedAt, closed: listedSessions.has(file.path) } : null;
+    const state = classifyClaude(s, ageMs, cli, cliAbsent);
+    let { status } = state;
+    if (s.unreadable && ageMs < DAY_MS) {
+      unreadable++;
+      version ||= s.version;
     }
 
     const gitInfo = getGitInfo(cwd);
-    const sessionId = path.basename(file.path, '.jsonl');
-    const approvalQuestion = isAwaitingApproval
-      ? `실행 승인 대기 중: ${pendingToolLabel || lastToolName || '도구 실행'}`
-      : '';
-
-    const analysis = analyzeAssistantMessage(rawLastAssistant, {
-      forcedQuestion: approvalQuestion,
+    const analysis = analyzeAssistantMessage(s.rawLastAssistant, {
+      forcedQuestion: state.question || '',
     });
-    if (status === 'attention' && !hasError && analysis.actionType === 'waiting') {
+    if (status === 'attention' && !hasError && !state.unreadable && analysis.actionType === 'waiting') {
       status = 'waiting';
     }
     const runningDetail = pickRunningDetail({
       currentStep: progress?.currentStep || '',
-      summary: currentTurnSummary,
-      lastToolName,
-      lastToolDetail,
+      summary: state.statusBasis ? '' : s.currentTurnSummary, // a quiet command is what the user has to judge
+      lastToolName: s.lastToolName,
+      lastToolDetail: s.lastToolDetail,
     });
+
+    const usage = readTokenUsage(file.path, '"usage"', extractClaudeUsage, budget);
 
     tasks.push({
       [Symbol.for('clef.transcript')]: file.path,
@@ -307,15 +432,17 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       rawId: sessionId,
       agent: 'Claude',
       title:
-        truncate(stripMarkdown(summaryTitle || title), 100) ||
+        truncate(stripMarkdown(title), 100) ||
         `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
-      fullSummary: fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
+      fullSummary: s.fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       actionType:
         status === 'attention'
-          ? hasError
-            ? 'blocked'
-            : analysis.actionType
+          ? state.unreadable
+            ? 'unreadable'
+            : hasError && !state.question
+              ? 'blocked'
+              : analysis.actionType
           : status === 'waiting'
             ? 'waiting'
             : null,
@@ -325,19 +452,27 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
           : analysis.actionHighlight || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       progress,
       prLinks: analysis.prLinks,
-      lastUserPrompt,
-      recentTurns: recentTurns.slice(-6),
+      lastUserPrompt: s.lastUserPrompt,
+      recentTurns: s.recentTurns,
       status,
+      statusBasis: state.statusBasis || null,
+      turnActive: Boolean(state.turnActive),
+      readFailed: Boolean(state.unreadable && s.failed),
+      cli: cli?.status ? cli : null,
+      cliAbsent,
       repo: gitInfo.repo !== 'unknown' ? gitInfo.repo : path.basename(path.dirname(file.path)),
       branch: gitBranch || gitInfo.branch || '-',
       cwd,
-      tokensUsed: 0,
-      createdAt,
+      tokensUsed: usage?.total || 0,
+      tokensCached: usage?.cached || 0,
+      createdAt: Math.min(s.createdAt, file.birthtimeMs || file.mtimeMs),
       updatedAt: file.mtimeMs,
       sourceArchived: false,
-      logs: logs.slice(-8),
+      logs,
     });
   }
 
-  return { available: true, source: 'projects/*.jsonl', tasks };
+  return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
+    readFailed: readErrors.length, readError: readErrors[0],
+    ...(folderError && { reasonCode: 'permission', reason: folderError }), source: 'projects/*.jsonl', tasks };
 }

@@ -313,12 +313,27 @@ test('a plan kept in the transcript is shown in full as the result, not the inte
 const FAKE_CLAUDE = `#!${process.execPath}
 if (process.argv.includes('--help')) { console.log('--input-format --permission-prompt-tool'); process.exit(); }
 const out = m => console.log(JSON.stringify(m));
+const fs = await import('node:fs');
+const log = (type, content) => {
+  if (!process.env.FAKE_TRANSCRIPT) return;
+  const dir = process.env.HOME + '/.claude/projects/p';
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(dir + '/s1.jsonl', JSON.stringify({ type, uuid: String(Math.random()), timestamp: new Date().toISOString(),
+    cwd: process.cwd(), message: { role: type, content } }) + '\\n');
+};
 (await import('node:readline')).createInterface({ input: process.stdin }).on('line', l => {
   const m = JSON.parse(l);
   if (m.type === 'control_request') return out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
   if (m.type === 'user') {
+    log('user', m.message.content);
+    log('assistant', [{ type: 'tool_use', id: 't1', name: 'ExitPlanMode', input: { plan: '# P' } }]);
     out({ type: 'system', subtype: 'init', session_id: 's1' });
     return out({ type: 'control_request', request_id: 'p' + Date.now(), request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: '# P' } } });
+  }
+  if (m.response.response.interrupt) {
+    log('user', [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'rejected' }]);
+    log('user', [{ type: 'text', text: '[Request interrupted by user for tool use]' }]);
+    return out({ type: 'result', session_id: 's1', subtype: 'error_during_execution', is_error: true });
   }
   out({ type: 'result', session_id: 's1', subtype: 'success' });
 });`;
@@ -333,10 +348,17 @@ async function startApp(t, env = {}) {
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { HOME: dir, PORT: String(port), PATH: path.join(dir, 'bin') + ':/usr/bin:/bin', ...env } });
+  let child;
+  const serve = () => {
+    child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+      env: { HOME: dir, PORT: String(port), PATH: path.join(dir, 'bin') + ':/usr/bin:/bin', ...env } });
+  };
+  const quit = async () => {
+    if (child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  };
+  serve();
   t.after(async () => {
-    if (child.exitCode == null) { child.kill(); await once(child, 'exit'); }
+    await quit();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const url = `http://127.0.0.1:${port}`;
@@ -353,7 +375,8 @@ async function startApp(t, env = {}) {
   await until(task => task !== null);
   await fetch(url + '/api/settings', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: '{"notifyMacOS":false}' });
   const create = () => post('/api/tasks/new', { agent: 'Claude', cwd: dir, title: 'T', prompt: 'x', permissionMode: 'readonly' });
-  return { post, until, create };
+  const restart = async () => { await quit(); serve(); await until(task => task !== null); };
+  return { post, until, create, restart };
 }
 
 test('the approval endpoint validates, applies and reports an answer', async t => {
@@ -380,4 +403,30 @@ test('sessions are not offered as interactive when resident processes are off', 
   await create();
   const task = await until(x => x?.liveRun);
   assert.equal(task.interactive, false);
+});
+
+test('a waiting plan outranks hooks, and a kept plan stays in view after a restart', async t => {
+  const { post, until, create, restart } = await startApp(t, { FAKE_TRANSCRIPT: '1' });
+  await create();
+  const ready = x => x?.id === 'claude:s1' && x.liveRun?.approval;
+  let task = await until(ready);
+  // The user's own Claude hooks also fire for sessions started here.
+  for (const event of ['PreToolUse', 'PermissionRequest']) {
+    await post('/api/hook', { agent: 'claude', sessionId: 's1', event, toolName: 'ExitPlanMode' });
+    task = await until(ready);
+    assert.deepEqual([task.status, task.actionType, task.externalActive], ['attention', 'decision', false]);
+  }
+  const { token } = task.liveRun.approval;
+  assert.equal(await post('/api/tasks/claude%3As1/approval', { token, answer: { step: 'finish' } }), 200);
+  const kept = x => x?.liveRun?.status !== 'running' && x?.actionType === 'review';
+  task = await until(kept);
+  const shown = x => [x.status, x.fullSummary, x.lastUserPrompt, x.externalActive];
+  const expected = ['attention', '# P', 'x', false];
+  assert.deepEqual(shown(task), expected);
+  await restart();
+  task = await until(kept);
+  assert.equal(task.liveRun, undefined);
+  assert.deepEqual(shown(task), expected);
+  // Nothing else is using the session, so the next prompt needs no confirmation.
+  assert.equal(await post('/api/tasks/claude%3As1/prompt', { prompt: 'again', permissionMode: 'readonly' }), 202);
 });
