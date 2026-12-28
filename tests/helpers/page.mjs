@@ -390,7 +390,7 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
       if (answer === undefined && method === 'GET') answer = new Error('Not Found');
       answer = await answer;
       const failed = answer instanceof Error;
-      const text = JSON.stringify(failed ? { error: answer.message } : answer ?? {});
+      const text = JSON.stringify(failed ? { error: answer.message, code: answer.code } : answer ?? {});
       return { ok: !failed, status: failed ? 400 : 200, json: async () => JSON.parse(text) };
     },
   };

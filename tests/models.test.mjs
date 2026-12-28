@@ -13,9 +13,13 @@ import { ModelCatalog, cliFingerprint } from '../src/models.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function tmp(t) {
+function tmp(t, stop) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-models-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // One hook: a server that still writes would make the removal fail and then outlive the test.
+  t.after(async () => {
+    await stop?.();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
   return dir;
 }
 
@@ -228,7 +232,8 @@ test('fingerprint changes when the CLI file is replaced', t => {
 });
 
 test('/api/models serves the list, never looks up on its own and refuses foreign refreshes', async t => {
-  const dir = tmp(t);
+  let stop;
+  const dir = tmp(t, () => stop?.());
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   const bin = path.join(dir, 'bin');
   const log = path.join(dir, 'log');
@@ -244,7 +249,11 @@ test('/api/models serves the list, never looks up on its own and refuses foreign
   await once(probe, 'close');
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir,
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_POLL_MS: '100' } });
-  t.after(async () => { child.kill('SIGKILL'); await once(child, 'exit'); });
+  stop = async () => {
+    if (child.exitCode != null || child.signalCode) return;
+    child.kill('SIGKILL');
+    await once(child, 'exit');
+  };
   let output = '';
   child.stdout.on('data', d => { output += d; });
   for (let i = 0; i < 100 && !output.includes('running at'); i++) await sleep(50);
