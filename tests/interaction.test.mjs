@@ -185,6 +185,15 @@ test('other permission modes keep their permission, and a kept plan does not lea
   assert.notEqual((await run('default', 'def')).child, r.child);
 });
 
+test('a plan approved in auto goes on in auto', async t => {
+  const { run } = fixture(t);
+  const r = await run('auto');
+  r.child.ask('ExitPlanMode', PLAN);
+  assert.deepEqual(r.view.modes, ['auto']);
+  r.answer({ step: 'approve', permissionMode: 'auto' });
+  assert.equal(r.child.reply().updatedPermissions[0].mode, 'auto');
+});
+
 test('a missing or oversized plan can be revised or kept but not approved', async t => {
   const { run } = fixture(t);
   const r = await run();
@@ -399,6 +408,17 @@ test('the approval endpoint validates, applies and reports an answer', async t =
   assert.deepEqual(done.liveRun.answered, [token]);
 });
 
+test('a session that just started shows its prompt as the conversation, also under its temporary ID', async t => {
+  const { url, until, create } = await startApp(t);
+  await create({ prompt: 'line 1\nline 2' });
+  const task = await until(x => x?.id === 'claude:s1' && x.liveRun?.temporaryId);
+  for (const id of [task.id, task.liveRun.temporaryId]) {
+    const res = await fetch(`${url}/api/tasks/${encodeURIComponent(id)}/conversation`);
+    assert.equal(res.status, 200, id);
+    assert.deepEqual((await res.json()).turns.slice(0, 1).map(x => [x.role, x.text]), [['user', 'line 1\nline 2']]);
+  }
+});
+
 test('sessions are not offered as interactive when resident processes are off', async t => {
   const { until, create } = await startApp(t, { AGENTCLEF_RESIDENT_MAX: '0' });
   await create();
@@ -438,6 +458,7 @@ const HELD_SOURCE = `import fs from 'node:fs';
 const file = name => new URL('../../' + name, import.meta.url);
 const until = async check => { while (!check()) await new Promise(resolve => setTimeout(resolve, 5)); };
 let first = true;
+export const readAntigravityConversation = null;
 export async function fetchAntigravityTasks({ prefix }) {
   const tasks = [];
   if (prefix === 'agy') return { available: false, state: 'missing', tasks }; // only the app's history is held

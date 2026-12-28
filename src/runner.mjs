@@ -693,9 +693,11 @@ export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort 
 }
 
 function buildPermissionArgs(agent, permissionMode = 'default') {
-  if (!['default', 'workspace_auto', 'readonly'].includes(permissionMode)) {
+  const modes = ['default', 'workspace_auto', 'readonly', ...(agent === 'Claude' ? ['auto'] : [])];
+  if (!modes.includes(permissionMode)) {
     throw Object.assign(new Error('유효한 권한 모드를 선택해 주세요.'), { statusCode: 400 });
   }
+  if (permissionMode === 'auto') return ['--permission-mode', 'auto'];
   if (permissionMode === 'workspace_auto') {
     return agent === 'Codex'
       ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"']

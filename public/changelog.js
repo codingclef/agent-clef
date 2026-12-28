@@ -3,7 +3,7 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
-    version: '0.9.0',
+    version: '0.10.0',
     date: '2026-12-28',
     changes: [
       {
@@ -17,6 +17,24 @@ window.AGENTCLEF_CHANGELOG = [
         ko: '터미널에서 직접 시작한 Antigravity CLI 대화도 조회 전용 카드로 표시',
         ja: 'ターミナルで直接始めたAntigravity CLIの会話も閲覧専用カードで表示',
         en: 'Antigravity CLI conversations started in a terminal also appear, as view-only cards',
+      },
+    ],
+  },
+  {
+    version: '0.9.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '최근 대화에 ‘크게 보기’를 추가해, 최근 50개 메시지를 줄바꿈까지 살린 전문으로 표시',
+        ja: '最近の会話に「大きく表示」を追加し、直近50件のメッセージを改行もそのまま全文で表示',
+        en: 'Recent Conversation has an Expand button that shows up to 50 recent messages in full, with line breaks',
+      },
+      {
+        type: 'add',
+        ko: '후속 지시에서 작업이 쓰던 모델과 추론을 이어 사용. 권한은 읽기 전용만 자동으로 이어받고, 더 넓은 권한은 직접 고를 때만 적용',
+        ja: '追加指示で、作業が使っていたモデルと推論を引き継ぎ。権限は読み取り専用のみ自動で引き継ぎ、より広い権限は自分で選んだときだけ適用',
+        en: 'Follow-ups keep the model and effort a task was using. Only read-only permission carries over by itself; wider permissions apply only when you pick them',
       },
     ],
   },

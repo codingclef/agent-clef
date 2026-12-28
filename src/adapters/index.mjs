@@ -1,10 +1,10 @@
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { DAY_MS } from './utils.mjs';
-import { fetchCodexTasks } from './codex.mjs';
-import { fetchClaudeTasks } from './claude.mjs';
-import { fetchAntigravityTasks } from './antigravity.mjs';
+import { DAY_MS, fullTurn } from './utils.mjs';
+import { fetchCodexTasks, readCodexConversation } from './codex.mjs';
+import { fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
+import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
 
 const AGY_HOME = path.join(os.homedir(), '.gemini', 'antigravity-cli');
 
@@ -122,6 +122,19 @@ export async function collectAllTasks({ lookbackDays = 14 } = {}) {
       },
     },
   };
+}
+
+const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };
+
+/** Recent messages of a collected task in full: { turns, failed, partial }. */
+export function readConversation(task) {
+  const file = task[Symbol.for('clef.transcript')];
+  const read = file ? readers[task.agent](file) : { turns: [], failed: null };
+  if (read.failed || read.turns.length) return read;
+  // A session that has just started, or a scheduled one no longer listed, is known only by its run.
+  const run = task.liveRun;
+  const turns = run ? [fullTurn('user', run.prompt, run.startedAt), fullTurn('assistant', run.lastMessage, run.endedAt)] : [];
+  return { turns: turns.filter(Boolean), failed: null };
 }
 
 export function applyTaskMeta(task, store) {

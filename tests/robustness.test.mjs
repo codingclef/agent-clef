@@ -454,3 +454,52 @@ test('bulk acknowledgements outlive process-local run details but never suppress
     assert.equal(task.reviewKey, undefined);
   }
 });
+
+test('a conversation is read by task ID only, and a failed read is not an empty one', { skip: process.getuid?.() === 0 }, async t => {
+  const dir = copyApp(t);
+  const folder = path.join(dir, '.claude', 'projects', 'demo');
+  fs.mkdirSync(folder, { recursive: true });
+  const long = '첫 줄\n\n  둘째 줄 ' + '가'.repeat(400);
+  const lines = [
+    { type: 'user', message: { content: '질문' } },
+    { type: 'assistant', message: { content: [{ type: 'text', text: long }] } },
+  ].map(r => JSON.stringify(r)).join('\n');
+  for (const id of ['plain', 'planned']) fs.writeFileSync(path.join(folder, id + '.jsonl'), lines);
+  fs.writeFileSync(path.join(folder, 'quiet.jsonl'), JSON.stringify({ type: 'custom-title', customTitle: 'Quiet' }));
+  fs.writeFileSync(path.join(dir, 'secret.jsonl'), lines);
+  fs.mkdirSync(path.join(dir, 'data'));
+  const store = path.join(dir, 'data', 'store.json');
+  fs.writeFileSync(store, JSON.stringify({ taskMeta: { 'claude:planned': { origin: 'agent-clef', scheduleRunId: 'r1' } } }));
+  const { port } = await startServer(t, dir);
+  const request = async (id, query = '') => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/tasks/${encodeURIComponent(id)}/conversation${query}`);
+    return { status: res.status, ...(await res.json()) };
+  };
+  const state = async () => (await fetch(`http://127.0.0.1:${port}/api/state`)).json();
+  const listed = await state();
+  assert.ok(listed.tasks.find(x => x.id === 'claude:plain').recentTurns[1].text.length <= 280, 'the list stays short');
+
+  for (const id of ['claude:plain', 'claude:planned']) {
+    const { status, turns } = await request(id);
+    assert.equal(status, 200);
+    assert.deepEqual(turns.map(x => [x.role, x.text]), [['user', '질문'], ['assistant', long]], id);
+  }
+  assert.deepEqual(await request('claude:quiet'), { status: 200, turns: [], partial: false });
+  for (const id of ['claude:none', '../secret', 'claude:../../../secret']) {
+    assert.equal((await request(id, '?file=' + encodeURIComponent(path.join(dir, 'secret.jsonl')))).status, 404, id);
+  }
+
+  fs.chmodSync(path.join(folder, 'plain.jsonl'), 0o000);
+  const denied = await request('claude:plain');
+  assert.deepEqual([denied.status, denied.code, denied.turns], [500, 'unreadable', undefined]);
+  fs.rmSync(path.join(folder, 'planned.jsonl'));
+  assert.equal((await request('claude:planned')).status, 500, 'a deleted record is not an empty conversation');
+
+  // With damaged metadata the dashboard hides content, because any session may be a scheduled one.
+  fs.writeFileSync(store, '{bad');
+  fs.writeFileSync(store + '.bak', '{bad');
+  fs.chmodSync(store, 0o000);
+  assert.equal((await state()).settings.readOnly, true);
+  assert.equal((await request('claude:quiet')).status, 503);
+  fs.chmodSync(store, 0o600);
+});

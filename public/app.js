@@ -99,6 +99,38 @@ function getModelPanelAgent(modelSelectId) {
   return modelSelectId === 'drawer-model' ? getModelPanelTask(modelSelectId)?.agent : state.newTaskAgent;
 }
 
+// What the task in the details last ran with: our own last run, otherwise its transcript.
+function usedSettings(task) {
+  if (task.liveRun) return task.liveRun;
+  return task.lastSettings ? { ...task.lastSettings, recorded: true } : {};
+}
+
+const keptLabel = (text, kept) => (kept ? `${text} ${t('kept_suffix')}` : text);
+
+const PERMISSION_LABELS = {
+  default: 'perm_short_default', auto: 'perm_short_cli_auto', workspace_auto: 'perm_short_auto', readonly: 'perm_short_readonly',
+};
+
+function renderPermissionOptions(value) {
+  const used = state.drawerUsed.permissionMode;
+  const modes = Object.keys(PERMISSION_LABELS).filter((mode) => mode !== 'auto' || used === 'auto');
+  const select = document.getElementById('drawer-permission-mode');
+  select.innerHTML = modes.map((mode) =>
+    `<option value="${mode}">${escapeHtml(keptLabel(t(PERMISSION_LABELS[mode]), mode !== 'default' && mode === used))}</option>`).join('');
+  select.value = value;
+  renderPermissionNote();
+}
+
+// Wider permissions are never continued silently: the note names them and the user picks.
+function renderPermissionNote() {
+  const used = state.drawerUsed.permissionMode;
+  const show = ['auto', 'workspace_auto'].includes(used) &&
+    document.getElementById('drawer-permission-mode').value === 'default';
+  const note = document.getElementById('drawer-permission-note');
+  note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  note.classList.toggle('hidden', !show);
+}
+
 async function loadModelCatalog(agent, { refresh = false } = {}) {
   if (!FALLBACK_MODELS[agent]) return;
   const before = getModelCatalog(agent);
@@ -146,7 +178,8 @@ function renderEffortOptions({ agent, model, effortSelect, compact, wanted }) {
     ...efforts.map((e) => {
       const text = compact && e === 'xhigh' ? e : effortLabel(e);
       const mark = !compact && known?.defaultEffort === e ? ` · ${t('effort_model_default')}` : '';
-      return `<option value="${escapeHtml(e)}">${escapeHtml(prefix + text + mark)}</option>`;
+      const kept = compact && e === state.drawerUsed.reasoningEffort;
+      return `<option value="${escapeHtml(e)}">${escapeHtml(keptLabel(prefix + text + mark, kept))}</option>`;
     }),
   ].join('');
   effortSelect.disabled = !efforts.length;
@@ -171,7 +204,8 @@ function renderModelNote(modelSelectId, warning = null) {
     lines.push(`<div class="model-note-warn">${escapeHtml(text)}</div>`);
   }
   const model = readModelControlValue(modelSelectId, customInputId);
-  if (status === 'ok' && model && model === getModelPanelTask(modelSelectId)?.liveRun?.model &&
+  const earlier = compact ? [getModelPanelTask(modelSelectId)?.liveRun?.model, state.drawerUsed.model] : [];
+  if (status === 'ok' && model && earlier.includes(model) &&
       !findListedModel(models, model)) {
     lines.push(`<div class="model-note-warn">${escapeHtml(t('model_note_previous_missing', { model }))}</div>`);
   }
@@ -254,22 +288,25 @@ function populateAgentModelControls({
 
   const typing = preserveValue && modelSelect.value === '__custom__' &&
     (!customInput.value.trim() || document.activeElement === customInput);
-  const prevModel = preserveValue ? readModelControlValue(modelSelectId, customInputId) : previousRun?.model || '';
+  let prevModel = preserveValue ? readModelControlValue(modelSelectId, customInputId) : previousRun?.model || '';
   const prevEffort = preserveValue ? effortSelect.value : previousRun?.reasoningEffort || '';
 
   const { status, models: listed } = getModelCatalog(agent);
   const models = [...(listed.length ? listed : FALLBACK_MODELS[agent] || [])];
-  // Until the list arrives we cannot say the earlier model is missing from it.
-  if (status === 'loading' && prevModel && !typing && !models.some((m) => m.value === prevModel)) {
-    models.push({ value: prevModel, label: prevModel });
-  }
+  const used = compact ? state.drawerUsed : {};
+  // Transcripts hold full IDs, the list mostly aliases.
+  if (used.recorded && !typing && prevModel === used.model) prevModel = findListedModel(models, prevModel)?.value || prevModel;
+  // Without a current list we cannot say an earlier model is missing from it.
+  const unlisted = [status === 'loading' && !typing && prevModel, status !== 'ok' && used.model];
+  for (const id of unlisted) if (id && !findListedModel(models, id)) models.push({ value: id, label: id });
 
+  const kept = used.model && findListedModel(models, used.model);
   const prefix = compact ? `${t('model_short_prefix')}: ` : '';
   modelSelect.innerHTML = [
     `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
     ...models.map((m) => {
       const text = prefix + m.label + (!compact && m.detail ? ` · ${m.detail}` : '');
-      return `<option value="${escapeHtml(m.value)}">${escapeHtml(text)}</option>`;
+      return `<option value="${escapeHtml(m.value)}">${escapeHtml(keptLabel(text, m === kept))}</option>`;
     }),
     `<option value="__custom__">${escapeHtml(t('opt_custom_model'))}</option>`,
   ].join('');
@@ -303,6 +340,7 @@ const state = {
   epics: [],
   knownRepos: [],
   schedules: false,
+  drawerUsed: {}, // set when the details open, so live updates do not change the choices
   adapters: {},
   system: null,
   setup: null,
@@ -1571,6 +1609,30 @@ function renderApproval(task) {
   }
 }
 
+// The last few turns, shortened. Without any, the full record may still hold a conversation: tool
+// output can fill the part the preview is made from, and a new task has no record yet.
+function renderTimeline(task) {
+  const timelineEl = document.getElementById('drawer-timeline');
+  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
+  document.getElementById('drawer-timeline-count').textContent = turns.length ? t('timeline_count', { n: turns.length }) : '';
+  timelineEl.innerHTML = turns.length === 0
+    ? `<span class="timeline-empty">${t('timeline_empty')}</span>`
+    : turns
+      .map(
+        (turn) => `
+        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+          <div class="timeline-turn-meta">
+            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <span class="mono">${escapeHtml(turn.time || '')}</span>
+          </div>
+          <div>${escapeHtml(turn.text)}</div>
+        </div>
+      `
+      )
+      .join('');
+  timelineEl.scrollTop = timelineEl.scrollHeight;
+}
+
 let detailRequest = 0;
 function renderDrawerDynamic(task, detailed = false) {
   if (task.scheduleRunId && !detailed) {
@@ -1612,28 +1674,7 @@ function renderDrawerDynamic(task, detailed = false) {
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
 
-  // Recent conversation mini-timeline (last 3~5 turns)
-  const timelineSec = document.getElementById('drawer-timeline-section');
-  const timelineEl = document.getElementById('drawer-timeline');
-  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
-  timelineSec.classList.toggle('hidden', turns.length === 0);
-  if (turns.length > 0) {
-    document.getElementById('drawer-timeline-count').textContent = t('timeline_count', { n: turns.length });
-    timelineEl.innerHTML = turns
-      .map(
-        (turn) => `
-        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
-          <div class="timeline-turn-meta">
-            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
-            <span class="mono">${escapeHtml(turn.time || '')}</span>
-          </div>
-          <div>${escapeHtml(turn.text)}</div>
-        </div>
-      `
-      )
-      .join('');
-    timelineEl.scrollTop = timelineEl.scrollHeight;
-  }
+  renderTimeline(task);
 
   // Follow-up prompt UI
   const cli = state.adapters?.Gemini?.cli;
@@ -1854,8 +1895,8 @@ async function openDrawer(taskId) {
 
   if (isDifferentTask) {
     setExternalConfirm(null);
-    document.getElementById('drawer-permission-mode').value =
-      task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
+    state.drawerUsed = usedSettings(task);
+    renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
     document.getElementById('drawer-prompt-input').value = '';
     state.drawerImages = [];
@@ -1863,7 +1904,7 @@ async function openDrawer(taskId) {
     if (task.agent === 'Codex' || task.agent === 'Claude') {
       populateAgentModelControls({
         agent: task.agent,
-        previousRun: task.liveRun,
+        previousRun: state.drawerUsed,
         modelSelectId: 'drawer-model',
         customInputId: 'drawer-model-custom',
         effortSelectId: 'drawer-effort',
@@ -1893,29 +1934,6 @@ async function openDrawer(taskId) {
 
   // Managed Worktree cleanup button
   document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
-
-  // Recent conversation mini-timeline (last 3~5 turns)
-  const timelineSec = document.getElementById('drawer-timeline-section');
-  const timelineEl = document.getElementById('drawer-timeline');
-  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
-  timelineSec.classList.toggle('hidden', turns.length === 0);
-  if (turns.length > 0) {
-    document.getElementById('drawer-timeline-count').textContent = t('timeline_count', { n: turns.length });
-    timelineEl.innerHTML = turns
-      .map(
-        (turn) => `
-        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
-          <div class="timeline-turn-meta">
-            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
-            <span class="mono">${escapeHtml(turn.time || '')}</span>
-          </div>
-          <div>${escapeHtml(turn.text)}</div>
-        </div>
-      `
-      )
-      .join('');
-    timelineEl.scrollTop = timelineEl.scrollHeight;
-  }
 
   document.getElementById('drawer-backdrop').classList.remove('hidden');
   const drawerEl = document.getElementById('detail-drawer');
@@ -2004,6 +2022,71 @@ function closeVersionModal() {
   document.getElementById('version-backdrop').classList.add('hidden');
   document.getElementById('version-modal').classList.add('hidden');
   document.getElementById('btn-version').focus();
+}
+
+// The window shows what was loaded when it was opened or refreshed. Live updates leave it alone,
+// so the text does not move while it is being read.
+let conversation = null; // { id, agent, title, loaded }
+let conversationRequest = 0;
+
+function openConversation() {
+  const task = state.tasks.find((item) => item.id === state.selectedTaskId);
+  if (!task) return;
+  conversation = { id: task.id, agent: task.agent, title: task.title, loaded: false };
+  document.getElementById('conversation-subtitle').textContent = task.title;
+  document.getElementById('conversation-backdrop').classList.remove('hidden');
+  document.getElementById('conversation-modal').classList.remove('hidden');
+  document.getElementById('btn-close-conversation').focus();
+  loadConversation();
+}
+
+function closeConversation() {
+  conversation = null;
+  conversationRequest++;
+  document.getElementById('conversation-list').innerHTML = '';
+  document.getElementById('conversation-backdrop').classList.add('hidden');
+  document.getElementById('conversation-modal').classList.add('hidden');
+  document.getElementById('btn-open-conversation').focus();
+}
+
+async function loadConversation() {
+  const view = conversation;
+  if (!view) return;
+  const request = ++conversationRequest;
+  const listEl = document.getElementById('conversation-list');
+  // Once there is something to read, messages go below it instead of replacing it.
+  const say = (key) => {
+    const noteEl = document.getElementById('conversation-note');
+    noteEl.classList.toggle('hidden', !view.loaded || !key);
+    noteEl.textContent = view.loaded && key ? t(key) : '';
+    if (!view.loaded) listEl.innerHTML = `<div class="conversation-empty" role="status">${t(key)}</div>`;
+  };
+  say('conversation_loading');
+  let turns;
+  let partial;
+  try {
+    ({ turns, partial } = await api(`/api/tasks/${encodeURIComponent(view.id)}/conversation`));
+  } catch {
+    if (request === conversationRequest) say(view.loaded ? 'conversation_refresh_failed' : 'conversation_failed');
+    return;
+  }
+  // The window was closed, opened for another task or refreshed again in the meantime.
+  if (request !== conversationRequest) return;
+  view.loaded = turns.length > 0;
+  say(!view.loaded ? 'conversation_empty' : partial ? 'conversation_partial' : '');
+  document.getElementById('conversation-subtitle').textContent =
+    view.loaded ? `${view.title} · ${t('timeline_count', { n: turns.length })}` : view.title;
+  if (!view.loaded) return;
+  listEl.innerHTML = turns.map((turn) => `
+    <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+      <div class="timeline-turn-meta">
+        <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(view.agent)}`}</strong>
+        <span class="mono">${escapeHtml(turn.time || '')}</span>
+      </div>
+      <div class="conversation-text">${escapeHtml(turn.text)}</div>
+      ${turn.truncated ? `<div class="conversation-cut">${t('conversation_cut')}</div>` : ''}
+    </div>`).join('');
+  listEl.scrollTop = listEl.scrollHeight;
 }
 
 function openNewTaskModal() {
@@ -2411,7 +2494,10 @@ document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => 
   submitFollowUpPrompt();
 });
 
-document.getElementById('drawer-permission-mode').addEventListener('change', renderPromptHint);
+document.getElementById('drawer-permission-mode').addEventListener('change', () => {
+  renderPromptHint();
+  renderPermissionNote();
+});
 document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
 document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
@@ -2614,6 +2700,11 @@ document.getElementById('new-task-prompt').addEventListener('keydown', (e) => {
   }
 });
 
+document.getElementById('btn-open-conversation').addEventListener('click', openConversation);
+document.getElementById('btn-refresh-conversation').addEventListener('click', loadConversation);
+document.getElementById('btn-close-conversation').addEventListener('click', closeConversation);
+document.getElementById('conversation-backdrop').addEventListener('click', closeConversation);
+
 document.getElementById('btn-version').addEventListener('click', openVersionModal);
 document.getElementById('btn-close-version').addEventListener('click', closeVersionModal);
 document.getElementById('version-backdrop').addEventListener('click', closeVersionModal);
@@ -2704,6 +2795,7 @@ langSelect.addEventListener('change', (e) => {
     preserveValue: true,
   });
   renderBoard();
+  renderPermissionOptions(document.getElementById('drawer-permission-mode').value);
   if (state.selectedTaskId) {
     const cur = state.tasks.find((item) => item.id === state.selectedTaskId);
     if (cur) {

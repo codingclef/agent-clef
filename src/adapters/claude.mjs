@@ -10,6 +10,7 @@ import {
   openTurnStatus,
   readHeadLines,
   readTailRecords,
+  readFullTurns,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -17,6 +18,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
@@ -133,7 +135,7 @@ function withPlanText(content) {
     ? [block, { type: 'text', text: block.input.plan, isPlan: true }] : [block]));
 }
 
-function parseClaudeTranscript(filePath) {
+function parseClaudeTranscript(filePath, { worker = false } = {}) {
   const headLines = readHeadLines(filePath, 65536, 50);
   // Older versions wrote subagent turns into the parent transcript; look past them.
   const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj), want: 25 });
@@ -353,7 +355,74 @@ function parseClaudeTranscript(filePath) {
   return { cwd, gitBranch, parentId, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
-    lastUserPrompt, lastToolName, lastToolDetail, progress };
+    lastUserPrompt, lastToolName, lastToolDetail, progress,
+    lastSettings: worker ? null : readSettings(filePath, tail) };
+}
+
+// The dashboard's names for the modes it can continue. Modes it does not offer stay unnamed.
+const CLAUDE_MODES = { plan: 'readonly', acceptEdits: 'workspace_auto', auto: 'auto' };
+
+function readSettings(filePath, tail) {
+  const read = (records) => {
+    const settings = { model: '', reasoningEffort: '' };
+    const planExits = new Set();
+    for (const obj of records) if (isTurn(obj) && !obj.isSidechain) noteSettings(settings, obj, planExits);
+    return settings;
+  };
+  let settings = read(tail.records);
+  // The prompt that names the mode can lie before a long turn, outside of what was read.
+  if (settings.permissionMode === undefined && !tail.complete) {
+    const more = readTailRecords(filePath, { want: 1,
+      relevant: (obj) => obj.type === 'user' && !obj.isSidechain && typeof obj.permissionMode === 'string' });
+    if (more.found) settings = read(more.records);
+  }
+  return { ...settings, permissionMode: settings.permissionMode || '' };
+}
+
+function noteSettings(settings, obj, planExits) {
+  const content = Array.isArray(obj.message?.content) ? obj.message.content : [];
+  if (obj.type === 'assistant') {
+    // The CLI writes its own notices under the model name <synthetic>.
+    if (isSafeModelId(obj.message?.model)) {
+      settings.model = obj.message.model;
+      settings.reasoningEffort = isEffort(obj.effort) ? obj.effort : '';
+    }
+    for (const block of content) if (block?.type === 'tool_use' && block.name === 'ExitPlanMode') planExits.add(block.id);
+    return;
+  }
+  if (typeof obj.permissionMode === 'string') {
+    settings.permissionMode = Object.hasOwn(CLAUDE_MODES, obj.permissionMode) ? CLAUDE_MODES[obj.permissionMode] : '';
+  } else if (content.some((block) => block?.type === 'tool_result' && !block.is_error && planExits.has(block.tool_use_id))) {
+    // An approved plan ends plan mode, but the record does not say which mode follows.
+    settings.permissionMode = '';
+  }
+}
+
+function claudeMessages(obj) {
+  if (!isTurn(obj) || isBrokenTurn(obj) || obj.isApiErrorMessage) return [];
+  const content = obj.message?.content ?? obj.content;
+  if (obj.type === 'user') return isUserPrompt(obj) ? [{ role: 'user', text: promptText(content) }] : [];
+  return (Array.isArray(content) ? withPlanText(content) : [{ type: 'text', text: content }])
+    .filter((block) => block?.type === 'text' && block.text?.trim())
+    .map((block) => ({ role: 'assistant', text: block.text }));
+}
+
+export function readClaudeConversation(filePath) {
+  // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
+  // conversation, unless the file holds nothing else.
+  let ownTurns = false;
+  const read = (included) => readFullTurns(filePath, {
+    messages: (obj) => (included(obj) ? claudeMessages(obj) : []),
+    isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
+    isBroken: (obj) => included(obj) && (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))),
+  });
+  const main = read((obj) => {
+    if (obj.isSidechain) return false;
+    ownTurns ||= isTurn(obj);
+    return true;
+  });
+  const nothingFound = main.turns.length === 0 && (!main.failed || main.failed === 'format');
+  return nothingFound && !ownTurns ? read(() => true) : main;
 }
 
 /** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */
@@ -466,7 +535,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       }
       const files = found.filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
       for (const child of files) {
-        const detail = cachedByFile(child.path, parseClaudeTranscript);
+        const detail = cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true }));
         const childAge = now - child.mtimeMs;
         const phase = classifyClaude(detail, childAge, null, null);
         // A parent may finish before its background work. Only discount an
@@ -515,6 +584,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       prLinks: analysis.prLinks,
       lastUserPrompt: s.lastUserPrompt,
       recentTurns: s.recentTurns,
+      lastSettings: s.lastSettings,
       status,
       statusBasis: state.statusBasis || null,
       turnActive: Boolean(state.turnActive),
