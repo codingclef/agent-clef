@@ -571,3 +571,79 @@ test('a stopped server drops kept connections, finishes a running save and hands
   assert.match(seen, /"notifyMacOS":false/, 'the page follows changes of the next server');
   assert.match(seen, /종료 중 저장/, 'the save made during the stop is kept');
 });
+
+// Sends the start of a save; finish() sends the rest and returns the whole answer.
+async function halfSave(port, name) {
+  const body = Buffer.from(JSON.stringify({ name }));
+  const socket = net.connect(port, '127.0.0.1');
+  await once(socket, 'connect');
+  let reply = '';
+  socket.setEncoding('utf8').on('data', (d) => { reply += d; }).on('error', () => {});
+  const closed = new Promise((resolve) => socket.once('close', resolve));
+  socket.write(`POST /api/epics HTTP/1.1\r\nHost: localhost:${port}\r\nContent-Length: ${body.length}\r\n\r\n`);
+  let sent = 0;
+  const send = (count) => { socket.write(body.subarray(sent, sent += count)); };
+  send(5);
+  await sleep(200);
+  return { send, closed, finish: async () => { send(body.length); await closed; return reply; } };
+}
+const savedNames = (dir) => {
+  const file = path.join(dir, 'data', 'store.json');
+  return fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')).epics || []).map((e) => e.name) : [];
+};
+
+test('a stop signal repeated at once does not cut the stop short, a later one does', { timeout: 30000 }, async (t) => {
+  for (const [first, second] of [['SIGINT', 'SIGINT'], ['SIGTERM', 'SIGTERM'], ['SIGINT', 'SIGTERM']]) {
+    const dir = copyApp(t);
+    const { child, port } = await startServer(t, dir);
+    const save = await halfSave(port, '중복 신호');
+    const exited = once(child, 'exit');
+    child.kill(first);
+    await sleep(100); // npm passes the signal of the terminal on
+    child.kill(second);
+    await sleep(100);
+    assert.match(await save.finish(), /^HTTP\/1\.1 201 /, `${first} ${second}`);
+    assert.deepEqual(await exited, [0, null]);
+    assert.deepEqual(savedNames(dir), ['중복 신호']);
+    assert.equal(fs.existsSync(path.join(dir, 'data', 'schedules.lock')), false);
+  }
+
+  const { child, port } = await startServer(t, copyApp(t));
+  await halfSave(port, '기다리는 저장');
+  const exited = once(child, 'exit');
+  child.kill('SIGINT');
+  await sleep(1500);
+  assert.equal(child.exitCode ?? child.signalCode, null);
+  child.kill('SIGINT');
+  const end = await Promise.race([exited, sleep(2000, 'late', { ref: false })]);
+  assert.deepEqual(end, [null, 'SIGINT']);
+});
+
+test('stalled clients cannot hold a stopping server, but a body that still arrives is saved', { timeout: 40000 }, async (t) => {
+  const dir = copyApp(t);
+  fs.writeFileSync(path.join(dir, 'public', 'big.txt'), Buffer.alloc(64 * 1024 * 1024)); // more than the buffers hold
+  const { child, port } = await startServer(t, dir);
+  const stalled = await halfSave(port, '멈춘 저장');
+  const slow = await halfSave(port, '느린 저장');
+  const unread = net.connect(port, '127.0.0.1'); // asks for the file and reads nothing
+  t.after(() => unread.destroy());
+  await once(unread, 'connect');
+  unread.on('error', () => {}).pause();
+  unread.write(`GET /big.txt HTTP/1.1\r\nHost: localhost:${port}\r\n\r\n`);
+  await sleep(300);
+
+  const exited = once(child, 'exit');
+  const begin = Date.now();
+  child.kill('SIGTERM');
+  const cut = stalled.closed.then(() => Date.now() - begin);
+  for (let i = 0; i < 7; i++) {
+    await sleep(1000);
+    slow.send(1);
+  }
+  const waited = await Promise.race([cut, sleep(0, 'held')]);
+  assert.ok(waited > 4000 && waited < 7000, `the stalled save was cut after ${waited} ms`);
+  assert.match(await slow.finish(), /^HTTP\/1\.1 201 /);
+  const end = await Promise.race([exited, sleep(12000, 'late', { ref: false })]);
+  assert.deepEqual(end, [0, null]);
+  assert.deepEqual(savedNames(dir), ['느린 저장']);
+});

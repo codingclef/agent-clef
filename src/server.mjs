@@ -867,6 +867,21 @@ server.listen(PORT, '127.0.0.1', async () => {
   console.log(`  Press Ctrl+C to stop.\n`);
 });
 
+// A client that stopped sending its body or reading its answer would keep the server forever.
+// Local clients need milliseconds, stopping the CLIs takes about 3 seconds and launchd kills after 20.
+// A body that still arrives and a request still being worked on are never cut, so no save is lost.
+const STALL_LIMIT_MS = 5000;
+const progress = new WeakMap(); // response -> what its connection had moved at the last check
+function cutStalled() {
+  for (const res of openResponses) {
+    const { req } = res;
+    if (req.complete && !res.headersSent) continue;
+    const moved = [req.socket.bytesRead, req.socket.bytesWritten, req.complete].join();
+    if (progress.get(res) === moved) req.socket.destroy();
+    else progress.set(res, moved);
+  }
+}
+
 function closeServer() {
   closing = true;
   clearInterval(pollTimer);
@@ -884,8 +899,24 @@ function closeServer() {
     res.once('finish', () => { const { socket } = res.req; socket.end(() => socket.destroy()); });
   }
   for (const socket of sockets) if (!answering.has(socket)) socket.destroy();
+  setInterval(cutStalled, STALL_LIMIT_MS).unref();
+  cutStalled();
   modelCatalog.shutdown();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
-process.once('SIGTERM', closeServer);
-process.once('SIGINT', closeServer);
+
+// Ctrl+C under `npm start` arrives twice: from the terminal and, moments later, passed on by npm.
+const REPEAT_SIGNAL_MS = 1000;
+let stoppedAt;
+function onStopSignal(signal) {
+  if (!closing) {
+    console.log('\n  Stopping AgentClef. Press Ctrl+C again to stop right away.');
+    closeServer();
+    stoppedAt = performance.now();
+  } else if (performance.now() - stoppedAt > REPEAT_SIGNAL_MS) {
+    process.removeListener(signal, onStopSignal);
+    process.kill(process.pid, signal); // end as if the signal was never handled
+  }
+}
+process.on('SIGTERM', onStopSignal);
+process.on('SIGINT', onStopSignal);
