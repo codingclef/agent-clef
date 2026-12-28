@@ -1409,7 +1409,7 @@ body {
   border: 1px solid rgba(99, 102, 241, 0.45);
   border-radius: 9px;
   min-height: 35px;
-  padding: 5px 14px;
+  padding: 5px 6px 5px 14px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   font-size: 13px;
   font-weight: 600;
@@ -1432,7 +1432,6 @@ body {
 }
 
 .toast-with-action {
-  padding-right: 6px;
   border-color: var(--primary);
 }
 
@@ -1458,6 +1457,27 @@ body {
 
 .toast-undo-btn:hover {
   filter: brightness(1.12);
+}
+
+.toast-close-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 23px;
+  margin-left: -6px;
+  padding: 0 0 3px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.toast-close-btn:hover,
+.toast-close-btn:focus-visible {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.22);
 }
 
 @media (max-width: 960px) {
@@ -1672,6 +1692,6 @@ body {
 :root .toast.bulk-toast {
   width:310px; max-width:100%; justify-content:space-between;
   background:var(--surface-2); color:var(--text); border:1px solid var(--border);
-  padding:5px 14px; font-weight:400;
+  padding:5px 6px 5px 14px; font-weight:400;
 }
-.bulk-toast .toast-undo-btn { background:transparent; color:var(--primary); padding:0; }
+.bulk-toast .toast-undo-btn { background:transparent; color:var(--primary); padding:0; margin-left:auto; }
