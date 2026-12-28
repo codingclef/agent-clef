@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args.includes('--help')) { console.log('stdio://'); process.exit(0); }
 const note = line => fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(line) + '\\n');
-note({ pid: process.pid, args });
+note({ pid: process.pid, args, cwd: process.cwd() });
 const send = msg => console.log(JSON.stringify(msg));
 if (args[0] === 'exec') {
   if (process.env.FAKE_CODEX_OLD && args.includes('--ignore-rules')) {
@@ -65,6 +65,20 @@ function assertConfined(args) {
   assert.ok(args.includes('--ignore-rules'), args.join(' '));
   assert.ok(args.includes('sandbox_mode="read-only"'), args.join(' '));
 }
+
+test('a space at the end of a folder name picks that folder, and stray spaces are still forgiven', async () => {
+  const plain = path.join(dir, 'proj');
+  const spaced = plain + ' ';
+  const run = cwd => completed(onComplete =>
+    startNewTask({ agent: 'Codex', cwd, prompt: 'x', permissionMode: 'readonly' }, { onComplete }));
+  fs.mkdirSync(plain);
+  await run(spaced);
+  fs.mkdirSync(spaced);
+  await run(spaced);
+  await run(`  ${plain}  `);
+  assert.deepEqual(notes().filter(n => n.args).map(n => path.basename(n.cwd)), ['proj', 'proj ', 'proj']);
+  await assert.rejects(run('  '), { statusCode: 400 });
+});
 
 test('read-only Codex tasks and follow-ups ignore saved allow rules', async () => {
   assert.equal((await create('readonly')).status, 'done');

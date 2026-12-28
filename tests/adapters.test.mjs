@@ -24,6 +24,7 @@ import {
   isAllowedLocalRequest,
   isManagedWorktree,
   parseGitPorcelain,
+  pickFolder,
 } from '../src/system.mjs';
 import { applyGlobalRules, getSetupStatus, RULE_MARKER } from '../src/setup.mjs';
 import { buildLaunchAgentPlist } from '../scripts/autostart.mjs';
@@ -1180,4 +1181,26 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite'), rollout]);
   writeJsonl(path.join(homeDir, 'projects', 'demo', 'a.jsonl'), [{ type: 'custom-title', customTitle: 'T' }]);
   const { tasks: [task] } = await fetchClaudeTasks({ homeDir });
   assert.deepEqual(readConversation({ ...task, liveRun: { prompt: 'just sent' } }).turns.map((x) => x.text), ['just sent']);
+});
+
+test('the folder picker returns the exact path, opens once at a time and tells cancel from failure', async () => {
+  const calls = [];
+  const pick = () => pickFolder({ platform: 'darwin', run: (cmd, args, done) => { calls.push({ cmd, args, done }); } });
+  const both = [pick(), pick()];
+  assert.equal(calls.length, 1, 'a second request shares the open dialog');
+  assert.equal(calls[0].cmd, 'osascript');
+  assert.deepEqual(calls[0].args, ['-e', 'activate', '-e', 'POSIX path of (choose folder)']);
+  calls[0].done(null, '/Users/me/내 프로젝트/my repo /\n', '');
+  assert.deepEqual(await Promise.all(both), Array(2).fill('/Users/me/내 프로젝트/my repo '));
+
+  const root = pick();
+  calls[1].done(null, '/\n', '');
+  assert.equal(await root, '/');
+  const cancelled = pick();
+  calls[2].done(new Error('exit 1'), '', 'execution error: 사용자가 취소함. (-128)\n');
+  assert.equal(await cancelled, null);
+  const failed = pick();
+  calls[3].done(new Error('no display'), '', '');
+  await assert.rejects(failed, /no display/);
+  await assert.rejects(pickFolder({ platform: 'linux', run: () => assert.fail('no dialog') }), /macOS/);
 });

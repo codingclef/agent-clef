@@ -2103,6 +2103,7 @@ async function loadConversation() {
 function openNewTaskModal() {
   const repoSelect = document.getElementById('new-task-repo-select');
   const customInput = document.getElementById('new-task-cwd-custom');
+  const customRow = document.getElementById('new-task-cwd-row');
   const repos = state.knownRepos || [];
 
   repoSelect.innerHTML = [
@@ -2114,10 +2115,10 @@ function openNewTaskModal() {
 
   if (repos.length === 0) {
     repoSelect.value = '__custom__';
-    customInput.classList.remove('hidden');
+    customRow.classList.remove('hidden');
   } else {
     repoSelect.value = repos[0].cwd;
-    customInput.classList.add('hidden');
+    customRow.classList.add('hidden');
   }
   customInput.value = '';
 
@@ -2597,10 +2598,27 @@ document.getElementById('drawer-model-custom').addEventListener('change', () => 
 document.getElementById('drawer-effort').addEventListener('change', () => renderModelNote('drawer-model'));
 
 document.getElementById('new-task-repo-select').addEventListener('change', (e) => {
-  const customInput = document.getElementById('new-task-cwd-custom');
   const isCustom = e.target.value === '__custom__';
-  customInput.classList.toggle('hidden', !isCustom);
-  if (isCustom) customInput.focus();
+  document.getElementById('new-task-cwd-row').classList.toggle('hidden', !isCustom);
+  if (isCustom) document.getElementById('new-task-cwd-custom').focus();
+});
+
+document.getElementById('btn-pick-folder').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  const input = document.getElementById('new-task-cwd-custom');
+  const before = input.value;
+  btn.disabled = true;
+  try {
+    const { path } = await api('/api/pick-folder', { method: 'POST' });
+    // A path typed while the dialog was open is newer than the answer.
+    if (path && (!input.value || input.value === before)) input.value = path;
+  } catch {
+    showToast(t('toast_pick_folder_failed'));
+  } finally {
+    btn.disabled = false;
+    // Disabling the button dropped the focus. Leave it alone if the user has moved on.
+    if (document.activeElement === document.body && !input.closest('.hidden')) input.focus();
+  }
 });
 
 document.getElementById('new-task-worktree').addEventListener('change', (e) => {
@@ -2616,7 +2634,7 @@ async function submitNewTaskForm() {
   const repoSel = document.getElementById('new-task-repo-select').value;
   const cwd =
     repoSel === '__custom__'
-      ? document.getElementById('new-task-cwd-custom').value.trim()
+      ? document.getElementById('new-task-cwd-custom').value // the server settles spaces at the ends
       : repoSel;
   const useWorktree = document.getElementById('new-task-worktree').checked;
   const branchName = document.getElementById('new-task-branch').value.trim();
@@ -2632,7 +2650,7 @@ async function submitNewTaskForm() {
     return;
   }
 
-  if (!cwd) {
+  if (!cwd.trim()) {
     showToast(t('toast_need_cwd'));
     return;
   }

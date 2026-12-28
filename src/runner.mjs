@@ -284,12 +284,17 @@ function buildFinalPrompt(prompt, agent, imagePaths) {
   return `${prompt}\n\n[첨부 이미지 — Read 도구로 아래 로컬 이미지 파일을 확인해 주세요]\n${list}`;
 }
 
-function expandHome(inputPath) {
-  const p = String(inputPath || '').trim();
-  if (!p) return '';
+function expandHome(p) {
   if (p === '~') return os.homedir();
   if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
   return p;
+}
+
+/** The folder a path names. A space at either end counts only when such a folder exists. */
+export function resolveFolder(inputPath) {
+  const raw = String(inputPath || '');
+  const exact = expandHome(raw);
+  return raw.trim() && fs.existsSync(exact) ? exact : expandHome(raw.trim());
 }
 
 function execFileAsync(cmd, args, options = {}) {
@@ -835,7 +840,7 @@ export async function startNewTask(
 
   const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
-  const expandedCwd = expandHome(cwd);
+  const expandedCwd = resolveFolder(cwd);
   if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {
     const err = new Error('존재하는 작업 폴더 경로를 선택하거나 입력해 주세요.');
     err.statusCode = 400;

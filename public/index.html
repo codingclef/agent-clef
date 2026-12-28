@@ -355,7 +355,10 @@
       <div class="drawer-section">
         <label class="field-label" for="new-task-repo-select" data-i18n="label_repo_cwd">작업 폴더 (리포지토리)</label>
         <select id="new-task-repo-select" class="select-input"></select>
-        <input id="new-task-cwd-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="cwd_placeholder" placeholder="예: ~/workspace/my-repo" />
+        <div id="new-task-cwd-row" class="cwd-row hidden">
+          <input id="new-task-cwd-custom" type="text" class="text-input mono" aria-label="작업 폴더 경로" data-i18n-label="label_cwd_path" data-i18n-placeholder="cwd_placeholder" placeholder="예: ~/workspace/my-repo" />
+          <button type="button" id="btn-pick-folder" class="btn" data-i18n="btn_pick_folder">Finder에서 선택…</button>
+        </div>
       </div>
 
       <div class="drawer-section worktree-box">

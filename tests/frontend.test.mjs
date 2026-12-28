@@ -628,7 +628,7 @@ test('a new task needs a folder and branch, sends every option and keeps the for
   await page.choose('#new-task-permission', 'readonly');
   await page.click('#btn-submit-new-task');
   assertBody(posts()[0], {
-    agent: 'Claude', cwd: '~/work/x', useWorktree: true, branchName: 'feat/x', epicId: 'e1', prompt: 'do it',
+    agent: 'Claude', cwd: ' ~/work/x ', useWorktree: true, branchName: 'feat/x', epicId: 'e1', prompt: 'do it',
     permissionMode: 'readonly', model: 'my-model',
   });
   assert.match(page.text('#toast-container'), /no such folder/);
@@ -640,6 +640,51 @@ test('a new task needs a folder and branch, sends every option and keeps the for
   await page.click('#btn-new-task');
   assert.equal(page.$('#new-task-permission').value, 'default', 'permission is chosen again each time');
   assert.equal(page.$('#new-task-prompt').value, '');
+});
+
+test('a folder can be picked in Finder, and cancel or failure keeps what was typed', async (t) => {
+  const pick = 'POST /api/pick-folder';
+  const page = await openPage(t, { snapshot: snap([], { knownRepos: [{ cwd: '/w/a', repo: 'a', branch: 'main' }] }) });
+  const cwd = () => page.$('#new-task-cwd-custom').value;
+  await page.click('#btn-new-task');
+  assert.equal(page.isVisible('#btn-pick-folder'), false, 'a listed repository needs no path');
+  await page.choose('#new-task-repo-select', '__custom__');
+  await page.type('#new-task-cwd-custom', '~/typed');
+
+  page.routes[pick] = { path: null };
+  await page.click('#btn-pick-folder');
+  assert.equal(cwd(), '~/typed');
+  assert.equal(page.text('#toast-container'), '');
+
+  page.routes[pick] = new Error('no display');
+  await page.click('#btn-pick-folder');
+  assert.equal(cwd(), '~/typed');
+  assert.match(page.text('#toast-container'), /직접 입력/);
+
+  page.routes[pick] = () => {
+    assert.equal(page.$('#btn-pick-folder').disabled, true, 'waits for the open dialog');
+    return { path: '/Users/me/내 프로젝트/repo' };
+  };
+  await page.click('#btn-pick-folder');
+  assert.equal(page.$('#btn-pick-folder').disabled, false);
+  assert.equal(cwd(), '/Users/me/내 프로젝트/repo');
+
+  // Browsers drop the focus of a button that gets disabled.
+  page.routes[pick] = () => { page.document.focused = null; return { path: null }; };
+  await page.click('#btn-pick-folder');
+  assert.equal(page.document.activeElement, page.$('#new-task-cwd-custom'));
+  page.routes[pick] = () => { page.$('#new-task-prompt').focus(); return { path: null }; };
+  await page.click('#btn-pick-folder');
+  assert.equal(page.document.activeElement, page.$('#new-task-prompt'), 'the user has moved on');
+
+  page.routes[pick] = () => { page.$('#new-task-cwd-custom').value = '/typed/later'; return { path: '/picked' }; };
+  await page.click('#btn-pick-folder');
+  assert.equal(cwd(), '/typed/later', 'newer typing wins');
+  page.routes[pick] = () => { page.$('#new-task-cwd-custom').value = ''; return { path: '/Users/me/내 프로젝트/repo' }; };
+  await page.click('#btn-pick-folder');
+  await page.type('#new-task-prompt', 'go');
+  await page.click('#btn-submit-new-task');
+  assert.equal(page.sent('POST', '/api/tasks/new')[0].body.cwd, '/Users/me/내 프로젝트/repo');
 });
 
 test('changing language translates the page, keeps drafts and is remembered', async (t) => {
