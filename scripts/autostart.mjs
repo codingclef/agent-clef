@@ -128,60 +128,61 @@ function launchctl(...args) {
 function service() {
   const result = launchctl('list');
   if (result.status !== 0) throw new Error(`launchctl list: ${result.error || `exit code ${result.status}`}`);
-  const row = result.stdout.split('\n').map((line) => line.split('\t')).find((cells) => cells[2] === LABEL);
+  const rows = result.stdout.split('\n').map((line) => line.split('\t')).filter((cells) => cells.length > 2 && cells[2] !== 'Label');
+  // macOS always runs services of its own, so an empty list says nothing about this one.
+  if (rows.length === 0) throw new Error('launchctl list: no services were listed');
+  const row = rows.find((cells) => cells[2] === LABEL);
   return row ? { pid: /^\d+$/.test(row[0]) ? row[0] : null } : null;
 }
 
 const wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-// After a change, one failed listing is not the end: it is tried again for a second.
-function serviceAfterChange() {
+// Asks launchd after a change: { loaded: true | false }, or { unknown: why } after a second.
+function isLoaded() {
   for (let tries = 1; ; tries += 1) {
     try {
-      return service();
+      return { loaded: Boolean(service()) };
     } catch (err) {
-      if (tries === 5) throw err;
+      if (tries === 5) return { unknown: err.message };
       wait(200);
     }
   }
 }
 
 // load and unload can exit with 0 even though they failed, so launchd is asked afterwards.
-// Stopping may take a while, as the server ends its own processes first.
-function load(...flags) {
+// Returns {} if the service is loaded, { doubt } if load reported no error but that could not be
+// confirmed, or { error }, with `absent` if launchd says that the service is not loaded.
+function start(...flags) {
   const result = launchctl('load', ...flags, PLIST_PATH);
-  let loaded;
-  try {
-    loaded = Boolean(serviceAfterChange());
-  } catch (err) {
-    // The server may well be running, so its file must stay: err.unconfirmed tells install.
-    if (result.error || result.status !== 0) {
-      throw Object.assign(new Error(`launchctl load: ${result.error || `exit code ${result.status}`}\n     Whether it runs could not be checked (${err.message}), so the registration file was kept.\n     To remove it: npm run autostart:uninstall`), { unconfirmed: true });
-    }
-    console.log(`\n  ⚠️ launchctl reported no error, but whether the dashboard runs could not be confirmed (${err.message}).`);
-    return;
-  }
-  if (!loaded) throw new Error(`launchctl load: ${result.error || 'the service was not loaded'}`);
+  const { loaded, unknown } = isLoaded();
+  if (loaded) return {};
+  const error = result.error || (result.status !== 0 && `exit code ${result.status}`);
+  if (!error) return { doubt: unknown || 'launchctl list does not show it' };
+  return { error: `launchctl load: ${error}${unknown ? ` (${unknown})` : ''}`, absent: loaded === false };
 }
 
-function unload(...flags) {
-  const wasLoaded = Boolean(service()); // throws while the server still runs if launchd cannot be asked
+const startCommand = () => `To start it: launchctl load -w '${PLIST_PATH.replace(/'/g, "'\\''")}'`;
+
+// Starts the registered server again after a failure, and says how that went.
+function startAgain(...flags) {
+  const { error, doubt } = start(...flags);
+  if (!error && !doubt) return '\n     The dashboard was started again.';
+  return `\n     The dashboard may not be running now. ${error || doubt}\n     ${startCommand()}`;
+}
+
+// Returns once the service is gone. Otherwise throws, and does not silently leave the server off.
+// Stopping may take a while, as the server ends its own processes first.
+function stop(...flags) {
+  const wasLoaded = Boolean(service()); // throws before anything changes if launchd cannot be asked
   const result = launchctl('unload', ...flags, PLIST_PATH);
   const deadline = Date.now() + (result.error ? 0 : 25000);
-  const stillLoaded = () => {
-    try {
-      return Boolean(serviceAfterChange());
-    } catch (err) {
-      // The caller stops here, so do not leave the server off.
-      if (wasLoaded) {
-        launchctl('load', ...flags, PLIST_PATH);
-        err.message += '\n     macOS was asked to start the dashboard again. To check: npm run autostart:status';
-      }
-      throw err;
+  while (true) {
+    const { loaded, unknown } = isLoaded();
+    if (unknown) throw new Error(`${unknown}${wasLoaded ? startAgain(...flags) : ''}`);
+    if (!loaded) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`launchctl unload: ${result.error || `the service is still loaded. It may still stop later.\n     ${startCommand()}`}`);
     }
-  };
-  while (stillLoaded()) {
-    if (Date.now() >= deadline) throw new Error(`launchctl unload: ${result.error || 'the service is still loaded'}`);
     wait(200);
   }
 }
@@ -199,33 +200,48 @@ function install() {
   const replacement = prepareReplace(PLIST_PATH, prev, next);
   if (prev !== null) {
     try {
-      unload();
+      stop();
     } catch (err) {
       replacement.discard();
       throw err;
     }
   }
-  let replaced = false;
+  let result;
   try {
     replacement.commit();
-    replaced = true;
-    load('-w');
+    result = start('-w');
   } catch (err) {
-    if (err.unconfirmed) throw err; // removing the file could leave a server running without it
-    // Go back to how it was. Otherwise a failed registration would still start at next login.
-    try {
-      if (replaced && prev === null) fs.rmSync(PLIST_PATH, { force: true });
-      else if (replaced) replaceFile(PLIST_PATH, next, prev);
-      if (wasLoaded) load();
-    } catch (undo) {
-      err.message += `\n     The previous registration could not be fully restored: ${undo.message}`;
-    }
-    throw err;
+    throw new Error(`${err.message}${wasLoaded ? startAgain() : ''}`);
   }
-  console.log(`\n  ✅ AgentClef 로그인 시 자동 실행이 등록되었습니다.`);
+  if (result.error) throw new Error(`${result.error}${undoInstall({ prev, next, wasLoaded, absent: result.absent })}`);
+  if (result.doubt) {
+    console.log('\n  ⚠️ 자동 실행 등록 파일을 저장했지만, 대시보드가 실행 중인지는 확인하지 못했습니다.');
+    console.log(`     - 이유:  ${result.doubt}`);
+    console.log('     - 확인:  npm run autostart:status');
+  } else {
+    console.log(`\n  ✅ AgentClef 로그인 시 자동 실행이 등록되었습니다.`);
+  }
   console.log(`     - Plist: ${PLIST_PATH}`);
   console.log(`     - Log:   ${LOG_PATH}`);
   console.log(`     - URL:   http://localhost:${process.env.PORT || 4173}\n`);
+}
+
+// Goes back to how it was, as a failed registration would still start at the next login.
+// Returns what to tell. A new file is only deleted if launchd says that nothing runs from it.
+function undoInstall({ prev, next, wasLoaded, absent }) {
+  try {
+    if (prev !== null) {
+      replaceFile(PLIST_PATH, next, prev);
+      return `\n     The previous registration file was restored.${wasLoaded ? startAgain() : ''}`;
+    }
+    if (absent) {
+      fs.rmSync(PLIST_PATH, { force: true });
+      return '';
+    }
+    return `\n     Whether it runs could not be checked, so the registration file was kept.\n     To remove it: npm run autostart:uninstall`;
+  } catch (err) {
+    return `\n     The previous registration could not be restored: ${err.message}${wasLoaded ? `\n     The dashboard may not be running now. ${startCommand()}` : ''}`;
+  }
 }
 
 // Also releases a registration of another folder: that folder may be gone already, and this
@@ -247,7 +263,7 @@ function uninstall({ ownOnly }) {
     return;
   }
   fs.accessSync(path.dirname(PLIST_PATH), fs.constants.W_OK); // or the file would outlive the server
-  unload('-w'); // throws if it still runs, so that the file is not deleted under a running server
+  stop('-w'); // throws if it still runs, so that the file is not deleted under a running server
   fs.unlinkSync(PLIST_PATH);
   console.log(`\n  🗑️ AgentClef 자동 실행 등록을 해제했습니다 (${PLIST_PATH}).`);
   if (error) console.log(`     - 어느 폴더의 등록이었는지는 확인하지 못했습니다: ${error}`);
@@ -281,17 +297,21 @@ function main() {
     if (state === 'none' && service()) console.log('orphan');
     else console.log(state === 'current' ? `${state} ${port}` : state);
   } else if (action === 'loaded' || action === 'serving') { // 0 yes, 1 no, 2 cannot tell
+    // If launchd cannot be asked and there is no file either, there is no server to warn about.
+    const cannotTell = action === 'loaded' && !fs.existsSync(PLIST_PATH) ? 1 : 2;
     try {
       process.exitCode = (action === 'loaded' ? service() : serving(process.argv[3])) ? 0 : 1;
     } catch {
-      process.exitCode = 2;
+      process.exitCode = cannotTell;
     }
   } else if (action === 'preview') {
     preview();
   } else if (action === 'restart') {
     // Runs updated code without touching the registration. No -w: a disabled one stays disabled.
-    unload();
-    load();
+    stop();
+    const { error, doubt } = start();
+    if (error) throw new Error(`${error}\n     The dashboard may not be running now. ${startCommand()}`);
+    if (doubt) console.log(`  ⚠️ Whether the dashboard runs could not be confirmed: ${doubt}`);
   } else if (action === 'install') {
     install();
   } else if (action === 'uninstall') {

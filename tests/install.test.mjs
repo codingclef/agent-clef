@@ -17,12 +17,14 @@ const noPty = !which('python3') && 'python3 is needed to open a terminal';
 const windows = process.platform === 'win32';
 // Remembers whether the service is loaded. FAIL=load,unload makes those fail the way the real
 // ones do: a message, but exit code 0. FAIL=list fails to list the services, FAIL=list-after-load
-// (or -unload) only right after that. PID stands for the process launchd started.
+// (or -unload) only right after that. empty and empty-after-load print an empty list instead, and
+// load-once fails only the first load. PID stands for the process launchd started.
 const LAUNCHCTL = `#!/bin/sh
 state="$HOME/loaded"
 if [ "$1" = list ]; then
   last=$(tail -n 1 "$HOME/calls.log" 2>/dev/null | cut -d ' ' -f 2)
   case ",$FAIL," in *,list,*|*",list-after-$last,"*) echo 'list failed' >&2; exit 1 ;; esac
+  case ",$FAIL," in *,empty,*|*",empty-after-$last,"*) exit 0 ;; esac
   if [ -n "$2" ]; then
     [ -f "$state" ] || { echo 'Could not find service' >&2; exit 113; }
     echo "\\"PID\\" = \${FAKE_PID:-1};"
@@ -34,6 +36,7 @@ if [ "$1" = list ]; then
 fi
 echo "launchctl $*" >> "$HOME/calls.log"
 case ",$FAIL," in *",$1,"*) echo "$1 failed: 5: Input/output error" >&2; exit 0 ;; esac
+case ",$FAIL, $1" in *,load-once,*" load") [ -f "$HOME/failed" ] || { touch "$HOME/failed"; echo "$1 failed: 37: Operation already in progress" >&2; exit 0; } ;; esac
 case "$1" in
   load) touch "$state" ;;
   unload) [ -f "$state" ] || { echo 'Unload failed: 113' >&2; exit 113; }; rm "$state" ;;
@@ -92,7 +95,8 @@ function sandbox(t) {
       const command = clone ? ['bash', script] : ['bash', '-c', 'cat "$0" | bash', script];
       return run(answers ? ['python3', '-c', PTY, answers.join(','), ...command] : command, { cwd: base, env: { ...env, ...vars } });
     },
-    npm: (script, cwd, vars = {}) => run(['npm', 'run', script], { cwd, env: { ...env, ...vars } }),
+    npm: (script, cwd, vars = {}) => run(['npm', 'run', script], { cwd, env: { ...env, PORT: '4998', ...vars } }), // never the real dashboard's port
+    forgetCalls: () => fs.rmSync(path.join(home, 'calls.log'), { force: true }),
     loaded: () => fs.existsSync(path.join(home, 'loaded')),
   };
 }
@@ -362,7 +366,8 @@ describe('install.sh', { concurrency: 4 }, () => {
     assert.ok(box.loaded());
     assert.ok(fs.existsSync(box.plist), out);
     assert.equal(code, 0, out);
-    assert.match(out, /could not be confirmed/);
+    assert.match(out, /확인하지 못했습니다/);
+    assert.doesNotMatch(out, /✅|등록되었습니다/);
 
     // With an error from load as well it is no success, but the file still stays.
     const other = sandbox(t);
@@ -370,6 +375,60 @@ describe('install.sh', { concurrency: 4 }, () => {
     assert.notEqual(failed.code, 0);
     assert.match(failed.out, /load failed: 5[\s\S]*autostart:uninstall/);
     assert.ok(fs.existsSync(other.plist));
+  });
+
+  test('an empty service list is not taken as proof that nothing runs', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    const { code, out } = await box.npm('autostart:install', box.repo, { FAIL: 'empty-after-load' });
+    assert.ok(box.loaded());
+    assert.ok(fs.existsSync(box.plist), out);
+    assert.equal(code, 0, out);
+    assert.match(out, /확인하지 못했습니다/);
+
+    const down = await box.npm('autostart:uninstall', box.repo, { FAIL: 'unload,empty' });
+    assert.ok(box.loaded());
+    assert.ok(fs.existsSync(box.plist), down.out);
+    assert.notEqual(down.code, 0);
+  });
+
+  test('if the server may be left off, the reason and the command to start it are shown', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    for (const script of ['autostart:uninstall', 'autostart:install']) {
+      box.forgetCalls();
+      const { code, out } = await box.npm(script, box.repo, { FAIL: 'load,list-after-unload,list-after-load', PORT: '4999' });
+      assert.notEqual(code, 0, script);
+      assert.match(out, /may not be running/, script);
+      assert.match(out, /load failed: 5/);
+      assert.equal(fs.readFileSync(box.plist, 'utf8'), before, script);
+      // The printed command works, although the path has a quote in it.
+      assert.equal(box.loaded(), false);
+      const command = out.match(/To start it: (launchctl load .*)/)[1];
+      execFileSync('bash', ['-c', command], { env: box.env });
+      assert.ok(box.loaded(), command);
+    }
+  });
+
+  test('a failed change of port brings the previous registration back, even if unconfirmed', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    box.forgetCalls();
+    const { code, out } = await box.npm('autostart:install', box.repo, { FAIL: 'load-once,list-after-load', PORT: '4999' });
+    assert.notEqual(code, 0);
+    assert.match(out, /load failed: 37/);
+    assert.equal(fs.readFileSync(box.plist, 'utf8'), before);
+    assert.ok(box.loaded());
+  });
+
+  test('without a registration, a failed list does not tell to stop a server', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    const { code, out } = await box.install({ clone: true, vars: { FAIL: 'list', PORT: '4999' } });
+    assert.equal(code, 0, out);
+    assert.match(out, /Could not check the current registration/);
+    assert.doesNotMatch(out, /Stop it first|may still be running/);
+    assert.match(out, /npm start/);
   });
 
   test('a registration file that cannot be read is not said to belong to another folder', { skip: !mac }, async (t) => {
