@@ -81,6 +81,32 @@ test('a space at the end of a folder name picks that folder, and stray spaces ar
   await run(`  ${plain}  `);
   assert.deepEqual(notes().filter(n => n.args).map(n => path.basename(n.cwd)), ['proj', 'proj', 'proj ', 'proj']);
   await assert.rejects(run('  '), { statusCode: 400 });
+  for (const odd of [{ toString: 1 }, [plain], 1, null]) await assert.rejects(run(odd), { statusCode: 400 });
+
+  // A chosen folder that is gone does not become its neighbour.
+  fs.rmdirSync(spaced);
+  await assert.rejects(startNewTask({ agent: 'Codex', cwd: spaced, exactCwd: true, prompt: 'x' }), { statusCode: 400 });
+});
+
+test('a folder that vanishes during the check or cannot be entered is refused before anything starts', async t => {
+  const start = cwd => startNewTask({ agent: 'Codex', cwd, prompt: 'x', permissionMode: 'readonly' });
+  const gone = path.join(dir, 'gone');
+  fs.mkdirSync(gone);
+  const stat = fs.statSync;
+  t.after(() => { fs.statSync = stat; });
+  fs.statSync = (p, ...rest) => {
+    if (p === gone) fs.rmSync(gone, { recursive: true, force: true });
+    return stat(p, ...rest);
+  };
+  await assert.rejects(start(gone), { statusCode: 400 });
+  fs.statSync = stat;
+
+  if (process.getuid?.() === 0) return; // root may enter every folder
+  const locked = path.join(dir, 'locked');
+  fs.mkdirSync(locked, { mode: 0o000 });
+  t.after(() => fs.chmodSync(locked, 0o700));
+  await assert.rejects(start(locked), { statusCode: 400 });
+  assert.equal(starts().length, 0);
 });
 
 test('read-only Codex tasks and follow-ups ignore saved allow rules', async () => {

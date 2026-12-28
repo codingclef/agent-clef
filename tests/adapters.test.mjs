@@ -1020,6 +1020,18 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
   assert.match(titles.files, /^Fix it now/);
   assert.doesNotMatch(titles.only, /AGENTS|INSTRUCTIONS|rule/);
   assert.equal(tasks.find(item => item.rawId === 'rules').workers.length, 300);
+
+  // Sorting that much must not go through a temporary file, which a busy disk can hold up.
+  fs.writeFileSync(path.join(homeDir, 'sitecustomize.py'),
+    'import resource\nresource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))\n');
+  const { PYTHONPATH } = process.env;
+  t.after(() => { if (PYTHONPATH === undefined) delete process.env.PYTHONPATH; else process.env.PYTHONPATH = PYTHONPATH; });
+  process.env.PYTHONPATH = homeDir;
+  assert.throws(() => execFileSync('python3', ['-c', 'open(__import__("sys").argv[1], "w", 1).write("x\\n")',
+    path.join(homeDir, 'probe')], { stdio: 'ignore' }), 'no file can be written here');
+  const limited = await fetchCodexTasks({ homeDir });
+  assert.equal(limited.state, 'ok', JSON.stringify(limited.reasonCode));
+  assert.equal(limited.tasks.length, tasks.length);
 });
 
 // How each source records a prompt and a reply.

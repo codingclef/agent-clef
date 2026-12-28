@@ -712,7 +712,19 @@ test('a folder can be picked in Finder, and cancel or failure keeps what was typ
   await page.click('#btn-pick-folder');
   await page.type('#new-task-prompt', 'go');
   await page.click('#btn-submit-new-task');
-  assert.equal(page.sent('POST', '/api/tasks/new')[0].body.cwd, '/Users/me/내 프로젝트/repo');
+  const sent = () => page.sent('POST', '/api/tasks/new').at(-1).body;
+  assert.deepEqual([sent().cwd, sent().exactCwd], ['/Users/me/내 프로젝트/repo', true]);
+
+  // Only a chosen folder is taken literally. A typed path may carry stray spaces.
+  for (const [repo, typed, exact] of [['__custom__', '/typed ', undefined], ['/w/a', '', true]]) {
+    page.routes['POST /api/tasks/new'] = new Error('stay open');
+    if (!page.isVisible('#new-task-modal')) await page.click('#btn-new-task');
+    await page.choose('#new-task-repo-select', repo);
+    if (typed) await page.type('#new-task-cwd-custom', typed);
+    await page.type('#new-task-prompt', 'go');
+    await page.click('#btn-submit-new-task');
+    assert.deepEqual([sent().cwd, sent().exactCwd], [typed || repo, exact]);
+  }
 });
 
 test('changing language translates the page, keeps drafts and is remembered', async (t) => {

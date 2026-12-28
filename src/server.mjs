@@ -663,8 +663,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
       const agy = body.agent === 'Antigravity' ? await requireAgy() : undefined; // may wait, so before the check
-      const folder = resolveFolder(body.cwd); // the one the task would run in
-      if (fs.existsSync(folder) && scheduler.protectedTask({id:'',cwd:fs.realpathSync(folder)})) return sendJson(res,409,{error:'예약 실행 중'});
+      const folder = resolveFolder(body.cwd, { exact: body.exactCwd === true }); // the one the task would run in
+      if (folder && scheduler.protectedTask({id:'',cwd:folder})) return sendJson(res,409,{error:'예약 실행 중'});
       const run = await startNewTask(body, {
         agy,
         onSessionBound: (realTaskId, record) => {

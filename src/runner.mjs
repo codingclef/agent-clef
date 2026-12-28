@@ -290,12 +290,32 @@ function expandHome(p) {
   return p;
 }
 
-/** The folder a path names. A space at either end counts only when such a folder exists. */
-export function resolveFolder(inputPath) {
-  const raw = String(inputPath || '');
-  const exact = expandHome(raw);
-  const isFolder = raw.trim() && fs.existsSync(exact) && fs.statSync(exact).isDirectory();
-  return isFolder ? exact : expandHome(raw.trim());
+/** False also for a folder that disappears meanwhile. */
+function isFolder(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function canEnter(folder) {
+  try {
+    fs.accessSync(folder, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The folder a path names. In a typed path a space at either end counts only when such a folder
+ * exists. A chosen folder (`exact`) never turns into another one, even if it is gone by now.
+ */
+export function resolveFolder(inputPath, { exact = false } = {}) {
+  const raw = typeof inputPath === 'string' ? inputPath : '';
+  const folder = expandHome(raw);
+  return exact || (raw.trim() && isFolder(folder)) ? folder : expandHome(raw.trim());
 }
 
 function execFileAsync(cmd, args, options = {}) {
@@ -819,6 +839,7 @@ export async function startNewTask(
     agent,
     cwd,
     prompt,
+    exactCwd = false,
     title = '',
     epicId = null,
     useWorktree = false,
@@ -841,8 +862,8 @@ export async function startNewTask(
 
   const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
-  const expandedCwd = resolveFolder(cwd);
-  if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {
+  const expandedCwd = resolveFolder(cwd, { exact: exactCwd === true });
+  if (!expandedCwd || !isFolder(expandedCwd) || !canEnter(expandedCwd)) {
     const err = new Error('존재하는 작업 폴더 경로를 선택하거나 입력해 주세요.');
     err.statusCode = 400;
     throw err;

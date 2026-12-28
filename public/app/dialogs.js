@@ -198,6 +198,8 @@ function closeNewTaskModal() {
   document.getElementById('new-task-modal').classList.add('hidden');
 }
 
+let pickedFolder = null; // the last one Finder gave
+
 async function submitNewTaskForm() {
   const agy = state.newTaskAgent === 'Antigravity';
   const cli = state.adapters?.Gemini?.cli;
@@ -207,6 +209,8 @@ async function submitNewTaskForm() {
     repoSel === '__custom__'
       ? document.getElementById('new-task-cwd-custom').value // the server settles spaces at the ends
       : repoSel;
+  // A typed path may carry stray spaces, a chosen folder means exactly that one.
+  const exactCwd = repoSel !== '__custom__' || cwd === pickedFolder;
   const useWorktree = document.getElementById('new-task-worktree').checked;
   const branchName = document.getElementById('new-task-branch').value.trim();
   const title = document.getElementById('new-task-title').value.trim();
@@ -243,6 +247,7 @@ async function submitNewTaskForm() {
       body: JSON.stringify({
         agent,
         cwd,
+        ...(exactCwd && { exactCwd }),
         useWorktree,
         branchName,
         title,
@@ -332,7 +337,7 @@ export function initDialogs() {
     try {
       const { path } = await api('/api/pick-folder', { method: 'POST' });
       // A path typed while the dialog was open is newer than the answer.
-      if (path && (!input.value || input.value === before)) input.value = path;
+      if (path && (!input.value || input.value === before)) input.value = pickedFolder = path;
     } catch {
       showToast(t('toast_pick_folder_failed'));
     } finally {
