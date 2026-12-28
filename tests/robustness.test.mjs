@@ -43,7 +43,7 @@ async function startServer(t, dir) {
 
   const child = spawn(process.execPath, ['src/server.mjs'], {
     cwd: dir,
-    env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin' },
+    env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' },
   });
   let output = '';
   child.stdout.on('data', (d) => { output += d; });
@@ -81,6 +81,20 @@ function splitInside(text, char) {
   const at = buf.indexOf(Buffer.from(char)) + 1;
   return [buf.subarray(0, at), buf.subarray(at)];
 }
+
+test('servers started by tests never send real macOS notifications', async t => {
+  const folder = path.join(ROOT, 'tests');
+  for (const name of fs.readdirSync(folder).filter(n => n.endsWith('.test.mjs'))) {
+    const text = fs.readFileSync(path.join(folder, name), 'utf8');
+    const starts = text.match(/spawn\(process\.execPath,\s*\[[^\]]*'src\/server\.mjs'\]/g) || [];
+    const muted = text.match(/AGENTCLEF_NOTIFY:\s*'off'/g) || [];
+    assert.ok(muted.length >= starts.length, `${name} starts a server without AGENTCLEF_NOTIFY set to off`);
+  }
+  if (process.platform !== 'darwin') return; // elsewhere there is nothing to send
+  const { port } = await startServer(t, copyApp(t));
+  const res = await fetch(`http://127.0.0.1:${port}/api/notify/test`, { method: 'POST' });
+  assert.deepEqual(await res.json(), { sent: false, reason: 'disabled' });
+});
 
 test('malformed request targets get an error response and never stop the server', async (t) => {
   const { child, get } = await startServer(t, copyApp(t));

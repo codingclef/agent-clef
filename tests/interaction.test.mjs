@@ -361,7 +361,7 @@ async function startApp(t, env = {}, files = {}) {
   let child;
   const serve = () => {
     child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-      env: { HOME: dir, PORT: String(port), PATH: path.join(dir, 'bin') + ':/usr/bin:/bin', ...env } });
+      env: { HOME: dir, PORT: String(port), PATH: path.join(dir, 'bin') + ':/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off', ...env } });
   };
   const quit = async () => {
     if (child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
