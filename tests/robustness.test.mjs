@@ -98,9 +98,9 @@ test('the folder picker answers through the server, only for this page, and neve
   const bin = path.join(dir, 'bin');
   const at = (name) => path.join(dir, name);
   fs.mkdirSync(bin);
-  // Stands in for the macOS dialog on any system: notes that it opened, then waits for an answer.
+  // Stands in for the macOS dialog on any system: notes that it opened, then waits for an answer or for the folder to go.
   fs.writeFileSync(path.join(bin, 'osascript'),
-    `#!/bin/sh\necho $$ >> '${at('opened')}'\nwhile [ ! -f '${at('answer')}' ]; do sleep 0.05; done\ncat '${at('answer')}'\n`, { mode: 0o755 });
+    `#!/bin/sh\necho $$ >> '${at('opened')}'\nwhile [ ! -f '${at('answer')}' ]; do [ -f '${at('opened')}' ] || exit 1; sleep 0.05; done\ncat '${at('answer')}'\n`, { mode: 0o755 });
   fs.writeFileSync(at('mac.cjs'), "Object.defineProperty(process, 'platform', { value: 'darwin' });");
   const { child, port } = await startServer(t, dir, { args: ['--require', at('mac.cjs')], bin });
   const pick = (origin = `http://localhost:${port}`) => new Promise((resolve, reject) => {
@@ -128,7 +128,6 @@ test('the folder picker answers through the server, only for this page, and neve
   fs.rmSync(at('answer'));
   const unanswered = pick().catch(() => {});
   const dialog = await opened(2);
-  t.after(() => { try { process.kill(dialog, 'SIGKILL'); } catch { /* already closed */ } });
   child.kill('SIGTERM');
   assert.ok(await Promise.race([once(child, 'exit').then(() => true), sleep(10000, false, { ref: false })]), 'the server stops');
   await unanswered;

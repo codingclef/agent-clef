@@ -109,6 +109,9 @@ test('auto is a Claude permission; nothing here accepts a mode that skips approv
 });
 
 test('a resident process and a one-shot run get the same chosen options', { skip: process.platform === 'win32' }, async (t) => {
+  const before = process.env.PATH;
+  // Registered before the folder's own cleanup: the CLI runs in that folder.
+  t.after(async () => { process.env.PATH = before; await shutdown(); });
   const { dir } = write(t, 'package.json', [{ type: 'commonjs' }]);
   const log = path.join(dir, 'calls.log');
   fs.writeFileSync(path.join(dir, 'claude'), `#!${process.execPath}
@@ -122,9 +125,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
   if (msg.type === 'control_request') print({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
   if (msg.type === 'user') done();
 });`, { mode: 0o755 });
-  const before = process.env.PATH;
   process.env.PATH = dir + path.delimiter + before;
-  t.after(async () => { process.env.PATH = before; await shutdown(); });
   let n = 0;
   for (const owned of [true, false]) {
     for (const [permissionMode, flag] of [['default', null], ['auto', 'auto'], ['readonly', 'plan'], ['workspace_auto', 'acceptEdits']]) {
