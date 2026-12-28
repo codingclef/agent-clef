@@ -123,16 +123,62 @@ function readRules(file) {
     throw err;
   }
   const text = raw.toString('utf8');
-  if (!Buffer.from(text, 'utf8').equals(raw)) throw new Error(`Not valid UTF-8: ${file}`);
+  if (!Buffer.from(text, 'utf8').equals(raw)) {
+    throw Object.assign(new Error(`Not valid UTF-8: ${file}`), { hasRule: hasClefRule(text) });
+  }
   return text;
 }
 
-// Two agents may share one file through a symbolic link.
+// Where a symbolic link leads, even if the file there does not exist yet. Two agents may
+// share one file this way.
 function realFile(file) {
   try {
     return fs.realpathSync(file);
   } catch {
-    return file;
+    // Missing: follow the link by hand.
+  }
+  let real = file;
+  for (let hops = 0; hops < 40; hops += 1) {
+    let link;
+    try {
+      link = fs.readlinkSync(real);
+    } catch {
+      break; // not a link, or nothing there
+    }
+    real = path.resolve(realFile(path.dirname(real)), link);
+  }
+  return real;
+}
+
+/**
+ * Replaces a text file in one step: the old content stays complete until the new one is on
+ * disk. `prev` is what the caller read (null: no file). If the file has changed since then,
+ * nothing is written. Links stay links; permissions and extended attributes are kept.
+ */
+export function replaceFile(file, prev, next) {
+  const real = realFile(file);
+  const temp = path.join(path.dirname(real), `.${path.basename(real)}.agentclef-${process.pid}-${Date.now()}`);
+  try {
+    if (prev !== null) {
+      fs.accessSync(real, fs.constants.W_OK); // renaming would get around a read-only file
+      fs.copyFileSync(real, temp, fs.constants.COPYFILE_EXCL);
+      const [from, to] = [fs.statSync(real), fs.statSync(temp)];
+      if (from.uid !== to.uid || from.gid !== to.gid) fs.chownSync(temp, from.uid, from.gid);
+      if (from.mode !== fs.statSync(temp).mode) fs.chmodSync(temp, from.mode);
+    }
+    const fd = fs.openSync(temp, prev === null ? 'wx' : 'r+');
+    try {
+      fs.ftruncateSync(fd);
+      fs.writeFileSync(fd, next, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (readRules(real) !== prev) throw new Error(`Another program changed it meanwhile, try again: ${file}`);
+    fs.renameSync(temp, real);
+  } catch (err) {
+    fs.rmSync(temp, { force: true });
+    throw err;
   }
 }
 
@@ -152,7 +198,8 @@ export function previewGlobalRules({ homeDir = os.homedir() } = {}) {
         result.pending.push({ agent, rulePath, exists: content !== null });
       }
     } catch (err) {
-      result.failed.push({ agent, rulePath, error: err.message });
+      if (err.hasRule) result.configured.push({ agent, rulePath });
+      else result.failed.push({ agent, rulePath, error: err.message });
     }
   }
   return result;
@@ -171,17 +218,20 @@ export function applyGlobalRules({ homeDir = os.homedir(), lang = 'en' } = {}) {
   for (const { agent, detectDir, rulePath } of getAgentRuleTargets(homeDir)) {
     if (!fs.existsSync(detectDir)) continue;
     try {
-      const prev = readRules(rulePath) ?? '';
+      const prev = readRules(rulePath);
       if (hasClefRule(prev)) {
         skipped.push({ agent, rulePath });
         continue;
       }
       fs.mkdirSync(path.dirname(rulePath), { recursive: true });
-      const sep = prev.trim().length > 0 ? '\n\n' : '';
-      fs.writeFileSync(rulePath, `${prev.trimEnd()}${sep}${block}`, 'utf8');
+      // The existing text stays byte for byte, followed by one line break: a blank line, or
+      // just the end of a last line that had none. That is how removal can restore it.
+      const eol = /\r\n/.test(prev) ? '\r\n' : '\n';
+      replaceFile(rulePath, prev, `${prev || ''}${prev ? eol : ''}${block.replace(/\n/g, eol)}`);
       updated.push({ agent, rulePath });
     } catch (err) {
-      failed.push({ agent, rulePath, error: err.message });
+      if (err.hasRule) skipped.push({ agent, rulePath });
+      else failed.push({ agent, rulePath, error: err.message });
     }
   }
 
@@ -200,6 +250,7 @@ export function stripRuleBlocks(content) {
   const lines = content.split('\n'); // a CRLF file keeps its \r at the end of each line
   const text = lines.map((line) => line.replace(/\r$/, ''));
   const blank = (i) => i >= text.length || text[i].trim() === '';
+  const closes = (i, open) => /^ {0,3}(`{3,}|~{3,})\s*$/.test(text[i]) && text[i].trim().startsWith(open);
   const out = [];
   const kept = [];
   let removed = 0;
@@ -216,13 +267,17 @@ export function stripRuleBlocks(content) {
       removed += 1;
       reported = false;
       i += block.length - 1;
-      // Drop the one blank line that separated the block, never more of the user's own.
-      if (blank(i + 1)) {
-        if (out.length === 0) i += 1;
-        else if (out.at(-1).trim() === '') out.pop();
+      const atEnd = i + 1 >= lines.length || (i + 2 === lines.length && lines[i + 1] === '');
+      // Take back only the one line break that setup put before the block.
+      if (out.length === 0) {
+        if (blank(i + 1)) i += 1;
+      } else if (/^\r?$/.test(out.at(-1))) {
+        if (blank(i + 1)) out.pop();
+        if (i + 1 >= lines.length) out.push(''); // an editor dropped the final newline
+      } else if (atEnd) {
+        out.push(out.pop().replace(/\r$/, ''));
+        break;
       }
-      // The block ended the file: keep the final newline of the text before it.
-      if (i + 1 >= lines.length && out.length > 0) out.push('');
       continue;
     }
     const marker = RULE_MARKERS.some((m) => text[i].includes(m));
@@ -232,8 +287,9 @@ export function stripRuleBlocks(content) {
       kept.push(i + 1);
       reported = true;
     }
-    if (!fence && mark) fence = mark;
-    else if (fence && mark?.startsWith(fence) && text[i].trim() === mark) fence = '';
+    if (fence && closes(i, fence)) fence = '';
+    // A fence that is never closed does not count: setup may have added the block after it.
+    else if (!fence && mark && text.some((_, n) => n > i && closes(n, mark))) fence = mark;
     out.push(lines[i]);
   }
   return { content: removed > 0 ? out.join('\n') : content, removed, kept };
@@ -247,7 +303,7 @@ export function removeGlobalRules({ homeDir = os.homedir() } = {}) {
       const prev = readRules(rulePath);
       const next = stripRuleBlocks(prev ?? '');
       if (next.removed > 0) {
-        fs.writeFileSync(rulePath, next.content, 'utf8'); // writes through a symbolic link
+        replaceFile(rulePath, prev, next.content);
         result.removed.push({ agent, rulePath, empty: next.content.trim() === '' });
       }
       if (next.kept.length > 0) result.kept.push({ agent, rulePath, lines: next.kept });

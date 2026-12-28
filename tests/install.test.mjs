@@ -15,6 +15,22 @@ const mac = process.platform === 'darwin';
 const which = (name) => spawnSync('which', [name], { encoding: 'utf8' }).stdout.trim();
 const noPty = !which('python3') && 'python3 is needed to open a terminal';
 const windows = process.platform === 'win32';
+// Remembers whether the service is loaded. FAIL=load,unload makes those fail the way the real
+// ones do: a message, but exit code 0. PID stands for the process launchd started.
+const LAUNCHCTL = `#!/bin/sh
+state="$HOME/loaded"
+if [ "$1" = list ]; then
+  [ -f "$state" ] || { echo 'Could not find service' >&2; exit 113; }
+  echo "\\"PID\\" = \${FAKE_PID:-1};"
+  exit 0
+fi
+echo "launchctl $*" >> "$HOME/calls.log"
+case ",$FAIL," in *",$1,"*) echo "$1 failed: 5: Input/output error" >&2; exit 0 ;; esac
+case "$1" in
+  load) touch "$state" ;;
+  unload) [ -f "$state" ] || { echo 'Unload failed: 113' >&2; exit 113; }; rm "$state" ;;
+esac
+`;
 const MINE = '# My rules\n\n- keep this\n';
 
 // Gives the command its own terminal and answers each [y/N] question in turn.
@@ -42,14 +58,13 @@ function sandbox(t) {
   const repo = path.join(base, 'repo');
   const app = path.join(home, '.agentclef', 'app');
   for (const dir of [bin, path.join(home, '.codex'), path.join(home, '.claude')]) fs.mkdirSync(dir, { recursive: true });
-  for (const name of ['launchctl', 'open']) {
-    fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> "$HOME/calls.log"\n`, { mode: 0o755 });
-  }
+  fs.writeFileSync(path.join(bin, 'open'), '#!/bin/sh\necho "open $*" >> "$HOME/calls.log"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'launchctl'), LAUNCHCTL, { mode: 0o755 });
   for (const name of ['node', 'npm', 'git']) fs.symlinkSync(name === 'node' ? process.execPath : which(name), path.join(bin, name));
   fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), MINE);
 
   // Only what is listed here reaches the installer, so no real CODEX_HOME and the like.
-  const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin`, LANG: 'en_US.UTF-8', AGENTCLEF_REPO_URL: repo, GIT_CONFIG_NOSYSTEM: '1' };
+  const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin`, LANG: 'en_US.UTF-8', AGENTCLEF_REPO_URL: repo, GIT_CONFIG_NOSYSTEM: '1', FAKE_PID: String(process.pid) };
   for (const name of ['src', 'scripts', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(repo, name), { recursive: true });
   const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { env });
   git('init', '-q');
@@ -69,7 +84,8 @@ function sandbox(t) {
       const command = clone ? ['bash', script] : ['bash', '-c', 'cat "$0" | bash', script];
       return run(answers ? ['python3', '-c', PTY, answers.join(','), ...command] : command, { cwd: base, env: { ...env, ...vars } });
     },
-    npm: (script, cwd) => run(['npm', 'run', script], { cwd, env }),
+    npm: (script, cwd, vars = {}) => run(['npm', 'run', script], { cwd, env: { ...env, ...vars } }),
+    loaded: () => fs.existsSync(path.join(home, 'loaded')),
   };
 }
 
@@ -144,7 +160,7 @@ describe('install.sh', { concurrency: 4 }, () => {
       assert.equal(`${shown}\n`, fs.readFileSync(box.plist, 'utf8'), 'the preview is what gets written');
       assert.match(first.out, new RegExp(`is running at http://localhost:${PORT}`));
         assert.deepEqual(readRegistration({ plistPath: box.plist, projectRoot: app, port: '' }),
-          { state: 'current', server: path.join(app, 'src', 'server.mjs'), port: PORT });
+          { state: 'current', own: true, server: path.join(app, 'src', 'server.mjs'), port: PORT });
       }
 
       // No PORT this time: the registered one is kept.
@@ -201,7 +217,7 @@ describe('install.sh', { concurrency: 4 }, () => {
     await new Promise((resolve) => closed.close(resolve));
     const { code, out } = await box.install({ vars: { AGENTCLEF_AUTOSTART: 'yes', PORT } });
     assert.equal(code, 0, out);
-    assert.match(out, /does not respond yet/);
+    assert.match(out, /does not respond at/);
     assert.doesNotMatch(out, /is running/);
     assert.match(box.calls(), /launchctl load/);
     assert.doesNotMatch(box.calls(), /open /);
@@ -232,5 +248,69 @@ describe('install.sh', { concurrency: 4 }, () => {
     assert.ok(out.includes(`${file} (line 5)`), out);
     assert.equal(box.claude(), edited);
     assert.equal(box.codex(), '');
+  });
+
+  test('another server on the port is not reported as the registered one', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    const PORT = await dashboard(t);
+    const { code, out } = await box.install({ clone: true, vars: { AGENTCLEF_AUTOSTART: 'yes', PORT, FAKE_PID: '1' } });
+    assert.equal(code, 0, out);
+    assert.match(out, /Another program may be using port/);
+    assert.doesNotMatch(out, /is running/);
+  });
+
+  test('teardown in another copy leaves the registration, uninstall removes it on request', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    assert.equal((await box.npm('autostart:install', box.repo)).code, 0);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    const copy = path.join(box.base, '다른 copy');
+    fs.cpSync(box.repo, copy, { recursive: true });
+
+    const down = await box.npm('teardown', copy);
+    assert.equal(down.code, 0, down.out);
+    assert.equal(fs.readFileSync(box.plist, 'utf8'), before);
+    assert.ok(box.loaded());
+    assert.ok(down.out.includes(path.join(box.repo, 'src', 'server.mjs')), down.out);
+
+    const direct = await box.npm('autostart:uninstall', copy);
+    assert.equal(direct.code, 0, direct.out);
+    assert.ok(direct.out.includes(path.join(box.repo, 'src', 'server.mjs')), direct.out);
+    assert.equal(fs.existsSync(box.plist), false);
+    assert.equal(box.loaded(), false);
+  });
+
+  test('launchctl failures are reported and leave the registration as it was', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    const failed = await box.npm('autostart:install', box.repo, { FAIL: 'load' });
+    assert.notEqual(failed.code, 0);
+    assert.match(failed.out, /load failed: 5/);
+    assert.equal(fs.existsSync(box.plist), false);
+
+    // The installer finishes, but does not claim that anything runs.
+    const installer = await box.install({ clone: true, vars: { AGENTCLEF_AUTOSTART: 'yes', FAIL: 'load' } });
+    assert.equal(installer.code, 0, installer.out);
+    assert.match(installer.out, /could not be registered/);
+    assert.match(installer.out, /To start the dashboard/);
+
+    assert.equal((await box.npm('autostart:install', box.repo)).code, 0);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    for (const script of ['autostart:uninstall', 'teardown', 'autostart:install']) {
+      const { code, out } = await box.npm(script, box.repo, { FAIL: 'unload', PORT: '4999' });
+      assert.notEqual(code, 0, script);
+      assert.match(out, /unload failed: 5/);
+      assert.equal(fs.readFileSync(box.plist, 'utf8'), before, script);
+      assert.ok(box.loaded());
+    }
+
+    const restart = await box.install({ clone: true, vars: { FAIL: 'load' } });
+    assert.equal(restart.code, 0, restart.out);
+    assert.match(restart.out, /could not be restarted/);
+    assert.doesNotMatch(restart.out, /is running/);
+
+    // That left it unloaded. Unloading again is then no error, and the file can go.
+    assert.equal(box.loaded(), false);
+    const down = await box.npm('autostart:uninstall', box.repo);
+    assert.equal(down.code, 0, down.out);
+    assert.equal(fs.existsSync(box.plist), false);
   });
 });

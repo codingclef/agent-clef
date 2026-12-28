@@ -70,6 +70,7 @@ npm run teardown             # 둘 다
 
 - AgentClef가 추가한 내용과 정확히 같은 부분만 지웁니다(영어·한국어·일본어, 이전 버전 포함). 직접 고친 내용은 지우지 않고 파일과 줄 번호를 알려줍니다. 다른 내용이 없던 파일은 빈 파일로 남깁니다.
 - `CODEX_HOME`, `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `ANTIGRAVITY_HOME`을 쓴다면 제거할 때도 같은 값을 지정하세요.
+- 규칙은 이 Mac의 모든 AgentClef 복제본이 함께 씁니다. `teardown`은 다른 복제본의 자동 실행을 건드리지 않고, `autostart:uninstall`은 어느 폴더의 등록이든 해제합니다.
 - 앱 폴더와 `data/`는 지우지 않습니다. 메모와 예약이 더 필요 없을 때 직접 삭제하세요.
 
 ## 수동 설치 (macOS)

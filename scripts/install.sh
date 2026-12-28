@@ -89,7 +89,10 @@ setup_autostart() {
       PORT="${state#current }"
       AUTOSTART=1
       echo "  Already registered (unchanged). Restarting the dashboard..."
-      node scripts/autostart.mjs restart
+      if ! node scripts/autostart.mjs restart; then
+        AUTOSTART=""
+        echo "  ⚠️ The registered dashboard could not be restarted. See above."
+      fi
       return 0 ;;
   esac
   # Through npm like the installation below, which puts npm's PATH into the file.
@@ -161,10 +164,12 @@ main() {
   fi
 
   local tries=0
-  until responds "$PORT"; do
+  # Another program, or another copy of AgentClef, may be the one that answers on this port.
+  until responds "$PORT" && node scripts/autostart.mjs serving "$PORT"; do
     tries=$((tries + 1))
     if [ "$tries" -ge 10 ]; then
-      echo "  ⚠️ Installed and registered, but http://localhost:${PORT} does not respond yet."
+      echo "  ⚠️ Installed and registered, but the registered dashboard does not respond at http://localhost:${PORT} yet."
+      echo "     Another program may be using port ${PORT}."
       echo "     Log file: $HOME/Library/Logs/agentclef.log"
       echo ""
       return 0

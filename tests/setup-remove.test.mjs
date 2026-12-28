@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  RULE_BLOCKS, applyGlobalRules, previewGlobalRules, removeGlobalRules, stripRuleBlocks,
+  RULE_BLOCKS, applyGlobalRules, previewGlobalRules, removeGlobalRules, replaceFile, stripRuleBlocks,
 } from '../src/setup.mjs';
 
 // The block as commit 5c88191 and 82df2ae wrote it, before the "waiting" line was added.
@@ -40,7 +41,7 @@ test('adding and then removing the rule restores the file in every language', (t
     const result = removeGlobalRules({ homeDir: dir });
     assert.deepEqual(result.removed.map((r) => [r.agent, r.empty]), [['Gemini', true], ['Codex', false], ['Claude', false]]);
     assert.equal(read('.codex/AGENTS.md'), '# Codex\n\n- keep\n');
-    assert.equal(read('.claude/CLAUDE.md').trimEnd(), mine.trimEnd());
+    assert.equal(read('.claude/CLAUDE.md'), mine);
     assert.equal(read('.gemini/GEMINI.md'), '');
     assert.equal(removeGlobalRules({ homeDir: dir }).absent.length, 3);
   }
@@ -124,4 +125,76 @@ test('removal also covers an agent whose folder is gone', (t) => {
   fs.rmdirSync(path.join(dir, '.gemini/antigravity'));
   assert.deepEqual(removeGlobalRules({ homeDir: dir }).removed.map((r) => r.agent), ['Gemini']);
   assert.equal(read('.gemini/GEMINI.md'), '# G\n');
+});
+
+test('removal gives back the exact bytes, whatever the file ended with', (t) => {
+  for (const mine of ['# A', '# A\n', '# A\n\n', '# A\n\n\n', '# A  \n', '# A\n  ', '\n', ' ', '# A\r\n', '# A\r\nb', '# A\r\n\r\n',
+    '# A\n\n```sh\nnever closed\n', '```\na\n```\n\n~~~\nb']) {
+    for (const lang of ['en', 'ko', 'ja']) {
+      const { dir, read } = home(t, { '.codex/AGENTS.md': mine });
+      applyGlobalRules({ homeDir: dir, lang });
+      assert.ok(read('.codex/AGENTS.md').startsWith(mine));
+      removeGlobalRules({ homeDir: dir });
+      assert.equal(read('.codex/AGENTS.md'), mine, JSON.stringify(mine));
+    }
+  }
+});
+
+test('a write that fails halfway leaves the rule file complete', { skip: process.platform === 'win32' }, (t) => {
+  const mine = `# Mine\n\n${'- keep this line\n'.repeat(500)}`;
+  const setup = new URL('../src/setup.mjs', import.meta.url).href;
+  // The file size limit (4 blocks) makes the write itself fail partway, like a full disk.
+  const limited = (dir, call) => spawnSync('bash', ['-c', 'ulimit -f 4; exec "$0" --input-type=module -e "$1"', process.execPath,
+    `import * as setup from ${JSON.stringify(setup)};
+     let r; try { r = setup.${call}({ homeDir: ${JSON.stringify(dir)} }); } catch (err) { r = err.result; }
+     process.stdout.write(JSON.stringify(r.failed.map((f) => f.agent)));`], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir } });
+
+  const add = home(t, { '.claude/CLAUDE.md': mine });
+  assert.equal(limited(add.dir, 'applyGlobalRules').stdout, '["Claude"]');
+  assert.equal(add.read('.claude/CLAUDE.md'), mine);
+  assert.deepEqual(fs.readdirSync(path.join(add.dir, '.claude')), ['CLAUDE.md']);
+
+  const remove = home(t, { '.claude/CLAUDE.md': `${mine}\n${RULE_BLOCKS.en}` });
+  assert.equal(limited(remove.dir, 'removeGlobalRules').stdout, '["Claude"]');
+  assert.equal(remove.read('.claude/CLAUDE.md'), `${mine}\n${RULE_BLOCKS.en}`);
+  assert.deepEqual(fs.readdirSync(path.join(remove.dir, '.claude')), ['CLAUDE.md']);
+});
+
+test('replacing a file keeps its permissions and links, and never a change made meanwhile', { skip: process.platform === 'win32' }, (t) => {
+  const { dir, read } = home(t, { 'real.md': 'old' });
+  const at = (name) => path.join(dir, name);
+  fs.chmodSync(at('real.md'), 0o640);
+  fs.symlinkSync('../real.md', at('.claude/CLAUDE.md'));
+  replaceFile(at('.claude/CLAUDE.md'), 'old', 'new');
+  assert.equal(read('real.md'), 'new');
+  assert.equal(fs.statSync(at('real.md')).mode & 0o777, 0o640);
+  assert.equal(fs.readlinkSync(at('.claude/CLAUDE.md')), '../real.md');
+
+  assert.throws(() => replaceFile(at('real.md'), 'old', 'mine'), /Another program/);
+  assert.throws(() => replaceFile(at('real.md'), null, 'mine'), /Another program/);
+  assert.equal(read('real.md'), 'new');
+
+  // A link to a file that does not exist yet, through a linked folder.
+  fs.mkdirSync(at('dots/claude'), { recursive: true });
+  fs.symlinkSync('dots/claude', at('linked'));
+  fs.symlinkSync('../later.md', at('dots/claude/CLAUDE.md'));
+  replaceFile(at('linked/CLAUDE.md'), null, 'created');
+  assert.equal(read('dots/later.md'), 'created');
+  assert.ok(fs.lstatSync(at('dots/claude/CLAUDE.md')).isSymbolicLink());
+
+  if (process.getuid() !== 0) {
+    fs.chmodSync(at('real.md'), 0o440);
+    assert.throws(() => replaceFile(at('real.md'), 'new', 'mine'), { code: 'EACCES' });
+    assert.equal(read('real.md'), 'new');
+  }
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes('agentclef')), []);
+});
+
+test('a file that already has the rule is skipped even if it is not valid UTF-8', (t) => {
+  const bytes = Buffer.concat([Buffer.from([0xff, 0x0a]), Buffer.from(RULE_BLOCKS.en)]);
+  const { dir } = home(t, { '.claude/CLAUDE.md': bytes });
+  assert.deepEqual(previewGlobalRules({ homeDir: dir }).failed, []);
+  assert.deepEqual(applyGlobalRules({ homeDir: dir }).skipped.map((s) => s.agent), ['Claude']);
+  assert.deepEqual(removeGlobalRules({ homeDir: dir }).failed.map((f) => f.agent), ['Claude']);
+  assert.ok(fs.readFileSync(path.join(dir, '.claude/CLAUDE.md')).equals(bytes));
 });

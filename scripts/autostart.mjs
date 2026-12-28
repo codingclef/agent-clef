@@ -2,8 +2,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { replaceFile } from '../src/setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -68,25 +69,34 @@ ${extra}
 
 const xmlUnescape = (str) => str.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
+const real = (file) => {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return file;
+  }
+};
+
 /**
- * Compares the registered plist with this folder. `current` means nothing about it would
- * need to change: same server file, a Node.js that still exists, and the requested port.
+ * Compares the registered plist with this folder. `own` means it starts this folder's server.
+ * `current` means nothing about it would need to change either: a Node.js that still exists
+ * and the requested port.
  */
 export function readRegistration({ plistPath = PLIST_PATH, projectRoot = PROJECT_ROOT, port = process.env.PORT } = {}) {
   let xml;
   try {
     xml = fs.readFileSync(plistPath, 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') return { state: 'none' };
+    if (err.code === 'ENOENT') return { state: 'none', own: false };
     throw err;
   }
   const args = xml.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1] || '';
   const [node, server] = [...args.matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => xmlUnescape(m[1]));
   const registeredPort = xml.match(/<key>PORT<\/key>\s*<string>(\d+)<\/string>/)?.[1];
-  const current = server === path.join(projectRoot, 'src', 'server.mjs')
-    && Boolean(node) && fs.existsSync(node)
+  const own = Boolean(server) && real(server) === real(path.join(projectRoot, 'src', 'server.mjs'));
+  const current = own && Boolean(node) && fs.existsSync(node)
     && Boolean(registeredPort) && (!port || String(port) === registeredPort);
-  return { state: current ? 'current' : 'different', server, port: registeredPort };
+  return { state: current ? 'current' : 'different', own, server, port: registeredPort };
 }
 
 function preview() {
@@ -100,11 +110,100 @@ function preview() {
   console.log(`${buildLaunchAgentPlist().trimEnd().split('\n').map((line) => `     | ${line}`).join('\n')}\n`);
 }
 
-function runLaunchctl(args) {
+function launchctl(...args) {
+  const { status, stdout, stderr, error } = spawnSync('launchctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return { status, stdout, error: error?.message || stderr.trim() };
+}
+
+const NOT_LOADED = 113; // launchctl error 113: "Could not find specified service"
+
+// The running service, or null if launchd does not know it.
+function service() {
+  const result = launchctl('list', LABEL);
+  if (result.status === 0) return { pid: result.stdout.match(/"PID" = (\d+);/)?.[1] };
+  if (result.status === NOT_LOADED) return null;
+  throw new Error(`launchctl list: ${result.error}`);
+}
+
+// load and unload can exit with 0 even though they failed, so launchd is asked afterwards.
+// Stopping may take a while, as the server ends its own processes first.
+function load(...flags) {
+  const result = launchctl('load', ...flags, PLIST_PATH);
+  if (!service()) throw new Error(`launchctl load: ${result.error || 'the service was not loaded'}`);
+}
+
+function unload(...flags) {
+  const result = launchctl('unload', ...flags, PLIST_PATH);
+  const deadline = Date.now() + (result.error ? 0 : 25000);
+  while (service()) {
+    if (Date.now() >= deadline) throw new Error(`launchctl unload: ${result.error || 'the service is still loaded'}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  }
+}
+
+const orphan = () => new Error(`${PLIST_PATH} is missing, but the service is still loaded. To stop it: launchctl remove ${LABEL}`);
+
+function install() {
+  const prev = fs.existsSync(PLIST_PATH) ? fs.readFileSync(PLIST_PATH, 'utf8') : null;
+  const wasLoaded = Boolean(service());
+  if (prev === null && wasLoaded) throw orphan();
+  fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
+  fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
+  if (prev !== null) unload();
   try {
-    return execFileSync('launchctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    replaceFile(PLIST_PATH, prev, buildLaunchAgentPlist());
+    load('-w');
   } catch (err) {
-    return String(err.stderr || err.message || '');
+    // Go back to how it was. Otherwise a failed registration would still start at next login.
+    try {
+      if (prev === null) fs.rmSync(PLIST_PATH, { force: true });
+      else {
+        fs.writeFileSync(PLIST_PATH, prev, 'utf8');
+        if (wasLoaded) load();
+      }
+    } catch (undo) {
+      err.message += `\n     The previous registration could not be restored either: ${undo.message}`;
+    }
+    throw err;
+  }
+  console.log(`\n  ✅ AgentClef 로그인 시 자동 실행이 등록되었습니다.`);
+  console.log(`     - Plist: ${PLIST_PATH}`);
+  console.log(`     - Log:   ${LOG_PATH}`);
+  console.log(`     - URL:   http://localhost:${process.env.PORT || 4173}\n`);
+}
+
+// Also releases a registration of another folder: that folder may be gone already, and this
+// is then the only command left to do it. teardown passes --own and leaves such a one alone.
+function uninstall({ ownOnly }) {
+  const { state, own, server } = readRegistration();
+  if (state === 'none') {
+    if (service()) throw orphan();
+    console.log('\n  ℹ️ 등록된 AgentClef 자동 실행 설정이 없습니다.\n');
+    return;
+  }
+  if (ownOnly && !own) {
+    console.log('\n  ℹ️ Login autostart was left as it is, because it belongs to another folder:');
+    console.log(`     - ${server || `unknown, see ${PLIST_PATH}`}`);
+    console.log('     To remove it anyway: npm run autostart:uninstall\n');
+    return;
+  }
+  unload('-w'); // throws if it still runs, so that the file is not deleted under a running server
+  fs.unlinkSync(PLIST_PATH);
+  console.log(`\n  🗑️ AgentClef 자동 실행 등록을 해제했습니다 (${PLIST_PATH}).`);
+  if (!own) console.log(`     - 다른 폴더의 등록이었습니다: ${server || '알 수 없음'}`);
+  console.log('');
+}
+
+// Whether the process that launchd started is the one listening on the port.
+function serving(port) {
+  const pid = service()?.pid;
+  if (!pid) return false;
+  try {
+    execFileSync('lsof', ['-nP', '-a', '-p', pid, `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],
+      { stdio: 'ignore', timeout: 10000, env: { ...process.env, PATH: `${process.env.PATH || ''}:/usr/sbin` } });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -120,56 +219,30 @@ function main() {
   if (action === 'check') {
     const { state, port } = readRegistration();
     console.log(state === 'current' ? `${state} ${port}` : state);
-    return;
-  }
-
-  if (action === 'preview') {
+  } else if (action === 'serving') {
+    process.exitCode = serving(process.argv[3]) ? 0 : 1;
+  } else if (action === 'preview') {
     preview();
-    return;
+  } else if (action === 'restart') {
+    // Runs updated code without touching the registration. No -w: a disabled one stays disabled.
+    unload();
+    load();
+  } else if (action === 'install') {
+    install();
+  } else if (action === 'uninstall') {
+    uninstall({ ownOnly: process.argv.includes('--own') });
+  } else {
+    console.log(`\n  🎼 AgentClef 자동 실행 상태`);
+    console.log(`     - 등록 파일: ${fs.existsSync(PLIST_PATH) ? `있음 (${PLIST_PATH})` : '없음'}`);
+    console.log(`     - 실행 상태: ${service() ? '활성 (launchd 로드됨)' : '비활성'}\n`);
   }
-
-  // Runs updated code without touching the registration. No -w: a disabled one stays disabled.
-  if (action === 'restart') {
-    runLaunchctl(['unload', PLIST_PATH]);
-    runLaunchctl(['load', PLIST_PATH]);
-    return;
-  }
-
-  if (action === 'install') {
-    fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
-    fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-    // Unload existing if present
-    if (fs.existsSync(PLIST_PATH)) {
-      runLaunchctl(['unload', PLIST_PATH]);
-    }
-    fs.writeFileSync(PLIST_PATH, buildLaunchAgentPlist(), 'utf8');
-    runLaunchctl(['load', '-w', PLIST_PATH]);
-    console.log(`\n  ✅ AgentClef 로그인 시 자동 실행이 등록되었습니다.`);
-    console.log(`     - Plist: ${PLIST_PATH}`);
-    console.log(`     - Log:   ${LOG_PATH}`);
-    console.log(`     - URL:   http://localhost:${process.env.PORT || 4173}\n`);
-    return;
-  }
-
-  if (action === 'uninstall') {
-    if (fs.existsSync(PLIST_PATH)) {
-      runLaunchctl(['unload', '-w', PLIST_PATH]);
-      fs.unlinkSync(PLIST_PATH);
-      console.log(`\n  🗑️ AgentClef 자동 실행 등록을 해제했습니다 (${PLIST_PATH}).\n`);
-    } else {
-      console.log('\n  ℹ️ 등록된 AgentClef 자동 실행 설정이 없습니다.\n');
-    }
-    return;
-  }
-
-  // status
-  const installed = fs.existsSync(PLIST_PATH);
-  const loaded = runLaunchctl(['list']).includes(LABEL);
-  console.log(`\n  🎼 AgentClef 자동 실행 상태`);
-  console.log(`     - 등록 파일: ${installed ? `있음 (${PLIST_PATH})` : '없음'}`);
-  console.log(`     - 실행 상태: ${loaded ? '활성 (launchd 로드됨)' : '비활성'}\n`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main();
+  try {
+    main();
+  } catch (err) {
+    console.error(`\n  ❌ AgentClef autostart: ${err.message}\n`);
+    process.exitCode = 1;
+  }
 }
