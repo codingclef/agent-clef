@@ -1,0 +1,70 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { loadStore, saveStore } from './store.mjs';
+
+// Unlike the single-session acknowledgement, a bulk action must never cover
+// another outcome recorded at the same time (some sources use whole seconds).
+export function markResults(tasks, store) {
+  for (const task of tasks) {
+    if (task.workers) markResults(task.workers, store);
+    if (task.status !== 'attention' || task.actionType !== 'review' || task.statusOverride ||
+        task.liveRun?.approval || task.liveRun?.status === 'running' || task.readFailed ||
+        !Number.isFinite(task.updatedAt) || task.updatedAt <= 0) continue;
+    const key = createHash('sha256').update(JSON.stringify([
+      task.id, task.updatedAt, task.actionHighlight, task.fullSummary || task.summary,
+    ])).digest('hex');
+    if (store.taskMeta[task.id]?.reviewAck?.key === key) task.status = 'done';
+    else task.reviewKey = key;
+  }
+}
+
+// Only traverse the active family named by the button. Internal workers have
+// no independent controls, so they live inside their owner's snapshot.
+function familyMembers(tasks, rootId) {
+  const children = new Map();
+  const active = tasks.filter(t => !t.archived);
+  const root = active.find(t => t.id === rootId);
+  if (!root || active.some(t => t.id === root.parentId && t.agent === root.agent)) return [];
+  for (const task of active) {
+    if (!task.parentId || task.agent !== root.agent) continue;
+    if (!children.has(task.parentId)) children.set(task.parentId, []);
+    children.get(task.parentId).push(task);
+  }
+  const result = [root];
+  for (const member of result) {
+    result.push(...(children.get(member.id) || []), ...(member.workers || []));
+  }
+  return result;
+}
+
+export function acknowledgeResults(tasks, { rootId, keys } = {}) {
+  if (!Array.isArray(keys) || !keys.length || typeof rootId !== 'string') {
+    throw Object.assign(new Error('Invalid result selection'), { statusCode: 400 });
+  }
+  const requested = new Set(keys);
+  const members = familyMembers(tasks, rootId);
+  const store = loadStore();
+  const batch = randomUUID();
+  let count = 0;
+  for (const task of members) {
+    if (!task.reviewKey || !requested.has(task.reviewKey)) continue;
+    const meta = store.taskMeta[task.id] ??= {};
+    if (meta.reviewAck?.key === task.reviewKey || meta.statusOverride || meta.archived) continue;
+    meta.reviewAck = { key: task.reviewKey, batch };
+    count++;
+  }
+  if (count) saveStore(store);
+  return { batch, count };
+}
+
+export function undoResults(batch) {
+  if (typeof batch !== 'string' || !batch) throw Object.assign(new Error('Invalid batch'), { statusCode: 400 });
+  const store = loadStore();
+  let count = 0;
+  for (const meta of Object.values(store.taskMeta)) {
+    if (meta?.reviewAck?.batch !== batch) continue;
+    delete meta.reviewAck;
+    count++;
+  }
+  if (count) saveStore(store);
+  return { count };
+}

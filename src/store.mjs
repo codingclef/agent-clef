@@ -160,6 +160,7 @@ function writeMeta(taskId, patch, local) {
   const store = loadStore();
   const prev = store.taskMeta[taskId] || {};
   const next = { ...prev };
+  if ('statusOverride' in patch || 'acknowledgedAt' in patch) delete next.reviewAck;
   if (local) next.origin = 'agent-clef';
 
   if ('epicId' in patch) {

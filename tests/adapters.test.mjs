@@ -794,3 +794,11 @@ test('only machine envelopes are removed from user instructions', async () => {
   assert.equal(workerState('done', {}, true, false).status, 'done');
   assert.equal(workerState('attention', {}, true, false).actionType, 'blocked');
 });
+
+test('wrapped replies show answers and omit conversation metadata', async () => {
+  const { instruction } = await import('../src/adapters/family.mjs');
+  const reply = JSON.stringify([{ questionItemId: 'abc', question: 'Which?', answer: 'First' }, { answer: 'Next' }]);
+  assert.equal(instruction('<send_user_message_question_reply>' + reply + '</send_user_message_question_reply>'), 'First\nNext');
+  assert.equal(instruction('<USER_REQUEST>Fix</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>config</USER_SETTINGS_CHANGE>'), 'Fix');
+  assert.equal(instruction('Explain <USER_REQUEST>Fix</USER_REQUEST>'), 'Explain <USER_REQUEST>Fix</USER_REQUEST>');
+});

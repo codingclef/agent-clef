@@ -856,3 +856,42 @@ test('a decision moves its branch with it and internal results can be acknowledg
   await page.click('[data-ack-id="worker:one"]');
   assertBody(page.requests.find(req => req.method === 'PATCH'), { acknowledgedAt: T0 });
 });
+
+test('bulk confirmation includes only displayed results and offers undo for the actual batch', async t => {
+  const parent = task('claude:main', { status: 'running', workers: [
+    { id: 'agent:a', title: 'Agent A', parentId: 'claude:main', status: 'attention', actionType: 'review', reviewKey: 'one', updatedAt: T0 },
+    { id: 'agent:b', title: 'Agent B', parentId: 'claude:main', status: 'attention', actionType: 'blocked', updatedAt: T0 },
+  ] });
+  const child = (id, actionType, key) => task(id, { parentId: parent.id, status: 'attention', actionType, reviewKey: key });
+  const snapshot = snap([parent, child('claude:b', 'review', 'two'), child('claude:c', 'decision')]);
+  const page = await openPage(t, { snapshot, routes: {
+    'POST /api/reviews/ack': { batch: 'batch-1', count: 1 }, 'POST /api/reviews/undo': { count: 1 },
+  } });
+  assert.match(page.text('.bulk-review'), /2/);
+  await page.click('.bulk-review');
+  assertBody(page.sent('POST', '/api/reviews/ack')[0], { rootId: parent.id, keys: ['one', 'two'] });
+  assert.match(page.text('.bulk-toast'), /1/);
+  assert.equal(page.isVisible('#detail-drawer'), false);
+  assert.equal(page.$$('.family-alert').length, 1);
+  await undo(page);
+  assertBody(page.sent('POST', '/api/reviews/undo')[0], { batch: 'batch-1' });
+  await page.push(snap([{ ...parent, workers: [], status: 'attention', actionType: 'review', reviewKey: 'parent' },
+    child('claude:b', 'review', 'two')]));
+  assert.match(page.text('.bulk-review'), /2/);
+  await page.push(snap([parent, child('claude:c', 'decision')]));
+  assert.match(page.text('.bulk-review'), /1/);
+  await page.push(snap([{ ...parent, workers: [] }, child('claude:c', 'decision')]));
+  assert.equal(page.$$('.bulk-review').length, 0);
+});
+
+test('a stale or failed batch does not show an undo offer', async t => {
+  const route = 'POST /api/reviews/ack';
+  const page = await openPage(t, { snapshot: snap([task('root'), task('leaf', { parentId: 'root', status: 'attention',
+    actionType: 'review', reviewKey: 'key' })]), routes: { [route]: { count: 0 } } });
+  await page.click('.bulk-review');
+  assert.equal(page.$$('.toast-undo-btn').length, 0);
+  page.routes[route] = new Error('Could not save');
+  await page.click('.bulk-review');
+  assert.match(page.text('#toast-container'), /Could not save/);
+  assert.equal(page.$('.bulk-review').disabled, false);
+});

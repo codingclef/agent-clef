@@ -1583,3 +1583,15 @@ body {
   .family-alert span, .family-copy, .family-toggle span { flex-basis:100%; order:1; }
   .family-alert strong, .family-state { margin-left:auto; }
 }
+.bulk-review { flex-shrink:0; }
+@container (max-width: 380px) {
+  .card-footer:has(.bulk-review) { flex-wrap:wrap; }
+  .card-footer:has(.bulk-review) > .truncate { flex-basis:100% !important; }
+  .bulk-review { margin-left:auto; }
+}
+:root .toast.bulk-toast {
+  width:min(310px, calc(100vw - 28px)); justify-content:space-between;
+  background:var(--surface-2); color:var(--text); border:1px solid var(--border);
+  padding:10px 14px; font-size:13px; font-weight:400; border-radius:9px;
+}
+.bulk-toast .toast-undo-btn { background:transparent; color:var(--primary); padding:0; }

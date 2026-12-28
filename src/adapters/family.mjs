@@ -7,10 +7,21 @@ export function instruction(raw) {
   if (/^# (?:AGENTS\.md instructions|Files mentioned by the user:)/i.test(text)) {
     text = text.split(/^## My request(?: for Codex)?:\s*/im)[1] || '';
   }
-  const request = text.match(/^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?$/i);
-  if (request) text = request[1].trim();
+  const reply = text.match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/i);
+  if (reply) {
+    try {
+      const items = JSON.parse(reply[1]);
+      if (!Array.isArray(items)) return '';
+      return items.flatMap(item => [item?.answer].flat()).filter(answer => typeof answer === 'string').join('\n').trim();
+    } catch {
+      return '';
+    }
+  }
+  if (/^<USER_REQUEST>/i.test(text)) {
+    text = text.replace(/>\s*(?=<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>)/gi, '>\n');
+  }
   // Require a complete standalone block, not a tag quoted inside a sentence.
-  const cleaned = text.replace(/^[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|task-notification|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?=\r?$|<)/gim, '').trim();
+  const cleaned = text.replace(/^[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?=\r?$|<)/gim, '').trim();
   return cleaned.match(/^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>$/i)?.[1].trim() ?? cleaned;
 }
 

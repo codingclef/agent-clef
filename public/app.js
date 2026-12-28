@@ -418,11 +418,12 @@ function formatElapsed(startMs, endMs) {
   return `${hr}시간 ${min % 60}분`;
 }
 
-function showToast(msg, { undo } = {}) {
+function showToast(msg, { undo, bulk = false } = {}) {
   const container = document.getElementById('toast-container');
   const el = document.createElement('div');
   el.className = undo ? 'toast toast-with-action' : 'toast';
 
+  if (bulk) el.classList.add('bulk-toast');
   const textSpan = document.createElement('span');
   textSpan.className = 'toast-msg';
   textSpan.textContent = msg;
@@ -445,7 +446,7 @@ function showToast(msg, { undo } = {}) {
     const undoBtn = document.createElement('button');
     undoBtn.type = 'button';
     undoBtn.className = 'toast-undo-btn';
-    undoBtn.textContent = t('btn_undo');
+    undoBtn.textContent = t(bulk ? 'bulk_undo' : 'btn_undo');
     undoBtn.addEventListener('click', async () => {
       undoBtn.disabled = true;
       dismiss();
@@ -814,6 +815,8 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`
     : '';
 
+  const reviewKeys = !task.archived && task.children?.some(child => child.reviewKey)
+    ? [task, ...task.children].map(member => member.reviewKey).filter(Boolean) : [];
   const quickActionsHtml =
     !task.archived && task.status === 'attention'
       ? `<div class="card-footer-actions">
@@ -869,6 +872,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             : `<span class="mono">${t('elapsed_prefix')} ${formatElapsed(task.createdAt, task.updatedAt)}</span>`}
         </span>
         ${quickActionsHtml}
+        ${reviewKeys.length ? `<button type="button" class="btn btn-ack bulk-review" data-review-keys="${escapeHtml(reviewKeys.join(','))}">${t('bulk_review', { n: reviewKeys.length })}</button>` : ''}
       </div>
     </article>
   `;
@@ -1036,7 +1040,32 @@ function bindCardClicks() {
       if (!e.target.closest('.family')) openDrawer(el.dataset.taskId);
     });
   });
-  document.querySelectorAll('.btn-ack').forEach((btn) => {
+  document.querySelectorAll('.bulk-review').forEach(btn => {
+    btn.addEventListener('click', async event => {
+      event.stopPropagation();
+      btn.disabled = true;
+      const keys = btn.dataset.reviewKeys.split(',');
+      const rootId = btn.closest('.task-card').dataset.taskId;
+      try {
+        const { count, batch } = await api('/api/reviews/ack', {
+          method: 'POST', body: JSON.stringify({ rootId, keys }),
+        });
+        if (!count) return showToast(t('bulk_changed'));
+        showToast(t('bulk_done', { n: count }), {
+          bulk: true,
+          undo: async () => {
+            const result = await api('/api/reviews/undo', { method: 'POST', body: JSON.stringify({ batch }) });
+            if (!result.count) throw new Error(t('bulk_changed'));
+          },
+        });
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+  document.querySelectorAll('[data-ack-id]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const taskId = btn.dataset.ackId;

@@ -231,3 +231,84 @@ test('server starts and serves recovered data when store.json is damaged', async
   const { get } = await startServer(t, dir);
   assert.match((await get('/api/state')).reply, /복구됨/);
 });
+
+test('one family batch protects approvals, errors and later results and only undoes its own writes', async t => {
+  const dir = copyApp(t);
+  const folder = path.join(dir, '.claude', 'projects', 'demo');
+  const write = (id, action, text) => {
+    const file = path.join(folder, id + '.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const records = [
+      { type: 'user', message: { content: 'Test' } },
+      { type: 'assistant', message: { content: text + ' <!-- clef:status=' + action + ' | action=' + text + ' -->' } },
+    ];
+    if (id === 'child') records.unshift({ type: 'derived-from', sessions: [{ type: 'claude_code_session', via: 'launch', id: 'root' }] });
+    fs.writeFileSync(file, records.map(r => JSON.stringify(r)).join('\n'));
+    const stamp = new Date(Date.now() - 60000);
+    stamp.setMilliseconds(0);
+    fs.utimesSync(file, stamp, stamp);
+  };
+  write('root', 'review', 'parent');
+  write('child', 'review', 'child');
+  write('other', 'review', 'unrelated');
+  const worker = id => 'child/subagents/agent-' + id;
+  for (const id of ['review', 'decision', 'blocked', 'waiting']) write(worker(id), id, id);
+  const { port } = await startServer(t, dir);
+  const request = async (route, body) => {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/' + route, body ?
+      { method: 'POST', body: JSON.stringify(body) } : {});
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const state = async () => Object.fromEntries((await request('state')).tasks.map(task => [task.rawId, task]));
+  const { root, child, other } = await state();
+  assert.ok(root.reviewKey && child.reviewKey && other.reviewKey);
+  const review = child.workers.find(w => w.actionType === 'review');
+  assert.ok(review.reviewKey);
+  assert.equal(child.workers.filter(w => w.reviewKey).length, 1);
+  const selection = { rootId: root.id, keys: [root.reviewKey, child.reviewKey, review.reviewKey, other.reviewKey] };
+  write('child', 'decision', 'new question');
+  const first = await request('reviews/ack', selection);
+  assert.equal(first.count, 2);
+  assert.equal((await request('reviews/ack', selection)).count, 0);
+  const now = await state();
+  assert.equal(now.root.status, 'done');
+  assert.equal(now.child.actionType, 'decision');
+  assert.equal(now.child.status, 'attention');
+  assert.equal(now.other.status, 'attention');
+  assert.equal(now.child.workers.find(w => w.id === review.id).status, 'done');
+  const file = path.join(folder, 'root.jsonl');
+  const stamp = fs.statSync(file).mtime;
+  write('root', 'review', 'a new report with a different length');
+  fs.utimesSync(file, stamp, stamp);
+  const fresh = await state();
+  assert.equal(fresh.root.status, 'attention');
+  assert.notEqual(fresh.root.reviewKey, root.reviewKey);
+  const second = await request('reviews/ack', { rootId: root.id, keys: [fresh.root.reviewKey] });
+  assert.equal(second.count, 1);
+  assert.equal((await request('reviews/undo', first)).count, 1);
+  const after = await state();
+  assert.equal(after.root.status, 'done');
+  assert.equal(after.child.workers.find(w => w.id === review.id).status, 'attention');
+  assert.equal((await request('reviews/undo', first)).count, 0);
+  assert.equal((await request('reviews/undo', second)).count, 1);
+  assert.equal((await state()).root.status, 'attention');
+});
+
+test('bulk acknowledgements outlive process-local run details but never suppress a different state', async () => {
+  const { markResults } = await import('../src/review-batch.mjs');
+  const result = { id: 'claude:one', status: 'attention', actionType: 'review', updatedAt: 1000, summary: 'report' };
+  const live = { ...result, liveRun: { status: 'done', endedAt: 1001 } };
+  markResults([live], { taskMeta: {} });
+  const store = { taskMeta: { [live.id]: { reviewAck: { batch: 'first', key: live.reviewKey } } } };
+  const restarted = { ...result };
+  markResults([restarted], store);
+  assert.equal(restarted.status, 'done');
+  for (const patch of [{ actionType: 'decision' }, { actionType: 'blocked' }, { actionType: 'unreadable' },
+    { status: 'waiting' }, { status: 'running' }, { status: 'unknown' }, { liveRun: { approval: {} } }]) {
+    const task = { ...result, ...patch };
+    markResults([task], store);
+    assert.equal(task.status, patch.status || 'attention');
+    assert.equal(task.reviewKey, undefined);
+  }
+});
