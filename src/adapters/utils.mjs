@@ -312,6 +312,14 @@ export function stripClefTags(str) {
   return String(str ?? '').replace(CLEF_TAG_RE, '').trim();
 }
 
+// A tag whose end has not arrived yet, or never will. Other comments are part of the answer.
+const PARTIAL_TAG_RE = /<!(?:-(?:-\s*(?:c(?:l(?:e(?:f(?::[\s\S]*)?)?)?)?)?)?)?$/i;
+
+/** An answer that may have been cut anywhere, without its status tag. */
+export function stripCutTags(str) {
+  return stripClefTags(str).replace(PARTIAL_TAG_RE, '').trimEnd();
+}
+
 export function truncatePreserveLines(str, maxLen = 2000) {
   const clean = decodeBasicEntities(stripClefTags(str))
     .replace(/\r\n/g, '\n')

@@ -25,6 +25,16 @@ function serverText(message) {
   return text;
 }
 
+// Cards of Antigravity CLI tasks may carry a message of our server instead of an answer.
+function agyText(task, text) {
+  return task.source === 'agy' ? serverText(text) : text;
+}
+
+function agentLabel(task) {
+  if (task.source?.startsWith('agy')) return 'Gemini · Antigravity CLI';
+  return task.agent === 'Gemini' && task.children?.length ? 'Gemini · Antigravity' : task.agent;
+}
+
 function getStatusMeta(key) {
   const orderMap = { attention: 0, running: 1, waiting: 2, done: 3 };
   const k = key in orderMap ? key : 'done';
@@ -255,7 +265,24 @@ function populateAgentModelControls({
   const effortSelect = document.getElementById(effortSelectId);
   if (!modelSelect || !effortSelect) return;
   if (modelSelectId === 'new-task-model') {
-    if (!preserveValue) document.getElementById('new-task-permission').value = 'default';
+    const agy = agent === 'Antigravity';
+    const perm = document.getElementById('new-task-permission');
+    const input = document.getElementById('new-task-prompt');
+    if (!preserveValue || agy) perm.value = 'default';
+    perm.options[0].textContent = t(agy ? 'agy_permission' : 'perm_default');
+    modelSelect.disabled = effortSelect.disabled = perm.disabled = agy;
+    input.placeholder = t(agy ? 'agy_new' : 'new_task_prompt_placeholder');
+    document.getElementById('new-task-title').placeholder = agy ? 'Antigravity CLI' : t('title_placeholder');
+    input.rows = agy ? 3 : 4;
+    document.getElementById('agy-disclosure').classList.toggle('hidden', !agy);
+    document.getElementById('btn-new-task-attach-image').hidden = agy;
+    document.getElementById('new-task-image-list').hidden = agy;
+    if (agy) {
+      customInput.classList.add('hidden');
+      modelSelect.innerHTML = effortSelect.innerHTML = `<option value="">${escapeHtml(t('agy_default'))}</option>`;
+      renderModelNote(modelSelectId);
+      return;
+    }
   }
   if (!preserveValue) loadModelCatalog(agent);
 
@@ -365,6 +392,11 @@ function renderImageChips(listKey, containerId) {
 }
 
 async function attachImageFiles(files, listKey, containerId) {
+  if (listKey === 'newTaskImages' ? state.newTaskAgent === 'Antigravity' :
+    state.tasks.find(task => task.id === state.selectedTaskId)?.source === 'agy') {
+    showToast(t('agy_image'));
+    return;
+  }
   const imageFiles = [...(files || [])].filter((f) => f && f.type && f.type.startsWith('image/'));
   if (imageFiles.length === 0) return;
 
@@ -882,7 +914,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   let calloutLabel = t('callout_done');
   let calloutVariant = 'done';
   const pendingRequest = task.liveRun?.approval;
-  let calloutText = pendingRequest?.kind ? requestCardText(pendingRequest) : task.actionHighlight || task.summary || '-';
+  let calloutText = pendingRequest?.kind ? requestCardText(pendingRequest) : agyText(task, task.actionHighlight || task.summary || '-');
 
   if (isUnreadable) {
     calloutLabel = t('callout_unreadable');
@@ -968,7 +1000,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
               ${st.label}
             </span>
             ${actionBadgeHtml}
-            <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent === 'Gemini' && task.children?.length ? 'Gemini · Antigravity' : task.agent)}</span>
+            <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(agentLabel(task))}</span>
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
           </div>
@@ -1008,11 +1040,23 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   `;
 }
 
+function renderAgyAvailability() {
+  const cli = state.adapters?.Gemini?.cli;
+  const agyBtn = document.querySelector('[data-new-agent="Antigravity"]');
+  const hint = document.getElementById('agy-availability');
+  agyBtn.disabled = !cli?.available;
+  hint.textContent = cli?.available ? '' : t(cli?.reason || 'agy_missing');
+  hint.classList.toggle('hidden', !!cli?.available || !cli);
+  agyBtn.classList.toggle('hidden', !cli);
+  agyBtn.parentElement.style.gridTemplateColumns = cli ? '' : 'repeat(2, minmax(0, 1fr))';
+}
+
 function renderBoard() {
   document.getElementById('btn-schedules').classList.toggle('hidden', !state.schedules);
   const active = getActiveTasks();
   const archived = getArchivedTasks();
   updateHeaderAndKpis(active, archived);
+  renderAgyAvailability();
   const root = document.getElementById('board-root');
 
   if (state.view === 'archive') {
@@ -1528,7 +1572,8 @@ function renderPromptHint() {
   const task = state.tasks.find((item) => item.id === state.selectedTaskId);
   const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
   document.getElementById('drawer-prompt-hint').textContent =
-    task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : t('prompt_hint');
+    task?.source === 'agy' ? t('agy_hint')
+      : task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : t('prompt_hint');
 }
 
 function renderApproval(task) {
@@ -1536,7 +1581,7 @@ function renderApproval(task) {
   const banner = document.getElementById('drawer-approval-banner');
   const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
   const direct = Boolean(request);
-  const external = task.liveRun?.status !== 'running' && awaitsApproval(task);
+  const external = !task.source?.startsWith('agy') && task.liveRun?.status !== 'running' && awaitsApproval(task);
   const jump = document.getElementById('btn-approval-jump');
   document.getElementById('btn-open-resume').disabled = task.liveRun?.status === 'running';
   banner.classList.toggle('hidden', !external && !direct);
@@ -1610,7 +1655,7 @@ function renderDrawerDynamic(task, detailed = false) {
   const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
-    <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(task.agent === 'Gemini' && task.children?.length ? 'Gemini · Antigravity' : task.agent)}</span>
+    <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(agentLabel(task))}</span>
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
     ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
   `;
@@ -1620,7 +1665,7 @@ function renderDrawerDynamic(task, detailed = false) {
     ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
       ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
     : '-';
-  document.getElementById('drawer-summary').textContent = task.fullSummary || task.summary || '-';
+  document.getElementById('drawer-summary').textContent = agyText(task, task.fullSummary || task.summary || '-');
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
@@ -1636,12 +1681,16 @@ function renderDrawerDynamic(task, detailed = false) {
   renderApproval(task);
 
   // Managed Worktree cleanup button
-  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
 
   renderTimeline(task);
 
   // Follow-up prompt UI
-  const canPrompt = task.agent === 'Codex' || task.agent === 'Claude';
+  const cli = state.adapters?.Gemini?.cli;
+  const agy = task.source === 'agy';
+  const external = task.source === 'agy-external';
+  const canPrompt = task.agent === 'Codex' || task.agent === 'Claude' ||
+    (agy && cli?.available && !task.handed && task.id.startsWith('agy:'));
   const formEl = document.getElementById('drawer-prompt-form');
   const unsupportedEl = document.getElementById('drawer-prompt-unsupported');
   const liveBox = document.getElementById('drawer-live-run');
@@ -1654,6 +1703,22 @@ function renderDrawerDynamic(task, detailed = false) {
   unsupportedEl.classList.toggle('hidden', canPrompt);
   renderPromptHint();
 
+  document.querySelector('#drawer-prompt-form .prompt-options-row').classList.toggle('hidden', agy);
+  document.getElementById('btn-drawer-attach-image').classList.toggle('hidden', agy);
+  if (agy) document.getElementById('drawer-model-custom').classList.add('hidden');
+  promptInput.placeholder = t(agy ? 'agy_continue' : 'followup_placeholder');
+  const terminal = document.getElementById('btn-open-resume');
+  terminal.classList.toggle('hidden', external || (agy && !cli?.terminal));
+  if (agy) {
+    terminal.disabled = !!task.handed || !cli?.available || task.liveRun?.status === 'running';
+  }
+  if (agy && task.handed) {
+    unsupportedEl.innerHTML = '<div class="agy-note">' + t('agy_handed') + '</div>' +
+      t('agy_wait') + '<div class="agy-note"><button class="btn btn-ghost">' + t('agy_reclaim') + '</button></div>';
+    unsupportedEl.querySelector('button').onclick = () => triggerQuickOpen('reclaim');
+  } else {
+    unsupportedEl.textContent = t(external ? 'agy_external' : agy ? cli?.reason || 'agy_missing' : 'gemini_followup_hint');
+  }
 
   const confirming = state.externalConfirmId === task.id;
   document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
@@ -1687,6 +1752,16 @@ function renderDrawerDynamic(task, detailed = false) {
 
     const liveLogsEl = document.getElementById('drawer-live-logs');
     const lines = [...(run.logs || [])];
+    if (agy && run.lastMessage && task.fullSummary !== run.lastMessage) {
+      // An ended answer is in the log already, perhaps shortened and on one line. A second copy at the end would look like the result.
+      const said = run.lastMessage.replace(/\s+/g, ' ').trim();
+      const at = lines.findLastIndex((line) => {
+        const text = line.replace(/^\[[\d:]+\] /, '');
+        return text === said || (text.endsWith('…') && said.startsWith(text.slice(0, -1)));
+      });
+      if (at < 0) lines.push(run.lastMessage);
+      else lines[at] = (lines[at].match(/^\[[\d:]+\] /)?.[0] || '') + run.lastMessage;
+    }
     liveLogsEl.innerHTML = lines
       .map((line) => `<div>${escapeHtml(line)}</div>`)
       .join('');
@@ -1708,7 +1783,7 @@ function renderDrawerDynamic(task, detailed = false) {
 
 function renderResumeLabel(task) {
   document.getElementById('btn-open-resume').textContent =
-    t({ Codex: 'open_codex_resume', Claude: 'open_claude_resume' }[task.agent] || 'open_antigravity');
+    t(task.source === 'agy' ? 'agy_terminal' : { Codex: 'open_codex_resume', Claude: 'open_claude_resume' }[task.agent] || 'open_antigravity');
 }
 
 function renderDrawerIdentity(task) {
@@ -1854,6 +1929,8 @@ async function openDrawer(taskId) {
         compact: true,
         preserveValue: false,
       });
+    } else {
+      renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
     }
   }
 
@@ -1876,7 +1953,7 @@ async function openDrawer(taskId) {
   archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
 
   // Managed Worktree cleanup button
-  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree);
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
 
   document.getElementById('drawer-backdrop').classList.remove('hidden');
   const drawerEl = document.getElementById('detail-drawer');
@@ -2383,13 +2460,14 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   if (!state.selectedTaskId) return;
   const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
+  const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
   if (!prompt || sendingPrompts.has(taskId)) return;
 
   const model = readModelControlValue('drawer-model', 'drawer-model-custom');
   const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
-  if (document.getElementById('drawer-model')?.value === '__custom__' && !model) {
+  if (!agy && document.getElementById('drawer-model')?.value === '__custom__' && !model) {
     showToast(t('toast_need_model'));
     return;
   }
@@ -2402,7 +2480,7 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
       method: 'POST',
-      body: JSON.stringify({
+      body: JSON.stringify(agy ? { prompt } : {
         prompt,
         force,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
@@ -2541,6 +2619,9 @@ document.getElementById('new-task-worktree').addEventListener('change', (e) => {
 });
 
 async function submitNewTaskForm() {
+  const agy = state.newTaskAgent === 'Antigravity';
+  const cli = state.adapters?.Gemini?.cli;
+  if (agy && !cli?.available) return showToast(t(cli?.reason || 'agy_missing'));
   const repoSel = document.getElementById('new-task-repo-select').value;
   const cwd =
     repoSel === '__custom__'
@@ -2587,8 +2668,8 @@ async function submitNewTaskForm() {
         title,
         epicId,
         prompt,
-        permissionMode, model, reasoningEffort,
-        images: state.newTaskImages.map((img) => img.path),
+        ...(agy ? {} : { permissionMode, model, reasoningEffort,
+          images: state.newTaskImages.map((img) => img.path) }),
       }),
     });
   } catch (err) {

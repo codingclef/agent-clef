@@ -25,8 +25,8 @@ function fixture(t, max = 1) {
   async function run(agent, rawId, permissionMode = 'default') {
     const record = { results: [], stopped: false };
     await pool.run({
-      spec: { agent, rawId,
-        id: agent.toLowerCase() + ':' + rawId, cwd: process.cwd(),
+      spec: { agent, rawId, agy: agent === 'Gemini' ? {file:'agy'} : undefined,
+        id: (agent === 'Gemini' ? 'agy' : agent.toLowerCase()) + ':' + rawId, cwd: process.cwd(),
         text: 'hello', images: ['/tmp/example image.png'], options: [], permissionMode },
       attach: s => { record.s = s; record.child = s.child; },
       log() {}, claude() {}, stopped: () => record.stopped,
@@ -174,3 +174,44 @@ test('retiring a CLI also stops a tool that ignores TERM and closes its pipes',
     }
     assert.fail('tool survived CLI retirement');
   });
+
+test('ACP never reuses a CLI after an idle mode change and supports transient turns', async t => {
+  for (const max of [0, 1]) {
+    const {run} = fixture(t, max);
+    for (const update of [
+      {sessionUpdate:'current_mode_update', currentModeId:'auto'},
+      {sessionUpdate:'config_option_update', configOptions:[{id:'mode',currentValue:'auto'}]},
+    ]) {
+      const {child, s} = await run('Gemini', 'abc');
+      const send = data => child.send({jsonrpc:'2.0', ...data});
+      assert.equal(child.cmd, 'agy');
+      send({id:1,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}});
+      assert.equal(child.sent.at(-1).method, 'session/load');
+      send({id:2,result:{modes:{currentModeId:'default'}}});
+      assert.equal(child.sent.at(-1).method, 'session/prompt');
+      send({id:3,result:{stopReason:'end_turn'}});
+      assert.equal(Boolean(s.retiring), max === 0);
+      send({method:'session/update',params:{sessionId:'abc',update}});
+      assert.ok(s.retiring);
+      await s.closed;
+    }
+  }
+});
+
+test('ACP retires the process without prompting on a mode conflict during setup', async t => {
+  const {run,pool} = fixture(t);
+  const {child,s,results} = await run('Gemini','abc');
+  const send = data => child.send({jsonrpc:'2.0',...data});
+  send({id:1,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}});
+  send({id:2,result:{modes:{currentModeId:'auto'}}});
+  assert.equal(child.sent.at(-1).method,'session/set_mode');
+  send({method:'session/update',params:{sessionId:'abc',update:{
+    sessionUpdate:'current_mode_update',currentModeId:'auto'}}});
+  send({id:3,result:{}});
+  assert.ok(s.retiring);
+  await s.closed;
+  assert.equal(pool.find('agy:abc'),undefined);
+  assert.equal(results.length,1);
+  assert.match(results[0],/권한/);
+  assert.ok(!child.sent.some(m => m.method === 'session/prompt'));
+});

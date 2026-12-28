@@ -54,6 +54,11 @@ test('every message the server answers with can be translated', () => {
       if (!(source in server)) missing.push(`${name}: ${source}`);
     }
   }
+  // Every Korean text here reaches the page: as an answer, or on the card of a CLI task.
+  const merge = read('src/adapters/index.mjs').match(/export function mergeAgyTasks[\s\S]*?\n}/)[0];
+  for (const [, , text] of (read('src/agy.mjs') + merge).matchAll(/(['`])((?:(?!\1).)*[가-힣](?:(?!\1).)*)\1/g)) {
+    if (!(text in server)) missing.push(`agy: ${text}`);
+  }
   assert.deepEqual(missing, []);
 });
 

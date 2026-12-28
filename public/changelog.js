@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.10.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: 'Antigravity CLI(agy) 작업을 대시보드에서 시작하고 이어서 지시, 승인·거절, 중지, 터미널로 넘기기',
+        ja: 'Antigravity CLI(agy)のタスクをダッシュボードから開始し、追加指示、承認・拒否、停止、ターミナルへの引き継ぎに対応',
+        en: 'Start Antigravity CLI (agy) tasks from the dashboard, then follow up, approve or decline, stop, or hand them to Terminal',
+      },
+      {
+        type: 'add',
+        ko: '터미널에서 직접 시작한 Antigravity CLI 대화도 조회 전용 카드로 표시',
+        ja: 'ターミナルで直接始めたAntigravity CLIの会話も閲覧専用カードで表示',
+        en: 'Antigravity CLI conversations started in a terminal also appear, as view-only cards',
+      },
+    ],
+  },
+  {
     version: '0.9.0',
     date: '2026-12-28',
     changes: [
