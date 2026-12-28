@@ -98,6 +98,8 @@ export function withFileLock(file, operation) {
   finally {if (owns(file,owner)) fs.unlinkSync(file);}
 }
 
+const validRuns=rows=>Array.isArray(rows) && rows.every(r=>r?.id && r.jobId && Number.isSafeInteger(r.due));
+
 export class ScheduleStore {
   constructor(dir=defaultDir, home=os.homedir()) {
     this.home=home;
@@ -130,13 +132,18 @@ export class ScheduleStore {
     return this;
   }
   reload() {
-    if (!fs.existsSync(this.file)) return;
+    if (!fs.existsSync(this.file)) {
+      // Nothing was saved yet on a first start. A file seen before is lost: its old copy in
+      // memory may hold schedules deleted since, so neither run it nor write it back.
+      if (this.seen) throw new Error('missing');
+      return;
+    }
     if (fs.lstatSync(this.file).isSymbolicLink()) throw new Error('invalid file');
     const db=read(this.file);
-    if (db.schema!==1 || ![db.jobs,db.runs,db.archives].every(Array.isArray) ||
-        !Number.isSafeInteger(db.high) || db.archives.some(x=>!/^\d{4}-\d{2}$/.test(x)) ||
-        db.runs.some(r=>!r?.id || !r.jobId || !Number.isSafeInteger(r.due))) throw new Error('invalid store');
+    if (db.schema!==1 || ![db.jobs,db.archives].every(Array.isArray) || !validRuns(db.runs) ||
+        !Number.isSafeInteger(db.high) || db.archives.some(x=>!/^\d{4}-\d{2}$/.test(x))) throw new Error('invalid store');
     this.db=db;
+    this.seen=true;
   }
   fail() { this.writable=false; this.problem='storage'; }
   save() {
@@ -149,12 +156,16 @@ export class ScheduleStore {
   archive(month) { return path.join(this.dir,'schedule-runs-'+month+'.json'); }
   month(month) {
     const rows=read(this.archive(month));
-    if (!Array.isArray(rows)) throw new SyntaxError('archive');
+    if (!validRuns(rows)) throw new SyntaxError('archive');
     return rows;
   }
-  compact(now) {
+  // The newest `keep` started runs stay whatever the clock says: the daily limit counts them, and
+  // a clock that is far ahead makes them look old.
+  compact(now,keep=0) {
     const groups=new Map();
+    const recent=new Set(this.db.runs.filter(r=>r.claimed).slice(0,keep));
     for (const r of this.db.runs) {
+      if (recent.has(r)) continue;
       if (!r.end || r.end>now-31*86400000 || r.status==='unknown' && !r.checked) continue;
       const month=new Date(r.due).toISOString().slice(0,7);
       if (!groups.has(month)) groups.set(month,[]);

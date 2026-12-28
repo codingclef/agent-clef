@@ -148,7 +148,7 @@ export class Scheduler {
       if (j?.version!==version) reject('conflict');
     }
     const now=this.now();
-    const nextAt=nextTimes(value,this.floor(now,j),1)[0] || null;
+    const nextAt=this.next({...value,id:j?.id},this.floor(now,j));
     if (value.enabled && !nextAt) reject('past');
     const job={...value,id:j?.id||randomUUID(),version:(version||0)+1,created:j?.created||now,
       cwd:p.cwd,identity:p.identity,root:p.root,last:j?.last,lastDue:j?.lastDue,
@@ -164,6 +164,13 @@ export class Scheduler {
   used(now) {return this.db.runs.filter(r=>r.claimed && r.claimed>now-day && r.claimed<=now+day).length;}
   // A small clock rollback must not repeat a run. Times over a day ahead come from a wrong clock.
   floor(now,j) {return Math.max(now,...[this.db.high,j?.lastDue||0].filter(t=>t<=now+day));}
+  // After a wrong clock is corrected, a later date may already have run.
+  ran(j,due) {return this.db.runs.some(r=>r.claimed && r.jobId===j.id && r.due===due);}
+  next(j,after) {
+    let due=after;
+    do due=nextTimes(j,due,1)[0]; while (due && this.ran(j,due));
+    return due || null;
+  }
   tick() {
     if (this.closing) return;
     // The other server may have stopped, or its lock may have been left behind.
@@ -184,12 +191,12 @@ export class Scheduler {
     }
     if (this.held) return;
     if (!this.compacted || Math.abs(now-this.compacted)>day) {
-      this.store.compact(now); this.compacted=now;
+      this.store.compact(now,this.limit*10); this.compacted=now;
     }
     if (this.db.high>now+day) this.db.high=now;
     for (const j of this.db.jobs) {
       if (!j.enabled || j.repeat==='once' || j.nextAt<=now) continue;
-      const next=nextTimes(j,this.floor(now,j),1)[0];
+      const next=this.next(j,this.floor(now,j));
       if (next && next<j.nextAt) {j.nextAt=next;this.save();}
     }
     const ready=this.db.jobs.filter(j=>j.enabled && j.nextAt<=now && j.install===this.store.install)
@@ -202,12 +209,17 @@ export class Scheduler {
         const r=this.record(j,j.nextAt);
         Object.assign(r,{status:'skipped',reason:j.wait || 'late',count:missed,end:now});
         this.last(r);
-        j.nextAt=recent?latest:nextTimes(j,now,1)[0]||null;
+        j.nextAt=recent?latest:this.next(j,now);
         if (!j.nextAt) {j.enabled=false;j.version++;}
         j.wait=null;
         this.db.high=Math.max(this.db.high,latest);
         this.save(); this.notice('skipped');
         if (!recent) continue;
+      }
+      if (this.ran(j,latest)) {
+        j.nextAt=this.next(j,latest);
+        if (!j.nextAt) {j.enabled=false;j.version++;}
+        this.save(); continue;
       }
       let reason=null;
       if (this.db.runs.some(r=>r.status==='unknown' && !r.checked && r.root===j.root)) reason='unresolved';
@@ -219,7 +231,7 @@ export class Scheduler {
       }
       const r=this.record(j,latest);
       j.wait=null; j.lastDue=latest; this.db.high=Math.max(this.db.high,latest);
-      j.nextAt=nextTimes(j,latest,1)[0]||null;
+      j.nextAt=this.next(j,latest);
       if (!j.nextAt) {j.enabled=false;j.version++;}
       if (reason) {
         Object.assign(r,{status:'skipped',reason,end:now});

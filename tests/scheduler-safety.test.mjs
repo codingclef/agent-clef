@@ -383,3 +383,83 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   assert.ok(fs.existsSync(path.join(done.cwd,'new.txt')));
   assert.ok(!fs.existsSync(path.join(repo,'new.txt')));
 });
+
+test('a waiting server never revives schedules from a file that disappeared',async t=>{
+  const {s,make,calls,dir,set}=setup(t);
+  s.open();
+  const j=await s.edit('create',null,job);
+  const standby=make();standby.open();
+  await s.edit('delete',j.id,{version:j.version});await s.close();
+  const file=path.join(dir,'schedules.json');
+  fs.renameSync(file,path.join(dir,'backup.json'));
+  set(base+minute);standby.tick();await flush();
+  assert.equal(calls.length,0);
+  assert.equal(standby.problem,'storage');
+  await assert.rejects(standby.edit('create',null,job),/storage/);
+  assert.ok(!fs.existsSync(file));
+  // A first start has nothing to lose and begins empty.
+  await standby.close();
+  const fresh=make();fresh.open();
+  assert.deepEqual([fresh.problem,fresh.db.jobs.length],[null,0]);
+});
+
+for (const far of [2,3,10,40]) test(`a run made while the clock was ${far} days ahead is not repeated`,async t=>{
+  const {s,tick,calls}=setup(t);
+  s.open();await s.edit('create',null,job);
+  const days=[0,far,far-1,0,1,2,...[3,far-1,far,far+1].filter(n=>n>2)];
+  for (const n of days) {
+    const before=calls.length;
+    await tick(base+n*day+minute);
+    for (const c of calls.slice(before)) c.cb.onComplete({status:'done'});
+  }
+  const sent=s.db.runs.filter(r=>r.sent).map(r=>r.due);
+  assert.equal(new Set(sent).size,sent.length);
+  assert.ok(sent.includes(base+far*day+minute));
+  // The days in between and after it still run.
+  for (const n of [1,far+1]) assert.ok(sent.includes(base+n*day+minute),String(n));
+});
+
+test('waking up at a time that already ran does not repeat it',async t=>{
+  const {s,tick,calls}=setup(t);
+  s.open();await s.edit('create',null,job);
+  for (const n of [0,3]) {await tick(base+n*day+minute);calls.at(-1).cb.onComplete({status:'done'});}
+  await tick(base+2*minute);
+  await tick(base+3*day+minute);
+  assert.equal(calls.length,2);
+  assert.equal(s.db.jobs[0].nextAt,base+4*day+minute);
+});
+
+test('the next time shown skips a date that already ran',async t=>{
+  const {s,tick,calls}=setup(t);
+  s.open();await s.edit('create',null,job);
+  for (const n of [0,3,0,1,2]) {await tick(base+n*day+minute);calls.at(-1).cb.onComplete({status:'done'});}
+  assert.equal(calls.length,4);
+  assert.equal(s.db.jobs[0].nextAt,base+4*day+minute);
+});
+
+test('the daily limit holds after the clock was far ahead',async t=>{
+  const {s,tick,calls}=setup(t);
+  s.limit=1;s.open();
+  await s.edit('create',null,job);await s.edit('create',null,{...job,cwd:'/b',time:'09:05'});
+  await tick(base+minute);calls[0].cb.onComplete({status:'done'});
+  await tick(base+40*day);await tick(base+2*minute);await tick(base+6*minute);
+  assert.equal(calls.length,1);
+  assert.equal(s.db.runs.find(r=>r.cwd==='/b' && r.due===base+6*minute).reason,'limit');
+});
+
+for (const text of ['[null]','[1]','[{}]','[{"id":"x"}]']) test('an archive with an invalid entry is set aside: '+text,async t=>{
+  const {s,tick,calls,dir}=setup(t);
+  s.open();await s.edit('create',null,job);
+  await tick(base+minute);calls[0].cb.onComplete({status:'done'});
+  const file=path.join(dir,'schedule-runs-2027-01.json');
+  fs.writeFileSync(file,text);
+  s.db.archives=['2027-01'];
+  const history=()=>s.store.history({}).rows;
+  assert.deepEqual(history().map(r=>r.due),[base+minute]);
+  s.store.compact(base+40*day);
+  assert.deepEqual(history().map(r=>r.due),[base+minute]);
+  const kept=fs.readdirSync(dir).filter(f=>f.includes('.corrupt-'));
+  assert.deepEqual(kept.map(f=>fs.readFileSync(path.join(dir,f),'utf8')),[text]);
+  await tick(base+40*day+minute);
+  assert.deepEqual([s.problem,calls.length],[null,2]);
+});
