@@ -1,7 +1,8 @@
 import { nextTimes } from './schedule-clock.js';
+import { state } from './app/state.js';
 import {
-  FALLBACK_MODELS, api, effortLabel, escapeHtml, findListedModel, getModelCatalog, getModelEfforts,
-  loadModelCatalog, openDrawer, showToast, state, t,
+  api, effortLabel, escapeHtml, FALLBACK_MODELS, findListedModel, getModelCatalog, getModelEfforts,
+  loadModelCatalog, openDrawer, showToast, t,
 } from './app.js';
 
 const pane=document.getElementById('schedules');
