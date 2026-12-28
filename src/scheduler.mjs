@@ -401,12 +401,19 @@ export class Scheduler {
   }
 }
 
+const publicWorker=(w,agent)=>({...pick(w,['id','parentId','status','actionType','updatedAt','statusOverride','acknowledgedAt','reviewKey']),
+  title:agent,workers:w.workers?.map(child=>publicWorker(child,agent))});
 export function publicTask(task, hideContent=false) {
   if (hideContent) task={...task,title:task.agent+' · '+task.id};
   else if (!task.scheduleRunId) return task;
   const safe=pick(task,['id','rawId','agent','title','repo','branch','cwd','createdAt','updatedAt','status',
     'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree',
     'interactive','externalActive','statusBasis','readFailed']);
+  // The group on the card and its shared review button need these; the drawer loads the rest.
+  if (!hideContent) {
+    safe.reviewKey=task.reviewKey;
+    if (task.workers) safe.workers=task.workers.map(w=>publicWorker(w,task.agent));
+  }
   const live=task.liveRun;
   return {...safe,summary:task.title,actionHighlight:'',logs:[],recentTurns:[],prLinks:[],
     liveRun:live?pick(live,['status','startedAt','endedAt','temporaryId','scheduleRunId','permissionMode','model','reasoningEffort']):null};

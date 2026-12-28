@@ -1,4 +1,5 @@
 import { Scheduler, scheduleApi, attachScheduledTasks, publicTask } from './scheduler.mjs';
+import { markResults, acknowledgeResults, undoResults } from './review-batch.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -265,6 +266,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
   });
   const tasks = [...pendingNew, ...mergedCollected];
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
+  // After the schedules: they add cards and live runs that decide what counts as a result.
+  markResults(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
@@ -706,6 +709,20 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       const result = await openTaskTarget(task, body.target);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/reviews/ack') {
+      const body = await readJsonBody(req);
+      const snapshot = await refreshState();
+      const result = acknowledgeResults(snapshot.tasks, body || {});
+      if (result.count) await refreshState();
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/reviews/undo') {
+      const result = undoResults((await readJsonBody(req))?.batch);
+      if (result.count) await refreshState();
       return sendJson(res, 200, result);
     }
 

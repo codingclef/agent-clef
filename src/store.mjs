@@ -169,6 +169,7 @@ function writeMeta(taskId, patch, local) {
   return mutateStore(store => {
     const prev = store.taskMeta[taskId] || {};
     const next = { ...prev };
+    if ('statusOverride' in patch || 'acknowledgedAt' in patch) delete next.reviewAck;
     if (local) next.origin = 'agent-clef';
     if (local && patch.scheduleRunId) next.scheduleRunId = patch.scheduleRunId;
 
@@ -221,7 +222,8 @@ function withStoreLock(operation) {
   return withFileLock(`${STORE_PATH}.lock`, operation);
 }
 
-function mutateStore(operation) {
+/** Every change goes through here: reads and saves under one lock, so parallel changes are kept. */
+export function mutateStore(operation) {
   return withStoreLock(() => {
     const store = readStore();
     const result = operation(store);

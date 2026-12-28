@@ -1,3 +1,4 @@
+import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,13 +35,19 @@ const IGNORED_PATH_PREFIXES = [
   path.join(HOME_DIR, '.agents'),
 ];
 
-function cleanUserText(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  const reqMatch = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-  let text = reqMatch ? reqMatch[1] : raw;
-  text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '');
-  text = text.replace(/<\/?USER_REQUEST>/g, '');
-  return text.trim();
+// Antigravity wraps what the user typed and may put context before or after the wrapper.
+function requestText(raw) {
+  const start = raw.indexOf('<USER_REQUEST>');
+  const end = start < 0 ? -1 : raw.indexOf('</USER_REQUEST>', start);
+  return end < 0 ? raw : raw.slice(start + '<USER_REQUEST>'.length, end);
+}
+
+function isUserEntry(obj) {
+  return obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT' || obj.role === 'user';
+}
+
+function isPrompt(obj) {
+  return isUserEntry(obj) && Boolean(instruction(requestText(extractTextFromEntry(obj))));
 }
 
 function extractTextFromEntry(obj) {
@@ -48,13 +55,11 @@ function extractTextFromEntry(obj) {
   if (typeof obj.content === 'string') return obj.content;
   if (typeof obj.text === 'string') return obj.text;
   if (typeof obj.message === 'string') return obj.message;
-  if (Array.isArray(obj.parts)) {
-    const t = obj.parts.find((p) => typeof p?.text === 'string')?.text;
-    if (t) return t;
-  }
-  if (Array.isArray(obj.content)) {
-    const t = obj.content.find((p) => typeof p?.text === 'string')?.text;
-    if (t) return t;
+  for (const blocks of [obj.parts, obj.content]) {
+    if (!Array.isArray(blocks)) continue;
+    const texts = blocks.map(part => typeof part === 'string' ? part : part?.text)
+      .filter(text => typeof text === 'string' && text.trim());
+    if (texts.length) return isUserEntry(obj) ? texts.join('\n') : texts[0];
   }
   return '';
 }
@@ -205,7 +210,7 @@ function readHead(file) {
         String(obj.role || '').toLowerCase() === 'user';
 
       if (!head.title && isUser && txt) {
-        const cleaned = cleanUserText(txt);
+        const cleaned = instruction(requestText(txt));
         if (cleaned) head.title = truncate(cleaned, 100);
       }
     } catch {
@@ -223,11 +228,17 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
 
   const { map: summariesMap, error: summariesError } = await loadConversationSummaries(homeDir);
   const activeChildByParent = new Map();
+  const workers = new Map();
   for (const meta of Object.values(summariesMap)) {
     const parentId = meta?.parent_conversation_id;
     if (!parentId) continue;
     const childRunning =
       meta.status === 'CASCADE_RUN_STATUS_RUNNING' || Boolean(meta.not_fully_idle);
+    workers.set(meta.conversation_id, {
+      id: 'antigravity:' + meta.conversation_id, parentId: 'antigravity:' + parentId,
+      title: sessionTitle(meta.title) || 'Antigravity',
+      status: childRunning ? 'running' : 'unknown',
+    });
     if (childRunning) {
       activeChildByParent.set(parentId, meta.title || '하위 에이전트');
     }
@@ -236,6 +247,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const entries = [];
+  const activity = new Map(); // conversation id -> last write, also outside the lookback window
 
   try {
     for (const dirEntry of fs.readdirSync(brainDir, { withFileTypes: true })) {
@@ -250,6 +262,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       if (!fs.existsSync(transcriptPath)) continue;
       try {
         const stat = fs.statSync(transcriptPath);
+        activity.set(dirEntry.name, stat.mtimeMs);
         if (stat.mtimeMs >= cutoffMs) {
           entries.push({
             id: dirEntry.name,
@@ -273,29 +286,32 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const readErrors = [];
 
   for (const item of entries) {
-    if (tasks.length >= 40) break;
+    const worker = workers.get(item.id);
+    if (!worker && tasks.length >= 40) continue;
 
     const summaryMeta = summariesMap[item.id] || null;
     if (
-      summaryMeta &&
-      (Number(summaryMeta.nesting_depth || 0) > 0 || summaryMeta.parent_conversation_id)
+      !worker && Number(summaryMeta?.nesting_depth || 0) > 0
     ) {
       continue;
     }
 
     const tail = cachedByFile(item.path, (file) => {
       const { records, lines, found, complete, capped, failed } = readTailRecords(file, {
-        relevant: isKnownStep, isPrompt: (obj) => obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT', want: 30,
+        relevant: isKnownStep, isPrompt, want: 30,
       });
       // Keep the cache small: only the most recent steps matter here.
-      return { head: readHead(file), failed, records: records.slice(-120), unreadable: capped || (complete && lines >= 10 && found === 0) };
+      const prompt = [...records].reverse().find(isPrompt);
+      const recent = records.slice(-120);
+      if (prompt && !recent.includes(prompt)) recent.unshift(prompt);
+      return { head: readHead(file), failed, records: recent, unreadable: capped || (complete && lines >= 10 && found === 0) };
     });
 
     // A file that cannot be read still gets its card; an empty one, or one just deleted, does not.
     if (tail.failed === 'ENOENT' || (tail.head.empty && !tail.failed)) continue;
-    if (tail.head.internal) continue;
+    if (tail.head.internal && !worker) continue;
 
-    const title = (summaryMeta?.title && String(summaryMeta.title).trim()) || tail.head.title;
+    const title = sessionTitle(summaryMeta?.title, tail.head.title);
     let cwd = workspaceFromUris(summaryMeta?.workspace_uris) || tail.head.cwd;
     const createdAt = Math.min(item.birthtimeMs || item.mtimeMs, tail.head.createdAt);
 
@@ -336,7 +352,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           }
         }
 
-        if (obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT') {
+        if (isUserEntry(obj)) {
+          const request = requestText(txt || '');
+          const cleaned = instruction(request);
+          if (!cleaned && !resumesTurn(request)) continue;
           lastRole = 'user';
           lastPlannerHasTools = false;
           pendingToolCount = 0;
@@ -348,7 +367,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastToolName = '';
           lastToolDetail = '';
           currentTurnSummary = '';
-          const cleaned = cleanUserText(txt);
           if (cleaned) {
             const plainUser = truncate(stripMarkdown(cleaned), 260);
             lastUserPrompt = truncate(plainUser, 100);
@@ -508,13 +526,24 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastToolDetail,
         });
 
+    if (worker) {
+      if (title || lastUserPrompt) worker.title = title || lastUserPrompt;
+      if (!isUnreadable && (lastRole || hasError || pendingQuestion || status === 'running')) {
+        Object.assign(worker, workerState(hasError && ageMs >= DAY_MS ? 'done' : status, analysis, hasError, false));
+        worker.updatedAt = item.mtimeMs;
+        worker.actionHighlight = status === 'running' ? runningDetail : analysis.actionHighlight || summary;
+        worker.progress = progress;
+        worker.lastUserPrompt = lastUserPrompt;
+      }
+      continue;
+    }
     const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
       id: `antigravity:${item.id}`,
       rawId: item.id,
       agent: 'Gemini',
-      title: truncate(stripMarkdown(title), 100) || `Antigravity 대화 (${item.id.slice(0, 8)})`,
+      title: title || lastUserPrompt || `Antigravity 대화 (${item.id.slice(0, 8)})`,
       summary: summary || 'Antigravity 로컬 대화 세션',
       fullSummary: fullSummary || summary || 'Antigravity 로컬 대화 세션',
       actionType:
@@ -550,6 +579,14 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     });
   }
 
+  // The summary may keep saying "running" after a crash. Without a transcript that confirms it,
+  // believe it only as long as the parent does: while the child or its parent was written recently.
+  for (const [id, worker] of workers) {
+    if (worker.updatedAt || worker.status !== 'running') continue;
+    const last = Math.max(activity.get(id) || 0, activity.get(worker.parentId.slice('antigravity:'.length)) || 0);
+    if (now - last >= 30 * 60 * 1000) worker.status = 'unknown';
+  }
+  attachWorkers(tasks, [...workers.values()]);
   return {
     available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
     readFailed: readErrors.length, readError: readErrors[0],

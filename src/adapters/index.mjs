@@ -68,6 +68,7 @@ export function applyTaskMeta(task, store) {
 
   return {
     ...task,
+    ...(task.workers && { workers: task.workers.map(worker => applyTaskMeta(worker, store)) }),
     title: meta.customTitle || task.title,
     originalTitle: task.title,
     customTitle: meta.customTitle || null,

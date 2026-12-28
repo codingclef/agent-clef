@@ -806,3 +806,110 @@ test('sending to a session open elsewhere asks first, then sends the chosen mode
   assertBody(requests[1], { force: true, prompt: 'go on', model: 'big', reasoningEffort: 'ultra' });
   assert.equal(page.isVisible('#drawer-external'), false);
 });
+
+test('linked sessions share one urgent slot, keep their disclosure and open the correct drawer', async t => {
+  const parent = task('claude:root', { status: 'running' });
+  const child = task('claude:child', { parentId: parent.id, status: 'attention', actionType: 'decision',
+    title: 'Confirm <merge>', actionHighlight: 'Merge PR?', lastUserPrompt: 'Check green tests' });
+  const snapshot = snap([child, parent, task('claude:leaf', { parentId: child.id })]);
+  const page = await openPage(t, { snapshot });
+  assert.deepEqual(board(page), [parent.id]);
+  assert.deepEqual(kpis(page), [1, 0, 0, 0]);
+  assert.match(page.text('.family-alert'), /Merge PR/);
+  await page.click('.family-alert');
+  await page.push(snapshot);
+  assert.equal(page.$$('.family-child').length, 2);
+  assert.match(page.text('.family'), /Check green tests/);
+  await page.click('.family-toggle');
+  assert.ok(page.$('.family-alert'));
+  await page.type('#search-input', 'green tests');
+  assert.deepEqual(board(page), [parent.id]);
+  await page.click('.family-toggle');
+  assert.ok(page.$('.family-alert'));
+  await page.click('.family-alert');
+  await page.click('[data-child-id="claude:child"]');
+  assert.equal(page.text('#drawer-title-text'), child.title);
+});
+
+test('internal agents stay under their parent and do not expose resume controls', async t => {
+  const workers = [{ status: 'running', title: 'Verify', progress: { done: 2, total: 5 } },
+    { status: 'unknown', title: 'Layout' }];
+  const page = await openPage(t, { snapshot: snap([task('codex:a', { agent: 'Codex', workers }),
+    task('claude:orphan', { parentId: 'claude:missing' })]) });
+  assert.deepEqual(board(page), ['codex:a', 'claude:orphan']);
+  await page.click('.family-toggle');
+  assert.match(page.text('.family'), /2\/5/);
+  assert.equal(page.$$('[data-child-id]').length, 0);
+  await page.click('[data-view="repo"]');
+  assert.equal(page.$$('.family-child').length, 2);
+});
+
+test('a decision moves its branch with it and internal results can be acknowledged', async t => {
+  const parent = task('claude:root', { status: 'running' });
+  const nested = task('claude:branch', { parentId: parent.id, workers: [
+    { id: 'worker:one', parentId: 'claude:branch', title: 'Question', updatedAt: T0, status: 'attention', actionType: 'decision' },
+  ] });
+  const snapshot = snap([parent, task('claude:other', { parentId: parent.id, status: 'running' }), nested]);
+  const page = await openPage(t, { snapshot });
+  await page.click('.family-alert');
+  assert.deepEqual(page.$$('.family-child').map(el => el.dataset.childId), [nested.id, undefined, 'claude:other']);
+  await page.click('[data-ack-id="worker:one"]');
+  assertBody(page.requests.find(req => req.method === 'PATCH'), { acknowledgedAt: T0 });
+});
+
+test('bulk confirmation includes only displayed results and offers undo for the actual batch', async t => {
+  const parent = task('claude:main', { status: 'running', workers: [
+    { id: 'agent:a', title: 'Agent A', parentId: 'claude:main', status: 'attention', actionType: 'review', reviewKey: 'one', updatedAt: T0 },
+    { id: 'agent:b', title: 'Agent B', parentId: 'claude:main', status: 'attention', actionType: 'blocked', updatedAt: T0 },
+  ] });
+  const child = (id, actionType, key) => task(id, { parentId: parent.id, status: 'attention', actionType, reviewKey: key });
+  const snapshot = snap([parent, child('claude:b', 'review', 'two'), child('claude:c', 'decision')]);
+  const page = await openPage(t, { snapshot, routes: {
+    'POST /api/reviews/ack': { batch: 'batch-1', count: 1 }, 'POST /api/reviews/undo': { count: 1 },
+  } });
+  assert.match(page.text('.bulk-review'), /2/);
+  await page.click('.bulk-review');
+  assertBody(page.sent('POST', '/api/reviews/ack')[0], { rootId: parent.id, keys: ['one', 'two'] });
+  assert.match(page.text('.bulk-toast'), /1/);
+  assert.equal(page.isVisible('#detail-drawer'), false);
+  assert.equal(page.$$('.family-alert').length, 1);
+  await undo(page);
+  assertBody(page.sent('POST', '/api/reviews/undo')[0], { batch: 'batch-1' });
+  await page.push(snap([{ ...parent, workers: [], status: 'attention', actionType: 'review', reviewKey: 'parent' },
+    child('claude:b', 'review', 'two')]));
+  assert.match(page.text('.bulk-review'), /2/);
+  await page.push(snap([parent, child('claude:c', 'decision')]));
+  assert.match(page.text('.bulk-review'), /1/);
+  await page.push(snap([{ ...parent, workers: [] }, child('claude:c', 'decision')]));
+  assert.equal(page.$$('.bulk-review').length, 0);
+});
+
+test('a stale or failed batch does not show an undo offer', async t => {
+  const route = 'POST /api/reviews/ack';
+  const page = await openPage(t, { snapshot: snap([task('root'), task('leaf', { parentId: 'root', status: 'attention',
+    actionType: 'review', reviewKey: 'key' })]), routes: { [route]: { count: 0 } } });
+  await page.click('.bulk-review');
+  assert.equal(page.$$('.toast-undo-btn').length, 0);
+  page.routes[route] = new Error('Could not save');
+  await page.click('.bulk-review');
+  assert.match(page.text('#toast-container'), /Could not save/);
+  assert.equal(page.$('.bulk-review').disabled, false);
+});
+
+test('the epic view lists a child under its own epic without changing the counts', async t => {
+  const parent = task('claude:root', { status: 'running', epicId: 'e2' });
+  const child = task('claude:child', { parentId: parent.id, epicId: 'e1', status: 'attention', actionType: 'review' });
+  const snapshot = snap([parent, child, task('claude:leaf', { parentId: child.id }), task('claude:same', { parentId: parent.id, epicId: 'e2' }),
+    task('claude:gone', { parentId: parent.id, epicId: 'deleted' })],
+    { epics: [{ id: 'e1', name: 'Billing', color: '#123456' }, { id: 'e2', name: 'Search', color: '#654321' }] });
+  const page = await openPage(t, { snapshot });
+  assert.deepEqual(board(page), [parent.id]);
+  const before = kpis(page);
+  await page.click('[data-view="epic"]');
+  assert.deepEqual(board(page), [child.id, parent.id]);
+  assert.deepEqual(kpis(page), before);
+  assert.match(page.$$('.section-group')[0].textContent, /Billing/);
+  assert.ok(page.$$('.section-group')[0].querySelector(card(child.id)));
+  assert.match(page.$$('.family-toggle')[0].textContent, /1/);
+  assert.match(page.$$('.family-toggle')[1].textContent, /2/);
+});

@@ -9,7 +9,8 @@ import { PassThrough } from 'node:stream';
 import { spawn, execFileSync } from 'node:child_process';
 import { setImmediate as flush, setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { Scheduler, scheduleApi, publicTask } from '../src/scheduler.mjs';
+import { Scheduler, scheduleApi, publicTask, attachScheduledTasks } from '../src/scheduler.mjs';
+import { markResults } from '../src/review-batch.mjs';
 import { ScheduleStore, withFileLock } from '../src/schedule-store.mjs';
 import { supportedVersion, claudeArgs, codexArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
 import { claudeTransport } from '../src/transports.mjs';
@@ -182,6 +183,28 @@ test('a damaged store.json is not restored over another writer',async t=>{
   assert.equal(store.loadStore().epics[0].name,'kept');
 });
 
+test('acknowledging a group and undoing it wait for another writer and keep its changes',async t=>{
+  const root=temp(t);
+  for (const d of ['src','public']) fs.cpSync(fileURLToPath(new URL('../'+d,import.meta.url)),path.join(root,d),{recursive:true});
+  const store=await import(path.join(root,'src/store.mjs'));
+  const {acknowledgeResults,undoResults}=await import(path.join(root,'src/review-batch.mjs'));
+  const file=path.join(root,'data/store.json'), pid=await other(t);
+  const tasks=[{id:'a',agent:'Claude',reviewKey:'k'}], pick={rootId:'a',keys:['k']};
+  store.updateTaskMeta('b',{note:'kept'});
+  const lock=()=>fs.writeFileSync(file+'.lock',JSON.stringify({pid,token}));
+  lock();assert.throws(()=>acknowledgeResults(tasks,pick),/busy/);fs.unlinkSync(file+'.lock');
+  const {batch,count}=acknowledgeResults(tasks,pick);
+  assert.equal(count,1);
+  lock();assert.throws(()=>undoResults(batch),/busy/);fs.unlinkSync(file+'.lock');
+  store.updateTaskMeta('a',{note:'later'});
+  assert.equal(undoResults(batch).count,1);
+  const meta=store.loadStore().taskMeta;
+  assert.deepEqual([meta.a.note,meta.a.reviewAck,meta.b.note],['later',undefined,'kept']);
+  acknowledgeResults(tasks,pick);
+  assert.ok(store.updateTaskMeta('a',{note:'again'}).reviewAck);
+  assert.equal(store.updateTaskMeta('a',{statusOverride:'attention'}).reviewAck,undefined);
+});
+
 test('a model choice that is no longer valid fails before a checkout and keeps the schedule',async t=>{
   let trees=0;
   const {s,tick}=setup(t,{worktree:()=>{trees++;}});
@@ -197,6 +220,30 @@ test('the shared snapshot keeps status details but not the content of a schedule
     fullSummary:'PRIVATE',lastUserPrompt:'PRIVATE',logs:['PRIVATE'],liveRun:{status:'running',prompt:'PRIVATE',answered:['PRIVATE']}});
   assert.deepEqual([shown.interactive,shown.externalActive,shown.statusBasis],[true,false,'estimate']);
   assert.doesNotMatch(JSON.stringify(shown),/PRIVATE/);
+});
+
+test('a scheduled Task keeps its place in a group without showing what its agents wrote',()=>{
+  const worker={id:'worker:1',parentId:'claude:1',title:'PRIVATE',status:'attention',actionType:'review',updatedAt:5,
+    reviewKey:'w',actionHighlight:'PRIVATE',lastUserPrompt:'PRIVATE',progress:{currentStep:'PRIVATE'}};
+  const task={id:'claude:1',agent:'Claude',scheduleRunId:'r',title:'Name',reviewKey:'t',
+    workers:[{...worker,workers:[{...worker,id:'worker:2',parentId:'worker:1',actionType:'decision',reviewKey:undefined}]}]};
+  const shown=publicTask(task), [first]=shown.workers, [nested]=first.workers;
+  assert.deepEqual([shown.reviewKey,first.reviewKey,first.title,nested.parentId,nested.actionType],['t','w','Claude','worker:1','decision']);
+  assert.doesNotMatch(JSON.stringify(shown),/PRIVATE/);
+  assert.equal(publicTask(task,true).workers,undefined);
+});
+
+test('a scheduled result shown without its transcript can be acknowledged as a result',()=>{
+  const now=Date.now(), run={id:'r',taskId:'claude:1',name:'Name',agent:'Claude',cwd:'/a',branch:'main',claimed:now-9,end:now,status:'done'};
+  const scheduler={db:{runs:[run]},results:new Map([['r',{status:'done',scheduleRunId:'r',lastMessage:'report'}]])};
+  const show=taskMeta=>{
+    const tasks=[], store={taskMeta,settings:{}};
+    attachScheduledTasks(scheduler,tasks,store,()=>false);markResults(tasks,store);
+    return tasks[0];
+  };
+  const key=show({}).reviewKey;
+  assert.ok(key);
+  assert.equal(show({'claude:1':{reviewAck:{key,batch:'b'}}}).status,'done');
 });
 
 test('a waiting server takes over after the owner stops',async t=>{
