@@ -1307,13 +1307,6 @@ async function openDrawer(taskId) {
 
   renderResumeLabel(task);
 
-  // Footer buttons
-  const archiveBtn = document.getElementById('btn-drawer-archive');
-  archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
-
-  // Managed Worktree cleanup button
-  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
-
   document.getElementById('drawer-backdrop').classList.remove('hidden');
   const drawerEl = document.getElementById('detail-drawer');
   drawerEl.classList.add('open');
