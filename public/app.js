@@ -2931,3 +2931,9 @@ const loadBoard = () => api('/api/state')
     setTimeout(loadBoard, 3000); // like the live stream
   });
 loadBoard();
+
+// For schedule-ui.js.
+export {
+  FALLBACK_MODELS, api, effortLabel, escapeHtml, findListedModel, getModelCatalog, getModelEfforts,
+  loadModelCatalog, openDrawer, showToast, state, t,
+};

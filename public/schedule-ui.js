@@ -1,4 +1,8 @@
 import { nextTimes } from './schedule-clock.js';
+import {
+  FALLBACK_MODELS, api, effortLabel, escapeHtml, findListedModel, getModelCatalog, getModelEfforts,
+  loadModelCatalog, openDrawer, showToast, state, t,
+} from './app.js';
 
 const pane=document.getElementById('schedules');
 const trigger=document.getElementById('btn-schedules');
