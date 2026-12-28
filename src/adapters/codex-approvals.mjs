@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { cachedByDb } from './utils.mjs';
 
 // Codex can run several commands from one JavaScript tool call. The order in which they run is not
 // guessed: a script that can still ask counts as waiting unless an answer in Codex's log says otherwise.
@@ -217,16 +218,16 @@ export async function answeredApprovals(codexHome, waiting) {
   const answers = answersByHome.get(codexHome);
   for (const id of answers.keys()) if (!waiting.has(id)) answers.delete(id);
   if (waiting.size === 0) return answers;
-  const found = await new Promise((resolve) => {
-    let db;
-    try { db = findLogDb(codexHome); } catch { /* handled below */ }
-    if (!db) return resolve({});
-    execFile('python3', ['-c', PY_APPROVALS, db, JSON.stringify(Object.fromEntries(waiting))],
-      { timeout: 3000 }, (err, stdout) => {
-        try { resolve(err ? {} : JSON.parse(stdout)); } catch { resolve({}); }
-      });
-  });
-  for (const [thread, rows] of Object.entries(found)) {
+  let db;
+  try { db = findLogDb(codexHome); } catch { /* handled below */ }
+  if (!db) return answers;
+  const asked = JSON.stringify(Object.fromEntries(waiting));
+  const { found } = await cachedByDb(db, [asked], () => new Promise((resolve) => {
+    execFile('python3', ['-c', PY_APPROVALS, db, asked], { timeout: 3000 }, (err, stdout) => {
+      try { resolve(err ? { error: err } : { found: JSON.parse(stdout) }); } catch (error) { resolve({ error }); }
+    });
+  }));
+  for (const [thread, rows] of Object.entries(found || {})) {
     if (!answers.has(thread)) answers.set(thread, new Map());
     for (const [id, ts] of rows) answers.get(thread).set(id, ts);
   }

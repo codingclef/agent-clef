@@ -34,17 +34,20 @@ function copyApp(t) {
   return dir;
 }
 
-async function startServer(t, dir, reuse = 0, preload = '') {
-  fs.writeFileSync(path.join(dir, 'preload.cjs'), preload); // stands in for a condition of the machine or Node
+async function startServer(t, dir, { args = [], bin, reuse = 0, preload } = {}) {
+  if (preload) { // stands in for a condition of the machine or Node
+    fs.writeFileSync(path.join(dir, 'preload.cjs'), preload);
+    args = ['--require', './preload.cjs', ...args];
+  }
   const probe = net.createServer().listen(reuse, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
 
-  const child = spawn(process.execPath, ['--require', './preload.cjs', 'src/server.mjs'], {
+  const child = spawn(process.execPath, [...args, 'src/server.mjs'], {
     cwd: dir,
-    env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' },
+    env: { HOME: dir, PORT: String(port), PATH: (bin ? bin + ':' : '') + '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' },
   });
   let output = '';
   child.stdout.on('data', (d) => { output += d; });
@@ -106,6 +109,47 @@ test('malformed request targets get an error response and never stop the server'
   }
   assert.equal((await get('/')).status, 200);
   assert.equal((await get('/app.js?v=1')).status, 200);
+});
+
+test('the folder picker answers through the server, only for this page, and never blocks a stop', async (t) => {
+  const dir = copyApp(t);
+  const bin = path.join(dir, 'bin');
+  const at = (name) => path.join(dir, name);
+  fs.mkdirSync(bin);
+  // Stands in for the macOS dialog on any system: notes that it opened, then waits for an answer or for the folder to go.
+  fs.writeFileSync(path.join(bin, 'osascript'),
+    `#!/bin/sh\necho $$ >> '${at('opened')}'\nwhile [ ! -f '${at('answer')}' ]; do [ -f '${at('opened')}' ] || exit 1; sleep 0.05; done\ncat '${at('answer')}'\n`, { mode: 0o755 });
+  fs.writeFileSync(at('mac.cjs'), "Object.defineProperty(process, 'platform', { value: 'darwin' });");
+  const { child, port } = await startServer(t, dir, { args: ['--require', at('mac.cjs')], bin });
+  const pick = (origin = `http://localhost:${port}`) => new Promise((resolve, reject) => {
+    http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/pick-folder', agent: false,
+      headers: { Host: `localhost:${port}`, Origin: origin } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; }).on('end', () => resolve({ status: res.statusCode, body }));
+    }).on('error', reject).end();
+  });
+  const opened = async (count) => {
+    const pids = () => fs.existsSync(at('opened')) ? fs.readFileSync(at('opened'), 'utf8').trim().split('\n') : [];
+    for (let i = 0; i < 200 && pids().length < count; i++) await sleep(50);
+    assert.equal(pids().length, count);
+    return Number(pids().at(-1));
+  };
+
+  assert.equal((await pick('http://evil.example')).status, 403);
+  assert.equal(fs.existsSync(at('opened')), false, 'no dialog for another site');
+
+  const answer = pick();
+  await opened(1);
+  fs.writeFileSync(at('answer'), '/Users/me/내 프로젝트/\n');
+  assert.deepEqual(JSON.parse((await answer).body), { path: '/Users/me/내 프로젝트' });
+
+  fs.rmSync(at('answer'));
+  const unanswered = pick().catch(() => {});
+  const dialog = await opened(2);
+  child.kill('SIGTERM');
+  assert.ok(await Promise.race([once(child, 'exit').then(() => true), sleep(10000, false, { ref: false })]), 'the server stops');
+  await unanswered;
+  assert.throws(() => process.kill(dialog, 0), 'the dialog closes with it');
 });
 
 test('foreign Host headers cannot read the page, state or live stream', async (t) => {
@@ -559,7 +603,7 @@ test('a stopped server drops kept connections, finishes a running save and hands
   assert.notEqual(late, 'late', 'the server ends without waiting for the keep-alive timeout');
   assert.deepEqual(late, [0, null]);
 
-  const next = await startServer(t, dir, port);
+  const next = await startServer(t, dir, { reuse: port });
   const again = await open({ path: '/api/stream' });
   again.on('error', () => {}).setEncoding('utf8');
   let seen = '';
@@ -651,10 +695,10 @@ test('stalled clients cannot hold a stopping server, but a body that still arriv
 
 test('a repeated signal that waited while the server was busy is not taken for a later one', { timeout: 30000 }, async (t) => {
   const dir = copyApp(t);
-  const { child, port } = await startServer(t, dir, 0, `process.once('SIGINT', () => setImmediate(() => {
+  const { child, port } = await startServer(t, dir, { preload: `process.once('SIGINT', () => setImmediate(() => {
     const until = Date.now() + 1800;
     while (Date.now() < until);
-  }));`);
+  }));` });
   const save = await halfSave(port, '바쁜 서버');
   const exited = once(child, 'exit');
   child.kill('SIGINT');
@@ -673,7 +717,7 @@ test('a large answer that is still being read is finished by a stopping server',
   fs.mkdirSync(path.join(dir, 'data'));
   fs.writeFileSync(path.join(dir, 'data', 'store.json'), JSON.stringify({ epics: [{ id: 'e', name }] }));
   // Node 18 does not close such a connection in server.close(); later versions do.
-  const { child, port } = await startServer(t, dir, 0, "require('http').Server.prototype.closeIdleConnections = () => {};");
+  const { child, port } = await startServer(t, dir, { preload: "require('http').Server.prototype.closeIdleConnections = () => {};" });
   const res = await new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port, path: '/api/state', agent: false }, resolve).on('error', reject);
   });
@@ -696,7 +740,7 @@ test('a large answer that is still being read is finished by a stopping server',
 test('a request still being worked on is answered, however long the work takes', { timeout: 30000 }, async (t) => {
   const dir = copyApp(t);
   // Holds the answer back for longer than the limit for stalled connections.
-  const { child, port } = await startServer(t, dir, 0, `const { ServerResponse } = require('http');
+  const { child, port } = await startServer(t, dir, { preload: `const { ServerResponse } = require('http');
     const { writeHead } = ServerResponse.prototype;
     const end = ServerResponse.prototype.end;
     ServerResponse.prototype.writeHead = function (...args) {
@@ -708,7 +752,7 @@ test('a request still being worked on is answered, however long the work takes',
       if (!this.late) return end.apply(this, args);
       setTimeout(() => { writeHead.apply(this, this.late); this.late = null; end.apply(this, args); }, 6500);
       return this;
-    };`);
+    };` });
   const save = await halfSave(port, '오래 걸리는 처리');
   const exited = once(child, 'exit');
   child.kill('SIGTERM');

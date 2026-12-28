@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args.includes('--help')) { console.log('stdio://'); process.exit(0); }
 const note = line => fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(line) + '\\n');
-note({ pid: process.pid, args });
+note({ pid: process.pid, args, cwd: process.cwd() });
 const send = msg => console.log(JSON.stringify(msg));
 if (args[0] === 'exec') {
   if (process.env.FAKE_CODEX_OLD && args.includes('--ignore-rules')) {
@@ -65,6 +65,57 @@ function assertConfined(args) {
   assert.ok(args.includes('--ignore-rules'), args.join(' '));
   assert.ok(args.includes('sandbox_mode="read-only"'), args.join(' '));
 }
+
+test('a space at the end of a folder name picks that folder, and stray spaces are still forgiven', async () => {
+  const plain = path.join(dir, 'proj');
+  const spaced = plain + ' ';
+  const run = cwd => completed(onComplete =>
+    startNewTask({ agent: 'Codex', cwd, prompt: 'x', permissionMode: 'readonly' }, { onComplete }));
+  fs.mkdirSync(plain);
+  await run(spaced);
+  fs.writeFileSync(spaced, ''); // a file of that name is not the folder meant
+  await run(spaced);
+  fs.rmSync(spaced);
+  fs.mkdirSync(spaced);
+  await run(spaced);
+  await run(`  ${plain}  `);
+  assert.deepEqual(notes().filter(n => n.args).map(n => path.basename(n.cwd)), ['proj', 'proj', 'proj ', 'proj']);
+  await assert.rejects(run('  '), { statusCode: 400 });
+  for (const odd of [{ toString: 1 }, [plain], 1, null]) await assert.rejects(run(odd), { statusCode: 400 });
+
+  // A chosen folder that is gone does not become its neighbour.
+  fs.rmdirSync(spaced);
+  await assert.rejects(startNewTask({ agent: 'Codex', cwd: spaced, exactCwd: true, prompt: 'x' }), { statusCode: 400 });
+});
+
+test('a folder that vanishes during the check or cannot be entered is refused before anything starts', async t => {
+  const start = cwd => startNewTask({ agent: 'Codex', cwd, prompt: 'x', permissionMode: 'readonly' });
+  const follow = async cwd => startFollowUp({ id: 'codex:gone', rawId: 'gone', agent: 'Codex', cwd }, 'x', { permissionMode: 'readonly' });
+  const real = { statSync: fs.statSync, realpathSync: fs.realpathSync };
+  const restore = () => Object.assign(fs, real);
+  t.after(restore);
+  const gone = path.join(dir, 'gone');
+  // It disappears right before the given call looks at it.
+  for (const [name, run, statusCode] of [['statSync', start, 400], ['statSync', follow, 409],
+    ['realpathSync', start, 409], ['realpathSync', follow, 409]]) {
+    fs.mkdirSync(gone);
+    fs[name] = Object.assign((p, ...rest) => {
+      if (p === gone) fs.rmSync(gone, { recursive: true, force: true });
+      return real[name](p, ...rest);
+    }, real[name]);
+    await assert.rejects(run(gone), { statusCode }, `${name} ${statusCode}`);
+    restore();
+    assert.equal(fs.existsSync(gone), false);
+  }
+
+  if (process.getuid?.() === 0) return; // root may enter every folder
+  const locked = path.join(dir, 'locked');
+  fs.mkdirSync(locked, { mode: 0o000 });
+  t.after(() => fs.chmodSync(locked, 0o700));
+  await assert.rejects(start(locked), { statusCode: 400 });
+  await assert.rejects(follow(locked), { statusCode: 409 });
+  assert.equal(starts().length, 0);
+});
 
 test('read-only Codex tasks and follow-ups ignore saved allow rules', async () => {
   assert.equal((await create('readonly')).status, 'done');

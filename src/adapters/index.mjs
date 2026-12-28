@@ -1,9 +1,10 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { DAY_MS, fullTurn } from './utils.mjs';
-import { fetchCodexTasks, readCodexConversation } from './codex.mjs';
-import { fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
+import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn } from './utils.mjs';
+import { CODEX_HOME, codexRollouts, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
+import { CLAUDE_HOME, collectJsonlFiles, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
 
 const AGY_HOME = path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -124,6 +125,48 @@ export async function collectAllTasks({ lookbackDays = 14 } = {}) {
       },
     },
   };
+}
+
+/**
+ * Changes when any session goes on or a new one appears, also one that has no card: its next
+ * request can only notify if it was seen before. It looks at file times alone, so it is cheap
+ * enough to ask often.
+ */
+export function sourceStamp(tasks) {
+  const parts = [];
+  const add = (read) => {
+    try { parts.push(read()); } catch (err) { parts.push(err.code || 'error'); }
+  };
+  const file = (name) => add(() => {
+    const stat = fs.statSync(name, { throwIfNoEntry: false });
+    return stat ? `${stat.size}:${stat.mtimeMs}` : '-';
+  });
+  // Codex shows only what its database lists, so other rollouts do not matter.
+  codexRollouts().forEach(file);
+  add(() => {
+    const db = findLatestStateDb(CODEX_HOME);
+    return db ? dbStamp(db).key : '-';
+  });
+  add(() => collectJsonlFiles(path.join(CLAUDE_HOME, 'projects'), [], 0, (code) => parts.push(code))
+    .map((f) => f.mtimeMs).join(':'));
+  // A subagent can ask while the record of its parent stays as it is. Only those of cards are shown.
+  for (const task of tasks) {
+    const transcript = task.agent === 'Claude' && task[Symbol.for('clef.transcript')];
+    if (transcript) add(() => collectJsonlFiles(path.join(transcript.replace(/\.jsonl$/, ''), 'subagents'), [], 0, (code) => parts.push(code))
+      .map((f) => f.mtimeMs).join(':'));
+  }
+  for (const home of [ANTIGRAVITY_HOME, AGY_HOME]) {
+    const brain = path.join(home, 'brain');
+    add(() => {
+      const names = fs.readdirSync(brain);
+      for (const name of names) file(path.join(brain, name, '.system_generated', 'logs', 'transcript.jsonl'));
+      return names.length;
+    });
+    add(() => dbStamp(path.join(home, 'conversation_summaries.db')).key);
+  }
+  // Without python3 no database can be read. Nothing else tells that it was installed.
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) file(path.join(dir, 'python3'));
+  return parts.join('|');
 }
 
 const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };

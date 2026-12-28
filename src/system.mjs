@@ -25,6 +25,35 @@ export function isAllowedLocalRequest({ method = 'GET', host = '', origin = '', 
   return cleanOrigin === `http://localhost:${port}` || cleanOrigin === `http://127.0.0.1:${port}`;
 }
 
+let openPicker = null;
+let pickerProcess = null;
+
+/**
+ * Asks for a folder in the macOS dialog. Resolves to its path, or null when the user cancels.
+ * Only one dialog is open at a time: asking again waits for the same answer.
+ * There is no timeout, because the dialog stays until the user answers.
+ */
+export function pickFolder({ platform = process.platform, run = execFile } = {}) {
+  if (platform !== 'darwin') return Promise.reject(new Error('Folder picker needs macOS'));
+  openPicker ||= new Promise((resolve, reject) => {
+    // "activate" brings the dialog in front of the browser.
+    pickerProcess = run('osascript', ['-e', 'activate', '-e', 'POSIX path of (choose folder)'], (err, stdout, stderr) => {
+      if (err) return String(stderr).includes('(-128)') ? resolve(null) : reject(err);
+      // osascript ends the line and marks folders with a slash. Spaces belong to the name.
+      const folder = String(stdout).replace(/\n$/, '').replace(/(.)\/$/, '$1');
+      // The one-line path box would drop a line break, and what is left could name another folder.
+      if (/[\r\n]/.test(folder)) return reject(new Error('Folder name with a line break'));
+      resolve(folder);
+    });
+  }).finally(() => { openPicker = null; pickerProcess = null; });
+  return openPicker;
+}
+
+/** Without this an unanswered dialog would keep a stopped server running. */
+export function closePicker() {
+  pickerProcess?.kill();
+}
+
 let prevCpuTimes = null;
 let cachedCpuPct = 0;
 
