@@ -4,6 +4,8 @@
 
 A local web dashboard for monitoring and steering **Codex · Claude · Gemini (Antigravity)** sessions across multiple repositories, Git branches/worktrees, and Epics from one place.
 
+[Project principles (Korean)](docs/PRINCIPLES.md)
+
 ## Key Features
 
 - **Zero external npm dependencies**: Runs directly on Node.js (`>=18`) with no `npm install` or build step — portable across any macOS environment.
