@@ -5,7 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -297,6 +297,137 @@ test('one family batch protects approvals, errors and later results and only und
   const branch = await request('reviews/ack', { rootId: child.id, keys: [review.reviewKey, fresh.root.reviewKey] });
   assert.equal(branch.count, 1);
   assert.equal((await state()).root.status, 'attention');
+});
+
+test('a scheduled session with later agents is grouped, acknowledged and restored as one', async t => {
+  const dir = copyApp(t);
+  const folder = path.join(dir, '.claude', 'projects', 'demo');
+  for (const [id, action] of [['root', 'review'], ['root/subagents/agent-a', 'review'], ['root/subagents/agent-b', 'decision']]) {
+    const file = path.join(folder, id + '.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, [
+      { type: 'user', message: { content: 'PRIVATE' } },
+      { type: 'assistant', message: { content: 'PRIVATE <!-- clef:status=' + action + ' | action=PRIVATE -->' } },
+    ].map(r => JSON.stringify(r)).join('\n'));
+    const stamp = new Date(Date.now() - 60000);
+    fs.utimesSync(file, stamp, stamp);
+  }
+  fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'data', 'store.json'), JSON.stringify({
+    taskMeta: { 'claude:root': { origin: 'agent-clef', scheduleRunId: 'r1', note: 'kept' } },
+  }));
+  const { port } = await startServer(t, dir);
+  const request = async (route, body) => {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/' + route, body ?
+      { method: 'POST', body: JSON.stringify(body) } : {});
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+  const card = async () => {
+    const text = await request('state');
+    assert.doesNotMatch(text, /PRIVATE/);
+    return JSON.parse(text).tasks.find(task => task.id === 'claude:root');
+  };
+  const states = task => [task.status, ...task.workers.map(w => w.actionType + ':' + w.status).sort()];
+  const before = await card();
+  assert.equal(before.scheduleRunId, 'r1');
+  assert.deepEqual(states(before), ['attention', 'decision:attention', 'review:attention']);
+  const keys = [before, ...before.workers].map(member => member.reviewKey).filter(Boolean);
+  assert.equal(keys.length, 2);
+  const { batch, count } = JSON.parse(await request('reviews/ack', { rootId: before.id, keys }));
+  assert.equal(count, 2);
+  assert.deepEqual(states(await card()), ['done', 'decision:attention', 'review:done']);
+  assert.equal(JSON.parse(await request('reviews/undo', { batch })).count, 2);
+  assert.deepEqual(states(await card()), states(before));
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'store.json'))).taskMeta['claude:root'];
+  assert.deepEqual([meta.origin, meta.scheduleRunId, meta.note, meta.reviewAck], ['agent-clef', 'r1', 'kept', undefined]);
+});
+
+test('a scheduled session that was cut off leaves "running" and keeps what the user decided', async t => {
+  const dir = copyApp(t);
+  const folder = path.join(dir, '.claude', 'projects', 'demo');
+  fs.mkdirSync(folder, { recursive: true });
+  const end = Date.now() - 60000;
+  // The transcript stops in the middle of a command, as after a killed CLI.
+  const write = (id, when) => {
+    const file = path.join(folder, id + '.jsonl');
+    fs.writeFileSync(file, [
+      { type: 'user', cwd: dir, message: { content: 'PRIVATE' } },
+      { type: 'assistant', cwd: dir, message: { content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command: 'PRIVATE' } }] } },
+    ].map(r => JSON.stringify(r)).join('\n'));
+    fs.utimesSync(file, new Date(when), new Date(when));
+  };
+  const runs = [];
+  const add = (id, run, when = end - 500) => {
+    write(id, when);
+    if (run) runs.push({ id: 'r-' + id, jobId: 'j', due: end - 1000, claimed: end - 1000, sent: end - 900, end, taskId: 'claude:' + id,
+      name: 'Name', agent: 'Claude', cwd: dir, root: dir + '/' + id, branch: 'main', zone: 'UTC', ...run });
+  };
+  add('plain');
+  add('failed', { status: 'failed', reason: 'failed' });
+  add('killed', { status: 'unknown', reason: 'disconnected' });
+  add('restarted', { status: 'running', end: undefined });
+  add('checked', { status: 'unknown', reason: 'disconnected', checked: end });
+  add('stopped', { status: 'stopped', reason: 'user' });
+  add('timeout', { status: 'stopped', reason: 'timeout' });
+  add('done', { status: 'done' });
+  add('chosen', { status: 'failed', reason: 'failed' });
+  add('continued', { status: 'failed', reason: 'failed' }, end + 5000);
+  fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+  // The same for Codex, whose card comes from its database.
+  runs.push({ ...runs[1], id: 'r-codex', taskId: 'codex:cut', agent: 'Codex', root: '/codex' });
+  const rollout = path.join(dir, '.codex', 'cut.jsonl');
+  fs.mkdirSync(path.dirname(rollout));
+  fs.writeFileSync(rollout, JSON.stringify({ timestamp: new Date(end - 500).toISOString(), type: 'event_msg', payload: { type: 'task_started' } }) + '\n');
+  fs.utimesSync(rollout, new Date(end - 500), new Date(end - 500));
+  execFileSync('python3', ['-c', `import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+c.execute('create table threads(id,rollout_path,created_at,updated_at,source,cwd,title)')
+for id in ('cut','open'): c.execute('insert into threads values(?,?,?,?,?,?,?)',(id,sys.argv[2],int(sys.argv[3])-9,int(sys.argv[3])-1,'cli','/tmp','t'))
+c.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, String(Math.floor(end / 1000))]);
+  fs.writeFileSync(path.join(dir, 'data', 'schedules.json'), JSON.stringify({ schema: 1, jobs: [], runs, archives: [], high: 0 }));
+  fs.writeFileSync(path.join(dir, 'data', 'store.json'), JSON.stringify({ taskMeta: { 'claude:chosen': { statusOverride: 'waiting' } } }));
+  const { port } = await startServer(t, dir);
+  const call = async (method, route, body) => {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/' + route, { method, body: body && JSON.stringify(body) });
+    return { status: res.status, text: await res.text() };
+  };
+  const cards = async () => {
+    const { text } = await call('GET', 'state');
+    return Object.fromEntries(JSON.parse(text).tasks.map(task => [task.rawId, task]));
+  };
+  const shown = await cards();
+  const look = task => [task.status, task.status === 'attention' ? task.actionType : null, task.externalActive];
+  assert.deepEqual(Object.fromEntries(Object.entries(shown).map(([id, task]) => [id, look(task)])), {
+    plain: ['running', null, true],
+    failed: ['attention', 'blocked', false],
+    killed: ['attention', 'blocked', false],
+    restarted: ['attention', 'blocked', false],
+    checked: ['done', null, false],
+    stopped: ['done', null, false],
+    timeout: ['done', null, false],
+    done: ['attention', 'review', false],
+    chosen: ['waiting', null, false],
+    continued: ['running', null, true],
+    open: ['running', null, true],
+    cut: ['attention', 'blocked', false],
+  });
+  assert.ok(shown.done.reviewKey);
+  assert.equal(shown.failed.reviewKey, undefined);
+  assert.doesNotMatch(JSON.stringify(shown.failed), /PRIVATE/);
+  // The card stays acknowledged although the transcript still looks unfinished.
+  for (const id of ['failed', 'restarted']) {
+    await call('PATCH', 'tasks/' + encodeURIComponent('claude:' + id), { acknowledgedAt: shown[id].updatedAt, statusOverride: null });
+    assert.equal((await cards())[id].status, 'done', id);
+  }
+  // New activity in a terminal wins again.
+  write('failed', Date.now());
+  assert.equal((await cards()).failed.status, 'running');
+  // Without a CLI the follow-up cannot run, but it is no longer refused as active elsewhere.
+  const refused = await call('POST', 'tasks/claude%3Acontinued/prompt', { prompt: 'x' });
+  assert.equal(JSON.parse(refused.text).code, 'external_active');
+  const accepted = await call('POST', 'tasks/claude%3Akilled/prompt', { prompt: 'x' });
+  assert.equal(accepted.status, 202, accepted.text);
 });
 
 test('bulk acknowledgements outlive process-local run details but never suppress a different state', async () => {

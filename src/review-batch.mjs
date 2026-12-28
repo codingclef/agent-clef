@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { loadStore, saveStore } from './store.mjs';
+import { mutateStore } from './store.mjs';
 
 // Unlike the single-session acknowledgement, a bulk action must never cover
 // another outcome recorded at the same time (some sources use whole seconds).
@@ -43,29 +43,29 @@ export function acknowledgeResults(tasks, { rootId, keys } = {}) {
   }
   const requested = new Set(keys);
   const members = familyMembers(tasks, rootId);
-  const store = loadStore();
   const batch = randomUUID();
-  let count = 0;
-  for (const task of members) {
-    if (!task.reviewKey || !requested.has(task.reviewKey)) continue;
-    const meta = store.taskMeta[task.id] ??= {};
-    if (meta.reviewAck?.key === task.reviewKey || meta.statusOverride || meta.archived) continue;
-    meta.reviewAck = { key: task.reviewKey, batch };
-    count++;
-  }
-  if (count) saveStore(store);
-  return { batch, count };
+  return mutateStore(store => {
+    let count = 0;
+    for (const task of members) {
+      if (!task.reviewKey || !requested.has(task.reviewKey)) continue;
+      const meta = store.taskMeta[task.id] ??= {};
+      if (meta.reviewAck?.key === task.reviewKey || meta.statusOverride || meta.archived) continue;
+      meta.reviewAck = { key: task.reviewKey, batch };
+      count++;
+    }
+    return { batch, count };
+  });
 }
 
 export function undoResults(batch) {
   if (typeof batch !== 'string' || !batch) throw Object.assign(new Error('Invalid batch'), { statusCode: 400 });
-  const store = loadStore();
-  let count = 0;
-  for (const meta of Object.values(store.taskMeta)) {
-    if (meta?.reviewAck?.batch !== batch) continue;
-    delete meta.reviewAck;
-    count++;
-  }
-  if (count) saveStore(store);
-  return { count };
+  return mutateStore(store => {
+    let count = 0;
+    for (const meta of Object.values(store.taskMeta)) {
+      if (meta?.reviewAck?.batch !== batch) continue;
+      delete meta.reviewAck;
+      count++;
+    }
+    return { count };
+  });
 }

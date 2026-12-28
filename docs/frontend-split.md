@@ -76,7 +76,7 @@ PR #4의 `public/schedule-clock.js`는 서버(`src/scheduler.mjs`)도 가져다 
 
 모듈 안의 함수는 `window`에서 보이지 않는다. 현재 HTML의 인라인 코드는 PR 링크의 `event.stopPropagation()`뿐이라 문제없다.
 
-예약 봇은 다르다. `schedule-ui.js`는 이미 모듈이지만 `app.js`의 전역 이름 8개(`state`, `t`, `escapeHtml`, `api`, `showToast`, `openDrawer`, `AGENT_MODEL_OPTIONS`, `AGENT_EFFORT_OPTIONS`)를 가져오기 없이 쓴다. `app.js`만 모듈로 바꾸면 `escapeHtml is not defined` 오류로 예약 창이 열리지 않는다. 그래서 4장 1단계에서 `app.js`가 이 이름을 내보내고 `schedule-ui.js`가 가져오게 한다. `app.js`는 이 단계에서 `schedule-ui.js`를 가져오지 않으므로 순환하지 않는다. PR #4 복사본에서 이렇게 바꿔 Chrome으로 열었고, 예약 목록과 새 예약 창이 오류 없이 열렸다.
+예약 봇은 다르다. `schedule-ui.js`는 이미 모듈이지만 `app.js`의 전역 이름 12개(`state`, `t`, `escapeHtml`, `api`, `showToast`, `openDrawer`, `FALLBACK_MODELS`, `getModelCatalog`, `getModelEfforts`, `loadModelCatalog`, `findListedModel`, `effortLabel`)를 가져오기 없이 쓴다. `app.js`만 모듈로 바꾸면 `escapeHtml is not defined` 오류로 예약 창이 열리지 않는다. 그래서 4장 1단계에서 `app.js`가 이 이름을 내보내고 `schedule-ui.js`가 가져오게 한다. `app.js`는 이 단계에서 `schedule-ui.js`를 가져오지 않으므로 순환하지 않는다. PR #4 복사본에서 이렇게 바꿔 Chrome으로 열었고, 예약 목록과 새 예약 창이 오류 없이 열렸다.
 
 ### 서버
 
@@ -96,7 +96,7 @@ PR #4의 `public/schedule-clock.js`는 서버(`src/scheduler.mjs`)도 가져다 
 
 예약 봇은 `d223601`을 기준으로 확인했다. 병합할 때 다음을 확인한다.
 
-- 모델 목록 작업(PR #5)은 예약 창이 쓰는 `AGENT_MODEL_OPTIONS`와 `AGENT_EFFORT_OPTIONS`를 없앤다. Git은 충돌로 표시하지 않지만 예약 편집 창이 열리지 않으므로 새 모델 목록을 쓰도록 바꿔야 한다. 그 뒤에는 위의 전역 이름 목록도 다시 확인한다.
+- 모델 목록 작업(PR #5)이 `AGENT_MODEL_OPTIONS`와 `AGENT_EFFORT_OPTIONS`를 없애서, 예약 편집 창도 같은 모델 목록을 쓰도록 바꿨다. `app.js`는 목록을 받으면 `document`에 `modelcatalog` 이벤트를 보내고 예약 창이 이를 듣는다.
 - Antigravity 브랜치와는 `app.js`에서 충돌한다. `styles.css`는 2번, 3번, 모델 목록 작업과 각각 충돌한다.
 - `state.schedules`를 상태 복사 3곳에 추가했다. `applySnapshot`으로 합칠 때 빠뜨리지 않는다.
 
@@ -114,7 +114,7 @@ Antigravity 브랜치는 `renderBoard`에서 새 작업 창의 버튼을 바꾼�
 
 한 단계를 한 커밋으로 한다. 옮기는 커밋에서는 이름과 내용을 바꾸지 않는다. `export`와 `import`, 이벤트를 `init` 함수로 감싸는 것만 허용한다. 중복 제거는 따로 커밋한다.
 
-1. `index.html`에서 `app.js`를 모듈로 바꾼다. 코드는 옮기지 않는다. 예약 봇이 병합되어 있으면 같은 커밋에서 `app.js`의 이름 8개를 내보내고 `schedule-ui.js`가 `./app.js`에서 가져오게 한다. 코드를 옮길 때마다 이 가져오기 경로도 새 파일로 바꾼다.
+1. `index.html`에서 `app.js`를 모듈로 바꾼다. 코드는 옮기지 않는다. 예약 봇이 병합되어 있으면 같은 커밋에서 `app.js`의 이름 12개를 내보내고 `schedule-ui.js`가 `./app.js`에서 가져오게 한다. 코드를 옮길 때마다 이 가져오기 경로도 새 파일로 바꾼다.
 2. `state.js`를 만든다.
 3. 상태 복사 3곳을 `applySnapshot`으로 합친다.
 4. `common.js`를 옮긴다.

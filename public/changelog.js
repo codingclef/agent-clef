@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.7.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '예약 봇: Claude·Codex 작업을 정한 시간에 실행하고 목록과 실행 기록에서 관리 (macOS)',
+        ja: '予約ボット：Claude・Codexのタスクを指定時刻に実行し、一覧と実行履歴で管理（macOS）',
+        en: 'Scheduled bots: run Claude and Codex tasks at set times and manage them with a list and run history (macOS)',
+      },
+      {
+        type: 'add',
+        ko: '예약 실행은 읽기 전용이 기본이며, Claude 편집은 별도 worktree에서 쓰기마다 승인',
+        ja: '予約実行は読み取り専用が既定。Claudeの編集は専用worktreeで書き込みごとに承認',
+        en: 'Scheduled runs are read-only by default, and Claude edits need approval for each write in a separate worktree',
+      },
+    ],
+  },
+  {
     version: '0.6.1',
     date: '2026-12-28',
     changes: [

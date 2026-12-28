@@ -85,6 +85,7 @@ async function loadModelCatalog(agent, { refresh = false } = {}) {
     next = { ...before, status: 'error' };
   }
   modelCatalogs[agent] = next;
+  document.dispatchEvent(new Event('modelcatalog')); // schedule-ui.js shows the same list
   const unchanged = JSON.stringify([before.status, before.models]) === JSON.stringify([next.status, next.models]);
   if (unchanged) return renderModelNotes(agent);
   for (const [modelSelectId, panel] of Object.entries(MODEL_PANELS)) {
@@ -257,6 +258,7 @@ const state = {
   tasks: [],
   epics: [],
   knownRepos: [],
+  schedules: false,
   adapters: {},
   system: null,
   setup: null,
@@ -710,7 +712,7 @@ function updateHeaderAndKpis(active, archived) {
   }
 
   // View tabs active state
-  document.querySelectorAll('.view-tab').forEach((btn) => {
+  document.querySelectorAll('.view-tab[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
 
@@ -906,6 +908,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
 }
 
 function renderBoard() {
+  document.getElementById('btn-schedules').classList.toggle('hidden', !state.schedules);
   const active = getActiveTasks();
   const archived = getArchivedTasks();
   updateHeaderAndKpis(active, archived);
@@ -1450,7 +1453,8 @@ function renderApproval(task) {
       if (banner.dataset.token !== request.token) return;
       for (const b of buttons) b.disabled = true;
       try {
-        await api('/api/tasks/' + encodeURIComponent(task.id) + '/approval', {
+        const runId = task.liveRun?.scheduleRunId;
+        await api(runId ? '/api/schedules/runs/'+runId+'/approval' : '/api/tasks/' + encodeURIComponent(task.id) + '/approval', {
           method: 'POST', body: JSON.stringify({ token: request.token, allow: button.dataset.allow === 'yes' }),
         });
       } catch (err) {
@@ -1461,7 +1465,16 @@ function renderApproval(task) {
   }
 }
 
-function renderDrawerDynamic(task) {
+let detailRequest = 0;
+function renderDrawerDynamic(task, detailed = false) {
+  if (task.scheduleRunId && !detailed) {
+    const generation=++detailRequest;
+    api('/api/tasks/'+encodeURIComponent(task.id)+'/detail').then(full=>{
+      if (generation===detailRequest && state.selectedTaskId===task.id) renderDrawerDynamic(full,true);
+    }).catch(()=>{});
+    if (document.getElementById('detail-drawer').dataset.detailId===task.id) return;
+  }
+  document.getElementById('detail-drawer').dataset.detailId=task.id;
   const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
@@ -1556,7 +1569,8 @@ function renderDrawerDynamic(task) {
             ? 'var(--blocked)'
             : 'var(--muted)';
 
-    document.getElementById('drawer-live-prompt').textContent = `지시: ${run.prompt}`;
+    stopBtn.dataset.runId=run.scheduleRunId||'';
+    document.getElementById('drawer-live-prompt').textContent = run.prompt ? `지시: ${run.prompt}` : '';
     stopBtn.classList.toggle('hidden', run.status !== 'running');
 
     const liveLogsEl = document.getElementById('drawer-live-logs');
@@ -1675,8 +1689,16 @@ async function loadDrawerGitSummary(taskId) {
   }
 }
 
-function openDrawer(taskId) {
-  const task = state.tasks.find((t) => t.id === taskId);
+let openingTask=0;
+async function openDrawer(taskId) {
+  const sequence=++openingTask;
+  let task = state.tasks.find((t) => t.id === taskId);
+  if (task?.scheduleRunId) {
+    try {
+      task=await api('/api/tasks/'+encodeURIComponent(taskId)+'/detail');
+      if (sequence!==openingTask) return;
+    } catch (e) {showToast(e.message);return;}
+  }
   if (!task) return;
   const isDifferentTask = state.selectedTaskId !== taskId;
   state.selectedTaskId = taskId;
@@ -1687,7 +1709,7 @@ function openDrawer(taskId) {
   document.getElementById('drawer-cwd').title = task.cwd || '';
   closeTitleEdit();
 
-  renderDrawerDynamic(task);
+  renderDrawerDynamic(task,true);
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
@@ -1780,7 +1802,7 @@ function openTitleEdit() {
   document.getElementById('drawer-title-form').classList.remove('hidden');
   const input = document.getElementById('drawer-title-input');
   input.value = task.title || '';
-  document.getElementById('btn-reset-title').classList.toggle('hidden', !task.customTitle);
+  document.getElementById('btn-reset-title').classList.toggle('hidden', !task.customTitle && !task.scheduleRunId);
   input.focus();
   input.select();
 }
@@ -1793,6 +1815,9 @@ function closeTitleEdit() {
 function closeDrawer() {
   closeTitleEdit();
   state.selectedTaskId = null;
+  openingTask++;
+  detailRequest++;
+  document.getElementById('detail-drawer').dataset.detailId='';
   document.getElementById('drawer-backdrop').classList.add('hidden');
   const drawerEl = document.getElementById('detail-drawer');
   drawerEl.classList.remove('open');
@@ -1911,7 +1936,7 @@ function closeNewTaskModal() {
 }
 
 // Event Listeners
-document.querySelectorAll('.view-tab').forEach((btn) => {
+document.querySelectorAll('.view-tab[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.view = btn.dataset.view;
     localStorage.setItem('agentclef_view', state.view);
@@ -2247,7 +2272,8 @@ document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) =
 document.getElementById('btn-stop-run').addEventListener('click', async () => {
   if (!state.selectedTaskId) return;
   try {
-    const result = await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST' });
+    const runId=document.getElementById('btn-stop-run').dataset.runId;
+    const result = await api(runId ? '/api/schedules/runs/'+runId+'/stop' : `/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST', body:'{}' });
     if (result.stopped === false) throw new Error(result.reason);
     showToast('실행 중단을 요청했습니다.');
   } catch (err) {
@@ -2391,7 +2417,7 @@ async function submitNewTaskForm() {
     showToast(`${state.newTaskAgent} 새 Task를 시작했습니다.`);
     if (res.run?.taskId) {
       const snap = await api('/api/state');
-      state.tasks = snap.tasks || [];
+      state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
       state.epics = snap.epics || [];
       state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
@@ -2561,7 +2587,7 @@ function connectStream() {
   es.onmessage = (event) => {
     try {
       const snap = JSON.parse(event.data);
-      state.tasks = snap.tasks || [];
+      state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
       state.epics = snap.epics || [];
       state.knownRepos = snap.knownRepos || [];
       state.adapters = snap.adapters || {};
@@ -2594,7 +2620,7 @@ function connectStream() {
 // Initial fetch + SSE
 api('/api/state')
   .then((snap) => {
-    state.tasks = snap.tasks || [];
+    state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
     state.epics = snap.epics || [];
     state.knownRepos = snap.knownRepos || [];
     state.adapters = snap.adapters || {};

@@ -58,6 +58,7 @@
         </nav>
 
         <div class="topbar-primary-actions">
+          <button id="btn-schedules" class="btn btn-ghost hidden" aria-haspopup="dialog"></button>
           <button id="btn-new-task" class="btn btn-primary" data-i18n="btn_new_task">+ 새 Task</button>
           <button id="btn-new-epic" class="btn btn-ghost" data-i18n="btn_new_epic">+ 새 Epic</button>
         </div>
@@ -434,6 +435,9 @@
     </div>
     <div id="release-list" class="modal-body release-body" tabindex="0" role="region" aria-labelledby="version-title"></div>
   </div>
+
+  <dialog id="schedules" class="schedule-pane" aria-labelledby="schedule-heading"></dialog>
+  <script type="module" src="/schedule-ui.js"></script>
 
   <script src="/i18n.js"></script>
   <script src="/changelog.js"></script>

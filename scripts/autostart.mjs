@@ -28,7 +28,7 @@ export function buildLaunchAgentPlist({
 } = {}) {
   const serverScript = path.join(projectRoot, 'src', 'server.mjs');
   const extra = ['CODEX_HOME', 'CLAUDE_HOME', 'CLAUDE_CONFIG_DIR', 'ANTIGRAVITY_HOME',
-    'AGENTCLEF_LOOKBACK_DAYS', 'AGENTCLEF_RESIDENT_MAX', 'AGENTCLEF_RESIDENT_IDLE_MINUTES']
+    'AGENTCLEF_SCHEDULE_LIMIT', 'AGENTCLEF_LOOKBACK_DAYS', 'AGENTCLEF_RESIDENT_MAX', 'AGENTCLEF_RESIDENT_IDLE_MINUTES']
     .filter(key => env[key])
     .map(key => `    <key>${key}</key>\n    <string>${xmlEscape(env[key])}</string>`)
     .join('\n');

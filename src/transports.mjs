@@ -1,3 +1,4 @@
+import { checkCodexConfig, readProfile, safeEdit } from './schedule-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { interactionView, resolveInteraction } from './interaction.mjs';
 
@@ -10,13 +11,14 @@ export function codexTransport(io) {
     requests.set(++seq, resolve);
     io.write({ id: seq, method, params });
   }
-  function start({ text, images, model, reasoningEffort, permissionMode }) {
+  function start({ text, images, model, reasoningEffort, permissionMode, schedule }) {
     turnId = null;
     const input = [{ type: 'text', text }, ...images.map(path => ({ type: 'localImage', path }))];
     const params = { threadId, input };
     if (model) params.model = model;
     if (reasoningEffort) params.effort = reasoningEffort;
-    if (permissionMode === 'readonly') {
+    // A scheduled thread keeps the permission profile it started with.
+    if (permissionMode === 'readonly' && !schedule) {
       params.sandboxPolicy = { type: 'readOnly' };
       params.approvalPolicy = 'never';
     }
@@ -33,22 +35,28 @@ export function codexTransport(io) {
     init(spec) {
       rpc('initialize', { clientInfo: { name: 'agentclef', version: '0.1.0' } }, () => {
         io.write({ method: 'initialized' });
-        const params = { cwd: spec.cwd };
-        if (spec.permissionMode === 'readonly') {
-          params.sandbox = 'read-only';
-          params.approvalPolicy = 'never';
-        }
-        if (spec.permissionMode === 'workspace_auto') {
-          params.sandbox = 'workspace-write';
-          params.approvalPolicy = 'never';
-        }
-        if (spec.model) params.model = spec.model;
-        if (spec.rawId) params.threadId = spec.rawId;
-        rpc(spec.rawId ? 'thread/resume' : 'thread/start', params, result => {
-          threadId = result.thread.id;
-          io.bind(threadId);
-          start(spec);
-        });
+        const open = () => {
+          const params = { cwd: spec.cwd };
+          if (spec.permissionMode === 'readonly') {
+            if (!spec.schedule) params.sandbox = 'read-only';
+            params.approvalPolicy = 'never';
+          }
+          if (spec.permissionMode === 'workspace_auto') {
+            params.sandbox = 'workspace-write';
+            params.approvalPolicy = 'never';
+          }
+          if (spec.model) params.model = spec.model;
+          if (spec.rawId) params.threadId = spec.rawId;
+          rpc(spec.rawId ? 'thread/resume' : 'thread/start', params, result => {
+            if (spec.schedule && (result.activePermissionProfile?.id !== readProfile || result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' ||
+                result.sandbox.networkAccess !== false || result.cwd !== spec.cwd)) throw new Error('policy');
+            threadId = result.thread.id;
+            io.bind(threadId);
+            start(spec);
+          });
+        };
+        if (spec.schedule) rpc('config/read', {cwd:spec.cwd}, ({config}) => { checkCodexConfig(config); open(); });
+        else open();
       });
     },
     start,
@@ -99,6 +107,9 @@ export function codexTransport(io) {
 
 export function claudeTransport(io) {
   const initId = randomUUID();
+  const settingsId = randomUUID();
+  const mcpId = randomUUID();
+  let expected = initId;
   let pending;
   let endedByUser = false;
   function start(spec) {
@@ -119,8 +130,27 @@ export function claudeTransport(io) {
     },
     receive(msg) {
       if (msg.type === 'control_response') {
-        if (pending && msg.response.request_id === initId) {
+        if (pending && msg.response.request_id === expected) {
           if (msg.response.subtype !== 'success') throw new Error(msg.response.error);
+          if (pending.schedule) {
+            const value = msg.response.response;
+            if (expected === initId) {
+              if (value?.current_permission_mode !== 'default' || value.claude_code_version !== pending.schedule.policy.version ||
+                  value.remote_control_auto_enable) throw new Error('policy');
+              expected = settingsId;
+              return io.write({type:'control_request',request_id:expected,request:{subtype:'get_settings'}});
+            }
+            if (expected === settingsId) {
+              const settings = value?.effective;
+              const permissions = settings?.permissions;
+              if (!settings?.disableAllHooks || permissions?.allow?.length || permissions?.additionalDirectories?.length ||
+                  !['Write','Edit'].every(tool=>permissions?.ask?.includes(tool))) throw new Error('policy');
+              expected = mcpId;
+              return io.write({type:'control_request',request_id:expected,request:{subtype:'mcp_status'}});
+            }
+            if (!Array.isArray(value?.mcpServers) || value.mcpServers.length) throw new Error('policy');
+            io.bind(pending.schedule.id);
+          }
           start(pending);
           pending = null;
         }
@@ -134,6 +164,10 @@ export function claudeTransport(io) {
         }
         const respond = response => io.write({ type: 'control_response', response: {
           subtype: 'success', request_id: msg.request_id, response } });
+        // Before questions and plans: a scheduled run may only ask to write inside its folder.
+        if (io.schedule && (!io.schedule.policy.tools.includes(r.tool_name) || !['Edit','Write'].includes(r.tool_name) || !safeEdit(io.cwd,r.input.file_path))) {
+          return respond({ behavior: 'deny', message: 'Outside scheduled permissions' });
+        }
         if (['AskUserQuestion','ExitPlanMode'].includes(r.tool_name)) {
           const view = interactionView(r.tool_name, r.input, io.permissionMode());
           if (!view) return respond({ behavior: 'deny',
@@ -154,6 +188,9 @@ export function claudeTransport(io) {
         return;
       }
       if (msg.session_id && !msg.parent_tool_use_id && ['system','assistant','result'].includes(msg.type)) {
+        if (io.schedule && msg.type === 'system' && msg.subtype === 'init' &&
+            (!Array.isArray(msg.tools) || msg.tools.some(tool=>!io.schedule.policy.tools.includes(tool)) ||
+             msg.mcp_servers?.length)) throw new Error('policy');
         io.bind(msg.session_id);
         io.started();
       }

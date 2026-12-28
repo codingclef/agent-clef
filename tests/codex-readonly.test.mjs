@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { shutdown, startFollowUp, startNewTask } from '../src/runner.mjs';
+import { shutdown, startFollowUp, startNewTask, stopFollowUp } from '../src/runner.mjs';
 
 // Records how it was started. As an app-server it answers just enough to finish a turn.
 const FAKE_CODEX = `#!${process.execPath}
@@ -101,4 +101,16 @@ test('a Codex without --ignore-rules fails instead of running unprotected', asyn
   assert.equal(run.status, 'error');
   assert.ok(run.logs.some(line => line.includes('--ignore-rules')), run.logs.join('\n'));
   assert.equal(starts().length, 1);
+});
+
+test('a scheduled read-only run keeps its own restricted process', async () => {
+  const schedule = { id: 'run-1', beforeSend() {},
+    policy: { bin: path.join(dir, 'codex'), args: ['app-server', 'scheduled'], env: process.env } };
+  const run = completed(async onComplete => {
+    await startNewTask({ agent: 'Codex', cwd: dir, prompt: 'x', permissionMode: 'readonly' }, { onComplete, schedule });
+    for (let i = 0; i < 100 && !starts().length; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    stopFollowUp('new:run-1', 'run-1');
+  });
+  assert.equal((await run).status, 'stopped');
+  assert.deepEqual(starts(), [['app-server', 'scheduled']]);
 });

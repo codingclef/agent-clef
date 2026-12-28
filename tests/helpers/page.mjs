@@ -187,6 +187,13 @@ class Element extends Target {
     }
   }
 
+  get open() { return this.hasAttribute('open'); }
+  showModal() { this.setAttribute('open', ''); }
+  close() {
+    if (!this.open) return;
+    this.removeAttribute('open');
+    this.dispatchEvent(makeEvent('close', { bubbles: false }));
+  }
   focus() { if (!this.disabled) this.ownerDocument.focused = this; }
   blur() { if (this.ownerDocument.focused === this) this.ownerDocument.focused = null; }
   select() { this.selectionStart = 0; this.selectionEnd = this.value.length; }
@@ -311,6 +318,7 @@ function makeDocument(html) {
   doc.querySelector = (selector) => all(selector)[0] || null;
   doc.getElementById = (id) => all(`#${id}`)[0] || null;
   doc.createElement = (tag) => new Element(tag, doc);
+  doc.dispatchEvent = (event) => doc.fire(event);
   doc.visibilityState = 'visible';
   const title = doc.querySelector('title');
   Object.defineProperty(doc, 'title', {
@@ -364,6 +372,7 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
     clearTimeout: (id) => { timers = timers.filter((timer) => timer.id !== id); },
     setInterval: (fn, every = 0) => { timers.push({ id: ++clock, fn, every, at: page.now + every }); return clock; },
     clearInterval: (id) => env.clearTimeout(id),
+    Event: function Event(type) { return makeEvent(type, { bubbles: false }); },
     Option: function Option(text = '', value = text) {
       const el = document.createElement('option');
       el.textContent = text;
@@ -405,7 +414,7 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
 
   const visible = (el) => {
     for (let up = el; up; up = up.parentNode) {
-      if (up.classList.contains('hidden') || up.hidden || up.getAttribute('aria-hidden') === 'true') return false;
+      if (up.classList.contains('hidden') || up.hidden || (up.localName === 'dialog' && !up.open) || up.getAttribute('aria-hidden') === 'true') return false;
     }
     return el.isConnected;
   };
