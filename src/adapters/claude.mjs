@@ -17,6 +17,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
@@ -353,7 +354,46 @@ function parseClaudeTranscript(filePath) {
   return { cwd, gitBranch, parentId, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
-    lastUserPrompt, lastToolName, lastToolDetail, progress };
+    lastUserPrompt, lastToolName, lastToolDetail, progress, lastSettings: readSettings(filePath, tail) };
+}
+
+// The dashboard's names for the modes it can continue. Modes it does not offer stay unnamed.
+const CLAUDE_MODES = { plan: 'readonly', acceptEdits: 'workspace_auto', auto: 'auto' };
+
+function readSettings(filePath, tail) {
+  const read = (records) => {
+    const settings = { model: '', reasoningEffort: '' };
+    const planExits = new Set();
+    for (const obj of records) if (isTurn(obj) && !obj.isSidechain) noteSettings(settings, obj, planExits);
+    return settings;
+  };
+  let settings = read(tail.records);
+  // The prompt that names the mode can lie before a long turn, outside of what was read.
+  if (settings.permissionMode === undefined && !tail.complete) {
+    const more = readTailRecords(filePath, { want: 1,
+      relevant: (obj) => obj.type === 'user' && !obj.isSidechain && typeof obj.permissionMode === 'string' });
+    if (more.found) settings = read(more.records);
+  }
+  return { ...settings, permissionMode: settings.permissionMode || '' };
+}
+
+function noteSettings(settings, obj, planExits) {
+  const content = Array.isArray(obj.message?.content) ? obj.message.content : [];
+  if (obj.type === 'assistant') {
+    // The CLI writes its own notices under the model name <synthetic>.
+    if (isSafeModelId(obj.message?.model)) {
+      settings.model = obj.message.model;
+      settings.reasoningEffort = typeof obj.effort === 'string' ? obj.effort : '';
+    }
+    for (const block of content) if (block?.type === 'tool_use' && block.name === 'ExitPlanMode') planExits.add(block.id);
+    return;
+  }
+  if (typeof obj.permissionMode === 'string') {
+    settings.permissionMode = Object.hasOwn(CLAUDE_MODES, obj.permissionMode) ? CLAUDE_MODES[obj.permissionMode] : '';
+  } else if (content.some((block) => block?.type === 'tool_result' && !block.is_error && planExits.has(block.tool_use_id))) {
+    // An approved plan ends plan mode, but the record does not say which mode follows.
+    settings.permissionMode = '';
+  }
 }
 
 /** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */
@@ -515,6 +555,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       prLinks: analysis.prLinks,
       lastUserPrompt: s.lastUserPrompt,
       recentTurns: s.recentTurns,
+      lastSettings: s.lastSettings,
       status,
       statusBasis: state.statusBasis || null,
       turnActive: Boolean(state.turnActive),

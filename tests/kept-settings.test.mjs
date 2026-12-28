@@ -1,0 +1,226 @@
+// Follow-ups continue the model, effort and permission a task was using. Wider permissions than
+// read-only are only named, never chosen for the user.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
+import { startFollowUp } from '../src/runner.mjs';
+import { openPage as open } from './helpers/page.mjs';
+
+function write(t, name, records) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-kept-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, records.map((r) => JSON.stringify(r) + '\n').join(''));
+  return { dir, file };
+}
+
+// ---------- Claude transcripts ----------
+const user = (content, extra = {}) => ({ type: 'user', message: { role: 'user', content }, ...extra });
+const reply = (model, effort, extra = {}) => ({ type: 'assistant', effort,
+  message: { role: 'assistant', id: 'm', model, stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] }, ...extra });
+async function claude(t, ...records) {
+  const { dir } = write(t, 'projects/p/s.jsonl', records);
+  return (await fetchClaudeTasks({ homeDir: dir, agents: null })).tasks[0].lastSettings;
+}
+const settings = (model, reasoningEffort, permissionMode) => ({ model, reasoningEffort, permissionMode });
+
+test('Claude: the last recorded model, effort and permission are read', async (t) => {
+  assert.deepEqual(await claude(t, user('a', { permissionMode: 'plan' }), reply('claude-sonnet-5-6', 'low'),
+    user('b', { permissionMode: 'auto' }), reply('claude-opus-5-6', 'high')), settings('claude-opus-5-6', 'high', 'auto'));
+  assert.deepEqual(await claude(t, user('a'), { type: 'assistant', message: reply('').message }), settings('', '', ''));
+});
+
+test('Claude: synthetic notices, subagents and unusable names do not count', async (t) => {
+  assert.deepEqual(await claude(t, user('a', { permissionMode: 'plan' }), reply('claude-opus-5-6', 'high'),
+    user('x', { isSidechain: true, permissionMode: 'auto' }), reply('claude-haiku-5-5', 'low', { isSidechain: true }),
+    reply('--evil flag', 'max'), reply('<synthetic>', undefined)), settings('claude-opus-5-6', 'high', 'readonly'));
+});
+
+test('Claude: only modes the dashboard can continue are named', async (t) => {
+  for (const [mode, named] of [['plan', 'readonly'], ['acceptEdits', 'workspace_auto'], ['auto', 'auto'],
+    ['default', ''], ['bypassPermissions', ''], ['dontAsk', ''], ['constructor', '']]) {
+    assert.equal((await claude(t, user('a', { permissionMode: mode }), reply('claude-opus-5-6', 'high'))).permissionMode, named, mode);
+  }
+});
+
+test('Claude: an approved plan is no longer read-only, a declined one is', async (t) => {
+  const exit = { type: 'assistant', message: { role: 'assistant', id: 'p', model: 'claude-opus-5-6', stop_reason: 'tool_use',
+    content: [{ type: 'tool_use', id: 'e', name: 'ExitPlanMode', input: { plan: '# P' } }] } };
+  const answer = (is_error) => user([{ type: 'tool_result', tool_use_id: 'e', content: 'x', is_error }]);
+  assert.equal((await claude(t, user('a', { permissionMode: 'plan' }), exit, answer(undefined))).permissionMode, '');
+  assert.equal((await claude(t, user('a', { permissionMode: 'plan' }), exit, answer(true))).permissionMode, 'readonly');
+});
+
+const LONG = 'x'.repeat(60_000);
+test('settings from before a very long turn are still found', async (t) => {
+  const work = Array.from({ length: 40 }, () => reply('claude-opus-5-6', 'high',
+    { message: { ...reply('claude-opus-5-6').message, content: [{ type: 'text', text: LONG }] } }));
+  assert.deepEqual(await claude(t, user('a', { permissionMode: 'plan' }), ...work), settings('claude-opus-5-6', 'high', 'readonly'));
+  const said = Array.from({ length: 40 }, () => ({ type: 'event_msg', payload: { type: 'agent_message', message: LONG } }));
+  assert.deepEqual(codex(t, turn('gpt-6', 'xhigh', 'read-only'), ...said, { type: 'event_msg', payload: { type: 'task_complete' } }),
+    settings('gpt-6', 'xhigh', 'readonly'));
+});
+
+// ---------- Codex rollouts ----------
+const turn = (model, effort, type, approval_policy = 'on-request') => ({ type: 'turn_context',
+  payload: { model, effort, approval_policy, approvals_reviewer: 'user', sandbox_policy: { type } } });
+const applied = (thread_settings) => ({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings } });
+const codex = (t, ...records) => extractCodexRolloutSummary(write(t, 'r.jsonl', records).file).lastSettings;
+
+test('Codex: the last settings are read, and only a read-only sandbox is named', (t) => {
+  assert.deepEqual(codex(t), settings('', '', ''));
+  assert.deepEqual(codex(t, turn('gpt-5', 'low', 'workspace-write'), turn('gpt-6', 'high', 'read-only')), settings('gpt-6', 'high', 'readonly'));
+  for (const [type, policy] of [['workspace-write', 'never'], ['workspace-write', 'on-request'], ['danger-full-access', 'never']]) {
+    assert.deepEqual(codex(t, turn('gpt-5', 'low', 'read-only'), turn('gpt-6', 'high', type, policy)), settings('gpt-6', 'high', ''), type);
+  }
+});
+
+test('Codex: settings changed after the last turn count', (t) => {
+  const profile = (...access) => ({ type: 'managed', file_system: { type: 'restricted', entries: access.map((a) => ({ access: a })) } });
+  const after = (permission_profile) => codex(t, turn('gpt-5', 'low', 'read-only'),
+    applied({ model: 'gpt-6', reasoning_effort: 'xhigh', permission_profile }));
+  assert.deepEqual(after(profile('read')), settings('gpt-6', 'xhigh', 'readonly'));
+  assert.deepEqual(after(profile('read', 'write')), settings('gpt-6', 'xhigh', ''));
+  assert.deepEqual(after({ type: 'disabled' }), settings('gpt-6', 'xhigh', ''));
+});
+
+test('auto is a Claude permission; nothing here accepts a mode that skips approvals', () => {
+  const send = (agent, permissionMode) => () => startFollowUp({ id: `${agent}:x`, rawId: 'x', agent, cwd: os.tmpdir() }, 'go', { permissionMode });
+  for (const args of [['Codex', 'auto'], ['Claude', 'bypassPermissions'], ['Codex', 'danger-full-access']]) {
+    assert.throws(send(...args), { statusCode: 400 }, args.join());
+  }
+});
+
+// ---------- Details ----------
+const EFFORTS = ['low', 'high', 'max'];
+const LIST = { status: 'ok', defaultEfforts: EFFORTS, models: [
+  { value: 'opus', label: 'Opus 9', detail: 'claude-opus-9', efforts: EFFORTS },
+  { value: 'haiku', label: 'Haiku 9', detail: 'claude-haiku-9', efforts: ['low'] },
+] };
+const task = (id, over = {}) => ({
+  id, rawId: id.split(':')[1], agent: id.startsWith('codex') ? 'Codex' : 'Claude', title: id, repo: 'shop', branch: 'main', cwd: '/w',
+  status: 'done', summary: 's', note: '', prLinks: [], logs: [], recentTurns: [], createdAt: 1, updatedAt: 2, ...over });
+const used = (id, ...args) => task(id, { lastSettings: settings(...args) });
+const snap = (...tasks) => ({ tasks, epics: [], knownRepos: [], adapters: {}, system: null, setup: { missing: [] }, settings: {} });
+const openPage = (t, tasks, list = LIST) => open(t, { snapshot: snap(...tasks),
+  routes: { 'GET /api/models?agent=Claude': list, 'GET /api/models?agent=Codex': list } });
+const card = (id) => `[data-task-id="${id}"]`;
+const FIELDS = ['#drawer-model', '#drawer-effort', '#drawer-permission-mode'];
+const chosen = (page) => FIELDS.map((s) => page.$(s).value);
+const labels = (page) => FIELDS.map((s) => page.$(s).options.find((o) => o.value === page.$(s).value).textContent);
+const modes = (page) => page.$('#drawer-permission-mode').options.map((o) => o.value);
+const NOTE = '#drawer-permission-note';
+async function send(page) {
+  await page.push(page.snapshot); // the button waits for a live update after each prompt
+  await page.type('#drawer-prompt-input', 'go');
+  await page.click('#btn-send-prompt');
+  const { model, reasoningEffort, permissionMode } = page.sent('POST', '/prompt').at(-1).body;
+  return [model, reasoningEffort, permissionMode];
+}
+
+test('recorded model and effort are chosen, marked and sent; auto is only offered', async (t) => {
+  const page = await openPage(t, [used('claude:a', 'claude-opus-9', 'high', 'auto')]);
+  await page.click(card('claude:a'));
+  assert.deepEqual(labels(page), ['모델: Opus 9 (계속)', '추론: High (계속)', '권한: 기본']);
+  assert.equal(page.text(NOTE), '이 작업은 auto 권한을 쓰고 있었습니다. 계속 쓰려면 권한 목록에서 고르세요.');
+  assert.deepEqual(modes(page), ['default', 'auto', 'workspace_auto', 'readonly']);
+  assert.deepEqual(await send(page), ['opus', 'high', 'default']);
+
+  await page.choose('#drawer-permission-mode', 'auto');
+  assert.equal(labels(page)[2], '권한: auto (계속)');
+  assert.equal(page.isVisible(NOTE), false);
+  assert.deepEqual(await send(page), ['opus', 'high', 'auto']);
+
+  for (const [s, value] of FIELDS.map((s, i) => [s, ['', '', 'default'][i]])) await page.choose(s, value);
+  assert.deepEqual(await send(page), ['', '', 'default']);
+});
+
+test('read-only is continued, unnamed permissions and missing records stay on the default', async (t) => {
+  const page = await openPage(t, [used('claude:plan', 'claude-opus-9', 'max', 'readonly'), used('claude:other', '', '', ''),
+    task('claude:none'), used('codex:ro', '', '', 'readonly')]);
+  await page.click(card('claude:plan'));
+  assert.equal(labels(page)[2], '권한: 읽기 전용 (계속)');
+  assert.equal(page.isVisible(NOTE), false);
+  assert.deepEqual(await send(page), ['opus', 'max', 'readonly']);
+  for (const id of ['claude:other', 'claude:none']) {
+    await page.click('#btn-close-drawer');
+    await page.click(card(id));
+    assert.deepEqual(chosen(page), ['', '', 'default'], id);
+    assert.deepEqual(modes(page), ['default', 'workspace_auto', 'readonly'], id);
+    assert.equal(page.isVisible(NOTE), false);
+    for (const s of FIELDS) assert.ok(page.$(s).options.every((o) => !o.textContent.includes('계속')), s);
+  }
+  await page.click('#btn-close-drawer');
+  await page.click(card('codex:ro'));
+  assert.deepEqual(chosen(page), ['', '', 'readonly']);
+});
+
+test('the last run from here goes before the record, and its wide permission is only named', async (t) => {
+  const run = (over) => ({ status: 'done', prompt: 'p', logs: [], model: null, reasoningEffort: null, permissionMode: 'default', ...over });
+  const page = await openPage(t, [
+    { ...used('claude:a', 'claude-opus-9', 'high', 'auto'), liveRun: run({ model: 'haiku', reasoningEffort: 'low', permissionMode: 'workspace_auto' }) },
+    { ...used('claude:b', 'claude-opus-9', 'high', 'readonly'), liveRun: run() },
+  ]);
+  await page.click(card('claude:a'));
+  assert.deepEqual(chosen(page), ['haiku', 'low', 'default']);
+  assert.match(page.text(NOTE), /작업공간 자동 승인/);
+  assert.deepEqual(modes(page), ['default', 'workspace_auto', 'readonly']);
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  assert.deepEqual(chosen(page), ['', '', 'default']);
+});
+
+test('a model outside the list is kept, an effort the model lacks is dropped with a note', async (t) => {
+  const page = await openPage(t, [used('claude:gone', 'claude-old-1', 'high', ''), used('claude:h', 'claude-haiku-9', 'max', '')]);
+  await page.click(card('claude:gone'));
+  assert.equal(page.$('#drawer-model-custom').value, 'claude-old-1');
+  assert.match(page.text('#drawer-model-note'), /claude-old-1/);
+  assert.deepEqual(await send(page), ['claude-old-1', 'high', 'default']);
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:h'));
+  assert.deepEqual(chosen(page), ['haiku', '', 'default']);
+  assert.match(page.text('#drawer-model-note'), /Haiku 9[\s\S]*Max/);
+});
+
+test('a late list turns the recorded ID into its entry but keeps what the user picked meanwhile', async (t) => {
+  for (const pick of [null, 'sonnet']) {
+    let answer;
+    const late = new Promise((resolve) => { answer = resolve; });
+    const list = { ...LIST, models: [...LIST.models, { value: 'sonnet', label: 'Sonnet 9', detail: 'claude-sonnet-9', efforts: EFFORTS }] };
+    const page = await openPage(t, [used('claude:a', 'claude-opus-9', 'high', '')], () => late);
+    await page.click(card('claude:a'));
+    assert.deepEqual(chosen(page), ['claude-opus-9', 'high', 'default']);
+    assert.match(labels(page)[0], /claude-opus-9 \(계속\)/);
+    if (pick) await page.choose('#drawer-model', pick);
+    answer(list);
+    await page.settle();
+    assert.deepEqual(chosen(page), [pick || 'opus', 'high', 'default']);
+    assert.equal(labels(page)[0], pick ? '모델: Sonnet 9' : '모델: Opus 9 (계속)');
+  }
+});
+
+test('live updates and a language change keep the choices; another task starts from its own', async (t) => {
+  const a = used('claude:a', 'claude-opus-9', 'high', 'auto');
+  const b = used('claude:b', 'claude-haiku-9', 'low', 'readonly');
+  const page = await openPage(t, [a, b]);
+  await page.click(card('claude:a'));
+  await page.choose('#drawer-model', 'haiku');
+  await page.choose('#drawer-effort', 'low');
+  await page.choose('#drawer-permission-mode', 'auto');
+  await page.push(snap({ ...a, lastSettings: settings('claude-opus-9', 'max', 'readonly') }, b));
+  assert.deepEqual(chosen(page), ['haiku', 'low', 'auto']);
+  for (const [lang, mark] of [['en', '(kept)'], ['ja', '(継続)'], ['ko', '(계속)']]) {
+    await page.choose('#lang-select', lang);
+    assert.deepEqual(chosen(page), ['haiku', 'low', 'auto'], lang);
+    assert.ok(labels(page)[2].endsWith(`auto ${mark}`), lang);
+  }
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  assert.deepEqual(chosen(page), ['haiku', 'low', 'readonly']);
+  assert.deepEqual(modes(page), ['default', 'workspace_auto', 'readonly']);
+});

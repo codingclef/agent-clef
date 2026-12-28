@@ -18,6 +18,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { isSafeModelId } from '../models.mjs';
 import {
   answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
   judgeApprovals, mayStillAsk, nextTurn, noteWaits,
@@ -186,6 +187,37 @@ export function extractCodexRolloutSummary(rolloutPath) {
   return rolloutPath ? cachedByFile(rolloutPath, parseCodexRollout) : parseCodexRollout('');
 }
 
+// Thread settings carry a permission profile instead of the sandbox policy that turns have.
+function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
+  if (sandbox) return sandbox.type === 'read-only';
+  const files = profile?.type === 'managed' && profile.file_system;
+  return Boolean(files) && files.type === 'restricted' && Array.isArray(files.entries) && files.entries.length > 0 &&
+    files.entries.every((entry) => ['read', 'none', 'deny'].includes(entry?.access));
+}
+
+const threadSettings = (obj) => (obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings);
+
+function readSettings(rolloutPath, tail) {
+  let { records } = tail;
+  // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
+  if (!tail.complete && !records.some(threadSettings)) {
+    records = readTailRecords(rolloutPath, { relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+  }
+  const last = { model: '', reasoningEffort: '', permissionMode: '' };
+  for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);
+  return last;
+}
+
+function noteSettings(last, settings) {
+  if (isSafeModelId(settings.model)) {
+    const effort = settings.effort ?? settings.reasoning_effort;
+    last.model = settings.model;
+    last.reasoningEffort = typeof effort === 'string' ? effort : '';
+  }
+  // Wider sandboxes depend on folders and reviewers that a follow-up cannot repeat exactly, so they are not named.
+  if (settings.sandbox_policy || settings.permission_profile) last.permissionMode = isReadOnly(settings) ? 'readonly' : '';
+}
+
 function parseCodexRollout(rolloutPath) {
   const result = {
     logs: [],
@@ -211,6 +243,7 @@ function parseCodexRollout(rolloutPath) {
     asksUser: false,
     unreadable: false,
     cachedShare: 0,
+    lastSettings: { model: '', reasoningEffort: '', permissionMode: '' },
   };
   if (!rolloutPath) return result;
 
@@ -278,7 +311,7 @@ function parseCodexRollout(rolloutPath) {
     try {
       const ts = normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at);
       const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
-      const settings = obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings;
+      const settings = threadSettings(obj);
       if (settings) {
         policy = typeof settings.approval_policy === 'string' ? settings.approval_policy : policy;
         reviewer = settings.approvals_reviewer || reviewer;
@@ -383,6 +416,7 @@ function parseCodexRollout(rolloutPath) {
     }
   }
 
+  result.lastSettings = readSettings(rolloutPath, tail);
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -578,6 +612,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       prLinks: analysis.prLinks,
       lastUserPrompt: rollout.lastUserPrompt,
       recentTurns: rollout.recentTurns,
+      lastSettings: rollout.lastSettings,
       status,
       statusBasis: state.statusBasis || null,
       turnActive: Boolean(state.turnActive),
