@@ -1202,5 +1202,11 @@ test('the folder picker returns the exact path, opens once at a time and tells c
   const failed = pick();
   calls[3].done(new Error('no display'), '', '');
   await assert.rejects(failed, /no display/);
+  // The path box holds one line, so this would turn into the path of another folder.
+  for (const name of ['a\nb', 'a\rb', 'a\n']) {
+    const broken = pick();
+    calls.at(-1).done(null, `/Users/me/${name}/\n`, '');
+    await assert.rejects(broken, /line break/, JSON.stringify(name));
+  }
   await assert.rejects(pickFolder({ platform: 'linux', run: () => assert.fail('no dialog') }), /macOS/);
 });

@@ -40,7 +40,10 @@ export function pickFolder({ platform = process.platform, run = execFile } = {})
     pickerProcess = run('osascript', ['-e', 'activate', '-e', 'POSIX path of (choose folder)'], (err, stdout, stderr) => {
       if (err) return String(stderr).includes('(-128)') ? resolve(null) : reject(err);
       // osascript ends the line and marks folders with a slash. Spaces belong to the name.
-      resolve(String(stdout).replace(/\n$/, '').replace(/(.)\/$/, '$1'));
+      const folder = String(stdout).replace(/\n$/, '').replace(/(.)\/$/, '$1');
+      // The one-line path box would drop a line break, and what is left could name another folder.
+      if (/[\r\n]/.test(folder)) return reject(new Error('Folder name with a line break'));
+      resolve(folder);
     });
   }).finally(() => { openPicker = null; pickerProcess = null; });
   return openPicker;

@@ -73,10 +73,13 @@ test('a space at the end of a folder name picks that folder, and stray spaces ar
     startNewTask({ agent: 'Codex', cwd, prompt: 'x', permissionMode: 'readonly' }, { onComplete }));
   fs.mkdirSync(plain);
   await run(spaced);
+  fs.writeFileSync(spaced, ''); // a file of that name is not the folder meant
+  await run(spaced);
+  fs.rmSync(spaced);
   fs.mkdirSync(spaced);
   await run(spaced);
   await run(`  ${plain}  `);
-  assert.deepEqual(notes().filter(n => n.args).map(n => path.basename(n.cwd)), ['proj', 'proj ', 'proj']);
+  assert.deepEqual(notes().filter(n => n.args).map(n => path.basename(n.cwd)), ['proj', 'proj', 'proj ', 'proj']);
   await assert.rejects(run('  '), { statusCode: 400 });
 });
 

@@ -294,7 +294,8 @@ function expandHome(p) {
 export function resolveFolder(inputPath) {
   const raw = String(inputPath || '');
   const exact = expandHome(raw);
-  return raw.trim() && fs.existsSync(exact) ? exact : expandHome(raw.trim());
+  const isFolder = raw.trim() && fs.existsSync(exact) && fs.statSync(exact).isDirectory();
+  return isFolder ? exact : expandHome(raw.trim());
 }
 
 function execFileAsync(cmd, args, options = {}) {
