@@ -1,3 +1,5 @@
+import { detectAgy, validAgyId } from './agy.mjs';
+import { loadStore, markAgy } from './store.mjs';
 import { fileURLToPath } from 'node:url';
 import { SessionManager, conflict, killRemainingGroup, terminate } from './session-manager.mjs';
 import fs from 'node:fs';
@@ -6,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { isSafeModelId, modelCatalog } from './models.mjs';
-import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
+import { formatLogTime, getGitInfo, stripClefTags, stripCutTags, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
 export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
@@ -33,8 +35,41 @@ function checkedFolder(folder) {
   return real;
 }
 
+export async function requireAgy() {
+  const agy = await detectAgy();
+  if (agy.reason === 'agy_unsupported') throw conflict('현재 agy의 ACP 지원을 확인할 수 없습니다.');
+  if (!agy.file) throw conflict('서버에서 agy를 찾지 못했습니다.');
+  return agy;
+}
+
+function checkAgyOptions(images, permissionMode, model, reasoningEffort) {
+  if (!Array.isArray(images) || images.length || permissionMode !== 'default' || model || reasoningEffort) {
+    throw conflict('Antigravity CLI 기본 옵션만 지원합니다.');
+  }
+}
+
+export function assertAgyTask(task, handed = false) {
+  const saved = loadStore().taskMeta[task.id]?.agy;
+  if (!saved || task.id !== 'agy:' + task.rawId || !validAgyId(task.rawId) ||
+      saved.cwd !== checkedFolder(task.cwd) || Boolean(saved.handed) !== handed ||
+      handingOff.has(task.id)) throw conflict('Antigravity 세션 또는 폴더 상태가 변경되었습니다.');
+  return saved;
+}
+
+/** Ends a hand-off. The folder may be gone by now; the next prompt checks it. */
+export function reclaimAgy(task) {
+  const saved = loadStore().taskMeta[task.id]?.agy;
+  if (!saved?.handed || handingOff.has(task.id)) throw conflict('Antigravity 세션 또는 폴더 상태가 변경되었습니다.');
+  // A run cut off before the hand-off is settled once the terminal went on from there.
+  const settled = saved.state === 'running' && task.updatedAt > (saved.handedAt ?? saved.time);
+  markAgy(task.id, { handed: false, ...(settled && { state: 'done' }) });
+}
+
 export async function withWorktreeLock(folder, remove) {
   const root = checkedFolder(folder);
+  if (Object.values(loadStore().taskMeta).some(m => m?.agy?.handed && inside(root, m.agy.cwd))) {
+    throw conflict('터미널에서 사용 중인 폴더입니다.');
+  }
   if ([...handingOff.values()].some(dir => inside(root, dir)) ||
       [...blockedRoots].some(dir => inside(root, dir)) ||
       [...runs.values()].some(r => r.status === 'running' && inside(root, r.cwd))) {
@@ -55,7 +90,16 @@ export async function handOff(task, open) {
     const s = pool.find(task.id);
     if (s) await pool.retire(s);
     checkedFolder(cwd);
-    return await open();
+    if (task.source === 'agy') markAgy(task.id, {handed:true, handedAt:Date.now()});
+    try {
+      return await open();
+    } catch (err) {
+      // A timed-out Apple event may already have launched the terminal.
+      if (task.source === 'agy' && !err.killed && !err.signal && err.code !== 'ETIMEDOUT') {
+        markAgy(task.id, {handed:false});
+      }
+      throw err;
+    }
   } finally { handingOff.delete(task.id); }
 }
 
@@ -129,7 +173,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   const text = buildFinalPrompt(record.prompt, record.agent, imagePaths);
   record.permissionMode = permissionMode;
   const { rawId, agent, model, reasoningEffort, cwd } = record;
-  const spec = { schedule:record.schedule, rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
+  const spec = { schedule:record.schedule, agy:record.agy, rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
   let timer;
   const update = () => {
     if (!timer) timer = setTimeout(() => {
@@ -139,15 +183,26 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   };
   function finish(error, outcome) {
     if (record.status !== 'running') return;
+    // The run itself ended normally, but nothing it wrote answers the prompt.
+    record.declined = outcome === 'declined';
+    if (record.declined) outcome = 'done';
     clearTimeout(timer);
     if (record.resident) record.resident.stamp = record.resident.file ?
       transcriptStamp(record.resident.file) : undefined;
     record.resident = null;
     record.approval = null;
     record.endedAt = Date.now();
-    record.status = outcome || (record.stoppedByUser ? 'stopped' : error ? 'error' : 'done');
+    record.status = outcome || (record.stoppedByUser && (!record.agy || !record.sent) ? 'stopped' : error ? 'error' : 'done');
+    if (record.agy && record.rawId) {
+      try {
+        markAgy('agy:' + record.rawId, { state: record.declined ? 'declined' : record.status, time: record.endedAt });
+      } catch {
+        record.status = 'error';
+        error = 'Antigravity 실행 결과를 저장하지 못했습니다.';
+      }
+    }
     if (record.status === 'error') record.error = String(error);
-    pushLog(record, record.status === 'stopped' ? '⏹ 중단됨' : error || '✅ 응답 완료');
+    pushLog(record, record.status === 'stopped' ? '⏹ 중단됨' : error || (record.declined ? '⏹ 요청을 거절해 끝남' : '✅ 응답 완료'));
     onComplete?.(serializeRun(record));
   }
   function once() {
@@ -167,9 +222,10 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     permission: mode => { record.permissionMode = mode; },
     answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
+    sent: () => { record.sent = true; },
     log: (line, final) => {
       if (final) record.lastMessage = line;
-      pushLog(record, line);
+      pushLog(record, final ? stripCutTags(line) : line);
       update();
     },
     claude: msg => {
@@ -184,7 +240,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     // Scheduled runs block those rules with their own permission profile (schedule-policy.mjs)
     // and need the resident path, which checks the schedule right before sending.
     const confined = !record.schedule && agent === 'Codex' && permissionMode === 'readonly';
-    const resident = record.schedule || (owned && !confined && await canStay(cmd));
+    const resident = record.schedule || record.agy || (owned && !confined && await canStay(cmd));
     if (record.stoppedByUser || pool.closing) return finish('중단됨');
     checkedFolder(record.cwd);
     const previous = pool.find(record.taskId);
@@ -291,7 +347,7 @@ async function createIsolatedWorktree(repoCwd, branchName) {
 }
 
 function pushLog(record, text) {
-  const clean = String(text ?? '').replace(/\r/g, '').trim();
+  const clean = stripClefTags(text).replace(/\r/g, '');
   if (!clean) return;
   const line = `[${formatLogTime(Date.now())}] ${truncate(clean, 240)}`;
   record.logs.push(line);
@@ -302,7 +358,7 @@ function pushLog(record, text) {
 
 function bindSessionIfNeeded(record, sessionId, onSessionBound) {
   if (!sessionId || record.boundTaskId || !record.isNewTask) return;
-  const prefix = record.agent === 'Codex' ? 'codex' : 'claude';
+  const prefix = record.agy ? 'agy' : record.agent === 'Codex' ? 'codex' : 'claude';
   record.boundTaskId = `${prefix}:${sessionId}`;
   record.rawId = sessionId;
   runs.delete(record.taskId);
@@ -412,6 +468,11 @@ function parseClaudeJsonLine(record, line, onSessionBound) {
   }
 }
 
+// The status tag is for the dashboard, not for the reader. Only a finished answer is sure to be whole.
+function shownAnswer(record) {
+  return record.status === 'done' ? stripClefTags(record.lastMessage) : stripCutTags(record.lastMessage);
+}
+
 export function serializeRun(record) {
   if (!record) return null;
   return {
@@ -430,7 +491,8 @@ export function serializeRun(record) {
     endedAt: record.endedAt,
     exitCode: record.exitCode,
     logs: record.logs,
-    lastMessage: record.lastMessage,
+    lastMessage: shownAnswer(record),
+    declined: record.declined,
     error: record.error,
   };
 }
@@ -462,19 +524,21 @@ export function getPendingNewTasks(existingTaskIds) {
           ? 'attention'
           : 'done';
 
-    const summary = record.lastMessage
-      ? truncate(stripMarkdown(record.lastMessage), 160)
+    const answer = shownAnswer(record);
+    const summary = answer
+      ? truncate(stripMarkdown(answer), 160)
       : record.error || '새 세션을 시작하고 있습니다...';
 
     out.push({
       id: record.boundTaskId || record.taskId,
       rawId: record.rawId || record.taskId,
       agent: record.agent,
+      source: record.agy ? 'agy' : undefined,
       title: record.title,
       originalTitle: record.title,
       customTitle: null,
       summary,
-      fullSummary: record.lastMessage || summary,
+      fullSummary: answer || summary,
       actionType: record.approval ? 'decision' : record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
       actionHighlight: record.approval ? '실행 승인 대기 중: ' + record.approval.detail.slice(0, 120) :
         status === 'running'
@@ -662,7 +726,7 @@ function formatRunOptionsSuffix({ model, reasoningEffort }) {
 export function startFollowUp(
   task,
   prompt,
-  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, owned = false } = {}
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, agy, owned = false } = {}
 ) {
   if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
@@ -672,7 +736,11 @@ export function startFollowUp(
     throw err;
   }
 
-  if (task.agent !== 'Codex' && task.agent !== 'Claude') {
+  if (task.source === 'agy') {
+    assertAgyTask(task);
+    if (!agy?.file) throw conflict('서버에서 agy를 찾지 못했습니다.');
+    checkAgyOptions(images, permissionMode, model, reasoningEffort);
+  } else if (task.agent !== 'Codex' && task.agent !== 'Claude') {
     const err = new Error('이 세션은 대시보드에서 후속 지시를 지원하지 않습니다.');
     err.statusCode = 400;
     throw err;
@@ -694,7 +762,7 @@ export function startFollowUp(
 
   const imagePaths = sanitizeImagePaths(images);
   const cwd = checkedFolder(task.cwd);
-  const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
+  const cmd = agy ? 'agy' : task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const permArgs = buildPermissionArgs(task.agent, permissionMode);
   const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort, permissionMode });
@@ -705,6 +773,7 @@ export function startFollowUp(
 
   const record = {
     taskId: task.id,
+    agy,
     title: task.title,
     repo: task.repo,
     branch: task.branch,
@@ -733,6 +802,7 @@ export function startFollowUp(
     pushLog(record, `📎 이미지 ${imagePaths.length}장 첨부됨`);
   }
   pushLog(record, `▶ ${cmd} 실행 시작...${formatRunOptionsSuffix(modelOpt)}`);
+  if (agy) markAgy(task.id, {state:'running',time:record.startedAt});
   return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
     onUpdate, onComplete, permissionMode, owned,
   });
@@ -752,10 +822,13 @@ export async function startNewTask(
     model = '',
     reasoningEffort = '',
   },
-  { onSessionBound, onUpdate, onComplete, schedule } = {}
+  { onSessionBound, onUpdate, onComplete, schedule, agy } = {}
 ) {
-  if (agent !== 'Codex' && agent !== 'Claude') {
-    const err = new Error('Codex 또는 Claude를 선택해 주세요.');
+  if (agent === 'Antigravity') {
+    checkAgyOptions(images, permissionMode, model, reasoningEffort);
+    agy ||= await requireAgy();
+  } else if (agent !== 'Codex' && agent !== 'Claude') {
+    const err = new Error('Codex, Claude 또는 Antigravity CLI를 선택해 주세요.');
     err.statusCode = 400;
     throw err;
   }
@@ -784,7 +857,7 @@ export async function startNewTask(
 
   const imagePaths = sanitizeImagePaths(images);
   const gitInfo = getGitInfo(execCwd);
-  const cmd = agent === 'Codex' ? 'codex' : 'claude';
+  const cmd = agy ? 'agy' : agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const args =
     agent === 'Codex'
@@ -792,7 +865,7 @@ export async function startNewTask(
       : ['-p', '--output-format', 'stream-json', '--verbose', ...modelOpt.args, ...permArgs];
 
   const tempId = schedule ? 'new:'+schedule.id : `new:${crypto.randomBytes(6).toString('hex')}`;
-  const cleanTitle = String(title || '').trim() || truncate(stripMarkdown(trimmedPrompt), 90);
+  const cleanTitle = String(title || '').trim() || (agy ? 'Antigravity CLI' : truncate(stripMarkdown(trimmedPrompt), 90));
 
   const record = {
     schedule,
@@ -800,7 +873,8 @@ export async function startNewTask(
     isNewTask: true,
     boundTaskId: null,
     rawId: null,
-    agent,
+    agy,
+    agent: agy ? 'Gemini' : agent,
     model: modelOpt.model || null,
     reasoningEffort: modelOpt.reasoningEffort || null,
     cwd: execCwd,

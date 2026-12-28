@@ -342,7 +342,9 @@
         <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택" data-i18n-label="label_choose_agent">
           <button type="button" class="agent-toggle-btn active" data-new-agent="Codex">Codex CLI</button>
           <button type="button" class="agent-toggle-btn" data-new-agent="Claude">Claude CLI</button>
+          <button type="button" class="agent-toggle-btn" data-new-agent="Antigravity" disabled>Antigravity CLI</button>
         </div>
+        <div class="agy-note muted hidden" id="agy-availability"></div>
       </div>
 
       <div class="modal-two-col">
@@ -402,6 +404,7 @@
         <div id="new-task-image-list" class="image-chip-list hidden"></div>
         <textarea id="new-task-prompt" required class="textarea-input" rows="4" data-i18n-placeholder="new_task_prompt_placeholder" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 실행)"></textarea>
         <input id="new-task-image-file" type="file" accept="image/*" multiple class="hidden" />
+        <div class="agy-note muted hidden" id="agy-disclosure" data-i18n="agy_disclosure"></div>
       </div>
 
       <div class="modal-footer">

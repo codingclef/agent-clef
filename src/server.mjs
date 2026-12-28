@@ -14,7 +14,7 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, readConversation } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation } from './adapters/index.mjs';
 import { DAY_MS } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
@@ -24,7 +24,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
+  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -198,7 +198,7 @@ function dashboardStore() {
 
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
-  const [{ tasks: collectedTasks, adapters }, system] = await Promise.all([
+  const [{ tasks: collectedTasks, cliRecords, adapters }, system] = await Promise.all([
     collectAllTasks({ lookbackDays: dashboardStore().settings.lookbackDays || undefined }),
     getSystemMetrics(),
   ]);
@@ -207,7 +207,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
   lastApplied = generation;
   // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
   const store = dashboardStore();
-  const mergedCollected = collectedTasks.map((collected) => {
+  const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
+  const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
     const task = applyTaskMeta(collected, store);
     observeTranscript(task);
     const liveRun = getRunState(task.id);
@@ -236,8 +237,16 @@ async function refreshState({ notifyTransitions = false } = {}) {
     }
 
     const externalActive = isActiveElsewhere(next, run);
-    if (!run) {
+    const agy = task.source === 'agy';
+    // Something newer than our run is in the transcript, so the run no longer describes the task.
+    if (!run || (agy && run.endedAt != null && newerAgyTranscript(task.updatedAt, run.endedAt))) {
       return { ...next, externalActive, isManagedWorktree: isManagedWorktree(next.cwd) };
+    }
+    if (agy && run.status === 'running') {
+      const summary = run.lastMessage || 'Antigravity CLI';
+      next = { ...next, summary, fullSummary: summary, actionHighlight: '', actionType: null };
+    } else if (agy && run.status === 'done' && !run.declined && run.lastMessage && next.updatedAt <= run.endedAt) {
+      next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
     if (run.approval) {
       next = { ...next, status: 'attention', actionType: 'decision',
@@ -438,7 +447,13 @@ async function openTaskTarget(task, target) {
   }
 
   if (target === 'resume') {
-    if (task.agent === 'Gemini') {
+    const agy = task.source === 'agy' ? await requireAgy() : null;
+    if (agy) {
+      if (process.platform !== 'darwin') throw new Error('macOS에서만 터미널 인계를 지원합니다.');
+      assertAgyTask(task);
+    } else if (task.source === 'agy-external') {
+      throw new Error('외부 CLI 세션은 조회만 가능합니다.');
+    } else if (task.agent === 'Gemini') {
       const args = hasValidCwd ? ['-a', 'Antigravity', task.cwd] : ['-a', 'Antigravity'];
       await runExecFile('open', args);
       return { ok: true, message: 'Antigravity를 열었습니다.' };
@@ -449,14 +464,14 @@ async function openTaskTarget(task, target) {
       throw new Error('유효한 세션 ID가 아닙니다.');
     }
 
-    const cliCmd = task.agent === 'Codex' ? `codex resume ${safeId}` : `claude --resume ${safeId}`;
+    const cliCmd = agy ? `${shellQuote(agy.file)} --conversation ${safeId}` : task.agent === 'Codex' ? `codex resume ${safeId}` : `claude --resume ${safeId}`;
     const fullCmd = `cd ${shellQuote(task.cwd || '')} && ${cliCmd}`;
     const script = `tell application "Terminal"
       activate
       do script "${escapeAppleScript(fullCmd)}"
     end tell`;
     await handOff(task, () => runExecFile('osascript', ['-e', script]));
-    return { ok: true, message: `터미널에서 ${task.agent} 세션을 이어서 열었습니다.` };
+    return { ok: true, message: `터미널에서 ${agy ? 'Antigravity CLI' : task.agent} 세션을 이어서 열었습니다.` };
   }
 
   throw new Error('지원하지 않는 열기 대상입니다.');
@@ -585,6 +600,7 @@ const server = http.createServer(async (req, res) => {
       );
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      if (task.source === 'agy-external') return sendJson(res, 403, { error: '외부 CLI 세션은 조회만 가능합니다.' });
       const body = await readJsonBody(req);
       if (scheduler.protectedTask(task,true)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       const result = await withWorktreeLock(task.cwd, () => {
@@ -633,19 +649,29 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
+      const agy = body.agent === 'Antigravity' ? await requireAgy() : undefined; // may wait, so before the check
       if (typeof body.cwd==='string' && fs.existsSync(body.cwd) &&
           scheduler.protectedTask({id:'',cwd:fs.realpathSync(body.cwd)})) return sendJson(res,409,{error:'예약 실행 중'});
       const run = await startNewTask(body, {
+        agy,
         onSessionBound: (realTaskId, record) => {
           const patch = {};
           if (record.customTitle) patch.customTitle = record.customTitle;
           if (record.epicId) patch.epicId = record.epicId;
+          if (record.agy) {
+            patch.agy = {cwd:record.cwd, repo:record.repo, branch:record.branch,
+              createdAt:record.startedAt, time:record.startedAt, state:'running', handed:false};
+          }
           bindLocalTask(realTaskId, patch);
           prevStatuses.set(realTaskId, 'running');
           refreshState({ notifyTransitions: false }).catch(() => {});
         },
         onUpdate: run => {
-          refreshState({ notifyTransitions: true }).catch(() => {});
+          const current = latestSnapshot.tasks.find(t => t.id === run.taskId);
+          if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
+            current.liveRun = run;
+            broadcastSse(latestSnapshot);
+          } else refreshState({ notifyTransitions: true }).catch(() => {});
         },
         onComplete: () => {
           refreshState({ notifyTransitions: true }).catch(() => {});
@@ -672,6 +698,8 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      // Asked first: it may wait for the CLI, and nothing may change after the checks below.
+      const agy = task.source === 'agy' ? await requireAgy() : null;
       if (!body.force && getRunState(task.id)?.status !== 'running') {
         // Decide on the state right now, not on a snapshot that may be several seconds old.
         if (task.agent === 'Claude') await claudeAgents({ fresh: true });
@@ -685,6 +713,7 @@ const server = http.createServer(async (req, res) => {
       // Checked after the waits above, so a schedule that started meanwhile is seen.
       if (scheduler.protectedTask(task) || getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
       const run = startFollowUp(task, body.prompt, {
+        agy,
         owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
         images: body.images || [],
         permissionMode: body.permissionMode || 'default',
@@ -738,7 +767,15 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
+      if (body.target === 'reclaim') {
+        if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
+        const { tasks } = await refreshState(); // what the terminal wrote last decides the state
+        reclaimAgy(tasks.find((t) => t.id === taskId) || task);
+        await refreshState();
+        return sendJson(res, 200, {ok:true});
+      }
       const result = await openTaskTarget(task, body.target);
+      if (task.source === 'agy') await refreshState();
       return sendJson(res, 200, result);
     }
 
