@@ -1,3 +1,6 @@
+@layer tokens, base, board, drawer, dialogs;
+
+@layer tokens {
 :root[data-theme="dark"] {
   --bg: #0c1015;
   --surface: #131922;
@@ -49,3 +52,4 @@
 :root[data-accent="amber"][data-theme="light"]  { --primary: #d97706; --primary-fg: #ffffff; }
 :root[data-accent="indigo"][data-theme="dark"]  { --primary: #6366f1; --primary-fg: #ffffff; }
 :root[data-accent="indigo"][data-theme="light"] { --primary: #4f46e5; --primary-fg: #ffffff; }
+}

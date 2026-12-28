@@ -1,3 +1,4 @@
+@layer board {
 /* Topbar */
 .topbar {
   position: sticky;
@@ -717,6 +718,7 @@
 .family-child:last-child::before { bottom:50%; }
 .family-child::after { top:50%; width:13px; border:0; border-top:1px solid var(--border); }
 .family button:hover { background:var(--surface-2); }
+.family .btn:disabled { cursor:not-allowed; } /* .btn:disabled is in an earlier layer, so .family button would win */
 .family .child-decision { --ink:var(--attention); }
 .family .child-running { --ink:var(--running); }
 .family .child-blocked { --ink:var(--blocked); }
@@ -739,4 +741,5 @@
   .card-footer:has(.bulk-review) { flex-wrap:wrap; }
   .card-footer:has(.bulk-review) > .truncate { flex-basis:100% !important; }
   .bulk-review { margin-left:auto; }
+}
 }

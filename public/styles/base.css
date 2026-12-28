@@ -1,3 +1,4 @@
+@layer base {
 * { box-sizing: border-box; }
 
 body {
@@ -398,3 +399,4 @@ body {
   padding:5px 14px; font-weight:400;
 }
 .bulk-toast .toast-undo-btn { background:transparent; color:var(--primary); padding:0; }
+}
