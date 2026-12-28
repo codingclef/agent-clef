@@ -690,9 +690,12 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
 
-      if (task.agent === 'Codex' && getRunState(task.id)?.status !== 'running') {
-        // Codex refuses a second writer, so `force` cannot help here.
+      if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
+        // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
         const holders = await codexThreadHolders(task.rawId);
+        if (!holders) {
+          return sendJson(res, 409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
+        }
         if (holders.length > 0 && !ownsProcesses(task.id, holders)) {
           return sendJson(res, 409, { code: 'codex_locked', error: '다른 곳의 Codex가 이 대화를 열어 두고 있어 보낼 수 없습니다.' });
         }

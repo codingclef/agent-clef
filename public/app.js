@@ -2447,8 +2447,9 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
-// Why the last send was held back: { taskId, code, checkedAt }. The notice takes the place of the
-// send button. checkedAt is set when a retry met the same lock, which would otherwise look like nothing happened.
+// Why the last send was held back: { taskId, code, checkedAt, force, skipLockCheck }. The notice takes the
+// place of the send button. checkedAt is set when a retry ended the same way, which would otherwise look
+// like nothing happened. The last two are what the user already chose to send past.
 function setSendBlock(block) {
   state.sendBlock = block;
   renderSendBlock();
@@ -2456,22 +2457,33 @@ function setSendBlock(block) {
 
 function renderSendBlock() {
   const { code = null, checkedAt } = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
-  const checking = sendingPrompts.has(state.selectedTaskId);
+  const sending = sendingPrompts.get(state.selectedTaskId);
+  const checking = Boolean(sending) && !sending.skipLockCheck;
+  const unchecked = code === 'codex_unchecked';
   document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
-  document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked');
+  document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked' && !unchecked);
   document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
   const retry = document.getElementById('btn-locked-retry');
-  retry.disabled = checking;
+  const sendAnyway = document.getElementById('btn-unchecked-send');
+  retry.disabled = sendAnyway.disabled = Boolean(sending);
+  sendAnyway.classList.toggle('hidden', !unchecked);
   // Written only when it changes: the notice is an alert, and live updates would have it read out again.
   const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  for (const [id, key] of [['drawer-locked-title', unchecked ? 'unchecked_title' : 'locked_title'],
+    ['drawer-locked-desc', unchecked ? 'unchecked_desc' : 'locked_desc']]) {
+    const el = document.getElementById(id);
+    el.dataset.i18n = key;
+    setText(el, t(key));
+  }
+  setText(sendAnyway, t(sending && !checking ? 'btn_sending' : 'btn_send_anyway'));
   setText(retry, t(checking ? 'btn_checking' : 'btn_try_again'));
   const note = document.getElementById('drawer-locked-checked');
   note.classList.toggle('hidden', !checkedAt || checking);
-  setText(note, checkedAt ? t('locked_still', { time: new Date(checkedAt).toTimeString().slice(0, 8) }) : '');
+  setText(note, checkedAt ? t(unchecked ? 'unchecked_still' : 'locked_still', { time: new Date(checkedAt).toTimeString().slice(0, 8) }) : '');
 }
 
-const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
-async function submitFollowUpPrompt({ force = false } = {}) {
+const sendingPrompts = new Map(); // by task ID, so a live update does not enable the button again
+async function submitFollowUpPrompt({ force = false, skipLockCheck = false } = {}) {
   if (!state.selectedTaskId) return;
   const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
@@ -2490,7 +2502,8 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   const sendBtn = document.getElementById('btn-send-prompt');
   const retry = document.getElementById('btn-locked-retry');
   const retryFocused = document.activeElement === retry;
-  sendingPrompts.add(taskId);
+  const images = [...state.drawerImages];
+  sendingPrompts.set(taskId, { skipLockCheck });
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
   renderSendBlock();
@@ -2501,28 +2514,30 @@ async function submitFollowUpPrompt({ force = false } = {}) {
       body: JSON.stringify(agy ? { prompt } : {
         prompt,
         force,
+        skipLockCheck,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
         model,
         reasoningEffort,
-        images: state.drawerImages.map((img) => img.path),
+        images: images.map((img) => img.path),
       }),
     });
     if (state.selectedTaskId === taskId) {
       setSendBlock(null);
-      if (input.value.trim() === prompt) input.value = ''; // keep what was typed while it was being sent
-      state.drawerImages = [];
+      // Keep what was typed or attached while it was being sent.
+      if (input.value.trim() === prompt) input.value = '';
+      state.drawerImages = state.drawerImages.filter((img) => !images.includes(img));
       renderImageChips('drawerImages', 'drawer-image-list');
     }
     showToast(t('toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
     const selected = state.selectedTaskId === taskId;
-    const held = selected && ['external_active', 'codex_locked'].includes(err.code);
+    const held = selected && ['external_active', 'codex_locked', 'codex_unchecked'].includes(err.code);
     if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
     if (selected) {
-      const again = err.code === 'codex_locked' && state.sendBlock?.code === err.code;
+      const again = err.code !== 'external_active' && state.sendBlock?.code === err.code;
       // An earlier reason no longer applies.
-      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null } : null);
+      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null, force, skipLockCheck } : null);
       sendBtn.disabled = false;
       sendBtn.textContent = t('btn_send');
     }
@@ -2546,7 +2561,9 @@ document.getElementById('drawer-permission-mode').addEventListener('change', () 
 document.getElementById('btn-external-cancel').addEventListener('click', () => setSendBlock(null));
 document.getElementById('btn-locked-close').addEventListener('click', () => setSendBlock(null));
 document.getElementById('btn-locked-retry').addEventListener('click', () => submitFollowUpPrompt());
-document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
+// Each goes past its own check and keeps the other choice, so the two notices do not take turns.
+document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true, skipLockCheck: state.sendBlock?.skipLockCheck }));
+document.getElementById('btn-unchecked-send').addEventListener('click', () => submitFollowUpPrompt({ force: state.sendBlock?.force, skipLockCheck: true }));
 
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
