@@ -180,13 +180,21 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   record.answered = [];
   runs.set(record.taskId, record);
   async function start() {
-    const resident = record.schedule || (owned && await canStay(cmd));
+    // Only `codex exec` can ignore "always allow" rules, so read-only Codex runs never stay.
+    // Scheduled runs block those rules with their own permission profile (schedule-policy.mjs)
+    // and need the resident path, which checks the schedule right before sending.
+    const confined = !record.schedule && agent === 'Codex' && permissionMode === 'readonly';
+    const resident = record.schedule || (owned && !confined && await canStay(cmd));
     if (record.stoppedByUser || pool.closing) return finish('중단됨');
     checkedFolder(record.cwd);
     const previous = pool.find(record.taskId);
     if (previous?.file && (previous.stamp === 'unavailable' || previous.stamp !== transcriptStamp(previous.file))) previous.dirty = true;
-    if (resident) await pool.run(turn);
-    else once();
+    if (resident) return pool.run(turn);
+    if (confined && previous) {
+      await pool.retire(previous);
+      if (record.stoppedByUser || pool.closing) return finish('중단됨');
+    }
+    once();
   }
   start().catch(e => finish(e.message));
   return serializeRun(record);
@@ -633,8 +641,10 @@ function buildPermissionArgs(agent, permissionMode = 'default') {
       : ['--permission-mode', 'acceptEdits'];
   }
   if (permissionMode === 'readonly') {
+    // A command that a saved "always allow" rule matches runs outside the sandbox. A CLI without
+    // --ignore-rules rejects the option and exits, which is safer than running unprotected.
     return agent === 'Codex'
-      ? ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+      ? ['--ignore-rules', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
       : ['--permission-mode', 'plan'];
   }
   return [];

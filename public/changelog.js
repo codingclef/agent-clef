@@ -21,6 +21,18 @@ window.AGENTCLEF_CHANGELOG = [
     ],
   },
   {
+    version: '0.5.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'fix',
+        ko: 'Codex 읽기 전용 작업에서 ‘항상 허용’한 명령이 파일을 바꿀 수 있던 문제 수정',
+        ja: 'Codexの読み取り専用タスクで「常に許可」したコマンドがファイルを変更できた問題を修正',
+        en: 'Fix commands marked “always allow” being able to change files in read-only Codex tasks',
+      },
+    ],
+  },
+  {
     version: '0.5.0',
     date: '2026-12-28',
     changes: [
