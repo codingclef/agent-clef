@@ -327,41 +327,45 @@ async function guard(fn) {
   busy=true;epoch++;
   try {await fn();}catch(e){error(e);}finally{busy=false;}
 }
-trigger.textContent='◷ '+label();
-document.getElementById('lang-select').addEventListener('change',()=>{trigger.textContent='◷ '+label();});
-trigger.onclick=()=>guard(()=>navigate('list'));
-pane.addEventListener('click',e=>{
-  const action=e.target.closest('[data-action]')?.dataset.action;
-  if(action)guard(()=>handle(action));
-});
-pane.addEventListener('submit',e=>{e.preventDefault();guard(submit);});
-pane.addEventListener('input',e=>{
-  if(!info('form'))return;
-  if(e.target.name==='agent') {el('model').value='';modelOptions('');el('mode').value='readonly';loadModelCatalog(e.target.value);}
-  if(e.target.name==='cwd') {projectInfo=null;info('branch').textContent='';}
-  preview();
-});
-pane.addEventListener('change',e=>{
-  if(e.target.name==='cwd')projectCheck();
-  if(['model','reasoningEffort'].includes(e.target.name)) {
+
+// Connects the button and the window. app.js calls it once.
+export function initSchedules() {
+  trigger.textContent='◷ '+label();
+  document.getElementById('lang-select').addEventListener('change',()=>{trigger.textContent='◷ '+label();});
+  trigger.onclick=()=>guard(()=>navigate('list'));
+  pane.addEventListener('click',e=>{
+    const action=e.target.closest('[data-action]')?.dataset.action;
+    if(action)guard(()=>handle(action));
+  });
+  pane.addEventListener('submit',e=>{e.preventDefault();guard(submit);});
+  pane.addEventListener('input',e=>{
+    if(!info('form'))return;
+    if(e.target.name==='agent') {el('model').value='';modelOptions('');el('mode').value='readonly';loadModelCatalog(e.target.value);}
+    if(e.target.name==='cwd') {projectInfo=null;info('branch').textContent='';}
+    preview();
+  });
+  pane.addEventListener('change',e=>{
+    if(e.target.name==='cwd')projectCheck();
+    if(['model','reasoningEffort'].includes(e.target.name)) {
+      const notice=pane.querySelector('.notice');
+      if(notice.textContent===effortNotice)notice.textContent='';
+      if(e.target.name==='model')modelOptions();
+    }
+    if(e.target.name==='filter'){filter=e.target.value;offset=0;guard(refresh);}
+  });
+  pane.addEventListener('cancel',e=>{
+    if(pane.classList.contains('editor')) {e.preventDefault();guard(refresh);}
+  });
+  document.addEventListener('modelcatalog',()=>{if(info('form'))modelOptions();});
+  pane.addEventListener('close',()=>{epoch++;pane.replaceChildren();});
+  let offline='';
+  setInterval(()=>{
+    if(!pane.open || pane.classList.contains('editor') || busy || document.activeElement?.tagName==='SELECT')return;
     const notice=pane.querySelector('.notice');
-    if(notice.textContent===effortNotice)notice.textContent='';
-    if(e.target.name==='model')modelOptions();
-  }
-  if(e.target.name==='filter'){filter=e.target.value;offset=0;guard(refresh);}
-});
-pane.addEventListener('cancel',e=>{
-  if(pane.classList.contains('editor')) {e.preventDefault();guard(refresh);}
-});
-document.addEventListener('modelcatalog',()=>{if(info('form'))modelOptions();});
-pane.addEventListener('close',()=>{epoch++;pane.replaceChildren();});
-let offline='';
-setInterval(()=>{
-  if(!pane.open || pane.classList.contains('editor') || busy || document.activeElement?.tagName==='SELECT')return;
-  const notice=pane.querySelector('.notice');
-  refresh(true).then(()=>{
-    // Only a failed refresh clears by itself. The answer to a click stays.
-    if(offline && notice.textContent===offline)notice.textContent='';
-    offline='';
-  }).catch(e=>{if(!notice.textContent){error(e);offline=notice.textContent;}});
-},5000);
+    refresh(true).then(()=>{
+      // Only a failed refresh clears by itself. The answer to a click stays.
+      if(offline && notice.textContent===offline)notice.textContent='';
+      offline='';
+    }).catch(e=>{if(!notice.textContent){error(e);offline=notice.textContent;}});
+  },5000);
+}

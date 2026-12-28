@@ -8,6 +8,7 @@ import {
 } from './app/drawer.js';
 import { foldedSearchResults, renderBoard } from './app/board.js';
 import { initDialogs, renderAgyAvailability, renderReleases } from './app/dialogs.js';
+import { initSchedules } from './schedule-ui.js';
 
 function applyStaticTranslations() {
   document.documentElement.lang = state.lang;
@@ -222,3 +223,4 @@ const loadBoard = () => api('/api/state')
     setTimeout(loadBoard, 3000); // like the live stream
   });
 loadBoard();
+initSchedules();
