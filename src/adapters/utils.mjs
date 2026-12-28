@@ -33,7 +33,9 @@ export function readHeadLines(filePath, maxBytes = 24576, maxLines = 20) {
   }
 }
 
-const fileCache = new Map(); // path -> { key, value }
+const fileCache = new Map(); // path -> { key, value, usedAt }, least recently used first
+const CACHE_SIZE = 400;
+const CACHE_KEEP_MS = 5 * 60 * 1000;
 
 /**
  * Reuse `compute(filePath)` until the file changes. Only small summaries belong here.
@@ -52,8 +54,14 @@ export function cachedByFile(filePath, compute) {
   const value = hit?.key === key ? hit.value : compute(filePath);
   if (value.failed) return hit ? { ...hit.value, failed: value.failed } : value;
   fileCache.delete(filePath);
-  fileCache.set(filePath, { key, value });
-  if (fileCache.size > 400) fileCache.delete(fileCache.keys().next().value);
+  const now = Date.now();
+  fileCache.set(filePath, { key, value, usedAt: now });
+  // Every refresh reads the same files in the same order. Dropping one that is still in use would
+  // make each refresh parse all of them again, so above the limit only unused ones go.
+  for (const [oldest, { usedAt }] of fileCache) {
+    if (fileCache.size <= CACHE_SIZE || now - usedAt < CACHE_KEEP_MS) break;
+    fileCache.delete(oldest);
+  }
   return value;
 }
 

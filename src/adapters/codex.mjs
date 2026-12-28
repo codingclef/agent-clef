@@ -1,3 +1,4 @@
+import { instruction, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -68,21 +69,48 @@ if "threads" not in tables:
 cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}
 wanted = [
     "id", "rollout_path", "created_at", "updated_at", "source",
-    "model_provider", "cwd", "title", "tokens_used", "archived",
+    "model_provider", "cwd", "name", "first_user_message", "agent_nickname", "title", "tokens_used", "archived",
     "archived_at", "git_sha", "git_branch", "git_origin_url"
 ]
 select_cols = [c for c in wanted if c in cols]
+# A prompt can be very long. The request may follow project instructions (32 KB by default), so read past them.
+LONG = ("title", "first_user_message")
+
+def field(col, table="threads"):
+    return f"substr({table}.{col}, 1, 40000) AS {col}" if col in LONG else f"{table}.{col}"
+
+fields = ", ".join(field(c) for c in select_cols)
 
 if "source" in cols:
     rows = cur.execute(
-        f"SELECT {', '.join(select_cols)} FROM threads WHERE source IS NULL OR source NOT LIKE ? ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT {fields} FROM threads WHERE source IS NULL OR source NOT LIKE ? ORDER BY threads.updated_at DESC LIMIT ?",
         ('{"subagent"%', limit)
     ).fetchall()
 else:
     rows = cur.execute(
-        f"SELECT {', '.join(select_cols)} FROM threads ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT {fields} FROM threads ORDER BY threads.updated_at DESC LIMIT ?",
         (limit,)
     ).fetchall()
+
+workers = []
+if "thread_spawn_edges" in tables:
+    edge_cols = {r[1] for r in cur.execute("PRAGMA table_info(thread_spawn_edges)")}
+    if {"parent_thread_id", "child_thread_id"}.issubset(edge_cols):
+        roots = [row["id"] for row in rows]
+        child_fields = ", ".join(field(c, "t") for c in select_cols)
+        if roots:
+            query = f"""
+              WITH RECURSIVE family(id) AS (
+                SELECT id FROM threads WHERE id IN ({','.join('?' for _ in roots)})
+                UNION SELECT child_thread_id FROM thread_spawn_edges JOIN family ON parent_thread_id=family.id
+              )
+              SELECT {child_fields}, e.parent_thread_id FROM thread_spawn_edges e
+              JOIN threads t ON t.id=e.child_thread_id JOIN family ON family.id=e.parent_thread_id
+              ORDER BY t.updated_at DESC LIMIT 1000
+            """
+            workers = [dict(r) for r in cur.execute(query, roots)]
+            nested = {r["id"] for r in workers}
+            rows = [r for r in rows if r["id"] not in nested]
 
 receipts = {}
 if "thread_read_receipts" in tables:
@@ -94,9 +122,19 @@ if "thread_read_receipts" in tables:
                 "last_published_turn": r["last_published_turn"]
             }
 
+threads = [dict(r) for r in rows] + workers
+# Many long prompts together must not exceed what the caller accepts. The newest come first.
+budget = 4000000
+for row in threads:
+    for col in LONG:
+        if isinstance(row.get(col), str):
+            if budget <= 0:
+                row[col] = row[col][:1000]
+            budget -= len(row[col])
+
 conn.close()
 print(json.dumps({
-    "threads": [dict(r) for r in rows],
+    "threads": threads,
     "receipts": receipts
 }, default=str))
 `;
@@ -106,7 +144,7 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
     execFile(
       'python3',
       ['-c', PY_QUERY_SCRIPT, dbPath, String(lookbackDays), String(limit)],
-      { timeout: 4000, maxBuffer: 8 * 1024 * 1024 },
+      { timeout: 4000, maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err || !stdout) return resolve({ error: describeQueryError(err, stderr) });
         try {
@@ -136,7 +174,8 @@ const isCallOutput = (p) => /_call_output$/.test(p.type || '');
 const isTurnBoundary = (obj) => obj.type === 'event_msg' &&
   ['task_started', 'task_complete', 'turn_aborted'].includes(obj.payload?.type);
 const isCodexPrompt = (obj) => obj.type === 'event_msg' &&
-  (obj.payload?.type === 'user_message' || obj.payload?.item?.type === 'UserMessage');
+  (obj.payload?.type === 'user_message' || obj.payload?.item?.type === 'UserMessage') &&
+  Boolean(instruction(obj.payload.item ? itemText(obj.payload.item) : obj.payload.message));
 
 function itemText(item) {
   return (Array.isArray(item?.content) ? item.content : [])
@@ -282,8 +321,8 @@ function parseCodexRollout(rolloutPath) {
             say('assistant', text, ts, timeTag);
           }
         } else if (p.type === 'user_message' || (p.type === 'item_completed' && p.item?.type === 'UserMessage')) {
-          const text = p.item ? itemText(p.item) : p.message;
-          if (text?.trim()) {
+          const text = instruction(p.item ? itemText(p.item) : p.message);
+          if (text) {
             beginUserTurn();
             say('user', text, ts, timeTag);
           }
@@ -402,22 +441,50 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     return { available: false, state: 'missing', reason: '~/.codex/state_*.sqlite not found', tasks: [] };
   }
 
-  const { threads, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
+  const { threads: rows, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
   if (error) {
     return failed(error);
   }
 
   const now = Date.now();
-  const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
+  const cutoffMs = now - lookbackDays * DAY_MS;
+  // Apply the same window before both approval lookup and transcript reads.
+  // A live rollout can be newer than the thread index.
+  const threads = rows.filter(row => {
+    const updated = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
+    if (!updated || updated >= cutoffMs) return true;
+    if (!row.parent_thread_id) return Boolean(row.archived);
+    if (row.archived || !row.rollout_path) return false;
+    try {
+      if (fs.statSync(row.rollout_path).mtimeMs < cutoffMs) return false;
+      const live = extractCodexRolloutSummary(row.rollout_path);
+      return !live.turnCompleted && !live.hasError && (live.turnStarted || live.openTools.length > 0 || live.lastRole === 'user');
+    } catch {
+      return false;
+    }
+  });
+  // An expired session in between is not shown, but its live descendants move up to the nearest one that is.
+  const kept = new Set(threads.map(row => row.id));
+  const parentOf = new Map(rows.map(row => [row.id, row.parent_thread_id]));
+  for (const row of threads) {
+    const seen = new Set([row.id]);
+    let parent = row.parent_thread_id;
+    while (parent && !kept.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      parent = parentOf.get(parent);
+    }
+    if (parent && kept.has(parent)) row.parent_thread_id = parent;
+  }
   const tasks = [];
+  const workers = [];
   let unreadable = 0;
   const readErrors = [];
 
   // Answers are looked up and kept for as long as the call is open, also while the session is busy.
   const waiting = new Map();
   for (const row of threads) {
+    if (row.archived) continue;
     const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
-    if (row.archived || (updatedAt && updatedAt < cutoffMs)) continue;
     const rollout = extractCodexRolloutSummary(row.rollout_path);
     const { turnCompleted, lastActivityMs } = rollout;
     const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
@@ -431,7 +498,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   for (const row of threads) {
     const createdAt = normalizeTimestampMs(row.created_at);
     const updatedAt = normalizeTimestampMs(row.updated_at) || createdAt;
-    if (updatedAt && updatedAt < cutoffMs && !row.archived) continue;
 
     const rollout = extractCodexRolloutSummary(row.rollout_path);
     const effectiveUpdatedAt = Math.max(updatedAt, rollout.lastActivityMs || 0);
@@ -444,8 +510,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       receipt.last_published_turn != null &&
       Number(receipt.first_unread_turn) <= Number(receipt.last_published_turn);
 
-    const gitInfo = getGitInfo(row.cwd);
-    const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
+
     const sourceArchived = Boolean(row.archived);
 
     const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
@@ -466,12 +531,26 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       lastToolDetail: rollout.lastToolDetail,
     });
 
+    const title = sessionTitle(row.name, row.title, row.first_user_message, rollout.lastUserPrompt, row.agent_nickname) || '제목 없는 Codex 세션';
+    if (row.parent_thread_id) {
+      const unknown = rollout.failed || rollout.unreadable || !(rollout.lastRole || rollout.turnStarted || rollout.openTools.length || rollout.hasError);
+      workers.push({
+        id: 'codex:' + row.id, parentId: 'codex:' + row.parent_thread_id, title,
+        ...workerState(rollout.hasError && ageMs >= DAY_MS ? 'done' : status, analysis, rollout.hasError, unknown),
+        updatedAt: effectiveUpdatedAt,
+        actionHighlight: status === 'running' ? runningDetail : analysis.actionHighlight || rollout.summary,
+        progress: rollout.progress, lastUserPrompt: rollout.lastUserPrompt,
+      });
+      continue;
+    }
+    const gitInfo = getGitInfo(row.cwd);
+    const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     tasks.push({
       id: `codex:${row.id}`,
       rawId: row.id,
       [Symbol.for('clef.transcript')]: row.rollout_path,
       agent: 'Codex',
-      title: truncate(stripMarkdown(row.title || '제목 없는 Codex 세션'), 100),
+      title,
       summary:
         rollout.summary ||
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
@@ -515,6 +594,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     });
   }
 
+  attachWorkers(tasks, workers);
   return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
     readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }
