@@ -7,6 +7,7 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   cachedByFile,
+  cachedByDb,
   DAY_MS,
   describeQueryError,
   openTurnStatus,
@@ -25,7 +26,7 @@ import {
   judgeApprovals, mayStillAsk, nextTurn, noteWaits,
 } from './codex-approvals.mjs';
 
-const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+export const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
 const CODEX_NON_APPROVAL_TOOLS = new Set([
   'update_plan',
@@ -38,7 +39,7 @@ const CODEX_NON_APPROVAL_TOOLS = new Set([
   'grep_files',
 ]);
 
-function findLatestStateDb(codexHome) {
+export function findLatestStateDb(codexHome) {
   if (!fs.existsSync(codexHome)) return null;
   // An unreadable folder throws, so that it is not reported as "not installed".
   const entries = fs.readdirSync(codexHome);
@@ -507,6 +508,10 @@ export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
   });
 }
 
+let listedRollouts = [];
+/** The rollouts of all sessions and subagents in the database, also of those that are not shown. */
+export const codexRollouts = () => listedRollouts;
+
 export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME } = {}) {
   const failed = ({ reasonCode, reason }) => ({ available: false, state: 'error', reasonCode, reason, tasks: [] });
   let dbPath;
@@ -519,10 +524,12 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     return { available: false, state: 'missing', reason: '~/.codex/state_*.sqlite not found', tasks: [] };
   }
 
-  const { threads: rows, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
+  const { threads: rows, receipts, error } = await cachedByDb(dbPath, [lookbackDays, 80],
+    () => queryCodexDb(dbPath, lookbackDays, 80));
   if (error) {
     return failed(error);
   }
+  listedRollouts = rows.map((row) => row.rollout_path).filter(Boolean);
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * DAY_MS;
@@ -540,7 +547,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     } catch {
       return false;
     }
-  });
+  }).map(row => ({ ...row })); // parents are changed below, and the query result is shared
   // An expired session in between is not shown, but its live descendants move up to the nearest one that is.
   const kept = new Set(threads.map(row => row.id));
   const parentOf = new Map(rows.map(row => [row.id, row.parent_thread_id]));
