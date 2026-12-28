@@ -66,6 +66,9 @@ let latestSnapshot = {
 
 const prevStatuses = new Map();
 const sseClients = new Set();
+const sockets = new Set();
+const openResponses = new Set();
+let closing = false;
 const hookSignals = new Map(); // taskId -> { status, actionType, actionHighlight, receivedAt }
 
 function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }) {
@@ -506,6 +509,9 @@ function parseRequestUrl(raw) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (closing) return; // it follows a request still being answered, whose connection then closes
+  openResponses.add(res);
+  res.once('close', () => openResponses.delete(res));
   if (
     !isAllowedLocalRequest({
       method: req.method,
@@ -690,10 +696,14 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
 
-      if (task.agent === 'Codex' && getRunState(task.id)?.status !== 'running') {
-        // Codex refuses a second writer, so `force` cannot help here.
+      if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
+        // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
         const holders = await codexThreadHolders(task.rawId);
-        if (holders.length > 0 && !ownsProcesses(task.id, holders)) {
+        // A conversation loaded in this dashboard's own process can be held by nobody else.
+        if (!holders && !hasResident(task.id)) {
+          return sendJson(res, 409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
+        }
+        if (holders?.length > 0 && !ownsProcesses(task.id, holders)) {
           return sendJson(res, 409, { code: 'codex_locked', error: '다른 곳의 Codex가 이 대화를 열어 두고 있어 보낼 수 없습니다.' });
         }
       }
@@ -838,6 +848,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('connection', (socket) => {
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
+});
+
 await refreshState({ notifyTransitions: false });
 
 const pollTimer = setInterval(() => {
@@ -857,9 +872,22 @@ server.listen(PORT, '127.0.0.1', async () => {
 });
 
 function closeServer() {
+  closing = true;
   clearInterval(pollTimer);
   server.close();
-  for (const client of sseClients) client.end();
+  // close() leaves kept connections open, and a page would reconnect to this server through them.
+  // Ending a stream would also keep its connection, so it is cut. Other answers are finished first.
+  for (const client of sseClients) {
+    openResponses.delete(client);
+    client.destroy();
+  }
+  const answering = new Set();
+  for (const res of openResponses) {
+    answering.add(res.req.socket);
+    if (!res.headersSent) res.setHeader('Connection', 'close');
+    res.once('finish', () => { const { socket } = res.req; socket.end(() => socket.destroy()); });
+  }
+  for (const socket of sockets) if (!answering.has(socket)) socket.destroy();
   modelCatalog.shutdown();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }

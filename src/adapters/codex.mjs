@@ -489,8 +489,8 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
 /**
  * PIDs of the processes that keep this thread open. Codex lets one process at a time write to a
  * thread and holds a lock file open for as long as it is loaded, even between turns, so resuming
- * it from another process fails. Returns [] when nobody holds it or when that cannot be told.
- * lsof takes well under a second, but several on a very busy computer.
+ * it from another process fails. Returns [] when nobody holds it or lsof is missing,
+ * and null when lsof did not answer in time. It takes well under a second, but several on a very busy computer.
  */
 export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
   const file = path.join(homeDir, 'thread-writer-locks', `${rawId}.lock`);
@@ -498,8 +498,9 @@ export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
   // A login service may start without /usr/sbin, where macOS keeps lsof.
   const env = { ...process.env, PATH: `${process.env.PATH || ''}${path.delimiter}/usr/sbin` };
   return new Promise((resolve) => {
-    execFile('lsof', ['-t', '--', file], { env, timeout: 10000 }, (_err, stdout) => {
-      resolve(String(stdout || '').split('\n').map(Number).filter((pid) => pid > 0));
+    execFile('lsof', ['-t', '--', file], { env, timeout: 10000, killSignal: 'SIGKILL' }, (err, stdout) => {
+      const pids = String(stdout || '').split('\n').map(Number).filter((pid) => pid > 0);
+      resolve(err?.killed && !pids.length ? null : pids);
     });
   });
 }

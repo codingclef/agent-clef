@@ -5,7 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AgentClef</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/base.css" />
+  <link rel="stylesheet" href="/styles/board.css" />
+  <link rel="stylesheet" href="/styles/drawer.css" />
+  <link rel="stylesheet" href="/styles/dialogs.css" />
+  <!-- Runs after the page is read. Until then nothing is drawn, so the saved theme and language never flash. -->
+  <script type="module" blocking="render" src="/app.js"></script>
 </head>
 <body>
   <div id="toast-container" class="toast-container"></div>
@@ -301,11 +307,12 @@
             </div>
           </div>
           <div id="drawer-locked" class="external-box hidden" role="alert">
-            <strong data-i18n="locked_title">🔒 다른 곳의 Codex가 이 대화를 열어 두고 있습니다</strong>
-            <div data-i18n="locked_desc">그래서 지금은 보낼 수 없습니다. 그곳에서 이어서 지시하거나, Codex 앱을 완전히 종료(⌘Q)한 뒤 다시 시도해 주세요. 터미널에서 열었다면 그 Codex를 종료하면 됩니다. 입력한 내용은 그대로 남아 있습니다.</div>
+            <strong id="drawer-locked-title" data-i18n="locked_title">🔒 다른 곳의 Codex가 이 대화를 열어 두고 있습니다</strong>
+            <div id="drawer-locked-desc" data-i18n="locked_desc">그래서 지금은 보낼 수 없습니다. 그곳에서 이어서 지시하거나, Codex 앱을 완전히 종료(⌘Q)한 뒤 다시 시도해 주세요. 터미널에서 열었다면 그 Codex를 종료하면 됩니다. 입력한 내용은 그대로 남아 있습니다.</div>
             <div class="external-actions">
               <span id="drawer-locked-checked" class="muted external-note hidden"></span>
               <button type="button" id="btn-locked-close" class="btn btn-ghost btn-sm" data-i18n="btn_close">닫기</button>
+              <button type="button" id="btn-unchecked-send" class="btn btn-ghost btn-sm hidden" data-i18n="btn_send_anyway">그래도 전송</button>
               <button type="button" id="btn-locked-retry" class="btn btn-primary btn-sm" data-i18n="btn_try_again">다시 시도</button>
             </div>
           </div>
@@ -470,10 +477,8 @@
   </div>
 
   <dialog id="schedules" class="schedule-pane" aria-labelledby="schedule-heading"></dialog>
-  <script type="module" src="/schedule-ui.js"></script>
 
   <script src="/i18n.js"></script>
   <script src="/changelog.js"></script>
-  <script src="/app.js"></script>
 </body>
 </html>
