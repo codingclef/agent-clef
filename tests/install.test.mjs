@@ -16,10 +16,13 @@ const which = (name) => spawnSync('which', [name], { encoding: 'utf8' }).stdout.
 const noPty = !which('python3') && 'python3 is needed to open a terminal';
 const windows = process.platform === 'win32';
 // Remembers whether the service is loaded. FAIL=load,unload makes those fail the way the real
-// ones do: a message, but exit code 0. PID stands for the process launchd started.
+// ones do: a message, but exit code 0. FAIL=list fails to list the services, FAIL=list-after-load
+// (or -unload) only right after that. PID stands for the process launchd started.
 const LAUNCHCTL = `#!/bin/sh
 state="$HOME/loaded"
 if [ "$1" = list ]; then
+  last=$(tail -n 1 "$HOME/calls.log" 2>/dev/null | cut -d ' ' -f 2)
+  case ",$FAIL," in *,list,*|*",list-after-$last,"*) echo 'list failed' >&2; exit 1 ;; esac
   if [ -n "$2" ]; then
     [ -f "$state" ] || { echo 'Could not find service' >&2; exit 113; }
     echo "\\"PID\\" = \${FAKE_PID:-1};"
@@ -317,6 +320,77 @@ describe('install.sh', { concurrency: 4 }, () => {
     assert.equal(box.loaded(), false);
     const down = await box.npm('autostart:uninstall', box.repo);
     assert.equal(down.code, 0, down.out);
+    assert.equal(fs.existsSync(box.plist), false);
+  });
+
+  test('when the services cannot be listed, nothing is stopped', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    const calls = box.calls();
+    for (const script of ['autostart:uninstall', 'teardown', 'autostart:install']) {
+      const { code, out } = await box.npm(script, box.repo, { FAIL: 'list' });
+      assert.notEqual(code, 0, script);
+      assert.match(out, /launchctl list: list failed/);
+      assert.equal(box.calls(), calls, script);
+    }
+    const restart = await box.install({ clone: true, vars: { FAIL: 'list' } });
+    assert.match(restart.out, /could not be restarted/);
+    assert.match(restart.out, /may still be running/);
+    assert.equal(box.calls(), calls);
+    assert.ok(box.loaded());
+    assert.equal(fs.readFileSync(box.plist, 'utf8'), before);
+  });
+
+  test('when the list fails only after stopping, the server is started again', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    for (const script of ['autostart:uninstall', 'autostart:install']) {
+      const { code, out } = await box.npm(script, box.repo, { FAIL: 'list-after-unload', PORT: '4999' });
+      assert.notEqual(code, 0, script);
+      assert.match(out, /launchctl list: list failed/);
+      assert.ok(box.loaded(), script);
+      assert.equal(fs.readFileSync(box.plist, 'utf8'), before, script);
+    }
+    assert.equal(fs.readdirSync(path.dirname(box.plist)).length, 1);
+  });
+
+  test('a registration that cannot be confirmed keeps its file', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    const { code, out } = await box.npm('autostart:install', box.repo, { FAIL: 'list-after-load' });
+    assert.ok(box.loaded());
+    assert.ok(fs.existsSync(box.plist), out);
+    assert.equal(code, 0, out);
+    assert.match(out, /could not be confirmed/);
+
+    // With an error from load as well it is no success, but the file still stays.
+    const other = sandbox(t);
+    const failed = await other.npm('autostart:install', other.repo, { FAIL: 'load,list-after-load' });
+    assert.notEqual(failed.code, 0);
+    assert.match(failed.out, /load failed: 5[\s\S]*autostart:uninstall/);
+    assert.ok(fs.existsSync(other.plist));
+  });
+
+  test('a registration file that cannot be read is not said to belong to another folder', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    execFileSync('plutil', ['-convert', 'binary1', box.plist]);
+    const binary = fs.readFileSync(box.plist);
+    fs.writeFileSync(path.join(box.base, 'bin', 'plutil'), '#!/bin/sh\necho plutil broken >&2\nexit 1\n', { mode: 0o755 });
+
+    const down = await box.npm('teardown', box.repo);
+    assert.doesNotMatch(down.out, /another folder/);
+    assert.match(down.out, /plutil broken/);
+    assert.notEqual(down.code, 0);
+    assert.ok(fs.readFileSync(box.plist).equals(binary));
+    assert.ok(box.loaded());
+    assert.match((await box.npm('autostart:preview', box.repo)).out, /plutil broken/);
+
+    const direct = await box.npm('autostart:uninstall', box.repo);
+    assert.equal(direct.code, 0, direct.out);
+    assert.doesNotMatch(direct.out, /다른 폴더의 등록이었습니다/);
+    assert.match(direct.out, /plutil broken/);
     assert.equal(fs.existsSync(box.plist), false);
   });
 

@@ -80,10 +80,11 @@ const real = (file) => {
 /**
  * Compares the registered plist with this folder. `own` means it starts this folder's server.
  * `current` means nothing about it would need to change either: a Node.js that still exists
- * and the requested port.
+ * and the requested port. `error` says why it is unknown what the file starts.
  */
 export function readRegistration({ plistPath = PLIST_PATH, projectRoot = PROJECT_ROOT, port = process.env.PORT } = {}) {
   let xml;
+  let error;
   try {
     xml = fs.readFileSync(plistPath, 'utf8');
   } catch (err) {
@@ -91,7 +92,9 @@ export function readRegistration({ plistPath = PLIST_PATH, projectRoot = PROJECT
     throw err;
   }
   if (xml.startsWith('bplist')) { // the same settings, saved by another tool
-    xml = spawnSync('plutil', ['-convert', 'xml1', '-o', '-', plistPath], { encoding: 'utf8' }).stdout || '';
+    const result = spawnSync('plutil', ['-convert', 'xml1', '-o', '-', plistPath], { encoding: 'utf8' });
+    xml = result.stdout || '';
+    if (result.status !== 0) error = `plutil: ${result.error?.message || result.stderr.trim() || `exit code ${result.status}`}`;
   }
   const args = xml.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1] || '';
   const [node, server] = [...args.matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => xmlUnescape(m[1]));
@@ -99,14 +102,16 @@ export function readRegistration({ plistPath = PLIST_PATH, projectRoot = PROJECT
   const own = Boolean(server) && real(server) === real(path.join(projectRoot, 'src', 'server.mjs'));
   const current = own && Boolean(node) && fs.existsSync(node)
     && Boolean(registeredPort) && (!port || String(port) === registeredPort);
-  return { state: current ? 'current' : 'different', own, server, port: registeredPort };
+  if (!server) error ||= 'no server is named in it';
+  return { state: current ? 'current' : 'different', own, server, port: registeredPort, ...(error && { error }) };
 }
 
 function preview() {
-  const { state, server, port } = readRegistration();
+  const { state, server, port, error } = readRegistration();
   console.log(state === 'none' ? '\n  This file would be created:' : '\n  This file would be replaced:');
   console.log(`     - ${PLIST_PATH}`);
-  if (state !== 'none') console.log(`       (now starts ${server || 'an unknown program'}, port ${port || 'unknown'})`);
+  if (error) console.log(`       (what it starts now could not be read: ${error})`);
+  else if (state !== 'none') console.log(`       (now starts ${server}, port ${port || 'unknown'})`);
   console.log('\n  macOS would start the dashboard now, at every login, and again if it stops.');
   console.log(`  Log file: ${LOG_PATH}`);
   console.log('\n  Contents:\n');
@@ -127,19 +132,57 @@ function service() {
   return row ? { pid: /^\d+$/.test(row[0]) ? row[0] : null } : null;
 }
 
+const wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// After a change, one failed listing is not the end: it is tried again for a second.
+function serviceAfterChange() {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return service();
+    } catch (err) {
+      if (tries === 5) throw err;
+      wait(200);
+    }
+  }
+}
+
 // load and unload can exit with 0 even though they failed, so launchd is asked afterwards.
 // Stopping may take a while, as the server ends its own processes first.
 function load(...flags) {
   const result = launchctl('load', ...flags, PLIST_PATH);
-  if (!service()) throw new Error(`launchctl load: ${result.error || 'the service was not loaded'}`);
+  let loaded;
+  try {
+    loaded = Boolean(serviceAfterChange());
+  } catch (err) {
+    // The server may well be running, so its file must stay: err.unconfirmed tells install.
+    if (result.error || result.status !== 0) {
+      throw Object.assign(new Error(`launchctl load: ${result.error || `exit code ${result.status}`}\n     Whether it runs could not be checked (${err.message}), so the registration file was kept.\n     To remove it: npm run autostart:uninstall`), { unconfirmed: true });
+    }
+    console.log(`\n  ⚠️ launchctl reported no error, but whether the dashboard runs could not be confirmed (${err.message}).`);
+    return;
+  }
+  if (!loaded) throw new Error(`launchctl load: ${result.error || 'the service was not loaded'}`);
 }
 
 function unload(...flags) {
+  const wasLoaded = Boolean(service()); // throws while the server still runs if launchd cannot be asked
   const result = launchctl('unload', ...flags, PLIST_PATH);
   const deadline = Date.now() + (result.error ? 0 : 25000);
-  while (service()) {
+  const stillLoaded = () => {
+    try {
+      return Boolean(serviceAfterChange());
+    } catch (err) {
+      // The caller stops here, so do not leave the server off.
+      if (wasLoaded) {
+        launchctl('load', ...flags, PLIST_PATH);
+        err.message += '\n     macOS was asked to start the dashboard again. To check: npm run autostart:status';
+      }
+      throw err;
+    }
+  };
+  while (stillLoaded()) {
     if (Date.now() >= deadline) throw new Error(`launchctl unload: ${result.error || 'the service is still loaded'}`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    wait(200);
   }
 }
 
@@ -168,6 +211,7 @@ function install() {
     replaced = true;
     load('-w');
   } catch (err) {
+    if (err.unconfirmed) throw err; // removing the file could leave a server running without it
     // Go back to how it was. Otherwise a failed registration would still start at next login.
     try {
       if (replaced && prev === null) fs.rmSync(PLIST_PATH, { force: true });
@@ -187,15 +231,18 @@ function install() {
 // Also releases a registration of another folder: that folder may be gone already, and this
 // is then the only command left to do it. teardown passes --own and leaves such a one alone.
 function uninstall({ ownOnly }) {
-  const { state, own, server } = readRegistration();
+  const { state, own, server, error } = readRegistration();
   if (state === 'none') {
     if (service()) throw orphan();
     console.log('\n  ℹ️ 등록된 AgentClef 자동 실행 설정이 없습니다.\n');
     return;
   }
+  if (ownOnly && error) {
+    throw new Error(`Login autostart was left as it is, because it could not be checked whether it belongs to this folder.\n     - ${PLIST_PATH}\n     - ${error}\n     To remove it anyway: npm run autostart:uninstall`);
+  }
   if (ownOnly && !own) {
     console.log('\n  ℹ️ Login autostart was left as it is, because it belongs to another folder:');
-    console.log(`     - ${server || `unknown, see ${PLIST_PATH}`}`);
+    console.log(`     - ${server}`);
     console.log('     To remove it anyway: npm run autostart:uninstall\n');
     return;
   }
@@ -203,7 +250,8 @@ function uninstall({ ownOnly }) {
   unload('-w'); // throws if it still runs, so that the file is not deleted under a running server
   fs.unlinkSync(PLIST_PATH);
   console.log(`\n  🗑️ AgentClef 자동 실행 등록을 해제했습니다 (${PLIST_PATH}).`);
-  if (!own) console.log(`     - 다른 폴더의 등록이었습니다: ${server || '알 수 없음'}`);
+  if (error) console.log(`     - 어느 폴더의 등록이었는지는 확인하지 못했습니다: ${error}`);
+  else if (!own) console.log(`     - 다른 폴더의 등록이었습니다: ${server}`);
   console.log('');
 }
 
@@ -232,11 +280,9 @@ function main() {
     const { state, port } = readRegistration();
     if (state === 'none' && service()) console.log('orphan');
     else console.log(state === 'current' ? `${state} ${port}` : state);
-  } else if (action === 'loaded') {
-    process.exitCode = service() ? 0 : 1;
-  } else if (action === 'serving') { // 0 yes, 1 no, 2 cannot tell
+  } else if (action === 'loaded' || action === 'serving') { // 0 yes, 1 no, 2 cannot tell
     try {
-      process.exitCode = serving(process.argv[3]) ? 0 : 1;
+      process.exitCode = (action === 'loaded' ? service() : serving(process.argv[3])) ? 0 : 1;
     } catch {
       process.exitCode = 2;
     }

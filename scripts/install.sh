@@ -164,9 +164,14 @@ main() {
   echo ""
   if [ -z "$AUTOSTART" ]; then
     echo "  ✅ Installed in $TARGET_DIR."
-    if [ "$(uname -s)" = "Darwin" ] && node scripts/autostart.mjs loaded 2>/dev/null; then
-      echo "  A dashboard registered earlier is still running or being restarted by macOS."
-      echo "  Stop it first, or use another port, before starting this one."
+    if [ "$(uname -s)" = "Darwin" ]; then
+      local loaded=0
+      node scripts/autostart.mjs loaded || loaded=$?
+      case "$loaded" in
+        0) echo "  A dashboard registered earlier is still running or being restarted by macOS." ;;
+        2) echo "  A dashboard registered earlier may still be running. macOS could not be asked." ;;
+      esac
+      [ "$loaded" = 1 ] || echo "  Stop it first, or use another port, before starting this one."
     fi
     echo "  To start the dashboard:"
     if [ "$PORT" = 4173 ]; then later "npm start"; else later "PORT=$PORT npm start"; fi
