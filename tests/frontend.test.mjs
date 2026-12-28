@@ -700,10 +700,10 @@ test('a folder can be picked in Finder, and cancel or failure keeps what was typ
   // Browsers drop the focus of a button that gets disabled.
   page.routes[pick] = () => { page.document.focused = null; return { path: null }; };
   await page.click('#btn-pick-folder');
-  assert.equal(page.document.activeElement, page.$('#new-task-cwd-custom'));
+  assert.ok(page.document.activeElement === page.$('#new-task-cwd-custom'));
   page.routes[pick] = () => { page.$('#new-task-prompt').focus(); return { path: null }; };
   await page.click('#btn-pick-folder');
-  assert.equal(page.document.activeElement, page.$('#new-task-prompt'), 'the user has moved on');
+  assert.ok(page.document.activeElement === page.$('#new-task-prompt'), 'the user has moved on');
 
   page.routes[pick] = () => { page.$('#new-task-cwd-custom').value = '/typed/later'; return { path: '/picked' }; };
   await page.click('#btn-pick-folder');
