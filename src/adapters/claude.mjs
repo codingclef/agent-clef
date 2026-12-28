@@ -1,4 +1,4 @@
-import { instruction, sessionTitle, attachWorkers, workerState } from './family.mjs';
+import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -306,7 +306,8 @@ function parseClaudeTranscript(filePath) {
           // Escape, or a plan that was closed from the dashboard: the turn is over, not failed.
           openTools.clear();
           turnEnded = true;
-        } else if (isUserPrompt(obj)) {
+        } else if (isUserPrompt(obj) || (!obj.isCompactSummary && !txt &&
+          (Array.isArray(content) ? content : [content]).some(part => resumesTurn(extractTextContent([part]))))) {
           openTools.clear();
           turnEnded = false;
           lastRole = 'user';
@@ -315,6 +316,7 @@ function parseClaudeTranscript(filePath) {
           lastToolName = '';
           lastToolDetail = '';
           currentTurnSummary = '';
+          if (!txt) continue;
           const plainUser = truncate(stripMarkdown(txt), 260);
           lastUserPrompt = truncate(plainUser, 100);
           if (plainUser) {
@@ -450,9 +452,14 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       const files = collectJsonlFiles(workerDir).filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
       for (const child of files) {
         const detail = cachedByFile(child.path, parseClaudeTranscript);
-        const phase = classifyClaude(detail, now - child.mtimeMs, null, null);
+        const childAge = now - child.mtimeMs;
+        const phase = classifyClaude(detail, childAge, null, null);
+        // A parent may finish before its background work. Only discount an
+        // estimated run after the existing active-turn grace period expires.
+        const staleTool = phase.statusBasis === 'estimate' && !phase.turnActive &&
+          (state.status !== 'running' || cliAbsent?.closed || cli?.status === 'idle');
         const report = analyzeAssistantMessage(detail.rawLastAssistant, { forcedQuestion: phase.question || '' });
-        const unknown = detail.failed || detail.unreadableLast || (!detail.lastRole && !detail.openTools.length && !detail.hasError);
+        const unknown = staleTool || detail.failed || detail.unreadableLast || (!detail.lastRole && !detail.openTools.length && !detail.hasError);
         workers.push({
           id: 'worker:' + sessionId + ':' + path.basename(child.path), parentId: 'claude:' + sessionId,
           title: detail.title || detail.lastUserPrompt || 'Claude',

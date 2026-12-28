@@ -1,4 +1,4 @@
-import { instruction, sessionTitle, attachWorkers, workerState } from './family.mjs';
+import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,21 +35,12 @@ const IGNORED_PATH_PREFIXES = [
   path.join(HOME_DIR, '.agents'),
 ];
 
-function cleanUserText(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  const reqMatch = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-  let text = reqMatch ? reqMatch[1] : raw;
-  text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '');
-  text = text.replace(/<\/?USER_REQUEST>/g, '');
-  return instruction(text);
-}
-
 function isUserEntry(obj) {
   return obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT' || obj.role === 'user';
 }
 
 function isPrompt(obj) {
-  return isUserEntry(obj) && Boolean(cleanUserText(extractTextFromEntry(obj)));
+  return isUserEntry(obj) && Boolean(instruction(extractTextFromEntry(obj)));
 }
 
 function extractTextFromEntry(obj) {
@@ -212,7 +203,7 @@ function readHead(file) {
         String(obj.role || '').toLowerCase() === 'user';
 
       if (!head.title && isUser && txt) {
-        const cleaned = cleanUserText(txt);
+        const cleaned = instruction(txt);
         if (cleaned) head.title = truncate(cleaned, 100);
       }
     } catch {
@@ -353,7 +344,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         }
 
         if (isUserEntry(obj)) {
-          if (!cleanUserText(txt)) continue;
+          const cleaned = instruction(txt);
+          if (!cleaned && !resumesTurn(txt)) continue;
           lastRole = 'user';
           lastPlannerHasTools = false;
           pendingToolCount = 0;
@@ -365,7 +357,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastToolName = '';
           lastToolDetail = '';
           currentTurnSummary = '';
-          const cleaned = cleanUserText(txt);
           if (cleaned) {
             const plainUser = truncate(stripMarkdown(cleaned), 260);
             lastUserPrompt = truncate(plainUser, 100);
@@ -528,7 +519,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     if (worker) {
       if (title || lastUserPrompt) worker.title = title || lastUserPrompt;
       if (!isUnreadable && (lastRole || hasError || pendingQuestion || status === 'running')) {
-        Object.assign(worker, workerState(status, analysis, hasError, false));
+        Object.assign(worker, workerState(hasError && ageMs >= DAY_MS ? 'done' : status, analysis, hasError, false));
         worker.updatedAt = item.mtimeMs;
         worker.actionHighlight = status === 'running' ? runningDetail : analysis.actionHighlight || summary;
         worker.progress = progress;

@@ -679,6 +679,8 @@ test('Codex reads spawn edges without exposing internal tasks or machine prompts
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   const { execFileSync } = await import('node:child_process');
   const file = path.join(homeDir, 'child.jsonl');
+  const active = path.join(homeDir, 'active.jsonl');
+  writeJsonl(active, [{ type: 'event_msg', payload: { type: 'task_started' } }]);
   writeJsonl(file, [
     { type: 'event_msg', payload: { type: 'user_message', message: 'Check tests' } },
     { type: 'event_msg', payload: { type: 'agent_message', message: 'Choose A or B? <!-- clef:status=decision | action=Choose -->' } },
@@ -693,11 +695,17 @@ db.execute("create table thread_spawn_edges(parent_thread_id, child_thread_id)")
 db.execute("insert into thread_spawn_edges values ('p','c')")
 db.execute("insert into threads values ('p','Parent','old',?,null,null)", (time.time(),))
 db.execute("insert into threads values ('c',null,'<environment_context>meta</environment_context>',?,?,?)", (time.time(),'{"subagent":{}}',sys.argv[2]))
-db.commit()`, path.join(homeDir, 'state_5.sqlite'), file]);
+db.execute("insert into thread_spawn_edges values ('p','old')")
+db.execute("insert into threads values ('old',null,'Expired',?,?,null)", (time.time()-30*86400,'{"subagent":{}}'))
+db.execute("insert into thread_spawn_edges values ('p','live')")
+db.execute("insert into threads values ('live',null,'Running',?,?,?)", (time.time()-30*86400,'{"subagent":{}}',sys.argv[3]))
+db.commit()`, path.join(homeDir, 'state_5.sqlite'), file, active]);
   const { tasks } = await fetchCodexTasks({ homeDir });
   assert.equal(tasks.length, 1);
   assert.equal(tasks[0].title, 'Parent');
-  const [worker] = tasks[0].workers;
+  assert.equal(tasks[0].workers.length, 2);
+  assert.equal(tasks[0].workers.find(w => w.id === 'codex:live').status, 'running');
+  const worker = tasks[0].workers.find(w => w.id === 'codex:c');
   assert.equal(worker.title, 'Check tests');
   assert.equal(worker.lastUserPrompt, 'Check tests');
   assert.equal(worker.actionType, 'decision');
@@ -717,4 +725,72 @@ test('explicit worker states survive grouping and acknowledgement only covers th
     assert.equal(applyTaskMeta(task, store).workers[0].status, state.status);
   }
   assert.equal(workerState('done', {}, false, true).status, 'unknown');
+});
+
+test('task notifications resume Claude and Antigravity without replacing the last instruction', async t => {
+  const homeDir = makeTempDir('clef-resume-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const notice = '<task-notification>finished</task-notification>';
+  for (const [id, text] of [['wake', notice], ['passive', '<system-reminder>info</system-reminder>']]) {
+    writeJsonl(path.join(homeDir, 'projects', 'demo', id + '.jsonl'), [
+      { type: 'user', message: { content: 'Run tests' } },
+      { type: 'assistant', message: { content: 'Done' } },
+      { type: 'user', message: { content: [{ type: 'text', text }] } },
+    ]);
+    writeJsonl(path.join(homeDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'USER_INPUT', content: 'Run tests' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Done' },
+      { type: 'USER_INPUT', content: text },
+    ]);
+  }
+  for (const fetch of [fetchClaudeTasks, fetchAntigravityTasks]) {
+    const { tasks } = await fetch({ homeDir });
+    assert.equal(tasks.length, 2);
+    for (const item of tasks) {
+      assert.equal(item.status, item.rawId === 'wake' ? 'running' : 'attention', item.id);
+      assert.equal(item.lastUserPrompt, 'Run tests');
+      assert.equal(item.recentTurns.at(-1).role, 'assistant');
+    }
+  }
+});
+
+test('Claude separates stale tools, current work, explicit questions and historical errors', async t => {
+  const homeDir = makeTempDir('clef-stale-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const dir = path.join(homeDir, 'projects', 'demo');
+  const user = { type: 'user', message: { content: 'Check' } };
+  const answer = content => ({ type: 'assistant', message: { content } });
+  writeJsonl(path.join(dir, 'root.jsonl'), [user, answer('Done')]);
+  for (const [name, hours, entry] of [
+    ['stale', 10, answer([{ type: 'tool_use', name: 'Bash' }])],
+    ['fresh', 0, answer([{ type: 'tool_use', name: 'Bash' }])],
+    ['ask', 0, answer([{ type: 'tool_use', name: 'AskUserQuestion' }])],
+    ['error', 120, { type: 'system', isApiErrorMessage: true, content: 'API error' }],
+    ['report', 0, answer('Should the cache be bounded?')],
+  ]) {
+    const file = path.join(dir, 'root', 'subagents', 'agent-' + name + '.jsonl');
+    writeJsonl(file, [user, entry]);
+    const date = new Date(Date.now() - hours * 3600000);
+    fs.utimesSync(file, date, date);
+  }
+  const { tasks: [root] } = await fetchClaudeTasks({ homeDir });
+  const worker = name => root.workers.find(w => w.id.endsWith('agent-' + name + '.jsonl'));
+  assert.equal(worker('stale').status, 'unknown');
+  assert.equal(worker('fresh').status, 'running');
+  assert.equal(worker('ask').actionType, 'decision');
+  assert.equal(worker('error').status, 'done');
+  assert.equal(worker('report').status, 'done');
+  assert.equal(analyzeAssistantMessage('Should the cache be bounded?').actionType, 'decision');
+});
+
+test('only machine envelopes are removed from user instructions', async () => {
+  const { instruction, workerState } = await import('../src/adapters/family.mjs');
+  for (const raw of ['왜 `<system-reminder>` 태그가 보이지? 고쳐줘', '예시 <system-reminder>내용</system-reminder> 확인',
+    '<system-reminder> 태그를 설명해줘', '예시 <USER_REQUEST>문장</USER_REQUEST> 유지']) {
+    assert.equal(instruction(raw), raw);
+  }
+  assert.equal(instruction('<system-reminder>meta</system-reminder>\nFix this'), 'Fix this');
+  assert.equal(instruction('<USER_REQUEST>Fix</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>'), 'Fix');
+  assert.equal(workerState('done', {}, true, false).status, 'done');
+  assert.equal(workerState('attention', {}, true, false).actionType, 'blocked');
 });

@@ -423,13 +423,28 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     return { available: false, state: 'missing', reason: '~/.codex/state_*.sqlite not found', tasks: [] };
   }
 
-  const { threads, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
+  const { threads: rows, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
   if (error) {
     return failed(error);
   }
 
   const now = Date.now();
-  const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
+  const cutoffMs = now - lookbackDays * DAY_MS;
+  // Apply the same window before both approval lookup and transcript reads.
+  // A live rollout can be newer than the thread index.
+  const threads = rows.filter(row => {
+    const updated = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
+    if (!updated || updated >= cutoffMs) return true;
+    if (!row.parent_thread_id) return Boolean(row.archived);
+    if (row.archived || !row.rollout_path) return false;
+    try {
+      if (fs.statSync(row.rollout_path).mtimeMs < cutoffMs) return false;
+      const live = extractCodexRolloutSummary(row.rollout_path);
+      return !live.turnCompleted && !live.hasError && (live.turnStarted || live.openTools.length > 0 || live.lastRole === 'user');
+    } catch {
+      return false;
+    }
+  });
   const tasks = [];
   const workers = [];
   let unreadable = 0;
@@ -438,8 +453,8 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   // Answers are looked up and kept for as long as the call is open, also while the session is busy.
   const waiting = new Map();
   for (const row of threads) {
+    if (row.archived) continue;
     const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
-    if (row.archived || (updatedAt && updatedAt < cutoffMs)) continue;
     const rollout = extractCodexRolloutSummary(row.rollout_path);
     const { turnCompleted, lastActivityMs } = rollout;
     const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
@@ -453,7 +468,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   for (const row of threads) {
     const createdAt = normalizeTimestampMs(row.created_at);
     const updatedAt = normalizeTimestampMs(row.updated_at) || createdAt;
-    if (!row.parent_thread_id && updatedAt && updatedAt < cutoffMs && !row.archived) continue;
 
     const rollout = extractCodexRolloutSummary(row.rollout_path);
     const effectiveUpdatedAt = Math.max(updatedAt, rollout.lastActivityMs || 0);
@@ -492,7 +506,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       const unknown = rollout.failed || rollout.unreadable || !(rollout.lastRole || rollout.turnStarted || rollout.openTools.length || rollout.hasError);
       workers.push({
         id: 'codex:' + row.id, parentId: 'codex:' + row.parent_thread_id, title,
-        ...workerState(status, analysis, rollout.hasError, unknown),
+        ...workerState(rollout.hasError && ageMs >= DAY_MS ? 'done' : status, analysis, rollout.hasError, unknown),
         updatedAt: effectiveUpdatedAt,
         actionHighlight: status === 'running' ? runningDetail : analysis.actionHighlight || rollout.summary,
         progress: rollout.progress, lastUserPrompt: rollout.lastUserPrompt,
