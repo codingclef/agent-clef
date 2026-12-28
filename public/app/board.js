@@ -75,6 +75,10 @@ function describeSourceIssues() {
         const version = info.version ? ` (CLI ${info.version})` : '';
         lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
       }
+      if (info.suspect) {
+        const version = info.version ? ` (CLI ${info.version})` : '';
+        lines.push(t('source_suspect', { name, n: info.suspect, version }));
+      }
     }
   }
   return lines;
@@ -202,6 +206,8 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   // Action sub-badge for attention tasks
   const isUnreadable = task.status === 'attention' && task.actionType === 'unreadable';
   const isEstimate = task.status === 'running' && task.statusBasis === 'estimate';
+  // The state stays as it was judged; the badge only says that it may be wrong.
+  const isSuspect = task.statusBasis === 'suspect' && !isUnreadable;
   let actionBadgeHtml = '';
   if (isEstimate) {
     actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_estimate')}</span>`;
@@ -216,6 +222,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
       actionBadgeHtml = `<span class="badge badge-review">${t('badge_review')}</span>`;
     }
   }
+  if (isSuspect) actionBadgeHtml += `<span class="badge badge-unsure">${t('badge_suspect')}</span>`;
 
   // Status-specific at-a-glance callout
   let calloutLabel = t('callout_done');
@@ -276,7 +283,9 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
   const quietSec = Math.max(0, Math.floor((Date.now() - task.updatedAt) / 1000));
-  const estimateNote = isEstimate
+  const unsureNote = isSuspect
+    ? `<p class="callout-note">${t('suspect_note')}</p>`
+    : isEstimate
     ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`
     : '';
 
@@ -329,7 +338,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             ${progressHtml}
           </div>
           <p class="callout-text">${escapeHtml(calloutText)}</p>
-          ${estimateNote}
+          ${unsureNote}
         </div>
       </div>
 

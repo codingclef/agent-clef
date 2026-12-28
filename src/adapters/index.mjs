@@ -51,6 +51,8 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       actionType: newer || finished ? record.actionType : failed ? 'blocked' : a.state === 'stopped' || !recent ? null :
         a.state === 'declined' ? 'decision' : record?.actionType || 'review',
       actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
+      // How a run from here ended is known without the transcript.
+      statusBasis: newer || finished ? record.statusBasis : null,
       logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
     });
   }
@@ -79,7 +81,7 @@ function describeAdapter(a) {
   return {
     available: a.available, count: a.tasks.length, source: a.source || a.reason,
     state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
-    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
+    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0, suspect: a.suspect || 0,
     readFailed: a.readFailed || 0, readError: a.readError || '', version: a.version || '',
   };
 }
@@ -96,7 +98,7 @@ function describeGemini(app, cli, agy) {
     available: app.available || cli.available || !!agy.file,
     count: app.tasks.length + cli.tasks.length,
     source: app.source || cli.source || (agy.file ? 'Antigravity CLI' : info.source),
-    unreadable: sum('unreadable'), readFailed: sum('readFailed'), readError: app.readError || cli.readError || '',
+    unreadable: sum('unreadable'), suspect: sum('suspect'), readFailed: sum('readFailed'), readError: app.readError || cli.readError || '',
   };
 }
 
@@ -210,7 +212,8 @@ export function applyTaskMeta(task, store) {
     status: effectiveStatus,
     actionType: effectiveActionType,
     statusOverride: rawOverride,
-    statusBasis: rawOverride ? null : task.statusBasis || null,
+    // Whoever set or confirmed the state knows it; the record no longer matters.
+    statusBasis: rawOverride || isAcknowledged ? null : task.statusBasis || null,
     acknowledgedAt,
     epicId: meta.epicId || null,
     archived,

@@ -7,6 +7,7 @@ import {
   normalizeTimestampMs,
   cachedByFile,
   DAY_MS,
+  isFormatSuspect,
   openTurnStatus,
   readHeadLines,
   readTailRecords,
@@ -58,6 +59,49 @@ function isBrokenTurn(obj) {
   if (typeof content !== 'string' && !Array.isArray(content)) return true;
   return Array.isArray(content) && content.some((block) =>
     block?.type === 'tool_use' && (!block.name || (obj.message?.id && !block.id)));
+}
+
+const CLAUDE_STOPS = new Set(['end_turn', 'tool_use', 'stop_sequence', 'max_tokens', 'pause_turn', 'refusal',
+  'model_context_window_exceeded', 'compaction']);
+const CLAUDE_BLOCKS = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'server_tool_use', 'mcp_tool_use',
+  'image', 'document', 'search_result', 'tool_reference', 'container_upload', 'compaction', 'fallback']);
+const isKnownBlock = (block) => typeof block === 'string' ||
+  (block?.type === 'text' ? typeof block.text === 'string'
+    : CLAUDE_BLOCKS.has(block?.type) || /(^|_)tool_result$/.test(block?.type || ''));
+
+/**
+ * Records can keep a shape we know while the part that decides the state was renamed. New kinds are
+ * routine, so an unknown one counts only where something that has to be there is missing.
+ */
+function looksChanged(records) {
+  let message = {}; // the last one of the model; each of its blocks is a record of its own
+  let waiting = new Set(); // messages with calls, none of which has a result
+  let resultLost = false;
+  for (const obj of records) {
+    const content = obj.message?.content ?? obj.content;
+    const blocks = Array.isArray(content) ? content : [];
+    if (obj.type === 'assistant' && !obj.isApiErrorMessage) {
+      const { id, stop_reason: stop } = obj.message || {};
+      if (!id || id !== message.id) message = { id, kinds: new Set() };
+      if (stop) message.stop = stop;
+      if (typeof content === 'string') message.kinds.add('text');
+      for (const block of blocks) message.kinds.add(isKnownBlock(block) ? block?.type || 'text' : 'unknown');
+      // Without an ID, parallel calls cannot be told from calls made one after the other.
+      if (id && message.kinds.has('tool_use')) waiting.add(id);
+    } else if (obj.type === 'user') {
+      if (blocks.some((block) => block?.type === 'tool_result')) waiting = new Set();
+      else if (waiting.size && blocks.length && !blocks.some(isKnownBlock)) resultLost = true;
+      if (isUserPrompt(obj) || startsTurn(obj, content) || promptText(content).trim().startsWith('[Request interrupted')) {
+        message = {};
+        waiting = new Set();
+        resultLost = false;
+      }
+    }
+  }
+  const { stop, kinds } = message;
+  const expected = stop === 'tool_use' ? 'tool_use' : 'text';
+  return resultLost || waiting.size >= 2 ||
+    Boolean(stop && (!CLAUDE_STOPS.has(stop) || (kinds.has('unknown') && !kinds.has(expected))));
 }
 
 function promptText(content) {
@@ -352,7 +396,10 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     unreadableLast = true;
   }
 
-  return { cwd, gitBranch, parentId, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
+  const suspect = !unreadableLast && !tail.failed &&
+    isFormatSuspect(looksChanged, tail.records.filter((obj) => isTurn(obj) && !(obj.isSidechain && inlineSubagents)));
+
+  return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress,
@@ -482,6 +529,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   const workers = [];
   const budget = tokenBudget();
   let unreadable = 0;
+  let suspect = 0;
   let version = '';
   // Another home (tests, other accounts) is unknown to the default CLI, and old files need no lookup.
   if (agents === undefined) {
@@ -507,6 +555,12 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     let { status } = state;
     if (s.unreadable && ageMs < DAY_MS) {
       unreadable++;
+      version ||= s.version;
+    }
+    // While the CLI itself says what the session does, the state does not come from the transcript.
+    const isSuspect = s.suspect && !s.failed && ageMs < DAY_MS && cli?.status !== 'busy' && cli?.status !== 'waiting';
+    if (isSuspect) {
+      suspect++;
       version ||= s.version;
     }
 
@@ -586,7 +640,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       recentTurns: s.recentTurns,
       lastSettings: s.lastSettings,
       status,
-      statusBasis: state.statusBasis || null,
+      statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,
       turnActive: Boolean(state.turnActive),
       readFailed: Boolean(state.unreadable && s.failed),
       cli: cli?.status ? cli : null,
@@ -604,7 +658,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   }
 
   attachWorkers(tasks, workers);
-  return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
+  return { available: true, state: unreadable || suspect || folderError || readErrors.length ? 'partial' : 'ok', unreadable, suspect, version,
     readFailed: readErrors.length, readError: readErrors[0],
     ...(folderError && { reasonCode: 'permission', reason: folderError }), source: 'projects/*.jsonl', tasks };
 }

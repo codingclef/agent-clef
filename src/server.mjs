@@ -258,7 +258,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
     if (run.approval) {
-      next = { ...next, status: 'attention', actionType: 'decision',
+      next = { ...next, status: 'attention', statusBasis: null, actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + run.approval.detail.slice(0, 120) };
     } else if (run.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };

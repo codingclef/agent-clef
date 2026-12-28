@@ -12,6 +12,7 @@ import {
   cachedByDb,
   DAY_MS,
   describeQueryError,
+  isFormatSuspect,
   readTailRecords,
   readFullTurns,
   truncate,
@@ -182,6 +183,40 @@ function workspaceFromUris(rawUris) {
 const isKnownStep = (obj) => ['USER_EXPLICIT', 'MODEL', 'SYSTEM'].includes(obj.source) ||
   ['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC'].includes(obj.type);
 
+const PLANNER_FIELDS = new Set(['cache_read_tokens', 'content', 'text', 'message', 'parts', 'created_at', 'timestamp', 'ts',
+  'error', 'error_code', 'input_tokens', 'model', 'output_tokens', 'source', 'role', 'status', 'step_index', 'thinking', 'tool_calls',
+  'truncated_fields', 'type', 'media']);
+
+/**
+ * Steps can keep a shape we know while the part that decides the state was renamed. Look only for
+ * what cannot happen as long as the current turn is understood.
+ */
+function looksChanged(records) {
+  let rounds = 0; // times the model went on although none of its calls had a result
+  let odd = false; // the last step of the model was taken for something it is not
+  for (const obj of records) {
+    if (isUserEntry(obj)) {
+      const request = requestText(extractTextFromEntry(obj));
+      if (instruction(request) || resumesTurn(request)) {
+        rounds = 0;
+        odd = false;
+      }
+    } else if (obj.type === 'GENERIC') {
+      rounds = 0;
+      odd = false;
+    } else if (obj.type === 'PLANNER_RESPONSE') {
+      const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+      if (hasTools) rounds++;
+      // The model may answer nothing at all. An answer under an unknown name is something else.
+      odd = obj.status === 'DONE' && !hasTools && !extractTextFromEntry(obj).trim() &&
+        Object.keys(obj).some((key) => !PLANNER_FIELDS.has(key));
+    } else if (obj.source === 'MODEL' && obj.type) {
+      odd = true; // would be read as an answer
+    }
+  }
+  return odd || rounds >= 2;
+}
+
 function antigravityMessages(obj) {
   const raw = extractTextFromEntry(obj);
   if (isUserEntry(obj)) {
@@ -298,6 +333,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const tasks = [];
   const budget = tokenBudget();
   let unreadable = 0;
+  let suspect = 0;
   const readErrors = [];
 
   for (const item of entries) {
@@ -319,7 +355,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       const prompt = [...records].reverse().find(isPrompt);
       const recent = records.slice(-120);
       if (prompt && !recent.includes(prompt)) recent.unshift(prompt);
-      return { head: readHead(file), failed, records: recent, unreadable: capped || (complete && lines >= 10 && found === 0) };
+      const unreadable = capped || (complete && lines >= 10 && found === 0);
+      return { head: readHead(file), failed, records: recent, unreadable, suspect: !unreadable && isFormatSuspect(looksChanged, records) };
     });
 
     // A file that cannot be read still gets its card; an empty one, or one just deleted, does not.
@@ -552,6 +589,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       }
       continue;
     }
+    const isSuspect = tail.suspect && !tail.failed && ageMs < DAY_MS;
+    if (isSuspect) suspect++;
     const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
@@ -582,7 +621,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       recentTurns: recentTurns.slice(-6),
       status,
       readFailed: Boolean(isUnreadable && tail.failed),
-      statusBasis: status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
+      statusBasis: isSuspect ? 'suspect' : status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
       repo: gitInfo.repo,
       branch: gitInfo.branch,
       cwd,
@@ -604,7 +643,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   }
   attachWorkers(tasks, [...workers.values()]);
   return {
-    available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
+    available: true, state: unreadable || suspect || readErrors.length || summariesError ? 'partial' : 'ok', unreadable, suspect,
     readFailed: readErrors.length, readError: readErrors[0],
     reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
     source: 'brain/*/transcript.jsonl', tasks,
