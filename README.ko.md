@@ -4,6 +4,8 @@
 
 **Codex · Claude · Gemini(Antigravity)** 세션을 여러 리포지토리 · Git 브랜치/Worktree · Epic 단위로 한눈에 관제하고 직접 지시할 수 있는 로컬 웹 대시보드입니다.
 
+[기여 전 필독 · 핵심 원칙](docs/PRINCIPLES.md)
+
 ## 주요 기능
 
 - **외부 npm 의존성 0개**: `npm install`이나 빌드 없이 Node.js(`>=18`)만으로 즉시 실행되어 어떤 macOS 환경에서도 손쉽게 이식할 수 있습니다.

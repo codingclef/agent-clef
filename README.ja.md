@@ -4,6 +4,8 @@
 
 複数のリポジトリ・Gitブランチ/Worktree・Epic単位で **Codex · Claude · Gemini (Antigravity)** のセッションを一目で監視・操作できるローカルWebダッシュボードです。
 
+[開発前に読む基本原則（韓国語）](docs/PRINCIPLES.md)
+
 ## 主な機能
 
 - **外部npm依存パッケージ 0個**: `npm install` やビルド不要で Node.js (`>=18`) のみで即起動でき、どの macOS 環境へもスムーズに導入できます。
