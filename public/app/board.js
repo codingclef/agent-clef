@@ -60,10 +60,10 @@ function familyMarkup(task) {
 // The state stays as it was judged; the badge only says that it may be wrong.
 const isSuspect = (task) => task.statusBasis === 'suspect' && !(task.status === 'attention' && task.actionType === 'unreadable');
 
-// Count the cards that carry the badge, so that every one that is announced can be found.
-const suspectCount = (active, agent) => active.filter((task) => task.agent === agent && isSuspect(task)).length;
+// The cards that carry the badge, so that every one that is announced can be found.
+const suspectCards = (cards, agent) => cards.filter((task) => task.agent === agent && isSuspect(task));
 
-function describeSourceIssues(active) {
+function describeSourceIssues(cards) {
   const lines = [];
   for (const [name, info] of Object.entries(state.adapters || {})) {
     if (info.state === 'error') {
@@ -82,16 +82,19 @@ function describeSourceIssues(active) {
         lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
       }
     }
-    const suspects = suspectCount(active, name);
-    if (suspects) {
-      const version = info.version ? ` (CLI ${info.version})` : '';
-      lines.push(t('source_suspect', { name, n: suspects, version }));
+    const suspects = suspectCards(cards, name);
+    if (suspects.length) {
+      // One version is named only if it is the version of all of them.
+      const versions = new Set(suspects.map((task) => task.cliVersion || ''));
+      const [only] = versions.size === 1 ? versions : [];
+      lines.push(t('source_suspect', { name, n: suspects.length, version: only ? ` (CLI ${only})` : '' }));
     }
   }
   return lines;
 }
 
-function updateHeaderAndKpis(active, archived) {
+/** `cards` are the active ones as the current view groups them; the counts are the same in every view. */
+function updateHeaderAndKpis(active, archived, cards) {
 
 
   const counts = { attention: 0, running: 0, waiting: 0, done: 0 };
@@ -114,7 +117,7 @@ function updateHeaderAndKpis(active, archived) {
   pillsEl.innerHTML = Object.entries(state.adapters || {})
     .map(([name, info]) => {
       const failed = info.state === 'error';
-      const partial = info.state === 'partial' || suspectCount(active, name) > 0;
+      const partial = info.state === 'partial' || suspectCards(cards, name).length > 0;
       const cls = failed ? 'adapter-pill is-error' : partial ? 'adapter-pill is-partial'
         : info.available ? 'adapter-pill' : 'adapter-pill off';
       const label = failed ? `⚠ ${t('adapter_error', { name })}` : partial ? `⚠ ${name} ${info.count}`
@@ -173,7 +176,7 @@ function updateHeaderAndKpis(active, archived) {
   });
 
   // Sources that could not be read, or only partly understood
-  const issues = describeSourceIssues(active);
+  const issues = describeSourceIssues(cards);
   const sourceBanner = document.getElementById('source-banner');
   sourceBanner.classList.toggle('hidden', issues.length === 0);
   const issueHtml = issues.map((line) => `<div>⚠️ ${escapeHtml(line)}</div>`).join('');
@@ -366,7 +369,8 @@ export function renderBoard() {
   document.getElementById('btn-schedules').classList.toggle('hidden', !state.schedules);
   const active = getActiveTasks();
   const archived = getArchivedTasks();
-  updateHeaderAndKpis(active, archived);
+  const cards = state.view === 'epic' ? getActiveTasks({ byEpic: true }) : active;
+  updateHeaderAndKpis(active, archived, cards);
   const root = document.getElementById('board-root');
 
   if (state.view === 'archive') {
@@ -392,7 +396,7 @@ export function renderBoard() {
   }
 
   // The counts above stay the same in every view.
-  const items = filterTasks(state.view === 'epic' ? getActiveTasks({ byEpic: true }) : active);
+  const items = filterTasks(cards);
   if (items.length === 0) {
     root.innerHTML = `
       <div class="empty-state">

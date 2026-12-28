@@ -645,7 +645,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const tasks = [];
   const workers = [];
   let unreadable = 0;
-  let newest = { createdAt: -1, version: '' }; // a session keeps the version it was created with
   const readErrors = [];
 
   // Answers are looked up and kept for as long as the call is open, also while the session is busy.
@@ -712,7 +711,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       continue;
     }
     const isSuspect = rollout.suspect && !rollout.failed && !sourceArchived && ageMs < DAY_MS;
-    if (isSuspect && createdAt > newest.createdAt) newest = { createdAt, version: rollout.version };
     const gitInfo = getGitInfo(row.cwd);
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     tasks.push({
@@ -751,6 +749,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       lastSettings: rollout.lastSettings,
       status,
       statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,
+      ...(isSuspect && { cliVersion: rollout.version }), // the one it was created with
       turnActive: Boolean(state.turnActive),
       readFailed: Boolean(state.unreadable && rollout.failed),
       repo: gitInfo.repo,
@@ -766,6 +765,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   }
 
   attachWorkers(tasks, workers);
-  return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable, version: newest.version,
+  return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
     readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }

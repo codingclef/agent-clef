@@ -86,8 +86,9 @@ function looksChanged(records) {
       if (stop) message.stop = stop;
       if (typeof content === 'string') message.kinds.add('text');
       for (const block of blocks) message.kinds.add(isKnownBlock(block) ? block?.type || 'text' : 'unknown');
-      // Without an ID, parallel calls cannot be told from calls made one after the other.
-      if (id && message.kinds.has('tool_use')) waiting.add(id);
+      // Without an ID, parallel calls cannot be told from calls made one after the other. A response
+      // without a stop reason was cut off while it arrived; it is asked for again, and gets no result.
+      if (id && message.stop && message.kinds.has('tool_use')) waiting.add(id);
     } else if (obj.type === 'user') {
       if (blocks.some((block) => block?.type === 'tool_result')) waiting = new Set();
       else if (waiting.size && blocks.length && !blocks.some(isKnownBlock)) resultLost = true;
@@ -559,7 +560,6 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     }
     // While the CLI itself says what the session does, the state does not come from the transcript.
     const isSuspect = s.suspect && !s.failed && ageMs < DAY_MS && cli?.status !== 'busy' && cli?.status !== 'waiting';
-    if (isSuspect) version ||= s.version;
 
     const gitInfo = getGitInfo(cwd);
     const analysis = analyzeAssistantMessage(s.rawLastAssistant, {
@@ -638,6 +638,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       lastSettings: s.lastSettings,
       status,
       statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,
+      ...(isSuspect && { cliVersion: s.version }),
       turnActive: Boolean(state.turnActive),
       readFailed: Boolean(state.unreadable && s.failed),
       cli: cli?.status ? cli : null,

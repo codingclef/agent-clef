@@ -34,8 +34,9 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       (a.state !== 'running' || (a.handed && record.updatedAt > (a.handedAt ?? a.time)));
     // An answer missing from the transcript makes it look settled, but nobody has seen the result yet.
     const recent = now - updatedAt <= DAY_MS;
-    // The same goes for a transcript that may be misread, while the run itself is known to be done.
-    const finished = a.state === 'done' && record && !(recent && (record.status === 'done' || record.statusBasis === 'suspect'));
+    // The same goes for one that looks unfinished only because its format may have changed.
+    const suspect = record?.statusBasis === 'suspect';
+    const finished = a.state === 'done' && record && !(recent && (record.status === 'done' || (suspect && record.status === 'running')));
     const failed = a.state === 'running' || a.state === 'error';
     const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
       a.state === 'error' ? 'Antigravity CLI 실행 오류' :
@@ -53,7 +54,7 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
         a.state === 'declined' ? 'decision' : record?.actionType || 'review',
       actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
       // How a run from here ended is known without the transcript.
-      statusBasis: newer || finished ? record.statusBasis : null,
+      statusBasis: newer || (finished && !suspect) ? record.statusBasis : null,
       logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
     });
   }
@@ -185,14 +186,19 @@ export function readConversation(task) {
   return { turns: turns.filter(Boolean), failed: null };
 }
 
-/** A finished run from here is known without the transcript, so a doubt about the format does not matter. */
+/**
+ * A finished run from here is known without the transcript, so a doubt about the format does not
+ * matter. Call this before applyTaskMeta: the user confirms the state that comes out of here.
+ */
 export function settleSuspect(task, run) {
   if (task.statusBasis !== 'suspect' || !run.endedAt || run.status === 'unknown') return task;
   // Someone went on elsewhere. The CLI writes the last records shortly after the end.
   const newer = task.source === 'agy' ? newerAgyTranscript(task.updatedAt, run.endedAt) : task.updatedAt > run.endedAt + 1000;
   if (newer) return task;
-  // An answer that could not be found makes the session look settled, but nobody has seen the result yet.
-  const unseen = run.status === 'done' && task.status === 'done';
+  // How a run that failed or was stopped shows is decided where runs and transcripts are put together.
+  if (run.status !== 'done' && task.status === 'running') return task;
+  // Without its end or its answer the session looks unfinished or settled, but there is a result to see.
+  const unseen = run.status === 'done' && (task.status === 'done' || task.status === 'running');
   return { ...task, statusBasis: null,
     ...(unseen && { status: 'attention', actionType: 'review', actionHighlight: run.lastMessage || task.actionHighlight }) };
 }
@@ -201,11 +207,8 @@ export function applyTaskMeta(task, store) {
   const meta = store.taskMeta?.[task.id] || {};
   const acknowledgedAt = typeof meta.acknowledgedAt === 'number' ? meta.acknowledgedAt : null;
   const rawOverride = meta.statusOverride === 'blocked' ? 'attention' : meta.statusOverride || null;
-  const isAcknowledged =
-    !rawOverride &&
-    acknowledgedAt != null &&
-    (task.status === 'attention' || task.status === 'waiting') &&
-    (task.updatedAt || 0) <= acknowledgedAt;
+  const isSeen = acknowledgedAt != null && (task.updatedAt || 0) <= acknowledgedAt;
+  const isAcknowledged = !rawOverride && isSeen && (task.status === 'attention' || task.status === 'waiting');
 
   const effectiveStatus = rawOverride || (isAcknowledged ? 'done' : task.status);
   const effectiveActionType =
@@ -226,7 +229,7 @@ export function applyTaskMeta(task, store) {
     actionType: effectiveActionType,
     statusOverride: rawOverride,
     // Whoever set or confirmed the state knows it; the record no longer matters.
-    statusBasis: rawOverride || isAcknowledged ? null : task.statusBasis || null,
+    statusBasis: rawOverride || (isSeen && effectiveStatus === 'done') ? null : task.statusBasis || null,
     acknowledgedAt,
     epicId: meta.epicId || null,
     archived,

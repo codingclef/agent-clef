@@ -63,7 +63,7 @@ test('Claude: a renamed part that decides the state is reported, the state stays
   ]) {
     const res = await claude(t, renamed(records, ...names), { age: 5 });
     assert.deepEqual(view(res), { ...UNSURE, status }, label);
-    assert.equal(res.version, '9.9.9', label);
+    assert.equal(res.tasks[0].cliVersion, '9.9.9', label);
   }
 });
 
@@ -78,6 +78,7 @@ test('Claude: new kinds that do not matter, one crash and old records raise no w
     ['cut off, then a command', [...CLAUDE_OPEN, user('<command-name>/compact</command-name>'), says('m4', 'tool_use', tool('t4'))]],
     ['cut off, then resumed by the CLI', [...CLAUDE_OPEN, { ...user('Continue from where you left off.'), isMeta: true }, says('m4', 'tool_use', tool('t4'))]],
     ['parallel calls without message IDs', [user('x'), says(undefined, 'tool_use', tool('a')), says(undefined, 'tool_use', tool('b'))]],
+    ['response cut off and asked for again', [user('x'), says('m1', null, tool('a')), says('m2', 'tool_use', tool('b'))]],
     ['odd turn long ago', [user('x'), says('m0', 'odd', text('?')), ...CLAUDE_DONE]],
     ['error of the API', [user('x'), { ...says('e', 'odd', text('overloaded')), isApiErrorMessage: true }]],
   ]) assert.equal(suspects(await claude(t, records)), 0, label);
@@ -126,7 +127,7 @@ test('Codex: a renamed part that decides the state is reported with the version'
   ]) {
     const res = await codex(t, renamed(records, ...names));
     assert.deepEqual(view(res), { ...UNSURE, status }, label);
-    assert.equal(res.version, '0.181.0', label);
+    assert.equal(res.tasks[0].cliVersion, '0.181.0', label);
   }
 });
 
@@ -210,7 +211,14 @@ test('a run from here that ended says how, whatever the transcript looks like', 
     const run = (over) => ({ status: 'done', endedAt: now, lastMessage: 'the answer', ...over });
     const show = (t, r) => { const x = settleSuspect(t, r); return [x.status, x.actionType, x.actionHighlight, x.statusBasis]; };
     assert.deepEqual(show(task(), run()), ['attention', 'decision', 'a?', null], agent);
-    assert.deepEqual(show(task({ status: 'done', actionType: null }), run()), ['attention', 'review', 'the answer', null], agent);
+    for (const status of ['done', 'running']) {
+      assert.deepEqual(show(task({ status, actionType: null }), run()), ['attention', 'review', 'the answer', null], `${agent}: ${status}`);
+    }
+    assert.deepEqual(show(task({ status: 'waiting', actionType: 'waiting' }), run()), ['waiting', 'waiting', 'a?', null], agent);
+    // The CLI writes its last records shortly after the end.
+    const slack = agent === 'Gemini' ? 3000 : 1000;
+    assert.equal(settleSuspect(task({ updatedAt: now + slack }), run()).statusBasis, null, agent);
+    assert.equal(settleSuspect(task({ updatedAt: now + slack + 1 }), run()).statusBasis, 'suspect', agent);
     assert.equal(show(task({ status: 'done' }), run({ status: 'stopped' }))[0], 'done', agent);
     for (const [label, t, r] of [['still running', task(), run({ endedAt: null })], ['end unknown', task(), run({ status: 'unknown' })],
       ['went on elsewhere', task({ updatedAt: now + 5000 }), run()]]) assert.equal(settleSuspect(t, r), t, `${agent}: ${label}`);
@@ -220,9 +228,25 @@ test('a run from here that ended says how, whatever the transcript looks like', 
   const rawId = '12345678-1234-1234-1234-123456789abc';
   const merge = (status) => mergeAgyTasks({ taskMeta: { ['agy:' + rawId]: { origin: 'agent-clef', agy: { state: 'done', time: now - 60_000, createdAt: 1 } } } },
     [{ rawId, status, statusBasis: 'suspect', updatedAt: now - 60_000 }], 14, now)[0];
-  for (const status of ['running', 'done', 'attention']) {
-    const { status: shown, actionType, statusBasis } = merge(status);
-    assert.deepEqual([shown, actionType, statusBasis], ['attention', 'review', null], status);
+  for (const [status, shown] of [['running', 'attention'], ['done', 'attention'], ['attention', 'attention'], ['waiting', 'waiting']]) {
+    const task = merge(status);
+    assert.deepEqual([task.status, task.statusBasis], [shown, null], status);
+  }
+});
+
+test('confirming the result of a run from here lasts until something new is written', () => {
+  const at = Date.now() - 60_000;
+  for (const [label, run] of [['run', { status: 'done', endedAt: at, lastMessage: 'x' }],
+    ['schedule', { status: 'done', endedAt: at, error: undefined, cutOff: null }], ['after a restart', null]]) {
+    const show = (acknowledgedAt, updatedAt = at) => {
+      const task = { id: 'claude:x', agent: 'Claude', status: 'done', actionType: null, statusBasis: 'suspect', updatedAt };
+      const { status, statusBasis } = applyTaskMeta(run ? settleSuspect(task, run) : task, { taskMeta: { 'claude:x': { acknowledgedAt } } });
+      return [status, statusBasis];
+    };
+    // Without the run only the transcript is left, which finds no result to show.
+    const open = run ? ['attention', null] : ['done', 'suspect'];
+    assert.deepEqual([show(null), show(at), show(null)], [open, ['done', null], open], `${label}: confirmed and undone`);
+    assert.deepEqual(show(at, at + 5000), ['done', 'suspect'], `${label}: went on elsewhere`);
   }
 });
 
@@ -247,14 +271,15 @@ test('an uncertain session does not keep an idle server busy', () => {
 // ---------- Page ----------
 test('the card keeps its state and request, and shows one badge, one note and one line per CLI', async (t) => {
   const T0 = Date.now() - 600_000;
+  const agentVersion = (agent) => (agent ? '' : '0.181.0');
   const task = (id, over) => ({ id, rawId: id, agent: 'Codex', title: id, repo: 'r', branch: 'b', cwd: '/', summary: 's', note: '',
-    archived: false, prLinks: [], logs: [], recentTurns: [], createdAt: T0, updatedAt: T0, statusBasis: 'suspect', ...over });
+    archived: false, prLinks: [], logs: [], recentTurns: [], createdAt: T0, updatedAt: T0, statusBasis: 'suspect', cliVersion: agentVersion(over.agent), ...over });
   const page = await openPage(t, { snapshot: {
     tasks: [task('review', { status: 'attention', actionType: 'review' }), task('run', { status: 'running' }), task('done', { status: 'done' }),
-      task('sure', { status: 'running', statusBasis: null }), task('gone', { status: 'done', archived: true }),
+      task('sure', { status: 'running', statusBasis: null }), task('gone', { status: 'done', archived: true, cliVersion: '0.1.0' }),
       task('odd', { agent: 'Claude', status: 'attention', actionType: 'review' }), task('settled', { agent: 'Gemini', status: 'done', statusBasis: null })],
     epics: [], knownRepos: [], system: null, setup: { missing: [] }, settings: {},
-    adapters: { Codex: { available: true, count: 5, state: 'ok', version: '0.181.0' },
+    adapters: { Codex: { available: true, count: 5, state: 'ok' },
       Claude: { available: true, count: 1, state: 'error', reasonCode: 'db', version: '' }, Gemini: { available: true, count: 1, state: 'ok' } },
   } });
   const count = (id, selector) => page.$$(`[data-task-id="${id}"] ${selector}`).length;
@@ -266,4 +291,23 @@ test('the card keeps its state and request, and shows one badge, one note and on
   assert.equal(lines.length, 3, 'Codex, and for Claude also why it could not be read');
   assert.match(lines[0], /Codex.*\(CLI 0\.181\.0\).*3/);
   assert.doesNotMatch(lines[2], /CLI/);
+});
+
+test('the line counts the cards of the current view and names a version only if it is that of all', async (t) => {
+  const at = Date.now() - 600_000;
+  const task = (id, over) => ({ id, rawId: id, agent: 'Claude', title: id, repo: 'r', branch: 'b', cwd: '/', summary: 's', note: '', status: 'done',
+    archived: false, prLinks: [], logs: [], recentTurns: [], createdAt: at, updatedAt: at, statusBasis: 'suspect', cliVersion: '2.0.0', epicId: 'e1', ...over });
+  const snapshot = (...tasks) => ({ tasks, epics: [{ id: 'e1', name: 'One', color: '#fff' }, { id: 'e2', name: 'Two', color: '#fff' }], knownRepos: [], system: null,
+    setup: { missing: [] }, settings: {}, adapters: { Claude: { available: true, count: tasks.length, state: 'ok' } } });
+  const look = (page) => [page.$$('.task-card .badge-unsure').length, page.$$('#source-banner div').map((el) => el.textContent)];
+
+  const page = await openPage(t, { snapshot: snapshot(task('parent'), task('child', { parentId: 'parent', epicId: 'e2', cliVersion: '1.0.0' })) });
+  let [badges, [line]] = look(page);
+  assert.equal(badges, 1);
+  assert.match(line, /CLI 2\.0\.0.*1/);
+  page.click('.view-tab[data-view="epic"]');
+  [badges, [line]] = look(page);
+  assert.equal(badges, 2);
+  assert.match(line, /2/);
+  assert.doesNotMatch(line, /CLI/, 'two versions');
 });

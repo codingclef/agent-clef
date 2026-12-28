@@ -218,11 +218,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const store = dashboardStore();
   const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
   const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
-    const task = applyTaskMeta(collected, store);
-    observeTranscript(task);
-    const liveRun = getRunState(task.id);
+    const liveRun = getRunState(collected.id);
     // A finished schedule gives up its run details; how it ended still decides what the card says.
-    const run = liveRun || scheduler.ended(task.id);
+    const run = liveRun || scheduler.ended(collected.id);
+    const task = applyTaskMeta(run ? settleSuspect(collected, run) : collected, store);
+    observeTranscript(task);
     const hook = hookSignals.get(task.id);
     let next = task;
     const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
@@ -276,7 +276,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       }
     }
     return {
-      ...settleSuspect(next, run),
+      ...next,
       externalActive,
       isManagedWorktree: isManagedWorktree(next.cwd),
       ...(liveRun && { liveRun }),
