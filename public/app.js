@@ -2494,11 +2494,11 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     showToast(t('toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
-    if (['external_active', 'codex_locked'].includes(err.code) && state.selectedTaskId === taskId) {
-      setSendBlock({ taskId, code: err.code });
-    }
-    else showToast(t('toast_prompt_failed', { reason: err.message }));
-    if (state.selectedTaskId === taskId) {
+    const selected = state.selectedTaskId === taskId;
+    const held = selected && ['external_active', 'codex_locked'].includes(err.code);
+    if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
+    if (selected) {
+      setSendBlock(held ? { taskId, code: err.code } : null); // an earlier reason no longer applies
       sendBtn.disabled = false;
       sendBtn.textContent = t('btn_send');
     }

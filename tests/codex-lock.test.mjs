@@ -159,9 +159,17 @@ test('the notice keeps the text, offers no way to force, and sends on a retry af
   await page.click('#btn-external-send');
   assert.deepEqual(shown(), [true, false, false]);
 
+  page.routes[send] = new Error('folder missing');
+  await page.click('#btn-locked-retry');
+  assert.deepEqual(shown(), [false, false, true], 'another failure does not leave the old reason behind');
+  assert.match(page.text('body'), /folder missing/);
+  assert.equal(page.$('#drawer-prompt-input').value, 'go on');
+  page.routes[send] = locked;
+  await page.click('#btn-send-prompt');
+
   page.routes[send] = {};
   await page.click('#btn-locked-retry');
   assert.deepEqual(shown(), [false, false, true]);
   assert.equal(page.$('#drawer-prompt-input').value, '');
-  assert.deepEqual(page.sent('POST', '/prompt').map((r) => (r.body.force ?? JSON.parse(r.body).force)), [false, false, false, true, false]);
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => (r.body.force ?? JSON.parse(r.body).force)), [false, false, false, true, false, false, false]);
 });
