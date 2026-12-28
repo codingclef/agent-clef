@@ -71,7 +71,7 @@ async function serve(t, { lsof = true, delay = 0 } = {}) {
   fs.writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
   fs.writeFileSync(path.join(bin, 'codex'), FAKE_CODEX, { mode: 0o755 });
   // Stands in for lsof, which not every test machine has.
-  fs.writeFileSync(path.join(bin, 'lsof'), lsof ? `#!/bin/sh\nsleep ${delay}\ncat '${bin}/holder' 2>/dev/null` : '#!/bin/sh\nexit 1', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'lsof'), lsof ? `#!/bin/sh\ntrap '' TERM\nsleep ${delay}\ncat '${bin}/holder' 2>/dev/null` : '#!/bin/sh\nexit 1', { mode: 0o755 });
   const codex = path.join(dir, '.codex');
   fs.mkdirSync(path.join(codex, 'thread-writer-locks'), { recursive: true });
   const at = Date.now() - 60000;
@@ -135,7 +135,7 @@ test('the dashboard is not locked out by its own Codex process', async (t) => {
   await s.until(() => s.lines('turns.log').length === 2);
 });
 
-test('when the holder cannot be told, the prompt is sent as before', async (t) => {
+test('without lsof, the prompt is sent as before', async (t) => {
   const s = await serve(t, { lsof: false });
   assert.equal((await s.prompt('app')).status, 202);
 });
@@ -144,6 +144,78 @@ test('a holder that takes seconds to find on a busy computer is still found', as
   const s = await serve(t, { delay: 4 });
   s.hold(process.pid);
   assert.deepEqual(await s.prompt('app'), { status: 409, code: 'codex_locked' });
+});
+
+test('a check that does not finish in time holds the prompt until the user sends it anyway', async (t) => {
+  const s = await serve(t, { delay: 30 });
+  assert.equal((await s.post('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'x' })).status, 202);
+  await s.until(async () => (await s.task('mine'))?.liveRun?.status === 'done');
+  const started = Date.now();
+  const [app, mine] = await Promise.all([s.prompt('app', { force: true }), s.prompt('mine')]);
+  assert.ok(Date.now() - started < 20000, 'an lsof that ignores being stopped does not prolong the wait');
+  assert.deepEqual(app, { status: 409, code: 'codex_unchecked' });
+  assert.equal(mine.status, 202, 'its own process holds this one, so nobody else can');
+  await s.until(() => s.lines('turns.log').length === 2);
+  assert.deepEqual(s.lines('exec.log'), []);
+  assert.equal((await s.prompt('app', { skipLockCheck: true })).status, 202);
+  await s.until(() => s.lines('exec.log').length === 1);
+});
+
+test('the notice for a check that timed out can retry, send anyway, or close', async (t) => {
+  const send = 'POST /api/tasks/codex%3Aa/prompt';
+  const failure = (code) => Object.assign(new Error(code), { code });
+  const page = await openPage(t, { routes: { [send]: failure('codex_unchecked') }, snapshot: { tasks: [{ id: 'codex:a', rawId: 'a',
+    agent: 'Codex', title: 'T', cwd: '/w', repo: 'r', branch: 'main', status: 'attention', actionType: 'review', createdAt: 1,
+    updatedAt: 2, logTail: [], recentMessages: [] }], epics: [], knownRepos: [], adapters: {}, system: null, setup: { missing: [] }, settings: {} } });
+  const note = '#drawer-locked-checked';
+  const visible = () => ['#drawer-locked', '#btn-unchecked-send', '#drawer-external', '#btn-send-prompt'].map((x) => page.isVisible(x));
+  const last = () => { const { body } = page.sent('POST', '/prompt').at(-1); const b = typeof body === 'string' ? JSON.parse(body) : body;
+    return [Boolean(b.force), Boolean(b.skipLockCheck)]; };
+  await page.click('[data-task-id="codex:a"]');
+  await page.type('#drawer-prompt-input', 'go on');
+  await page.click('#btn-send-prompt');
+  assert.deepEqual(visible(), [true, true, false, false]);
+  assert.match(page.text('#drawer-locked-title'), /확인하지 못했습니다/);
+  assert.equal(page.isVisible(note), false);
+  await page.click('#btn-locked-retry');
+  assert.deepEqual(last(), [false, false], 'a retry checks again');
+  assert.match(page.text(note), /^확인하지 못함 · \d\d:\d\d:\d\d$/);
+  await page.choose('#lang-select', 'en');
+  assert.match(page.text('#drawer-locked-title'), /Could not check/);
+  assert.match(page.text(note), /^Not checked · /);
+  await page.choose('#lang-select', 'ko');
+
+  page.routes[send] = failure('codex_locked');
+  await page.click('#btn-locked-retry');
+  assert.deepEqual(visible(), [true, false, false, false], 'a known lock cannot be sent past');
+  assert.match(page.text('#drawer-locked-title'), /열어 두고 있습니다/);
+  assert.equal(page.isVisible(note), false, 'the reason changed');
+
+  page.routes[send] = failure('codex_unchecked');
+  await page.click('#btn-locked-retry');
+  let answer;
+  page.routes[send] = () => new Promise((_, reject) => { answer = () => reject(failure('external_active')); });
+  page.$('#btn-unchecked-send').focus();
+  await page.click('#btn-unchecked-send');
+  assert.deepEqual(last(), [false, true]);
+  assert.deepEqual(['#btn-unchecked-send', '#btn-locked-retry'].map((x) => [page.text(x), page.$(x).disabled]),
+    [['전송 중...', true], ['다시 시도', true]]);
+  answer();
+  await sleep(20);
+  assert.deepEqual(visible(), [false, false, true, false]);
+  assert.equal(page.$('body').ownerDocument.activeElement.id, 'btn-external-cancel', 'the keyboard focus moves to the new notice');
+  page.routes[send] = failure('codex_unchecked');
+  await page.click('#btn-external-send');
+  assert.deepEqual(last(), [true, true], 'both choices are kept');
+  await page.click('#btn-locked-close');
+  assert.deepEqual(visible(), [false, false, false, true]);
+  assert.equal(page.$('#drawer-prompt-input').value, 'go on');
+  await page.click('#btn-send-prompt');
+  assert.deepEqual(last(), [false, false], 'closing forgets the choices');
+  page.routes[send] = {};
+  await page.click('#btn-unchecked-send');
+  assert.deepEqual(visible(), [false, false, false, true]);
+  assert.equal(page.$('#drawer-prompt-input').value, '');
 });
 
 test('the notice keeps the text, offers no way to force, and sends on a retry after release', async (t) => {
