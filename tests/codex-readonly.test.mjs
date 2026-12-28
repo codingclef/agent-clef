@@ -90,22 +90,30 @@ test('a space at the end of a folder name picks that folder, and stray spaces ar
 
 test('a folder that vanishes during the check or cannot be entered is refused before anything starts', async t => {
   const start = cwd => startNewTask({ agent: 'Codex', cwd, prompt: 'x', permissionMode: 'readonly' });
+  const follow = async cwd => startFollowUp({ id: 'codex:gone', rawId: 'gone', agent: 'Codex', cwd }, 'x', { permissionMode: 'readonly' });
+  const real = { statSync: fs.statSync, realpathSync: fs.realpathSync };
+  const restore = () => Object.assign(fs, real);
+  t.after(restore);
   const gone = path.join(dir, 'gone');
-  fs.mkdirSync(gone);
-  const stat = fs.statSync;
-  t.after(() => { fs.statSync = stat; });
-  fs.statSync = (p, ...rest) => {
-    if (p === gone) fs.rmSync(gone, { recursive: true, force: true });
-    return stat(p, ...rest);
-  };
-  await assert.rejects(start(gone), { statusCode: 400 });
-  fs.statSync = stat;
+  // It disappears right before the given call looks at it.
+  for (const [name, run, statusCode] of [['statSync', start, 400], ['statSync', follow, 409],
+    ['realpathSync', start, 409], ['realpathSync', follow, 409]]) {
+    fs.mkdirSync(gone);
+    fs[name] = Object.assign((p, ...rest) => {
+      if (p === gone) fs.rmSync(gone, { recursive: true, force: true });
+      return real[name](p, ...rest);
+    }, real[name]);
+    await assert.rejects(run(gone), { statusCode }, `${name} ${statusCode}`);
+    restore();
+    assert.equal(fs.existsSync(gone), false);
+  }
 
   if (process.getuid?.() === 0) return; // root may enter every folder
   const locked = path.join(dir, 'locked');
   fs.mkdirSync(locked, { mode: 0o000 });
   t.after(() => fs.chmodSync(locked, 0o700));
   await assert.rejects(start(locked), { statusCode: 400 });
+  await assert.rejects(follow(locked), { statusCode: 409 });
   assert.equal(starts().length, 0);
 });
 

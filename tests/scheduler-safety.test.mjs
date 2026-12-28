@@ -537,6 +537,8 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   if (fs.existsSync(other)) assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:other})).status,409);
   assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:path.join(home,'none')})).status,400);
   assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:{toString:1}})).status,400);
+  // A chosen folder that is gone is missing, not taken for the one without the space.
+  assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:extra.cwd+' ',exactCwd:true})).status,400);
   assert.equal((await call('POST','/api/schedules/runs/'+extra.id+'/stop',{})).status,200);
   assert.equal((await until(async()=>(await history()).find(r=>r.id===body.id && r.end))).status,'stopped');
   const after=(await call('GET','/api/schedules')).body.jobs[0];

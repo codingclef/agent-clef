@@ -26,11 +26,13 @@ function inside(root, dir) {
   return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
 
-function checkedFolder(folder) {
-  if (!folder || !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
-    throw conflict('원래 작업 폴더를 찾을 수 없습니다.');
-  }
-  const real = fs.realpathSync(folder);
+/** `enter: false` is for looking at or removing a folder. Working in one needs the right to enter it. */
+function checkedFolder(folder, { enter = true } = {}) {
+  let real;
+  try {
+    if (isFolder(folder) && (!enter || canEnter(folder))) real = fs.realpathSync(folder);
+  } catch { /* it disappeared just now */ }
+  if (!real) throw conflict('원래 작업 폴더를 찾을 수 없습니다.');
   if (pool.closing || [...blockedRoots].some(root => inside(root, real))) throw conflict('작업 폴더 정리 중입니다.');
   return real;
 }
@@ -51,7 +53,7 @@ function checkAgyOptions(images, permissionMode, model, reasoningEffort) {
 export function assertAgyTask(task, handed = false) {
   const saved = loadStore().taskMeta[task.id]?.agy;
   if (!saved || task.id !== 'agy:' + task.rawId || !validAgyId(task.rawId) ||
-      saved.cwd !== checkedFolder(task.cwd) || Boolean(saved.handed) !== handed ||
+      saved.cwd !== checkedFolder(task.cwd, { enter: false }) || Boolean(saved.handed) !== handed ||
       handingOff.has(task.id)) throw conflict('Antigravity 세션 또는 폴더 상태가 변경되었습니다.');
   return saved;
 }
@@ -66,7 +68,7 @@ export function reclaimAgy(task) {
 }
 
 export async function withWorktreeLock(folder, remove) {
-  const root = checkedFolder(folder);
+  const root = checkedFolder(folder, { enter: false });
   if (Object.values(loadStore().taskMeta).some(m => m?.agy?.handed && inside(root, m.agy.cwd))) {
     throw conflict('터미널에서 사용 중인 폴더입니다.');
   }
