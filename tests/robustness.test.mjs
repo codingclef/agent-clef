@@ -34,14 +34,15 @@ function copyApp(t) {
   return dir;
 }
 
-async function startServer(t, dir, reuse = 0) {
+async function startServer(t, dir, reuse = 0, preload = '') {
+  fs.writeFileSync(path.join(dir, 'preload.cjs'), preload); // stands in for a condition of the machine or Node
   const probe = net.createServer().listen(reuse, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
 
-  const child = spawn(process.execPath, ['src/server.mjs'], {
+  const child = spawn(process.execPath, ['--require', './preload.cjs', 'src/server.mjs'], {
     cwd: dir,
     env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' },
   });
@@ -646,4 +647,72 @@ test('stalled clients cannot hold a stopping server, but a body that still arriv
   const end = await Promise.race([exited, sleep(12000, 'late', { ref: false })]);
   assert.deepEqual(end, [0, null]);
   assert.deepEqual(savedNames(dir), ['느린 저장']);
+});
+
+test('a repeated signal that waited while the server was busy is not taken for a later one', { timeout: 30000 }, async (t) => {
+  const dir = copyApp(t);
+  const { child, port } = await startServer(t, dir, 0, `process.once('SIGINT', () => setImmediate(() => {
+    const until = Date.now() + 1800;
+    while (Date.now() < until);
+  }));`);
+  const save = await halfSave(port, '바쁜 서버');
+  const exited = once(child, 'exit');
+  child.kill('SIGINT');
+  await sleep(100);
+  child.kill('SIGINT');
+  await sleep(2400);
+  assert.equal(child.exitCode ?? child.signalCode, null, 'the save keeps the server');
+  assert.match(await save.finish(), /^HTTP\/1\.1 201 /);
+  assert.deepEqual(await exited, [0, null]);
+  assert.deepEqual(savedNames(dir), ['바쁜 서버']);
+});
+
+test('a large answer that is still being read is finished by a stopping server', { timeout: 60000 }, async (t) => {
+  const dir = copyApp(t);
+  const name = 'x'.repeat(24 * 1024 * 1024);
+  fs.mkdirSync(path.join(dir, 'data'));
+  fs.writeFileSync(path.join(dir, 'data', 'store.json'), JSON.stringify({ epics: [{ id: 'e', name }] }));
+  // Node 18 does not close such a connection in server.close(); later versions do.
+  const { child, port } = await startServer(t, dir, 0, "require('http').Server.prototype.closeIdleConnections = () => {};");
+  const res = await new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: '/api/state', agent: false }, resolve).on('error', reject);
+  });
+  const chunks = [];
+  let failure;
+  res.on('error', (err) => { failure = err; });
+  const exited = once(child, 'exit');
+  const begin = Date.now();
+  child.kill('SIGTERM');
+  while (!res.readableEnded && !failure) {
+    const chunk = res.read();
+    if (chunk) chunks.push(chunk);
+    await sleep(20);
+  }
+  assert.equal(failure, undefined, `cut after ${Date.now() - begin} ms`);
+  assert.equal(JSON.parse(Buffer.concat(chunks)).epics[0].name.length, name.length);
+  assert.deepEqual(await exited, [0, null]);
+});
+
+test('a request still being worked on is answered, however long the work takes', { timeout: 30000 }, async (t) => {
+  const dir = copyApp(t);
+  // Holds the answer back for longer than the limit for stalled connections.
+  const { child, port } = await startServer(t, dir, 0, `const { ServerResponse } = require('http');
+    const { writeHead } = ServerResponse.prototype;
+    const end = ServerResponse.prototype.end;
+    ServerResponse.prototype.writeHead = function (...args) {
+      if (this.req.url !== '/api/epics') return writeHead.apply(this, args);
+      this.late = args;
+      return this;
+    };
+    ServerResponse.prototype.end = function (...args) {
+      if (!this.late) return end.apply(this, args);
+      setTimeout(() => { writeHead.apply(this, this.late); this.late = null; end.apply(this, args); }, 6500);
+      return this;
+    };`);
+  const save = await halfSave(port, '오래 걸리는 처리');
+  const exited = once(child, 'exit');
+  child.kill('SIGTERM');
+  await sleep(100);
+  assert.match(await save.finish(), /^HTTP\/1\.1 201 /);
+  assert.deepEqual(await exited, [0, null]);
 });
