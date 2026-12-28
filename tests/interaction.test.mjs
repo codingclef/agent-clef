@@ -185,6 +185,15 @@ test('other permission modes keep their permission, and a kept plan does not lea
   assert.notEqual((await run('default', 'def')).child, r.child);
 });
 
+test('a plan approved in auto goes on in auto', async t => {
+  const { run } = fixture(t);
+  const r = await run('auto');
+  r.child.ask('ExitPlanMode', PLAN);
+  assert.deepEqual(r.view.modes, ['auto']);
+  r.answer({ step: 'approve', permissionMode: 'auto' });
+  assert.equal(r.child.reply().updatedPermissions[0].mode, 'auto');
+});
+
 test('a missing or oversized plan can be revised or kept but not approved', async t => {
   const { run } = fixture(t);
   const r = await run();

@@ -89,6 +89,38 @@ function getModelPanelAgent(modelSelectId) {
   return modelSelectId === 'drawer-model' ? getModelPanelTask(modelSelectId)?.agent : state.newTaskAgent;
 }
 
+// What the task in the details last ran with: our own last run, otherwise its transcript.
+function usedSettings(task) {
+  if (task.liveRun) return task.liveRun;
+  return task.lastSettings ? { ...task.lastSettings, recorded: true } : {};
+}
+
+const keptLabel = (text, kept) => (kept ? `${text} ${t('kept_suffix')}` : text);
+
+const PERMISSION_LABELS = {
+  default: 'perm_short_default', auto: 'perm_short_cli_auto', workspace_auto: 'perm_short_auto', readonly: 'perm_short_readonly',
+};
+
+function renderPermissionOptions(value) {
+  const used = state.drawerUsed.permissionMode;
+  const modes = Object.keys(PERMISSION_LABELS).filter((mode) => mode !== 'auto' || used === 'auto');
+  const select = document.getElementById('drawer-permission-mode');
+  select.innerHTML = modes.map((mode) =>
+    `<option value="${mode}">${escapeHtml(keptLabel(t(PERMISSION_LABELS[mode]), mode !== 'default' && mode === used))}</option>`).join('');
+  select.value = value;
+  renderPermissionNote();
+}
+
+// Wider permissions are never continued silently: the note names them and the user picks.
+function renderPermissionNote() {
+  const used = state.drawerUsed.permissionMode;
+  const show = ['auto', 'workspace_auto'].includes(used) &&
+    document.getElementById('drawer-permission-mode').value === 'default';
+  const note = document.getElementById('drawer-permission-note');
+  note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  note.classList.toggle('hidden', !show);
+}
+
 async function loadModelCatalog(agent, { refresh = false } = {}) {
   if (!FALLBACK_MODELS[agent]) return;
   const before = getModelCatalog(agent);
@@ -136,7 +168,8 @@ function renderEffortOptions({ agent, model, effortSelect, compact, wanted }) {
     ...efforts.map((e) => {
       const text = compact && e === 'xhigh' ? e : effortLabel(e);
       const mark = !compact && known?.defaultEffort === e ? ` · ${t('effort_model_default')}` : '';
-      return `<option value="${escapeHtml(e)}">${escapeHtml(prefix + text + mark)}</option>`;
+      const kept = compact && e === state.drawerUsed.reasoningEffort;
+      return `<option value="${escapeHtml(e)}">${escapeHtml(keptLabel(prefix + text + mark, kept))}</option>`;
     }),
   ].join('');
   effortSelect.disabled = !efforts.length;
@@ -161,7 +194,8 @@ function renderModelNote(modelSelectId, warning = null) {
     lines.push(`<div class="model-note-warn">${escapeHtml(text)}</div>`);
   }
   const model = readModelControlValue(modelSelectId, customInputId);
-  if (status === 'ok' && model && model === getModelPanelTask(modelSelectId)?.liveRun?.model &&
+  const earlier = compact ? [getModelPanelTask(modelSelectId)?.liveRun?.model, state.drawerUsed.model] : [];
+  if (status === 'ok' && model && earlier.includes(model) &&
       !findListedModel(models, model)) {
     lines.push(`<div class="model-note-warn">${escapeHtml(t('model_note_previous_missing', { model }))}</div>`);
   }
@@ -227,22 +261,25 @@ function populateAgentModelControls({
 
   const typing = preserveValue && modelSelect.value === '__custom__' &&
     (!customInput.value.trim() || document.activeElement === customInput);
-  const prevModel = preserveValue ? readModelControlValue(modelSelectId, customInputId) : previousRun?.model || '';
+  let prevModel = preserveValue ? readModelControlValue(modelSelectId, customInputId) : previousRun?.model || '';
   const prevEffort = preserveValue ? effortSelect.value : previousRun?.reasoningEffort || '';
 
   const { status, models: listed } = getModelCatalog(agent);
   const models = [...(listed.length ? listed : FALLBACK_MODELS[agent] || [])];
-  // Until the list arrives we cannot say the earlier model is missing from it.
-  if (status === 'loading' && prevModel && !typing && !models.some((m) => m.value === prevModel)) {
-    models.push({ value: prevModel, label: prevModel });
-  }
+  const used = compact ? state.drawerUsed : {};
+  // Transcripts hold full IDs, the list mostly aliases.
+  if (used.recorded && !typing && prevModel === used.model) prevModel = findListedModel(models, prevModel)?.value || prevModel;
+  // Without a current list we cannot say an earlier model is missing from it.
+  const unlisted = [status === 'loading' && !typing && prevModel, status !== 'ok' && used.model];
+  for (const id of unlisted) if (id && !findListedModel(models, id)) models.push({ value: id, label: id });
 
+  const kept = used.model && findListedModel(models, used.model);
   const prefix = compact ? `${t('model_short_prefix')}: ` : '';
   modelSelect.innerHTML = [
     `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
     ...models.map((m) => {
       const text = prefix + m.label + (!compact && m.detail ? ` · ${m.detail}` : '');
-      return `<option value="${escapeHtml(m.value)}">${escapeHtml(text)}</option>`;
+      return `<option value="${escapeHtml(m.value)}">${escapeHtml(keptLabel(text, m === kept))}</option>`;
     }),
     `<option value="__custom__">${escapeHtml(t('opt_custom_model'))}</option>`,
   ].join('');
@@ -276,6 +313,7 @@ const state = {
   epics: [],
   knownRepos: [],
   schedules: false,
+  drawerUsed: {}, // set when the details open, so live updates do not change the choices
   adapters: {},
   system: null,
   setup: null,
@@ -1791,8 +1829,8 @@ async function openDrawer(taskId) {
 
   if (isDifferentTask) {
     setExternalConfirm(null);
-    document.getElementById('drawer-permission-mode').value =
-      task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
+    state.drawerUsed = usedSettings(task);
+    renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
     document.getElementById('drawer-prompt-input').value = '';
     state.drawerImages = [];
@@ -1800,7 +1838,7 @@ async function openDrawer(taskId) {
     if (task.agent === 'Codex' || task.agent === 'Claude') {
       populateAgentModelControls({
         agent: task.agent,
-        previousRun: task.liveRun,
+        previousRun: state.drawerUsed,
         modelSelectId: 'drawer-model',
         customInputId: 'drawer-model-custom',
         effortSelectId: 'drawer-effort',
@@ -2389,7 +2427,10 @@ document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => 
   submitFollowUpPrompt();
 });
 
-document.getElementById('drawer-permission-mode').addEventListener('change', renderPromptHint);
+document.getElementById('drawer-permission-mode').addEventListener('change', () => {
+  renderPromptHint();
+  renderPermissionNote();
+});
 document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
 document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
@@ -2684,6 +2725,7 @@ langSelect.addEventListener('change', (e) => {
     preserveValue: true,
   });
   renderBoard();
+  renderPermissionOptions(document.getElementById('drawer-permission-mode').value);
   if (state.selectedTaskId) {
     const cur = state.tasks.find((item) => item.id === state.selectedTaskId);
     if (cur) {
