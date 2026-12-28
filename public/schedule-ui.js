@@ -132,7 +132,7 @@ async function environment() {
   if(n!==epoch) return;
   display(word('environment'),box(row('Git',status(env.git?'active':'missing')),row('Python 3',status(env.python?'active':'missing')),
     ...env.caps.map(c=>row(esc(c.agent+' '+(c.version||'')),status(c.reason||'readonly')+(c.edit?' · '+word('editMode'):''))),
-    hint(esc(env.zone)+' · '+(env.capacity||word('capacity')))),data.jobs.filter(j=>j.moved).length?hint(word('moved')):'',true);
+    hint(esc(env.zone)+' · '+(env.capacity||word('capacity'))))+(data.jobs.some(j=>j.moved)?hint(word('moved')):''),true);
 }
 
 let original,projectInfo;

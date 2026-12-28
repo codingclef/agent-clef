@@ -20,7 +20,7 @@ function setup(t,extra={}) {
   const calls=[];
   const ops={project:cwd=>({cwd,root:cwd,branch:'main',identity:'1',head:'abc'}),
     capability:async()=>({available:true,edit:true}),slots:()=>5,limit:()=>5,
-    verifyProject:()=>({head:'abc'}),launchPolicy:async()=>({version:'test',verify(){}}),
+    verifyProject:()=>({head:'abc'}),launchPolicy:async()=>({version:'test',verify(){}}),editable:async()=>[],
     start:(params,cb)=>{
       const id='codex:'+cb.schedule.id;
       calls.push({params,cb,id});
@@ -257,7 +257,7 @@ test('damaged metadata hides transcripts and titles even for an unclassified ses
 test('Codex sends a scheduled turn only after sandbox, MCP and network checks',()=>{
   const flags=['hooks','plugins','apps','multi_agent','multi_agent_v2','in_app_browser','shell_snapshot',
     'skill_mcp_dependency_install','remote_plugin','web_search_request','mcp_connection_sharing'];
-  for (const mode of ['network','mcp','ok']) {
+  for (const mode of ['network','mcp','profile','ok']) {
     const writes=[];
     const transport=codexTransport({write:m=>writes.push(m),bind(){}});
     const reply=result=>transport.receive({id:writes.at(-1).id,result});
@@ -268,11 +268,13 @@ test('Codex sends a scheduled turn only after sandbox, MCP and network checks',(
     if (mode==='mcp') assert.throws(()=>reply({config}),/policy/);
     else {
       reply({config});
-      const thread={thread:{id:'thread'},cwd:'/repo',approvalPolicy:'never',
+      const thread={activePermissionProfile:{id:mode==='profile'?':read-only':'agentclef-scheduled'},thread:{id:'thread'},cwd:'/repo',approvalPolicy:'never',
         sandbox:{type:'readOnly',networkAccess:mode==='network'}};
-      if (mode==='network') assert.throws(()=>reply(thread),/policy/);
+      if (mode!=='ok') assert.throws(()=>reply(thread),/policy/);
       else reply(thread);
     }
     assert.equal(writes.some(m=>m.method==='turn/start'),mode==='ok');
+    // Either field would replace the permission profile.
+    assert.ok(writes.every(m=>!m.params?.sandbox && !m.params?.sandboxPolicy));
   }
 });

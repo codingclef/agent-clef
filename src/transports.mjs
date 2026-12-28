@@ -1,4 +1,4 @@
-import { checkCodexConfig, safeEdit } from './schedule-policy.mjs';
+import { checkCodexConfig, readProfile, safeEdit } from './schedule-policy.mjs';
 import { randomUUID } from 'node:crypto';
 
 // A transport belongs to exactly one process. Only the manager may replace it.
@@ -10,13 +10,14 @@ export function codexTransport(io) {
     requests.set(++seq, resolve);
     io.write({ id: seq, method, params });
   }
-  function start({ text, images, model, reasoningEffort, permissionMode }) {
+  function start({ text, images, model, reasoningEffort, permissionMode, schedule }) {
     turnId = null;
     const input = [{ type: 'text', text }, ...images.map(path => ({ type: 'localImage', path }))];
     const params = { threadId, input };
     if (model) params.model = model;
     if (reasoningEffort) params.effort = reasoningEffort;
-    if (permissionMode === 'readonly') {
+    // A scheduled thread keeps the permission profile it started with.
+    if (permissionMode === 'readonly' && !schedule) {
       params.sandboxPolicy = { type: 'readOnly' };
       params.approvalPolicy = 'never';
     }
@@ -36,7 +37,7 @@ export function codexTransport(io) {
         const open = () => {
           const params = { cwd: spec.cwd };
           if (spec.permissionMode === 'readonly') {
-            params.sandbox = 'read-only';
+            if (!spec.schedule) params.sandbox = 'read-only';
             params.approvalPolicy = 'never';
           }
           if (spec.permissionMode === 'workspace_auto') {
@@ -46,7 +47,7 @@ export function codexTransport(io) {
           if (spec.model) params.model = spec.model;
           if (spec.rawId) params.threadId = spec.rawId;
           rpc(spec.rawId ? 'thread/resume' : 'thread/start', params, result => {
-            if (spec.schedule && (result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' ||
+            if (spec.schedule && (result.activePermissionProfile?.id !== readProfile || result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' ||
                 result.sandbox.networkAccess !== false || result.cwd !== spec.cwd)) throw new Error('policy');
             threadId = result.thread.id;
             io.bind(threadId);

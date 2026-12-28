@@ -153,9 +153,12 @@ const publicSnapshot = snap => ({
 let refreshNumber = 0;
 let lastApplied = 0;
 function dashboardStore() {
-  try { return loadStore(); }
-  catch {
-    scheduler.fail();
+  try {
+    const store=loadStore();
+    scheduler.hold(false);
+    return store;
+  } catch {
+    scheduler.hold(true);
     return {epics:[],taskMeta:{},settings:{notifyMacOS:false,lookbackDays:14,readOnly:true}};
   }
 }
@@ -666,12 +669,8 @@ const pollTimer = setInterval(() => {
 }, POLL_INTERVAL_MS);
 
 server.listen(PORT, '127.0.0.1', async () => {
-  try { loadStore(); scheduler.open(); }
-  catch {
-    scheduler.store.open();
-    scheduler.fail();
-    console.warn('store.json 읽기 실패 · 읽기 전용 관제');
-  }
+  if (dashboardStore().settings.readOnly) console.warn('store.json 읽기 실패 · 읽기 전용 관제');
+  scheduler.open();
   await refreshState({notifyTransitions:false});
   console.log(`\n  🎼 AgentClef running at http://localhost:${PORT}`);
   console.log(`  Adapters:`, Object.entries(latestSnapshot.adapters)

@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 const defaultDir = fileURLToPath(new URL('../data/', import.meta.url));
 export const activeStates = new Set(['preparing','sending','running','approval','stopping']);
@@ -18,40 +19,90 @@ function atomic(file, value) {
 }
 function exclusive(file,value) {
   const temp = file+'.'+randomUUID();
-  fs.writeFileSync(temp,JSON.stringify(value),{flag:'wx',mode:0o600});
+  const fd = fs.openSync(temp,'wx',0o600);
+  try { fs.writeFileSync(fd,JSON.stringify(value)); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
   try { fs.linkSync(temp,file); return true; }
   catch (e) { if (e.code !== 'EEXIST') throw e; return false; }
   finally { fs.unlinkSync(temp); }
 }
+// A process ID alone is not an identity: after a crash or reboot another program may have it.
+function startedAt(pid) {
+  try {
+    if (process.platform==='linux') {
+      const stat=fs.readFileSync('/proc/'+pid+'/stat','utf8');
+      return fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()+':'+stat.slice(stat.lastIndexOf(')')+2).split(' ')[19];
+    }
+    if (process.platform==='win32') return null;
+    return execFileSync('/bin/ps',['-o','lstart=','-p',String(pid)],
+      {encoding:'utf8',timeout:2000,env:{LC_ALL:'C',TZ:'UTC'},stdio:['ignore','pipe','ignore']}).trim() || null;
+  } catch { return null; }
+}
+let ownStart;
+function newOwner() {
+  if (ownStart===undefined) ownStart=startedAt(process.pid);
+  return {pid:process.pid,token:randomUUID(),started:ownStart};
+}
+function running(owner) {
+  try { process.kill(owner.pid,0); }
+  catch (e) { return e.code!=='ESRCH'; }
+  const started=startedAt(owner.pid);
+  // Without both start times the holder cannot be ruled out.
+  return !owner.started || !started || owner.started===started;
+}
+// Returns null for a lock left empty or damaged by a power loss.
+function holder(file) {
+  try {
+    const owner=read(file);
+    return Number.isInteger(owner?.pid) && owner.pid>0 && /^[a-f0-9-]{36}$/.test(owner.token) ? owner : null;
+  } catch (e) {
+    if (e instanceof SyntaxError) return null;
+    throw e;
+  }
+}
 function acquire(file, owner) {
   if (exclusive(file,owner)) return true;
-  const prior = read(file);
-  if (!Number.isInteger(prior.pid) || prior.pid < 1 || !prior.token) return false;
-  try { process.kill(prior.pid,0); return false; }
-  catch (e) { if (e.code !== 'ESRCH') return false; }
+  let prior, inode;
+  try { inode=fs.statSync(file).ino; prior=holder(file); }
+  catch (e) { if (e.code==='ENOENT') return exclusive(file,owner); throw e; }
+  if (prior && running(prior)) return false;
   // Only one process can retire this particular stale lock.
-  const gate = file+'.'+prior.token;
-  if (!/^[a-f0-9-]{36}$/.test(prior.token) || !exclusive(gate,owner)) return false;
+  const gate = file+'.'+(prior?.token || inode);
+  if (!exclusive(gate,owner)) {
+    // Its holder died while retiring the lock. The next attempt can continue.
+    try {
+      const left=holder(gate);
+      if (!left || !running(left)) fs.unlinkSync(gate);
+    } catch (e) { if (e.code!=='ENOENT') throw e; }
+    return false;
+  }
   try {
-    if (read(file).token !== prior.token) return false;
-    fs.unlinkSync(file);
+    if (fs.existsSync(file)) {
+      if (fs.statSync(file).ino!==inode || holder(file)?.token!==prior?.token) return false;
+      fs.unlinkSync(file);
+    }
     return exclusive(file,owner);
   } finally { fs.unlinkSync(gate); }
 }
+const owns = (file,owner) => fs.existsSync(file) && holder(file)?.token===owner.token;
 
 // Short synchronous mutations use a separate lock from the long-lived timer owner.
 export function withFileLock(file, operation) {
-  const owner={pid:process.pid,token:randomUUID()};
-  if (!acquire(file,owner)) throw Object.assign(new Error('store busy'),{statusCode:409});
+  const owner=newOwner();
+  // Another server holds this only for one write, so a brief wait is enough.
+  for (let tries=0; !acquire(file,owner); tries++) {
+    if (tries>=40) throw Object.assign(new Error('store busy'),{statusCode:409});
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);
+  }
   try {return operation();}
-  finally {if (read(file).token===owner.token) fs.unlinkSync(file);}
+  finally {if (owns(file,owner)) fs.unlinkSync(file);}
 }
 
 export class ScheduleStore {
   constructor(dir=defaultDir, home=os.homedir()) {
     this.home=home;
     this.dir=dir;
-    this.owner={pid:process.pid,token:randomUUID()};
+    this.owner=newOwner();
     this.db={schema:1,jobs:[],runs:[],archives:[],high:0};
     this.writable=false;
     this.problem='starting';
@@ -96,6 +147,11 @@ export class ScheduleStore {
     } catch { this.fail(); throw new Error('storage'); }
   }
   archive(month) { return path.join(this.dir,'schedule-runs-'+month+'.json'); }
+  month(month) {
+    const rows=read(this.archive(month));
+    if (!Array.isArray(rows)) throw new SyntaxError('archive');
+    return rows;
+  }
   compact(now) {
     const groups=new Map();
     for (const r of this.db.runs) {
@@ -106,7 +162,12 @@ export class ScheduleStore {
     }
     for (const [month,rows] of groups) {
       const file=this.archive(month);
-      const old=fs.existsSync(file) ? read(file) : [];
+      let old=[];
+      try { old=this.month(month); }
+      catch (e) {
+        if (e instanceof SyntaxError) fs.renameSync(file,file+'.corrupt-'+now);
+        else if (e.code!=='ENOENT') { console.warn('[schedule] '+month+' archive: '+e.message); continue; }
+      }
       const merged=[...new Map([...old,...rows].map(r=>[r.id,r])).values()].sort((a,b)=>b.due-a.due);
       atomic(file,merged);
       if (JSON.stringify(read(file))!==JSON.stringify(merged)) throw new Error('archive');
@@ -128,12 +189,14 @@ export class ScheduleStore {
     add(this.db.runs);
     for (const m of this.db.archives) {
       if (rows.length>30) break;
-      add(read(this.archive(m)));
+      // One lost or damaged month must not hide the others, let alone stop scheduling.
+      try { add(this.month(m)); }
+      catch (e) { if (e.code!=='ENOENT') console.warn('[schedule] '+m+' archive: '+e.message); }
     }
     return {rows:rows.slice(0,30),more:rows.length>30};
   }
   close() {
-    if (this.owned && fs.existsSync(this.lock) && read(this.lock).token===this.owner.token) fs.unlinkSync(this.lock);
+    if (this.owned && owns(this.lock,this.owner)) fs.unlinkSync(this.lock);
     this.writable=false;
   }
 }

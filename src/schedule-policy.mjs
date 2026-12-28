@@ -6,13 +6,24 @@ import path from 'node:path';
 import os from 'node:os';
 
 const exec=promisify(execFile);
-const versions={Claude:['2.1.351'],Codex:['0.174.0','0.180.0']};
+const versions={Claude:['2.1.351'],Codex:['0.180.0']};
+export const readProfile='agentclef-scheduled';
 const disabled=['hooks','plugins','apps','multi_agent','multi_agent_v2','in_app_browser','shell_snapshot',
   'skill_mcp_dependency_install','remote_plugin','web_search_request','mcp_connection_sharing'];
-const codexArgs=['app-server','--listen','stdio://','-c','web_search="disabled"','-c','notify=[]',
-  '-c','shell_environment_policy.inherit="none"','-c','allow_login_shell=false',
+// An "always allow" rule in ~/.codex/rules or the repository runs its command outside a plain
+// read-only sandbox. Codex keeps the sandbox when the profile also denies reads, so the denied
+// paths below are what makes read-only hold. Verified per CLI version: see `versions`.
+const codexHome=process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
+const denied=[path.join(codexHome,'auth.json'),path.join(os.homedir(),'.ssh')];
+const readAccess='{'+[':root',...denied].map((p,i)=>JSON.stringify(p)+'='+(i?'"deny"':'"read"')).join(',')+'}';
+const shellPath='/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin';
+export const codexArgs=['app-server','--listen','stdio://','-c','web_search="disabled"','-c','notify=[]',
+  '-c','permissions.'+readProfile+'.filesystem='+readAccess,'-c','permissions.'+readProfile+'.network.enabled=false',
+  '-c','default_permissions="'+readProfile+'"',
+  '-c','shell_environment_policy.inherit="none"','-c','shell_environment_policy.set={PATH="'+shellPath+'"}',
+  '-c','allow_login_shell=false',
   ...disabled.flatMap(key=>['--disable',key])];
-const claudeArgs=['--safe-mode','--restricted','--disable-slash-commands','--strict-mcp-config',
+export const claudeArgs=['--safe-mode','--restricted','--disable-slash-commands','--strict-mcp-config',
   '--settings','{"disableAllHooks":true,"permissions":{"ask":["Edit","Write"]}}','--permission-mode','manual'];
 export function reject(code) { throw Object.assign(new Error(code),{code,statusCode:409}); }
 const safeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -67,7 +78,7 @@ async function git(cwd,...args) {
   try {
     return (await exec('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
       '-c','submodule.recurse=false',...args],{cwd,env:{...safeEnv(),GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'},
-      encoding:'utf8',timeout:15000,killSignal:'SIGKILL'})).stdout.trim();
+      encoding:'utf8',timeout:15000,killSignal:'SIGKILL',maxBuffer:64*1024*1024})).stdout.trim();
   } catch { reject('git'); }
 }
 export async function project(folder) {
@@ -93,17 +104,32 @@ export async function verifyProject(job) {
 export function treePlan(id) {
   return {cwd:path.join(os.homedir(),'.agentclef','worktrees','scheduled',id),branch:'agentclef/schedule-'+id};
 }
+// A checkout must not start external filter programs. Configured filters (git-lfs is often global)
+// only matter when this commit uses them; the returned options switch the unused ones off.
+export async function editable(cwd,commit) {
+  const keys=(await git(cwd,'config','--name-only','--list')).split('\n');
+  if (keys.some(k=>/^(core\.(attributesfile|sparsecheckout)|submodule\..+\.|extensions\.partialclone)/i.test(k))) reject('filter');
+  const filters=[...new Set(keys.map(k=>k.match(/^filter\.(.+)\.[^.]+$/i)?.[1]).filter(Boolean))];
+  if (!filters.length) return [];
+  if (filters.some(name=>name.includes('='))) reject('filter');
+  const info=path.resolve(cwd,await git(cwd,'rev-parse','--git-path','info/attributes'));
+  const shared=path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(),'.config'),'git','attributes');
+  if ([info,shared].some(f=>fs.existsSync(f) && /\bfilter\b/.test(fs.readFileSync(f,'utf8')))) reject('filter');
+  const files=(await git(cwd,'ls-tree','-r','-z','--name-only',commit)).split('\0')
+    .filter(f=>path.posix.basename(f)==='.gitattributes');
+  for (const f of files) if (/\bfilter\b/.test(await git(cwd,'cat-file','blob',commit+':'+f))) reject('filter');
+  return filters.flatMap(name=>['smudge=','clean=','process=','required=false'].flatMap(v=>['-c','filter.'+name+'.'+v]));
+}
 export async function worktree(job,run,guard) {
   const p=await verifyProject(job);
   if (p.head!==run.commit) reject('changed');
-  const keys=await git(job.cwd,'config','--name-only','--list');
-  if (/^(filter\.|core\.(attributesfile|sparsecheckout)|submodule\..+\.|extensions\.partialclone)/im.test(keys)) reject('filter');
+  const off=await editable(job.cwd,run.commit);
   const dir=path.join(os.homedir(),'.agentclef','worktrees','scheduled');
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
   const {cwd,branch}=treePlan(run.id);
   if (fs.existsSync(cwd) || fs.realpathSync(dir)!==dir) reject('changed');
   guard();
-  await git(job.cwd,'worktree','add','-b',branch,cwd,run.commit);
+  await git(job.cwd,...off,'worktree','add','-b',branch,cwd,run.commit);
   return {cwd,branch};
 }
 export function safeEdit(cwd,file) {

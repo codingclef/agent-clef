@@ -126,6 +126,8 @@ export class SessionManager {
       ask: (id, reason, detail, cwd, reply, cancel) => {
         if (spec.schedule && s.approvals.size) throw conflict('approval');
         if (s.turn.spec.permissionMode === 'readonly') return reply(false);
+        // Too long to review: decline this request instead of losing the whole run.
+        if (spec.schedule && detail?.length > 65536) return reply(false);
         if (id == null || typeof detail !== 'string' || !detail || detail.length > 65536 ||
             s.turn.stopped() || s.approvals.has(id)) throw new Error('승인 요청을 처리할 수 없습니다.');
         clearTimeout(s.initTimer);
