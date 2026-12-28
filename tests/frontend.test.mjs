@@ -507,6 +507,34 @@ test('a failed follow-up keeps the text and image so it can be sent again', asyn
   for (const request of sent) assertBody(request, { prompt: 'try this', model: 'my-model', images: ['/uploads/a.png'] });
 });
 
+test('an image attached while a follow-up is being sent is kept for the next one', async (t) => {
+  const id = 'claude:a';
+  let finish;
+  let uploads = 0;
+  const page = await openPage(t, { snapshot: snap([task(id)]), routes: {
+    'POST /api/uploads': () => { uploads += 1; return { name: `${uploads}.png`, path: `/uploads/${uploads}.png` }; },
+    [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { finish = resolve; }),
+  } });
+  const image = [{ name: 'a.png', type: 'image/png', content: 'AAAA' }];
+  await page.click(card(id));
+  await page.type('#drawer-prompt-input', 'first');
+  await page.attach('#drawer-image-file', image);
+  await page.click('#btn-send-prompt');
+  await page.attach('#drawer-image-file', image);
+  finish({});
+  await page.settle();
+  assert.deepEqual(page.$$('#drawer-image-list .image-chip-name').map((el) => el.textContent), ['2.png']);
+  await page.push(page.snapshot);
+  await page.type('#drawer-prompt-input', 'second');
+  await page.click('#btn-send-prompt');
+  finish({});
+  await page.settle();
+  assert.equal(page.$$('#drawer-image-list .image-chip').length, 0);
+  const [first, second] = page.sent('POST', '/prompt');
+  assertBody(first, { prompt: 'first', images: ['/uploads/1.png'] });
+  assertBody(second, { prompt: 'second', images: ['/uploads/2.png'] });
+});
+
 test('a running task blocks a second follow-up and can be stopped', async (t) => {
   const id = 'claude:a';
   const running = task(id, { status: 'running', liveRun: { status: 'running', prompt: 'working on it', logs: ['step 1'], permissionMode: 'default' } });
