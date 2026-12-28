@@ -907,6 +907,19 @@ server.listen(PORT, '127.0.0.1', async () => {
   console.log(`  Press Ctrl+C to stop.\n`);
 });
 
+// A client that stopped sending its body or reading its answer would keep the server forever.
+// Local clients need milliseconds, stopping the CLIs takes about 3 seconds and launchd kills after 20.
+// The timeout of a socket starts over while a body arrives or an answer that was already written drains.
+const STALL_LIMIT_MS = 5000;
+function cutStalled(socket) {
+  const { bytesRead } = socket;
+  setImmediate(() => { // a busy server first takes in what has arrived meanwhile
+    const working = [...openResponses].some((res) => res.req.socket === socket && res.req.complete && !res.headersSent);
+    if (working || socket.bytesRead !== bytesRead) socket.setTimeout(STALL_LIMIT_MS);
+    else socket.destroy();
+  });
+}
+
 function closeServer() {
   closing = true;
   clearInterval(pollTimer);
@@ -923,10 +936,27 @@ function closeServer() {
     if (!res.headersSent) res.setHeader('Connection', 'close');
     res.once('finish', () => { const { socket } = res.req; socket.end(() => socket.destroy()); });
   }
-  for (const socket of sockets) if (!answering.has(socket)) socket.destroy();
+  server.on('timeout', cutStalled); // without a listener Node would also cut a request still being worked on
+  for (const socket of sockets) {
+    if (answering.has(socket)) socket.setTimeout(STALL_LIMIT_MS);
+    else socket.destroy();
+  }
   modelCatalog.shutdown();
   closePicker();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
-process.once('SIGTERM', closeServer);
-process.once('SIGINT', closeServer);
+
+// Ctrl+C under `npm start` arrives twice: from the terminal and, moments later, passed on by npm.
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
+const REPEAT_SIGNAL_MS = 1000;
+function onStopSignal() {
+  if (closing) return;
+  console.log('\n  Stopping AgentClef. Press Ctrl+C again to stop right away.');
+  closeServer();
+  // Without a listener the system itself ends the server at the next signal, even if it hangs by then.
+  // A busy server handles signals late. Those that waited are handled before the immediate runs.
+  setTimeout(() => setImmediate(() => {
+    for (const signal of STOP_SIGNALS) process.removeListener(signal, onStopSignal);
+  }), REPEAT_SIGNAL_MS).unref();
+}
+for (const signal of STOP_SIGNALS) process.on(signal, onStopSignal);
