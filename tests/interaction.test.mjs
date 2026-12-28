@@ -459,8 +459,9 @@ const file = name => new URL('../../' + name, import.meta.url);
 const until = async check => { while (!check()) await new Promise(resolve => setTimeout(resolve, 5)); };
 let first = true;
 export const readAntigravityConversation = null;
-export async function fetchAntigravityTasks() {
+export async function fetchAntigravityTasks({ prefix }) {
   const tasks = [];
+  if (prefix === 'agy') return { available: false, state: 'missing', tasks }; // only the app's history is held
   if (fs.existsSync(file('arm'))) {
     if (first) {
       first = false;

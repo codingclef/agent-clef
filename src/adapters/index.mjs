@@ -1,7 +1,60 @@
+import os from 'node:os';
+import path from 'node:path';
+import { validAgyId, detectAgy } from '../agy.mjs';
+import { DAY_MS, fullTurn } from './utils.mjs';
 import { fetchCodexTasks, readCodexConversation } from './codex.mjs';
 import { fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
-import { fullTurn } from './utils.mjs';
+
+const AGY_HOME = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+
+// Allow for the CLI flushing its own transcript just after the prompt completes.
+export function newerAgyTranscript(updatedAt, runTime) {
+  return updatedAt > runTime + 3000;
+}
+
+// Keep the legacy Gemini filter, but never infer control rights from a badge or a file.
+export function mergeAgyTasks(store, records, days, now = Date.now()) {
+  const tasks = new Map();
+  for (const record of records) {
+    if (!validAgyId(record.rawId)) continue;
+    const id = 'agy:' + record.rawId;
+    tasks.set(id, { ...record, id, source:'agy-external' });
+  }
+  for (const [id, meta] of Object.entries(store.taskMeta || {})) {
+    if (!id.startsWith('agy:') || !validAgyId(id.slice(4)) || meta?.origin !== 'agent-clef' || !meta.agy) continue;
+    const a = meta.agy;
+    const record = tasks.get(id);
+    const updatedAt = Math.max(record?.updatedAt || 0, a.time);
+    if (!a.handed && a.state !== 'running' && now - updatedAt > days * 86400000) continue;
+    // Still "running" here: the server went away in the middle, so what was written later is no result.
+    // Only what the terminal wrote after a hand-off counts again.
+    const newer = record && newerAgyTranscript(record.updatedAt, a.time) &&
+      (a.state !== 'running' || (a.handed && record.updatedAt > (a.handedAt ?? a.time)));
+    // An answer missing from the transcript makes it look settled, but nobody has seen the result yet.
+    const recent = now - updatedAt <= DAY_MS;
+    const finished = a.state === 'done' && record && !(recent && record.status === 'done');
+    const failed = a.state === 'running' || a.state === 'error';
+    const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
+      a.state === 'error' ? 'Antigravity CLI 실행 오류' :
+      a.state === 'declined' ? '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.' :
+      a.state === 'stopped' ? '중단됨' : null;
+    const useLocalMessage = !newer && localMessage != null;
+    const summary = useLocalMessage ? localMessage : record?.summary || 'Antigravity CLI';
+    tasks.set(id, {
+      ...record, id, rawId:id.slice(4), source:'agy', handed:!!a.handed,
+      agent:'Gemini', title:meta.customTitle || 'Antigravity CLI', cwd:a.cwd, repo:a.repo, branch:a.branch,
+      createdAt:a.createdAt, updatedAt, summary, fullSummary:useLocalMessage ? summary : record?.fullSummary || summary,
+      status: newer || finished ? record.status :
+        a.state === 'stopped' || (['done', 'declined'].includes(a.state) && !recent) ? 'done' : 'attention',
+      actionType: newer || finished ? record.actionType : failed ? 'blocked' : a.state === 'stopped' || !recent ? null :
+        a.state === 'declined' ? 'decision' : record?.actionType || 'review',
+      actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
+      logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
+    });
+  }
+  return [...tasks.values()];
+}
 
 const lastGood = new Map(); // agent -> { at, tasks }
 
@@ -30,20 +83,45 @@ function describeAdapter(a) {
   };
 }
 
-/** Tasks as their sources report them. Add the user's own data with applyTaskMeta. */
+const isTrouble = a => a.state === 'error' || a.state === 'partial';
+
+// The app and the CLI keep separate histories, shown under one name. Trouble with either one is reported.
+function describeGemini(app, cli, agy) {
+  const info = describeAdapter([app, cli].find(a => a.state === 'error') || [app, cli].find(isTrouble) ||
+    [app, cli].find(a => a.available) || app);
+  const sum = key => (app[key] || 0) + (cli[key] || 0);
+  return {
+    ...info,
+    available: app.available || cli.available || !!agy.file,
+    count: app.tasks.length + cli.tasks.length,
+    source: app.source || cli.source || (agy.file ? 'Antigravity CLI' : info.source),
+    unreadable: sum('unreadable'), readFailed: sum('readFailed'), readError: app.readError || cli.readError || '',
+  };
+}
+
+/**
+ * Tasks as their sources report them. Add the user's own data with applyTaskMeta. CLI conversations
+ * come apart in cliRecords: mergeAgyTasks needs the user's data to tell which ones were started here.
+ */
 export async function collectAllTasks({ lookbackDays = 14 } = {}) {
-  const [codex, claude, antigravity] = await Promise.all([
+  const [codex, claude, antigravity, cliHistory, agy] = await Promise.all([
     collect('Codex', fetchCodexTasks, { lookbackDays }),
     collect('Claude', fetchClaudeTasks, { lookbackDays }),
     collect('Gemini', fetchAntigravityTasks, { lookbackDays }),
+    collect('Antigravity CLI', fetchAntigravityTasks, { lookbackDays, homeDir: AGY_HOME, prefix: 'agy' }),
+    detectAgy(),
   ]);
 
   return {
     tasks: [...codex.tasks, ...claude.tasks, ...antigravity.tasks],
+    cliRecords: cliHistory.tasks,
     adapters: {
       Codex: describeAdapter(codex),
       Claude: describeAdapter(claude),
-      Gemini: describeAdapter(antigravity),
+      Gemini: {
+        ...describeGemini(antigravity, cliHistory, agy),
+        cli: { available: !!agy.file, version: agy.version, reason: agy.reason, terminal: process.platform === 'darwin' },
+      },
     },
   };
 }

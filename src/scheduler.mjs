@@ -459,7 +459,7 @@ const publicWorker=(w,agent)=>({...pick(w,['id','parentId','status','actionType'
 export function publicTask(task, hideContent=false) {
   if (hideContent) task={...task,title:task.agent+' · '+task.id};
   else if (!task.scheduleRunId) return task;
-  const safe=pick(task,['id','rawId','agent','title','repo','branch','cwd','createdAt','updatedAt','status',
+  const safe=pick(task,['id','rawId','agent','source','handed','title','repo','branch','cwd','createdAt','updatedAt','status',
     'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree',
     'interactive','externalActive','statusBasis','readFailed','scheduleReason']);
   // The group on the card and its shared review button need these; the drawer loads the rest.

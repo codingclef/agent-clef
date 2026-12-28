@@ -76,3 +76,61 @@ if (args[0] === 'exec') {
     });
   }
 });
+
+test('optional agy under a fresh home supports reuse, failed handoff and resume without a shell PATH entry',
+  {skip:process.platform === 'win32'}, async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'Agent Clef 테스트 '));
+    t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+    fs.cpSync(fileURLToPath(new URL('../src', import.meta.url)), path.join(dir,'src'), {recursive:true});
+    const bin = path.join(dir,'.local','bin');
+    fs.mkdirSync(bin,{recursive:true});
+    fs.writeFileSync(path.join(bin,'agy'), `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv.includes('--version')) console.log('1.6.4');
+else if (process.argv.includes('--help')) console.error('--stdio --disable-telemetry');
+else require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params}=JSON.parse(line);
+  fs.appendFileSync('calls', method+'\\n');
+  const send = o => console.log(JSON.stringify({jsonrpc:'2.0',...o}));
+  if (method==='session/prompt') {
+    send({method:'session/update',params:{sessionId:'abc',update:{sessionUpdate:'agent_message_chunk',
+      content:{type:'text',text:'reply'.repeat(900)}}}});
+    send({id,result:{stopReason:'end_turn'}});
+  } else if (method==='initialize') send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}});
+  else send({id,result:{sessionId:params.sessionId || 'abc', modes:{currentModeId:'default'}}});
+});`, {mode:0o755});
+    const probe = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import {startNewTask,startFollowUp,handOff,withWorktreeLock,requireAgy,shutdown} from './src/runner.mjs';
+      import {bindLocalTask,updateTaskMeta,loadStore} from './src/store.mjs';
+      const cwd = process.cwd();
+      const task = {id:'agy:abc',rawId:'abc',agent:'Gemini',source:'agy',cwd};
+      try {
+        const agy = await requireAgy();
+        assert.equal(agy.file, cwd+'/.local/bin/agy');
+        const first = await new Promise((resolve,reject) => startNewTask({agent:'Antigravity',cwd,prompt:'first'}, {
+          onSessionBound:(id,r)=>bindLocalTask(id,{agy:{cwd:r.cwd,state:'running'}}),onComplete:resolve
+        }).catch(reject));
+        assert.equal(first.status,'done');
+        assert.equal(first.lastMessage.length,4500);
+        const next = () => new Promise(resolve => startFollowUp(task,'again',{agy,onComplete:resolve}));
+        assert.equal((await next()).status,'done');
+        await assert.rejects(handOff(task,async () => {
+          await assert.rejects(withWorktreeLock(cwd,()=>{}));
+          throw new Error('Automation denied');
+        }), /Automation denied/);
+        assert.equal(loadStore().taskMeta[task.id].agy.handed,false);
+        assert.equal((await next()).status,'done');
+        assert.deepEqual(fs.readFileSync('calls','utf8').trim().split('\\n'),
+          ['initialize','session/new','session/prompt','session/prompt','initialize','session/load','session/prompt']);
+        await handOff(task,async()=>{});
+        updateTaskMeta(task.id,{agy:{handed:false}});
+        assert.throws(()=>startFollowUp(task,'blocked',{agy}),{statusCode:409});
+        await assert.rejects(withWorktreeLock(cwd,()=>{}));
+      } finally { await shutdown(); }
+    `;
+    await promisify(execFile)(process.execPath,['--input-type=module','-e',probe],{
+      cwd:dir,timeout:15000,env:{HOME:fs.realpathSync(dir),PATH:path.dirname(process.execPath)},
+    });
+  });
