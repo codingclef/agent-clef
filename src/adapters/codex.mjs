@@ -73,11 +73,11 @@ wanted = [
     "archived_at", "git_sha", "git_branch", "git_origin_url"
 ]
 select_cols = [c for c in wanted if c in cols]
-# Only the start of these is shown, and a prompt can be very long.
+# A prompt can be very long. The request may follow project instructions (32 KB by default), so read past them.
 LONG = ("title", "first_user_message")
 
 def field(col, table="threads"):
-    return f"substr({table}.{col}, 1, 8000) AS {col}" if col in LONG else f"{table}.{col}"
+    return f"substr({table}.{col}, 1, 40000) AS {col}" if col in LONG else f"{table}.{col}"
 
 fields = ", ".join(field(c) for c in select_cols)
 
@@ -122,9 +122,19 @@ if "thread_read_receipts" in tables:
                 "last_published_turn": r["last_published_turn"]
             }
 
+threads = [dict(r) for r in rows] + workers
+# Many long prompts together must not exceed what the caller accepts. The newest come first.
+budget = 4000000
+for row in threads:
+    for col in LONG:
+        if isinstance(row.get(col), str):
+            if budget <= 0:
+                row[col] = row[col][:1000]
+            budget -= len(row[col])
+
 conn.close()
 print(json.dumps({
-    "threads": [dict(r) for r in rows] + workers,
+    "threads": threads,
     "receipts": receipts
 }, default=str))
 `;

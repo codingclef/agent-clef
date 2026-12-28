@@ -992,3 +992,30 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
   assert.deepEqual(tasks.map(item => item.id), ['codex:root']);
   assert.deepEqual(tasks[0].workers.map(w => w.id), ['codex:7']);
 });
+
+test('a Codex title shows the request after long project instructions or a long file list', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const homeDir = makeTempDir('clef-preamble-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  execFileSync('python3', ['-c', `
+import sqlite3,sys,time
+db = sqlite3.connect(sys.argv[1])
+now = time.time()
+rules = '# AGENTS.md instructions for /w\\n\\n<INSTRUCTIONS>\\n' + 'rule\\n' * 6000 + '</INSTRUCTIONS>\\n'
+files = '# Files mentioned by the user:\\n\\n' + '## a.js: /a.js\\n' * 2000 + '\\n## My request for Codex:\\n'
+db.execute("create table threads(id, title, first_user_message, updated_at, source)")
+db.execute("create table thread_spawn_edges(parent_thread_id, child_thread_id)")
+for id, text in [('rules', rules + 'Fix it'), ('files', files + 'Fix it' + ' now' * 5000), ('only', rules)]:
+  db.execute("insert into threads values (?,?,?,?,null)", (id, text, text, now))
+for i in range(300):
+  db.execute("insert into thread_spawn_edges values ('rules',?)", (str(i),))
+  db.execute("insert into threads values (?,?,?,?,?)", (str(i), 'Child', '\\uac00' * 50000, now, '{"subagent":{}}'))
+db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
+  const { state, tasks } = await fetchCodexTasks({ homeDir });
+  assert.equal(state, 'ok');
+  const titles = Object.fromEntries(tasks.map(item => [item.rawId, item.title]));
+  assert.equal(titles.rules, 'Fix it');
+  assert.match(titles.files, /^Fix it now/);
+  assert.doesNotMatch(titles.only, /AGENTS|INSTRUCTIONS|rule/);
+  assert.equal(tasks.find(item => item.rawId === 'rules').workers.length, 300);
+});
