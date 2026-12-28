@@ -392,7 +392,6 @@ function renderBoard() {
   const active = getActiveTasks();
   const archived = getArchivedTasks();
   updateHeaderAndKpis(active, archived);
-  renderAgyAvailability();
   const root = document.getElementById('board-root');
 
   if (state.view === 'archive') {
@@ -1011,6 +1010,7 @@ async function submitNewTaskForm() {
   }
   applySnapshot(snap);
   renderBoard();
+  renderAgyAvailability();
   openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === res.run.taskId)?.id || res.run.taskId);
 }
 
@@ -1113,6 +1113,7 @@ langSelect.addEventListener('change', (e) => {
     preserveValue: true,
   });
   renderBoard();
+  renderAgyAvailability();
   renderPermissionOptions(document.getElementById('drawer-permission-mode').value);
   if (state.selectedTaskId) {
     const cur = state.tasks.find((item) => item.id === state.selectedTaskId);
@@ -1169,6 +1170,7 @@ function connectStream() {
     applySnapshot(snap);
     carryPendingNotes();
     renderBoard();
+    renderAgyAvailability();
     refreshDrawer();
   };
   es.onerror = () => {
@@ -1183,6 +1185,7 @@ const loadBoard = () => api('/api/state')
     applySnapshot(snap);
     restoreRequests();
     renderBoard();
+    renderAgyAvailability();
     connectStream();
   })
   .catch((err) => {
