@@ -66,7 +66,7 @@
 | `public/app/common.js` | `t`, 서버 문구 번역, 상태 이름, 이스케이프, 시간 표시, `api`, `trySave`, `showToast` | state | 197줄 |
 | `public/app/controls.js` | 모델·추론 선택과 모델 목록 조회, 이미지 첨부. 상세 창과 새 작업 창이 함께 쓴다 | state, common | 356줄 |
 | `public/app/request.js` | Claude 질문·계획 응답 | state, common | 265줄 |
-| `public/app/drawer.js` | 상세 창, 승인, Git, 권한 선택, 후속 지시, 상세 창 이벤트 | state, common, controls, request | 848줄 |
+| `public/app/drawer.js` | 상세 창, 승인, Git, 권한 선택, 후속 지시, 상세 창 이벤트 | state, common, controls, request | 866줄 |
 | `public/app/board.js` | 상단 수치, 카드, 하위 세션 목록, 보드 보기, 확인·대기 | state, common, request, drawer | 602줄 |
 | `public/app/dialogs.js` | 새 작업 창, Epic 창, 대화 창, 변경 내역 창과 그 이벤트 | state, common, controls, board, drawer | 382줄 |
 | `public/schedule-ui.js` | 예약 봇 창. 위치와 이름을 유지한다 | state, common, controls, drawer, schedule-clock | 371줄 |
@@ -128,13 +128,13 @@
 - 임시 ID 전환을 함수로 묶는 커밋(`carryPendingNotes`, `refreshDrawer`)을 7단계의 옮기는 커밋과 나눴다.
 - 마지막에 `blocking="render"` 커밋을 더했다. 이유는 2장에 있다.
 
-기준 커밋과 비교한 결과다.
+PR #28까지 병합된 `b856ef7`과 비교한 결과다.
 
 | 확인 | 결과 |
 |---|---|
-| DOM 대역에서 화면 상태와 서버 요청 148가지(한국어, 영어) | 단계마다 차이 0건 |
-| Chrome 화면 13개를 1280px와 390px, 라이트와 다크로 찍은 52장 | 픽셀까지 같음 |
-| Chrome에서 같은 조작을 한 뒤 기록 비교(상세 창, 보드와 새 작업, 예약 봇) | 차이 0건 |
+| DOM 대역에서 화면 상태와 서버 요청 152가지(한국어, 영어) | 차이 0건. 단계마다 할 때는 148가지였고 역시 0건 |
+| Chrome 화면 16개를 1280px와 390px, 라이트와 다크로 찍은 64장 | 픽셀까지 같음 |
+| Chrome에서 같은 조작을 한 뒤 기록 비교(상세 창, Codex 잠금 안내, 보드와 새 작업, 예약 봇) | 차이 0건 |
 
 Chrome 조작에는 갱신 중 입력·커서·스크롤 유지, 조합 중인 한글(Chrome 디버깅 명령으로 흉내 냄), 이미지 붙여넣기·끌어 놓기·4장 제한, Tab 순서, 언어·테마 변경, Epic 삭제, 예약 만들기·수정·복제·삭제, 서버 재시작 뒤 재연결이 들어 있다. 폴더·터미널 열기, Worktree 정리, 예약 실행 중지는 보낸 요청만 확인했다.
 
