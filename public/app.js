@@ -471,7 +471,7 @@ async function api(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `HTTP ${res.status}`);
+    throw Object.assign(new Error(err.error || `HTTP ${res.status}`), { code: err.code });
   }
   return res.json();
 }
@@ -497,6 +497,29 @@ function filterTasks(list) {
   });
 }
 
+function describeSourceIssues() {
+  const lines = [];
+  for (const [name, info] of Object.entries(state.adapters || {})) {
+    if (info.state === 'error') {
+      const cause = t(`source_${info.reasonCode || 'db'}`, { reason: info.reason || '' });
+      const kept = info.lastReadAt
+        ? t('source_kept', { ago: formatRelativeTime(info.lastReadAt) })
+        : t('source_none_kept');
+      lines.push(`${t('source_error', { name })} ${cause} ${kept}`);
+    } else if (info.state === 'partial') {
+      if (info.reasonCode) {
+        lines.push(`${t('source_titles', { name })} ${t(`source_${info.reasonCode}`, { reason: info.reason || '' })}`);
+      }
+      if (info.readFailed) lines.push(t('source_files', { name, n: info.readFailed, reason: info.readError }));
+      if (info.unreadable) {
+        const version = info.version ? ` (CLI ${info.version})` : '';
+        lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
+      }
+    }
+  }
+  return lines;
+}
+
 function updateHeaderAndKpis() {
   const active = getActiveTasks();
   const archived = getArchivedTasks();
@@ -520,8 +543,12 @@ function updateHeaderAndKpis() {
   const pillsEl = document.getElementById('adapter-pills');
   pillsEl.innerHTML = Object.entries(state.adapters || {})
     .map(([name, info]) => {
-      const cls = info.available ? 'adapter-pill' : 'adapter-pill off';
-      const label = info.available ? `${name} ${info.count}` : t('adapter_off', { name });
+      const failed = info.state === 'error';
+      const partial = info.state === 'partial';
+      const cls = failed ? 'adapter-pill is-error' : partial ? 'adapter-pill is-partial'
+        : info.available ? 'adapter-pill' : 'adapter-pill off';
+      const label = failed ? `⚠ ${t('adapter_error', { name })}` : partial ? `⚠ ${name} ${info.count}`
+        : info.available ? `${name} ${info.count}` : t('adapter_off', { name });
       return `<span class="${cls}" title="${escapeHtml(info.source || '')}">${label}</span>`;
     })
     .join('');
@@ -574,6 +601,13 @@ function updateHeaderAndKpis() {
     chip.classList.toggle('active', chip.dataset.agent === state.agentFilter);
   });
 
+  // Sources that could not be read, or only partly understood
+  const issues = describeSourceIssues();
+  const sourceBanner = document.getElementById('source-banner');
+  sourceBanner.classList.toggle('hidden', issues.length === 0);
+  const issueHtml = issues.map((line) => `<div>⚠️ ${escapeHtml(line)}</div>`).join('');
+  if (sourceBanner.innerHTML !== issueHtml) sourceBanner.innerHTML = issueHtml;
+
   // Setup banner (auto-detect missing global rules on a new MacBook)
   const setupBanner = document.getElementById('setup-banner');
   const missingAgents = state.setup?.missing || [];
@@ -606,9 +640,15 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   const prLinks = Array.isArray(task.prLinks) ? task.prLinks : [];
 
   // Action sub-badge for attention tasks
+  const isUnreadable = task.status === 'attention' && task.actionType === 'unreadable';
+  const isEstimate = task.status === 'running' && task.statusBasis === 'estimate';
   let actionBadgeHtml = '';
-  if (task.status === 'attention') {
-    if (task.actionType === 'blocked') {
+  if (isEstimate) {
+    actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_estimate')}</span>`;
+  } else if (task.status === 'attention') {
+    if (isUnreadable) {
+      actionBadgeHtml = `<span class="badge badge-unsure">${t(task.readFailed ? 'badge_read_failed' : 'badge_unreadable')}</span>`;
+    } else if (task.actionType === 'blocked') {
       actionBadgeHtml = `<span class="badge badge-blocked">${t('badge_blocked')}</span>`;
     } else if (task.actionType === 'decision') {
       actionBadgeHtml = `<span class="badge badge-decision">${t('badge_decision')}</span>`;
@@ -622,7 +662,11 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   let calloutVariant = 'done';
   let calloutText = task.actionHighlight || task.summary || '-';
 
-  if (task.status === 'attention') {
+  if (isUnreadable) {
+    calloutLabel = t('callout_unreadable');
+    calloutVariant = 'unsure';
+    calloutText = t(task.readFailed ? 'read_failed_text' : 'unreadable_text');
+  } else if (task.status === 'attention') {
     if (task.actionType === 'blocked') {
       calloutLabel = t('callout_blocked');
       calloutVariant = 'blocked';
@@ -669,6 +713,11 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     task.lastUserPrompt.length > 4 &&
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
+  const quietSec = Math.max(0, Math.floor((Date.now() - task.updatedAt) / 1000));
+  const estimateNote = isEstimate
+    ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`
+    : '';
+
   const quickActionsHtml =
     !task.archived && task.status === 'attention'
       ? `<div class="card-footer-actions">
@@ -712,6 +761,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             ${progressHtml}
           </div>
           <p class="callout-text">${escapeHtml(calloutText)}</p>
+          ${estimateNote}
         </div>
       </div>
 
@@ -981,7 +1031,10 @@ function renderDrawerDynamic(task) {
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
-  document.getElementById('drawer-tokens').textContent = task.tokensUsed ? task.tokensUsed.toLocaleString() : '-';
+  document.getElementById('drawer-tokens').innerHTML = task.tokensUsed
+    ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
+      ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
+    : '-';
   document.getElementById('drawer-summary').textContent = task.fullSummary || task.summary || '-';
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
@@ -1037,6 +1090,10 @@ function renderDrawerDynamic(task) {
   formEl.classList.toggle('hidden', !canPrompt);
   unsupportedEl.classList.toggle('hidden', canPrompt);
 
+
+  const confirming = state.externalConfirmId === task.id;
+  document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
+  sendBtn.classList.toggle('hidden', confirming);
 
   const run = task.liveRun;
   if (run) {
@@ -1194,6 +1251,7 @@ function openDrawer(taskId) {
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
+    setExternalConfirm(null);
     document.getElementById('drawer-permission-mode').value =
       task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
     document.getElementById('drawer-prompt-input').value = '';
@@ -1644,8 +1702,15 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
-async function submitFollowUpPrompt() {
+function setExternalConfirm(taskId) {
+  state.externalConfirmId = taskId;
+  document.getElementById('drawer-external').classList.toggle('hidden', !taskId);
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(taskId));
+}
+
+async function submitFollowUpPrompt({ force = false } = {}) {
   if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
@@ -1664,22 +1729,28 @@ async function submitFollowUpPrompt() {
       sendBtn.textContent = '전송';
       return;
     }
-    await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/prompt`, {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         prompt,
+        force,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
         model,
         reasoningEffort,
         images: state.drawerImages.map((img) => img.path),
       }),
     });
-    input.value = '';
-    state.drawerImages = [];
-    renderImageChips('drawerImages', 'drawer-image-list');
+    if (state.selectedTaskId === taskId) {
+      setExternalConfirm(null);
+      input.value = '';
+      state.drawerImages = [];
+      renderImageChips('drawerImages', 'drawer-image-list');
+    }
     showToast('후속 지시를 전송했습니다.');
   } catch (err) {
-    showToast(`전송 실패: ${err.message}`);
+    // The prompt stays in the box, so cancelling loses nothing.
+    if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
+    else showToast(`전송 실패: ${err.message}`);
     sendBtn.disabled = false;
     sendBtn.textContent = '전송';
   }
@@ -1689,6 +1760,9 @@ document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => 
   e.preventDefault();
   submitFollowUpPrompt();
 });
+
+document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
+document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {

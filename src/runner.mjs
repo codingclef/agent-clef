@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { isSafeModelId, modelCatalog } from './models.mjs';
 import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
 
@@ -69,6 +69,29 @@ export function observeTranscript(task) {
   if (!s) return;
   s.file = task[Symbol.for('clef.transcript')];
   if (!s.turn && s.file && s.stamp === undefined) s.stamp = transcriptStamp(s.file);
+}
+
+/** True when every listed process was started by this dashboard. */
+export function ownsProcesses(taskId, pids = []) {
+  const own = new Set([...pool.sessions].map(s => s.child.pid));
+  for (const record of runs.values()) if (record.child) own.add(record.child.pid);
+  if (pids.length > 0 && pids.every(pid => own.has(pid))) return true;
+  if (!pids.length || !(pool.find(taskId) || runs.get(taskId)?.child)) return false;
+  // An npm launcher can put its own process in front of the one the CLI reports. Each CLI is
+  // started as the leader of its own process group, so the group tells whose process it is.
+  if (process.platform === 'win32') return pids.length === 1;
+  return pids.every(pid => own.has(pid) || own.has(processGroup(pid)));
+}
+
+function processGroup(pid) {
+  try {
+    return Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', timeout: 1000 }));
+  } catch { return null; }
+}
+
+/** A resident CLI sends its approval requests here, so other signals about them are redundant. */
+export function hasResident(taskId) {
+  return Boolean(pool.find(taskId));
 }
 
 export function shutdown() {
