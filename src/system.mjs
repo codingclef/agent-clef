@@ -12,12 +12,13 @@ export function isManagedWorktree(cwd, baseDir = MANAGED_WORKTREES_DIR) {
 }
 
 export function isAllowedLocalRequest({ method = 'GET', host = '', origin = '', port = 4173 }) {
+  // Reads expose transcripts and diffs, so DNS rebinding must be blocked for every method.
+  const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
+  if (Number(port) === 80) allowedHosts.add('localhost').add('127.0.0.1');
+  if (!allowedHosts.has(String(host || '').trim().toLowerCase())) return false;
+
   const m = String(method).toUpperCase();
   if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return true;
-
-  const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
-  const cleanHost = String(host || '').trim().toLowerCase();
-  if (cleanHost && !allowedHosts.has(cleanHost)) return false;
 
   const cleanOrigin = String(origin || '').trim().toLowerCase();
   if (!cleanOrigin) return true; // Local CLI callers (e.g. clef-hook.mjs) do not send Origin

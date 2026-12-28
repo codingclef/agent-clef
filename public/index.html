@@ -18,6 +18,9 @@
           <div>
             <div class="brand-title-row">
               <h1 class="brand-title">AgentClef</h1>
+              <button id="btn-version" type="button" class="version-pill" aria-haspopup="dialog">
+                <span id="version-number" class="mono"></span><span class="version-more" data-i18n="version_details">상세</span>
+              </button>
               <span id="live-pill" class="live-pill"><span class="dot"></span><span data-i18n="live">실시간</span></span>
             </div>
             <div class="brand-sub-row">
@@ -100,6 +103,8 @@
       </div>
     </section>
 
+    <div id="source-banner" class="source-banner hidden" role="status"></div>
+
     <div id="setup-banner" class="setup-banner hidden">
       <span id="setup-banner-text"></span>
       <div class="setup-banner-actions">
@@ -123,7 +128,7 @@
       <div class="drawer-title-wrap">
         <div id="drawer-badges" class="badge-row"></div>
         <div id="drawer-title-view" class="drawer-title-row">
-          <h2 id="drawer-title" class="drawer-title">
+          <h2 id="drawer-title" class="drawer-title" tabindex="-1">
             <span id="drawer-title-text"></span><button type="button" id="btn-edit-title" class="btn-edit-title" title="제목 별칭 수정" aria-label="제목 수정">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 20h9"></path>
@@ -162,6 +167,8 @@
         <button type="button" id="btn-approval-jump" class="btn btn-primary btn-sm">▶ 이동해 승인</button>
       </div>
 
+      <form id="request-panel" class="request-panel hidden" aria-labelledby="request-title"></form>
+
       <div class="meta-grid">
         <div class="meta-box">
           <div class="meta-label" data-i18n="meta_elapsed">소요 시간</div>
@@ -172,7 +179,7 @@
           <div id="drawer-updated" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
-          <div class="meta-label" data-i18n="meta_tokens">토큰 사용량</div>
+          <div class="meta-label" data-i18n="meta_tokens">누적 토큰</div>
           <div id="drawer-tokens" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
@@ -279,7 +286,16 @@
               <option value="readonly" data-i18n="perm_short_readonly">권한: 읽기 전용</option>
             </select>
           </div>
-          <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
+          <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="사용할 모델 ID 입력" />
+          <div id="drawer-model-note" class="model-note hidden" aria-live="polite"></div>
+          <div id="drawer-external" class="external-box hidden" role="alert">
+            <strong data-i18n="external_title">⚠️ 다른 곳에서 실행 중인 세션입니다</strong>
+            <div data-i18n="external_desc">지금 보내면 두 프로세스가 같은 세션에 동시에 기록합니다. 터미널이나 앱의 작업이 끝난 뒤 보내는 것이 안전합니다.</div>
+            <div class="external-actions">
+              <button type="button" id="btn-external-cancel" class="btn btn-ghost btn-sm" data-i18n="btn_cancel">취소</button>
+              <button type="button" id="btn-external-send" class="btn btn-danger btn-sm" data-i18n="btn_send_anyway">그래도 전송</button>
+            </div>
+          </div>
           <div class="prompt-actions">
             <div class="prompt-tools">
               <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image_short">📎 이미지</button>
@@ -321,12 +337,13 @@
         <div class="drawer-section">
           <label class="field-label" for="new-task-model" data-i18n="label_model">모델</label>
           <select id="new-task-model" class="select-input"></select>
-          <input id="new-task-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
+          <input id="new-task-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="사용할 모델 ID 입력" />
         </div>
         <div class="drawer-section">
           <label class="field-label" for="new-task-effort" data-i18n="label_effort">추론 레벨</label>
           <select id="new-task-effort" class="select-input"></select>
         </div>
+        <div id="new-task-model-note" class="model-note" aria-live="polite"></div>
       </div>
 
       <div class="drawer-section">
@@ -409,9 +426,21 @@
     </form>
   </div>
 
+  <!-- Release Notes Modal -->
+  <div id="version-backdrop" class="backdrop hidden"></div>
+  <div id="version-modal" class="modal modal-lg hidden" role="dialog" aria-modal="true" aria-labelledby="version-title">
+    <div class="modal-header">
+      <h2 id="version-title" data-i18n="modal_version_title">변경 내역</h2>
+      <button id="btn-close-version" type="button" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <div id="release-list" class="modal-body release-body" tabindex="0" role="region" aria-labelledby="version-title"></div>
+  </div>
+
   <dialog id="schedules" class="schedule-pane" aria-labelledby="schedule-heading"></dialog>
   <script type="module" src="/schedule-ui.js"></script>
+
   <script src="/i18n.js"></script>
+  <script src="/changelog.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

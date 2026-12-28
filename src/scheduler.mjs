@@ -248,6 +248,8 @@ export class Scheduler {
   async prepare(ctx) {
     const {job:j,run:r}=ctx;
     this.guard(ctx);
+    // An updated model list may no longer accept the saved choice. Find out before any checkout.
+    validate(j);
     const policy=await this.ops.launchPolicy(j,r);
     this.guard(ctx);
     ctx.policy=policy;
@@ -391,7 +393,8 @@ export function publicTask(task, hideContent=false) {
   if (hideContent) task={...task,title:task.agent+' · '+task.id};
   else if (!task.scheduleRunId) return task;
   const safe=pick(task,['id','rawId','agent','title','repo','branch','cwd','createdAt','updatedAt','status',
-    'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree']);
+    'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree',
+    'interactive','externalActive','statusBasis','readFailed']);
   const live=task.liveRun;
   return {...safe,summary:task.title,actionHighlight:'',logs:[],recentTurns:[],prLinks:[],
     liveRun:live?pick(live,['status','startedAt','endedAt','temporaryId','scheduleRunId','permissionMode','model','reasoningEffort']):null};

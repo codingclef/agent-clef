@@ -2,28 +2,47 @@ import { fetchCodexTasks } from './codex.mjs';
 import { fetchClaudeTasks } from './claude.mjs';
 import { fetchAntigravityTasks } from './antigravity.mjs';
 
-export async function collectAllTasks(store) {
-  const lookbackDays = store.settings?.lookbackDays || 14;
+const lastGood = new Map(); // agent -> { at, tasks }
 
+// One source must not take the others down, and a failed read must not make its cards vanish.
+async function collect(agent, fetchTasks, options) {
+  let result;
+  try {
+    result = await fetchTasks(options);
+  } catch (err) {
+    result = { available: false, state: 'error', reasonCode: 'db', reason: err.message, tasks: [] };
+  }
+  if (result.state === 'error') {
+    const good = lastGood.get(agent);
+    return { ...result, tasks: good?.tasks || [], lastReadAt: good?.at || null };
+  }
+  lastGood.set(agent, { at: Date.now(), tasks: result.tasks });
+  return result;
+}
+
+function describeAdapter(a) {
+  return {
+    available: a.available, count: a.tasks.length, source: a.source || a.reason,
+    state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
+    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
+    readFailed: a.readFailed || 0, readError: a.readError || '', version: a.version || '',
+  };
+}
+
+/** Tasks as their sources report them. Add the user's own data with applyTaskMeta. */
+export async function collectAllTasks({ lookbackDays = 14 } = {}) {
   const [codex, claude, antigravity] = await Promise.all([
-    fetchCodexTasks({ lookbackDays }),
-    fetchClaudeTasks({ lookbackDays }),
-    fetchAntigravityTasks({ lookbackDays }),
+    collect('Codex', fetchCodexTasks, { lookbackDays }),
+    collect('Claude', fetchClaudeTasks, { lookbackDays }),
+    collect('Gemini', fetchAntigravityTasks, { lookbackDays }),
   ]);
 
-  const rawTasks = [...codex.tasks, ...claude.tasks, ...antigravity.tasks];
-
-  const merged = rawTasks.map(task => applyTaskMeta(task, store));
-
-  // Sort by most recently updated first
-  merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
   return {
-    tasks: merged,
+    tasks: [...codex.tasks, ...claude.tasks, ...antigravity.tasks],
     adapters: {
-      Codex: { available: codex.available, count: codex.tasks.length, source: codex.source || codex.reason },
-      Claude: { available: claude.available, count: claude.tasks.length, source: claude.source || claude.reason },
-      Gemini: { available: antigravity.available, count: antigravity.tasks.length, source: antigravity.source || antigravity.reason },
+      Codex: describeAdapter(codex),
+      Claude: describeAdapter(claude),
+      Gemini: describeAdapter(antigravity),
     },
   };
 }
@@ -55,6 +74,7 @@ export function applyTaskMeta(task, store) {
     status: effectiveStatus,
     actionType: effectiveActionType,
     statusOverride: rawOverride,
+    statusBasis: rawOverride ? null : task.statusBasis || null,
     acknowledgedAt,
     epicId: meta.epicId || null,
     archived,

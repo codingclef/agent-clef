@@ -9,11 +9,12 @@ import { PassThrough } from 'node:stream';
 import { spawn, execFileSync } from 'node:child_process';
 import { setImmediate as flush, setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { Scheduler, scheduleApi } from '../src/scheduler.mjs';
+import { Scheduler, scheduleApi, publicTask } from '../src/scheduler.mjs';
 import { ScheduleStore, withFileLock } from '../src/schedule-store.mjs';
 import { claudeArgs, codexArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
 import { claudeTransport } from '../src/transports.mjs';
 import { SessionManager } from '../src/session-manager.mjs';
+import { modelCatalog } from '../src/models.mjs';
 
 const minute=60000, day=86400000, base=Date.UTC(2027,0,1,8,59);
 const token='11111111-1111-4111-8111-111111111111';
@@ -68,7 +69,9 @@ test('a scheduled Claude run is refused every tool except a write inside its fol
   const use=(tool_name,input)=>transport.receive({type:'control_request',request_id:'1',request:{subtype:'can_use_tool',tool_name,input}});
   use('Bash',{command:'x'});use('Read',{file_path:'/etc/hosts'});
   use('Write',{file_path:'/etc/hosts'});use('Write',{file_path:path.join(cwd,'.git','config')});
-  assert.deepEqual(writes.map(m=>m.response.response.behavior),['deny','deny','deny','deny']);
+  // Questions and plans would otherwise wait for an answer nobody is there to give.
+  use('AskUserQuestion',{questions:[]});use('ExitPlanMode',{plan:'x'});
+  assert.deepEqual(writes.map(m=>m.response.response.message),Array(6).fill('Outside scheduled permissions'));
   assert.equal(asked.length,0);
   use('Write',{file_path:path.join(cwd,'ok.txt')});
   assert.equal(asked.length,1);
@@ -156,6 +159,37 @@ test('store.json changes wait for another writer',async t=>{
     spawn(process.execPath,['--input-type=module','-e',code,name],{cwd:root,stdio:'inherit'})
       .on('close',code=>code?reject(new Error('exit '+code)):resolve()))));
   assert.equal(Object.keys(JSON.parse(fs.readFileSync(path.join(root,'data/store.json'))).taskMeta).length,80);
+});
+
+test('a damaged store.json is not restored over another writer',async t=>{
+  const root=temp(t);
+  for (const d of ['src','public']) fs.cpSync(fileURLToPath(new URL('../'+d,import.meta.url)),path.join(root,d),{recursive:true});
+  const store=await import(path.join(root,'src/store.mjs'));
+  store.createEpic({name:'kept'});
+  const file=path.join(root,'data/store.json'), pid=await other(t);
+  fs.writeFileSync(file,'bad');
+  fs.writeFileSync(file+'.lock',JSON.stringify({pid,token}));
+  assert.throws(()=>store.loadStore(),/busy/);
+  assert.equal(fs.readFileSync(file,'utf8'),'bad');
+  fs.unlinkSync(file+'.lock');
+  assert.equal(store.loadStore().epics[0].name,'kept');
+});
+
+test('a model choice that is no longer valid fails before a checkout and keeps the schedule',async t=>{
+  let trees=0;
+  const {s,tick}=setup(t,{worktree:()=>{trees++;}});
+  s.open();await s.edit('create',null,{...job,agent:'Claude',mode:'edit',reasoningEffort:'high'});
+  modelCatalog.entries.set('Claude',{result:{status:'ok',models:[{value:'a',efforts:['low']}],defaultEfforts:['low']}});
+  t.after(()=>modelCatalog.entries.delete('Claude'));
+  await tick(base+minute);
+  assert.deepEqual([s.db.runs[0].reason,trees,s.db.jobs[0].enabled],['invalid',0,true]);
+});
+
+test('the shared snapshot keeps status details but not the content of a scheduled Task',()=>{
+  const shown=publicTask({id:'claude:1',scheduleRunId:'r',title:'Name',interactive:true,externalActive:false,statusBasis:'estimate',
+    fullSummary:'PRIVATE',lastUserPrompt:'PRIVATE',logs:['PRIVATE'],liveRun:{status:'running',prompt:'PRIVATE',answered:['PRIVATE']}});
+  assert.deepEqual([shown.interactive,shown.externalActive,shown.statusBasis],[true,false,'estimate']);
+  assert.doesNotMatch(JSON.stringify(shown),/PRIVATE/);
 });
 
 test('a waiting server takes over after the owner stops',async t=>{

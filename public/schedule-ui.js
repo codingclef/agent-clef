@@ -174,10 +174,20 @@ function preview() {
     (times.length?esc(times.map(ts=>date(ts,j.zone)).join(' · ')):status('past'))+
     (edit?hint(editWarning()):'')+hint(note)+(unavailable?'<span class="warn">'+word(cap?.reason||(!env.capacity?'capacity':'unsupported'))+'</span>':'');
 }
-function modelOptions(j={}) {
-  const agent=el('agent').value;
-  info('models').innerHTML=AGENT_MODEL_OPTIONS[agent].map(m=>option(m.value,m.label)).join('');
-  el('reasoningEffort').innerHTML=option('',t('opt_cli_default'))+AGENT_EFFORT_OPTIONS[agent].map(m=>option(m.value,m.label,m.value===j.reasoningEffort)).join('');
+let effortNotice='';
+function modelOptions(wanted=el('reasoningEffort').value) {
+  const agent=el('agent').value,model=el('model').value.trim();
+  const {models}=getModelCatalog(agent);
+  const listed=models.length?models:FALLBACK_MODELS[agent];
+  info('models').innerHTML=listed.map(m=>option(m.value,m.label)).join('');
+  const efforts=getModelEfforts(agent,model,wanted);
+  const kept=!wanted||efforts.includes(wanted);
+  el('reasoningEffort').innerHTML=option('',t('opt_cli_default'),!kept||!wanted)+
+    efforts.map(e=>option(e,effortLabel(e),e===wanted)).join('');
+  // Say so when the saved or chosen effort had to be dropped.
+  const notice=pane.querySelector('.notice');
+  if(!kept) notice.textContent=effortNotice=t(efforts.length?'model_note_effort_reset':'model_note_no_effort',
+    {model:findListedModel(models,model)?.label||model||t('opt_cli_default'),effort:effortLabel(wanted)});
 }
 async function projectCheck() {
   const cwd=el('cwd').value.trim();
@@ -228,7 +238,8 @@ async function editor(id,duplicate=false) {
         '<button class="btn btn-primary" type="submit">'+word('save')+'</button>'))
   ].join('');
   display(original.id?tr('예약 수정','Edit schedule','予約を編集'):word('new'),'<form id="schedule-form">'+form+'</form>',true);
-  modelOptions(j); preview();
+  modelOptions(j.reasoningEffort||''); preview();
+  loadModelCatalog(el('agent').value);
   if(cwd) await projectCheck();
 }
 async function submit() {
@@ -306,17 +317,23 @@ pane.addEventListener('click',e=>{
 pane.addEventListener('submit',e=>{e.preventDefault();guard(submit);});
 pane.addEventListener('input',e=>{
   if(!info('form'))return;
-  if(e.target.name==='agent') {el('model').value='';modelOptions();el('mode').value='readonly';}
+  if(e.target.name==='agent') {el('model').value='';modelOptions('');el('mode').value='readonly';loadModelCatalog(e.target.value);}
   if(e.target.name==='cwd') {projectInfo=null;info('branch').textContent='';}
   preview();
 });
 pane.addEventListener('change',e=>{
   if(e.target.name==='cwd')projectCheck();
+  if(['model','reasoningEffort'].includes(e.target.name)) {
+    const notice=pane.querySelector('.notice');
+    if(notice.textContent===effortNotice)notice.textContent='';
+    if(e.target.name==='model')modelOptions();
+  }
   if(e.target.name==='filter'){filter=e.target.value;offset=0;guard(refresh);}
 });
 pane.addEventListener('cancel',e=>{
   if(pane.classList.contains('editor')) {e.preventDefault();guard(refresh);}
 });
+document.addEventListener('modelcatalog',()=>{if(info('form'))modelOptions();});
 pane.addEventListener('close',()=>{epoch++;pane.replaceChildren();});
 setInterval(()=>{
   if(pane.open && !pane.classList.contains('editor') && !pane.querySelector('.notice')?.textContent &&

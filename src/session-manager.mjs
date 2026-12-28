@@ -10,6 +10,10 @@ export function conflict(message) {
   return Object.assign(new Error(message), { statusCode: 409 });
 }
 
+function sessionKey(spec) {
+  return JSON.stringify([spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
+}
+
 export class SessionManager {
   sessions = new Set();
   closing = false;
@@ -36,7 +40,7 @@ export class SessionManager {
   async run(turn) {
     const { spec } = turn;
     if (spec.schedule && (this.sessions.size >= this.max || this.find(spec.id))) throw conflict('capacity');
-    const key = JSON.stringify([spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
+    const key = sessionKey(spec);
     let s = this.find(spec.id);
     if (s?.turn) throw conflict('이미 실행 중입니다.');
     if (s && (s.key !== key || s.retiring || s.dirty || s.child.exitCode != null || s.child.signalCode)) {
@@ -135,6 +139,18 @@ export class SessionManager {
         s.approvals.set(id, { view, reply, cancel });
         this.publish(s);
       },
+      permissionMode: () => s.turn.spec.permissionMode,
+      // Plans and questions grant nothing by themselves, so read-only turns relay them too.
+      interact: (id, content, resolve, reply) => {
+        if (id == null || s.turn.stopped() || s.approvals.has(id)) throw new Error('요청을 처리할 수 없습니다.');
+        clearTimeout(s.initTimer);
+        s.approvals.set(id, { view: { ...content, token: randomUUID(), cwd: spec.cwd }, resolve, reply });
+        this.publish(s);
+      },
+      keepPlan: () => {
+        // The CLI stays in plan mode; only a read-only session may reuse it.
+        if (s.turn.spec.permissionMode !== 'readonly') s.dirty = true;
+      },
       clear: id => { if (s.approvals.delete(id)) this.publish(s); },
     };
     s.transport = claude ? claudeTransport(io) : codexTransport(io);
@@ -152,15 +168,24 @@ export class SessionManager {
     s.turn?.approval(s.approvals.values().next().value?.view || null);
   }
 
-  answer(s, token, allow) {
+  answer(s, token, answer) {
     const first = s?.approvals.entries().next().value;
-    if (!first || first[1].view.token !== token || typeof allow !== 'boolean' ||
-        s.retiring || s.turn.stopped()) throw conflict('만료되었거나 처리된 요청입니다.');
+    if (!first || first[1].view.token !== token ||
+        (!first[1].resolve && typeof answer !== 'boolean') || s.retiring || s.turn.stopped()) throw conflict('만료되었거나 처리된 요청입니다.');
+    // An invalid answer throws here, leaving the request open for another try.
+    const outcome = first[1].resolve ? first[1].resolve(answer) : answer;
     s.approvals.delete(first[0]);
-    try { first[1].reply(allow); } catch (err) {
+    try { first[1].reply(outcome); } catch (err) {
       this.retire(s, err.message);
-      throw err;
+      throw conflict('CLI 연결이 끊겨 답변을 전달하지 못했습니다.');
     }
+    if (outcome.permissionMode) {
+      s.turn.spec.permissionMode = outcome.permissionMode;
+      // The process leaves plan mode for good, so a later read-only turn must not reuse it.
+      s.key = sessionKey(s.turn.spec);
+      s.turn.permission(outcome.permissionMode);
+    }
+    s.turn.answered?.(token);
     this.publish(s);
   }
 

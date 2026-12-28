@@ -1,4 +1,5 @@
 const I18N = window.AGENTCLEF_I18N || { ko: {} };
+const CHANGELOG = window.AGENTCLEF_CHANGELOG;
 
 function t(key, vars = {}) {
   const dict = I18N[state.lang] || I18N.ko || {};
@@ -30,40 +31,164 @@ function applyStaticTranslations() {
     const key = el.dataset.i18nPlaceholder;
     if (key) el.placeholder = t(key);
   });
+  renderReleases();
 }
 
 const EPIC_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#a855f7', '#ec4899'];
 
-const AGENT_MODEL_OPTIONS = {
-  Codex: [
-    { value: 'gpt-5.4', label: 'gpt-5.4' },
-    { value: 'gpt-5.4-mini', label: 'gpt-5.4-mini' },
-    { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
-    { value: 'gpt-5.2-codex', label: 'gpt-5.2-codex' },
-    { value: 'o3', label: 'o3' },
-  ],
+// Shown only while the installed CLI has not reported its own list.
+const FALLBACK_MODELS = {
+  Codex: [],
   Claude: [
-    { value: 'sonnet', label: 'Sonnet', longLabel: 'Sonnet (최신)' },
-    { value: 'opus', label: 'Opus', longLabel: 'Opus (최신)' },
-    { value: 'haiku', label: 'Haiku', longLabel: 'Haiku (최신)' },
+    { value: 'opus', label: 'Opus' },
+    { value: 'sonnet', label: 'Sonnet' },
+    { value: 'haiku', label: 'Haiku' },
   ],
 };
+const FALLBACK_EFFORTS = {
+  Codex: ['low', 'medium', 'high', 'xhigh'],
+  Claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+};
+const MODEL_PANELS = {
+  'new-task-model': { customInputId: 'new-task-model-custom', effortSelectId: 'new-task-effort', compact: false },
+  'drawer-model': { customInputId: 'drawer-model-custom', effortSelectId: 'drawer-effort', compact: true },
+};
+const modelCatalogs = {};
 
-const AGENT_EFFORT_OPTIONS = {
-  Codex: [
-    { value: 'low', label: 'Low' },
-    { value: 'medium', label: 'Medium' },
-    { value: 'high', label: 'High' },
-    { value: 'xhigh', label: 'xhigh', longLabel: 'Extra High (xhigh)' },
-  ],
-  Claude: [
-    { value: 'low', label: 'Low' },
-    { value: 'medium', label: 'Medium' },
-    { value: 'high', label: 'High' },
-    { value: 'xhigh', label: 'xhigh', longLabel: 'Extra High (xhigh)' },
-    { value: 'max', label: 'Max' },
-  ],
-};
+function getModelCatalog(agent) {
+  return modelCatalogs[agent] || { status: 'loading', models: [], defaultEfforts: [] };
+}
+
+// An alias and the full ID it stands for describe the same model.
+function findListedModel(models, id) {
+  return models.find((m) => m.value === id) || models.find((m) => m.detail === id);
+}
+
+function getModelPanelTask(modelSelectId) {
+  return modelSelectId === 'drawer-model' ? state.tasks.find((x) => x.id === state.selectedTaskId) : null;
+}
+
+function getModelPanelAgent(modelSelectId) {
+  return modelSelectId === 'drawer-model' ? getModelPanelTask(modelSelectId)?.agent : state.newTaskAgent;
+}
+
+async function loadModelCatalog(agent, { refresh = false } = {}) {
+  if (!FALLBACK_MODELS[agent]) return;
+  const before = getModelCatalog(agent);
+  if (before.busy) return;
+  modelCatalogs[agent] = { ...before, busy: true };
+  if (refresh) renderModelNotes(agent);
+  let next;
+  try {
+    next = await api(`/api/models?agent=${agent}`, refresh ? { method: 'POST' } : {});
+  } catch {
+    next = { ...before, status: 'error' };
+  }
+  modelCatalogs[agent] = next;
+  document.dispatchEvent(new Event('modelcatalog')); // schedule-ui.js shows the same list
+  const unchanged = JSON.stringify([before.status, before.models]) === JSON.stringify([next.status, next.models]);
+  if (unchanged) return renderModelNotes(agent);
+  for (const [modelSelectId, panel] of Object.entries(MODEL_PANELS)) {
+    if (getModelPanelAgent(modelSelectId) === agent) {
+      populateAgentModelControls({ agent, modelSelectId, ...panel, preserveValue: true });
+    }
+  }
+}
+
+function getModelEfforts(agent, model, wanted) {
+  const { models, defaultEfforts } = getModelCatalog(agent);
+  if (!models.length) {
+    // Nothing to check against yet, so an earlier choice must survive.
+    return [...new Set([...(FALLBACK_EFFORTS[agent] || []), ...(wanted ? [wanted] : [])])];
+  }
+  if (!model) return defaultEfforts;
+  return findListedModel(models, model)?.efforts || [...new Set(models.flatMap((m) => m.efforts))];
+}
+
+function effortLabel(effort) {
+  return effort === 'xhigh' ? 'Extra High (xhigh)' : effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
+// Returns a warning when the wanted effort had to be dropped.
+function renderEffortOptions({ agent, model, effortSelect, compact, wanted }) {
+  const efforts = getModelEfforts(agent, model, wanted);
+  const known = findListedModel(getModelCatalog(agent).models, model);
+  const prefix = compact ? `${t('effort_short_prefix')}: ` : '';
+  effortSelect.innerHTML = [
+    `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
+    ...efforts.map((e) => {
+      const text = compact && e === 'xhigh' ? e : effortLabel(e);
+      const mark = !compact && known?.defaultEffort === e ? ` · ${t('effort_model_default')}` : '';
+      return `<option value="${escapeHtml(e)}">${escapeHtml(prefix + text + mark)}</option>`;
+    }),
+  ].join('');
+  effortSelect.disabled = !efforts.length;
+  const ok = !wanted || efforts.includes(wanted);
+  effortSelect.value = ok ? wanted : '';
+  if (ok) return null;
+  return { key: efforts.length ? 'model_note_effort_reset' : 'model_note_no_effort',
+    model: known?.label || model, effort: effortLabel(wanted) };
+}
+
+function renderModelNote(modelSelectId, warning = null) {
+  const el = document.getElementById(`${modelSelectId}-note`);
+  if (!el) return;
+  const agent = getModelPanelAgent(modelSelectId);
+  const { status, models, busy } = getModelCatalog(agent);
+  const { compact, customInputId } = MODEL_PANELS[modelSelectId];
+  el.modelWarning = warning;
+
+  const lines = [];
+  if (warning) {
+    const text = t(warning.key, { model: warning.model || t('opt_cli_default'), effort: warning.effort });
+    lines.push(`<div class="model-note-warn">${escapeHtml(text)}</div>`);
+  }
+  const model = readModelControlValue(modelSelectId, customInputId);
+  if (status === 'ok' && model && model === getModelPanelTask(modelSelectId)?.liveRun?.model &&
+      !findListedModel(models, model)) {
+    lines.push(`<div class="model-note-warn">${escapeHtml(t('model_note_previous_missing', { model }))}</div>`);
+  }
+  if (FALLBACK_MODELS[agent]) {
+    let text = '';
+    let action = 'model_note_retry';
+    const failed = status === 'error' && !(busy && !models.length);
+    if (status !== 'ok' && !failed) text = t('model_note_loading');
+    else if (failed) {
+      text = t(models.length ? 'model_note_stale' : FALLBACK_MODELS[agent].length ? 'model_note_failed_alias' : 'model_note_failed');
+    } else if (!compact) {
+      text = t('model_note_source', { agent, count: models.length });
+      action = 'model_note_refresh';
+    }
+    const button = status === 'loading' ? ''
+      : ` <button type="button" class="model-note-btn"${busy ? ' aria-disabled="true"' : ''}>${escapeHtml(t(action))}</button>`;
+    if (text) lines.push(`<div${failed ? ' class="model-note-warn"' : ''}>${escapeHtml(text)}${button}</div>`);
+  }
+  el.onclick = (e) => { if (e.target.closest('button')) loadModelCatalog(agent, { refresh: true }); };
+  // Rewriting identical text would drop focus and repeat it to screen readers.
+  const html = lines.join('');
+  if (el.modelNoteHtml === html) return;
+  const focused = el.contains(document.activeElement);
+  el.innerHTML = el.modelNoteHtml = html;
+  el.classList.toggle('hidden', !html);
+  if (focused) el.querySelector('button')?.focus();
+}
+
+function renderModelNotes(agent) {
+  for (const id of Object.keys(MODEL_PANELS)) {
+    if (getModelPanelAgent(id) === agent) renderModelNote(id, document.getElementById(`${id}-note`)?.modelWarning);
+  }
+}
+
+function handleModelChange(modelSelectId) {
+  const { effortSelectId, compact, customInputId } = MODEL_PANELS[modelSelectId];
+  const effortSelect = document.getElementById(effortSelectId);
+  const model = readModelControlValue(modelSelectId, customInputId) ||
+    (document.getElementById(modelSelectId).value === '__custom__' ? '__custom__' : '');
+  const warning = renderEffortOptions({
+    agent: getModelPanelAgent(modelSelectId), model, effortSelect, compact, wanted: effortSelect.value,
+  });
+  renderModelNote(modelSelectId, warning);
+}
 
 function populateAgentModelControls({
   agent,
@@ -74,7 +199,6 @@ function populateAgentModelControls({
   preserveValue = false,
   previousRun,
 }) {
-  const safeAgent = agent;
   const modelSelect = document.getElementById(modelSelectId);
   const customInput = document.getElementById(customInputId);
   const effortSelect = document.getElementById(effortSelectId);
@@ -82,48 +206,42 @@ function populateAgentModelControls({
   if (modelSelectId === 'new-task-model') {
     if (!preserveValue) document.getElementById('new-task-permission').value = 'default';
   }
+  if (!preserveValue) loadModelCatalog(agent);
 
-  const prevModel = preserveValue ? modelSelect.value : previousRun?.model || '';
+  const typing = preserveValue && modelSelect.value === '__custom__' &&
+    (!customInput.value.trim() || document.activeElement === customInput);
+  const prevModel = preserveValue ? readModelControlValue(modelSelectId, customInputId) : previousRun?.model || '';
   const prevEffort = preserveValue ? effortSelect.value : previousRun?.reasoningEffort || '';
 
-  const models = AGENT_MODEL_OPTIONS[safeAgent] || [];
-  const efforts = AGENT_EFFORT_OPTIONS[safeAgent] || [];
+  const { status, models: listed } = getModelCatalog(agent);
+  const models = [...(listed.length ? listed : FALLBACK_MODELS[agent] || [])];
+  // Until the list arrives we cannot say the earlier model is missing from it.
+  if (status === 'loading' && prevModel && !typing && !models.some((m) => m.value === prevModel)) {
+    models.push({ value: prevModel, label: prevModel });
+  }
 
-  const modelPrefix = t('model_short_prefix');
-  const effortPrefix = t('effort_short_prefix');
-  const defaultLabel = compact ? `${modelPrefix}: ${t('short_default')}` : t('opt_cli_default');
-  const effortDefaultLabel = compact ? `${effortPrefix}: ${t('short_default')}` : t('opt_cli_default');
-
+  const prefix = compact ? `${t('model_short_prefix')}: ` : '';
   modelSelect.innerHTML = [
-    `<option value="">${escapeHtml(defaultLabel)}</option>`,
+    `<option value="">${escapeHtml(compact ? prefix + t('short_default') : t('opt_cli_default'))}</option>`,
     ...models.map((m) => {
-      const text = compact
-        ? `${modelPrefix}: ${m.label}`
-        : (state.lang === 'ko' && m.longLabel ? m.longLabel : m.label);
+      const text = prefix + m.label + (!compact && m.detail ? ` · ${m.detail}` : '');
       return `<option value="${escapeHtml(m.value)}">${escapeHtml(text)}</option>`;
     }),
     `<option value="__custom__">${escapeHtml(t('opt_custom_model'))}</option>`,
   ].join('');
 
-  effortSelect.innerHTML = [
-    `<option value="">${escapeHtml(effortDefaultLabel)}</option>`,
-    ...efforts.map((ef) => {
-      const text = compact ? `${effortPrefix}: ${ef.label}` : (ef.longLabel || ef.label);
-      return `<option value="${escapeHtml(ef.value)}">${escapeHtml(text)}</option>`;
-    }),
-  ].join('');
-
-  const validModelValues = new Set(['', '__custom__', ...models.map((m) => m.value)]);
-  modelSelect.value = validModelValues.has(prevModel) ? prevModel : '__custom__';
-
-  const validEffortValues = new Set(['', ...efforts.map((ef) => ef.value)]);
-  effortSelect.value = validEffortValues.has(prevEffort) ? prevEffort : '';
-
+  const custom = typing || (prevModel && !models.some((m) => m.value === prevModel));
+  modelSelect.value = custom ? '__custom__' : prevModel;
   if (customInput) {
-    const showCustom = modelSelect.value === '__custom__';
-    customInput.classList.toggle('hidden', !showCustom);
-    if (!preserveValue) customInput.value = showCustom ? prevModel : '';
+    customInput.classList.toggle('hidden', !custom);
+    if (!typing) customInput.value = custom ? prevModel : '';
   }
+
+  const warning = renderEffortOptions({
+    agent, model: prevModel || (custom ? '__custom__' : ''), effortSelect, compact, wanted: prevEffort,
+  });
+  const shown = document.getElementById(`${modelSelectId}-note`)?.modelWarning;
+  renderModelNote(modelSelectId, warning || (preserveValue ? shown : null));
 }
 
 function readModelControlValue(selectId, customInputId) {
@@ -357,7 +475,7 @@ async function api(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `HTTP ${res.status}`);
+    throw Object.assign(new Error(err.error || `HTTP ${res.status}`), { code: err.code });
   }
   return res.json();
 }
@@ -383,6 +501,29 @@ function filterTasks(list) {
   });
 }
 
+function describeSourceIssues() {
+  const lines = [];
+  for (const [name, info] of Object.entries(state.adapters || {})) {
+    if (info.state === 'error') {
+      const cause = t(`source_${info.reasonCode || 'db'}`, { reason: info.reason || '' });
+      const kept = info.lastReadAt
+        ? t('source_kept', { ago: formatRelativeTime(info.lastReadAt) })
+        : t('source_none_kept');
+      lines.push(`${t('source_error', { name })} ${cause} ${kept}`);
+    } else if (info.state === 'partial') {
+      if (info.reasonCode) {
+        lines.push(`${t('source_titles', { name })} ${t(`source_${info.reasonCode}`, { reason: info.reason || '' })}`);
+      }
+      if (info.readFailed) lines.push(t('source_files', { name, n: info.readFailed, reason: info.readError }));
+      if (info.unreadable) {
+        const version = info.version ? ` (CLI ${info.version})` : '';
+        lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
+      }
+    }
+  }
+  return lines;
+}
+
 function updateHeaderAndKpis() {
   const active = getActiveTasks();
   const archived = getArchivedTasks();
@@ -406,8 +547,12 @@ function updateHeaderAndKpis() {
   const pillsEl = document.getElementById('adapter-pills');
   pillsEl.innerHTML = Object.entries(state.adapters || {})
     .map(([name, info]) => {
-      const cls = info.available ? 'adapter-pill' : 'adapter-pill off';
-      const label = info.available ? `${name} ${info.count}` : t('adapter_off', { name });
+      const failed = info.state === 'error';
+      const partial = info.state === 'partial';
+      const cls = failed ? 'adapter-pill is-error' : partial ? 'adapter-pill is-partial'
+        : info.available ? 'adapter-pill' : 'adapter-pill off';
+      const label = failed ? `⚠ ${t('adapter_error', { name })}` : partial ? `⚠ ${name} ${info.count}`
+        : info.available ? `${name} ${info.count}` : t('adapter_off', { name });
       return `<span class="${cls}" title="${escapeHtml(info.source || '')}">${label}</span>`;
     })
     .join('');
@@ -460,6 +605,13 @@ function updateHeaderAndKpis() {
     chip.classList.toggle('active', chip.dataset.agent === state.agentFilter);
   });
 
+  // Sources that could not be read, or only partly understood
+  const issues = describeSourceIssues();
+  const sourceBanner = document.getElementById('source-banner');
+  sourceBanner.classList.toggle('hidden', issues.length === 0);
+  const issueHtml = issues.map((line) => `<div>⚠️ ${escapeHtml(line)}</div>`).join('');
+  if (sourceBanner.innerHTML !== issueHtml) sourceBanner.innerHTML = issueHtml;
+
   // Setup banner (auto-detect missing global rules on a new MacBook)
   const setupBanner = document.getElementById('setup-banner');
   const missingAgents = state.setup?.missing || [];
@@ -492,9 +644,15 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   const prLinks = Array.isArray(task.prLinks) ? task.prLinks : [];
 
   // Action sub-badge for attention tasks
+  const isUnreadable = task.status === 'attention' && task.actionType === 'unreadable';
+  const isEstimate = task.status === 'running' && task.statusBasis === 'estimate';
   let actionBadgeHtml = '';
-  if (task.status === 'attention') {
-    if (task.actionType === 'blocked') {
+  if (isEstimate) {
+    actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_estimate')}</span>`;
+  } else if (task.status === 'attention') {
+    if (isUnreadable) {
+      actionBadgeHtml = `<span class="badge badge-unsure">${t(task.readFailed ? 'badge_read_failed' : 'badge_unreadable')}</span>`;
+    } else if (task.actionType === 'blocked') {
       actionBadgeHtml = `<span class="badge badge-blocked">${t('badge_blocked')}</span>`;
     } else if (task.actionType === 'decision') {
       actionBadgeHtml = `<span class="badge badge-decision">${t('badge_decision')}</span>`;
@@ -506,9 +664,14 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   // Status-specific at-a-glance callout
   let calloutLabel = t('callout_done');
   let calloutVariant = 'done';
-  let calloutText = task.actionHighlight || task.summary || '-';
+  const pendingRequest = task.liveRun?.approval;
+  let calloutText = pendingRequest?.kind ? requestCardText(pendingRequest) : task.actionHighlight || task.summary || '-';
 
-  if (task.status === 'attention') {
+  if (isUnreadable) {
+    calloutLabel = t('callout_unreadable');
+    calloutVariant = 'unsure';
+    calloutText = t(task.readFailed ? 'read_failed_text' : 'unreadable_text');
+  } else if (task.status === 'attention') {
     if (task.actionType === 'blocked') {
       calloutLabel = t('callout_blocked');
       calloutVariant = 'blocked';
@@ -555,6 +718,11 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     task.lastUserPrompt.length > 4 &&
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
+  const quietSec = Math.max(0, Math.floor((Date.now() - task.updatedAt) / 1000));
+  const estimateNote = isEstimate
+    ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`
+    : '';
+
   const quickActionsHtml =
     !task.archived && task.status === 'attention'
       ? `<div class="card-footer-actions">
@@ -598,6 +766,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             ${progressHtml}
           </div>
           <p class="callout-text">${escapeHtml(calloutText)}</p>
+          ${estimateNote}
         </div>
       </div>
 
@@ -817,9 +986,279 @@ function bindCardClicks() {
   });
 }
 
+// Claude plan approvals and questions. The panel is rebuilt only when its request or language
+// changes, so the periodic refresh never touches an answer being written.
+const openRequests = new Map(); // taskId -> { taskId, run, request, sending }
+const REQUEST_DRAFT = 'clef-request:';
+const REQUEST_DRAFT_AGE = 24 * 60 * 60 * 1000;
+
+function readRequestDraft(token) {
+  try { return JSON.parse(sessionStorage.getItem(REQUEST_DRAFT + token))?.draft || {}; } catch { return {}; }
+}
+
+// The request is stored with the answer so a reload can still show what was typed after it expires.
+function writeRequestDraft({ taskId, run, request }, draft) {
+  try {
+    if (draft) {
+      sessionStorage.setItem(REQUEST_DRAFT + request.token, JSON.stringify({ taskId, run, request, draft, savedAt: Date.now() }));
+    } else sessionStorage.removeItem(REQUEST_DRAFT + request.token);
+  } catch { /* storage may be unavailable; the form still holds the answer */ }
+}
+
+function restoreRequests() {
+  let keys = [];
+  try {
+    keys = Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i)).filter((key) => key.startsWith(REQUEST_DRAFT));
+  } catch { return; }
+  for (const key of keys) {
+    let saved = null;
+    try { saved = JSON.parse(sessionStorage.getItem(key)); } catch { /* damaged entry is dropped below */ }
+    const token = key.slice(REQUEST_DRAFT.length);
+    if (state.tasks.some((task) => task.liveRun?.approval?.token === token)) continue;
+    const task = state.tasks.find((item) => item.id === saved?.taskId);
+    const replaced = task?.liveRun && task.liveRun.startedAt !== saved?.run;
+    if (saved?.request && task && !replaced && Date.now() - saved.savedAt < REQUEST_DRAFT_AGE) {
+      openRequests.set(task.id, { taskId: task.id, run: saved.run, request: saved.request, sending: false });
+    } else sessionStorage.removeItem(key);
+  }
+}
+
+function requestAnswerText(request) {
+  const draft = readRequestDraft(request.token);
+  if (request.kind === 'plan') return draft.feedback || '';
+  return request.questions.map((q, i) => {
+    const values = (draft[`q${i}`] || []).map((v) => (v === 'other' ? draft[`t${i}`] : q.options[v]?.label)).filter(Boolean);
+    return values.length ? `${q.question}\n→ ${values.join(', ')}` : '';
+  }).filter(Boolean).join('\n\n');
+}
+
+function focusInRequest() {
+  return Boolean(document.activeElement?.closest?.('#request-panel'));
+}
+
+function hideRequestPanel(panel, hadFocus = false) {
+  // Keep keyboard focus in the drawer when the control that had it disappears.
+  // Sending disables the buttons, which already drops the focus to the page.
+  if (focusInRequest() || (hadFocus && document.activeElement === document.body)) {
+    document.getElementById('drawer-title').focus();
+  }
+  panel.dataset.key = '';
+  panel.classList.add('hidden');
+}
+
+function requestCardText(request) {
+  const text = request.kind === 'plan' ? t('rq_card_plan') : t('rq_card_q', { n: request.questions.length });
+  // A function keeps "$&" and similar text in the request literal.
+  return text.replace('{x}', () => request.detail);
+}
+
+function renderRequest(task) {
+  const panel = document.getElementById('request-panel');
+  const approval = task.liveRun?.approval;
+  const request = approval?.kind ? approval : null;
+  let entry = openRequests.get(task.id);
+  const hadFocus = entry?.hadFocus;
+  if (request && entry?.request.token !== request.token) {
+    // A new session changes its id while the same request is still open.
+    entry = [...openRequests.values()].find((item) => item.request.token === request.token) || { request, sending: false };
+    openRequests.delete(entry.taskId);
+    openRequests.set(task.id, entry);
+  }
+  if (request) Object.assign(entry, { taskId: task.id, run: task.liveRun.startedAt });
+  const expired = Boolean(entry) && !request;
+  const answered = expired && task.liveRun?.answered?.includes(entry.request.token);
+  const replaced = expired && task.liveRun && task.liveRun.startedAt !== entry.run;
+  if (replaced || (answered && (entry.sending || !requestAnswerText(entry.request)))) {
+    writeRequestDraft(entry, null);
+    openRequests.delete(task.id);
+    entry = null;
+  }
+  if (!entry || (expired && entry.sending)) {
+    hideRequestPanel(panel, hadFocus);
+    if (entry) entry.hadFocus = false;
+    return;
+  }
+  const key = [entry.request.token, state.lang, expired].join(':');
+  if (panel.dataset.key === key) return;
+  if (expired && focusInRequest()) document.getElementById('drawer-title').focus();
+  panel.dataset.key = key;
+  panel.className = `request-panel${expired ? ' is-expired' : ''}`;
+  if (expired) renderExpiredRequest(panel, entry, answered);
+  else renderRequestForm(panel, entry);
+}
+
+function requestOption(type, name, value, label, description, { tag = '', body = '' } = {}) {
+  return `<label class="request-option"><input type="${type}" name="${name}" value="${value}" /><span>${escapeHtml(label)}${tag}${
+    description ? `<small>${escapeHtml(description)}</small>` : ''}${body}</span></label>`;
+}
+
+function requestPlanHtml(request) {
+  const writes = `<span class="request-write">${t('rq_write')}</span>`;
+  const keep = request.readonly ? '' : '_keep';
+  const approve = !request.canApprove
+    ? `<p>${t('rq_no_approve')}</p>`
+    : request.modes.map((mode) => {
+        const text = !request.readonly ? 'rq_go_keep' : mode === 'default' ? 'rq_go_default' : 'rq_go_auto';
+        return requestOption('radio', 'step', mode, t(text), t(`${text}_d`), { tag: request.readonly ? writes : '' });
+      }).join('');
+  const feedback = `<textarea name="feedback" class="textarea-input request-text hidden" rows="3" maxlength="8000" aria-label="${t('rq_revise')}" placeholder="${t('rq_revise_ph')}"></textarea>`;
+  return `<div><h3 id="request-title">${t('rq_plan_title')}</h3><p>${t(`rq_plan_desc${keep}`)}</p></div>
+    ${request.plan.trim() ? `<pre class="request-plan" tabindex="0" role="region" aria-labelledby="request-title">${escapeHtml(request.plan)}</pre>` : ''}
+    <fieldset><legend>${t('rq_next')}</legend>
+      ${requestOption('radio', 'step', 'finish', t('rq_finish'), t(`rq_finish${keep}_d`))}
+      ${requestOption('radio', 'step', 'revise', t('rq_revise'), t(`rq_revise${keep}_d`), { body: feedback })}
+      ${approve}
+    </fieldset>
+    <div class="request-footer"><span>${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'}+Enter</span><button type="submit" class="btn btn-primary"></button></div>`;
+}
+
+function requestQuestionsHtml(request) {
+  const questions = request.questions.map((q, i) => {
+    const type = q.multiSelect ? 'checkbox' : 'radio';
+    const kind = [q.header, q.multiSelect ? t('rq_multi') : ''].filter(Boolean).join(' · ');
+    const other = `<input type="text" name="t${i}" class="text-input request-text hidden" maxlength="2000" aria-label="${escapeHtml(q.question)}" placeholder="${t('rq_other_ph')}" />`;
+    return `<fieldset><legend><span class="request-kind">${escapeHtml(kind)}</span>${escapeHtml(q.question)}</legend>
+      ${q.options.map((option, n) => requestOption(type, `q${i}`, n, option.label, option.description)).join('')}
+      ${requestOption(type, `q${i}`, 'other', t('rq_other'), '', { body: other })}</fieldset>`;
+  });
+  return `<div><h3 id="request-title">${t('rq_q_title')}</h3><p>${t('rq_q_desc')}</p></div>${questions.join('')}
+    <div class="request-footer"><span aria-live="polite"></span>
+      <button type="button" class="btn btn-ghost" data-skip>${t('rq_skip')}</button>
+      <button type="submit" class="btn btn-primary">${t('rq_send')}</button></div>`;
+}
+
+function renderRequestForm(panel, entry) {
+  const { request } = entry;
+  const isPlan = request.kind === 'plan';
+  const draft = readRequestDraft(request.token);
+  panel.innerHTML = isPlan ? requestPlanHtml(request) : requestQuestionsHtml(request);
+
+  const submit = panel.querySelector('[type=submit]');
+  const skip = panel.querySelector('[data-skip]');
+  const texts = [...panel.querySelectorAll('.request-text')];
+  const names = isPlan ? ['step'] : request.questions.map((_, i) => `q${i}`);
+  for (const input of panel.querySelectorAll('[type=radio], [type=checkbox]')) {
+    input.checked = (draft[input.name] || (isPlan ? ['finish'] : [])).includes(input.value);
+  }
+  for (const text of texts) text.value = draft[text.name] || '';
+
+  const answered = (name, i) => draft[name].length > 0 && (!draft[name].includes('other') || draft[`t${i}`].trim() !== '');
+  const sync = () => {
+    for (const name of names) {
+      draft[name] = [...panel.querySelectorAll(`[name="${name}"]:checked`)].map((input) => input.value);
+    }
+    for (const text of texts) {
+      draft[text.name] = text.value;
+      text.classList.toggle('hidden', !text.closest('label').querySelector('input').checked);
+    }
+    writeRequestDraft(entry, draft);
+    if (isPlan) {
+      const step = draft.step[0];
+      submit.textContent = t(step === 'finish' ? 'rq_btn_finish' : step === 'revise' ? 'rq_btn_revise' : 'rq_btn_go');
+      submit.disabled = entry.sending || !step || (step === 'revise' && !draft.feedback.trim());
+    } else {
+      const done = names.filter(answered).length;
+      const count = t('rq_count', { n: names.length, done });
+      const counter = panel.querySelector('.request-footer span');
+      if (counter.textContent !== count) counter.textContent = count;
+      submit.disabled = entry.sending || done < names.length;
+      skip.disabled = entry.sending;
+    }
+  };
+
+  const send = async (answer) => {
+    if (entry.sending) return;
+    entry.sending = true;
+    entry.hadFocus = focusInRequest();
+    sync();
+    try {
+      await api(`/api/tasks/${encodeURIComponent(entry.taskId)}/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ token: request.token, answer }),
+      });
+      writeRequestDraft(entry, null);
+    } catch (err) {
+      showToast(err.message);
+      entry.sending = false;
+      const refocus = entry.hadFocus && document.activeElement === document.body;
+      entry.hadFocus = false;
+      // The form may have been redrawn (language, another task) while this was being sent.
+      if (submit.isConnected) {
+        sync();
+        if (refocus) submit.focus();
+      } else if (panel.dataset.key.startsWith(request.token)) panel.dataset.key = '';
+      const current = state.tasks.find((item) => item.id === state.selectedTaskId);
+      if (current) renderRequest(current);
+    }
+  };
+
+  panel.oninput = sync;
+  panel.onsubmit = (e) => {
+    e.preventDefault();
+    if (submit.disabled) return;
+    if (!isPlan) {
+      return send({
+        answers: names.map((name, i) => ({
+          choices: draft[name].filter((value) => value !== 'other').map(Number),
+          text: draft[name].includes('other') ? draft[`t${i}`] : null,
+        })),
+      });
+    }
+    const step = draft.step[0];
+    if (step === 'finish') return send({ step });
+    if (step === 'revise') return send({ step, feedback: draft.feedback });
+    return send({ step: 'approve', permissionMode: step });
+  };
+  panel.onkeydown = (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      if (!submit.disabled) panel.requestSubmit();
+    } else if (e.target.tagName === 'INPUT') {
+      // A bare Enter must not send an answer or approve a plan.
+      e.preventDefault();
+    }
+  };
+  if (skip) skip.onclick = () => send({ skip: true });
+  sync();
+}
+
+function renderExpiredRequest(panel, entry, answered) {
+  const { request } = entry;
+  const text = requestAnswerText(request);
+  panel.oninput = panel.onkeydown = null;
+  panel.onsubmit = (e) => e.preventDefault();
+  panel.innerHTML = `<div><h3 id="request-title" role="status">${t(answered ? 'rq_else_title' : 'rq_exp_title')}</h3><p>${t(answered ? 'rq_else_desc' : text ? 'rq_exp_desc' : 'rq_exp_desc_empty')}</p></div>
+    ${text ? `<pre class="request-answers">${escapeHtml(text)}</pre>` : ''}
+    <div class="request-footer"><span></span>
+      ${text ? `<button type="button" class="btn btn-ghost" data-copy>${t('rq_copy')}</button>` : ''}
+      <button type="button" class="btn btn-primary" data-close>${t('btn_close')}</button></div>`;
+  panel.querySelector('[data-copy]')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(t('rq_copied'));
+    } catch {
+      showToast(t('rq_copy_failed'));
+    }
+  });
+  panel.querySelector('[data-close]').addEventListener('click', () => {
+    openRequests.delete(entry.taskId);
+    writeRequestDraft(entry, null);
+    hideRequestPanel(panel);
+  });
+}
+
+function renderPromptHint() {
+  const task = state.tasks.find((item) => item.id === state.selectedTaskId);
+  const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
+  document.getElementById('drawer-prompt-hint').textContent =
+    task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : '로컬 CLI로 세션에 직접 전송됩니다';
+}
+
 function renderApproval(task) {
+  renderRequest(task);
   const banner = document.getElementById('drawer-approval-banner');
-  const request = task.liveRun?.approval;
+  const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
   const direct = Boolean(request);
   const external = task.liveRun?.status !== 'running' && task.status === 'attention' &&
     task.actionHighlight?.startsWith('실행 승인 대기 중');
@@ -878,7 +1317,10 @@ function renderDrawerDynamic(task, detailed = false) {
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
-  document.getElementById('drawer-tokens').textContent = task.tokensUsed ? task.tokensUsed.toLocaleString() : '-';
+  document.getElementById('drawer-tokens').innerHTML = task.tokensUsed
+    ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
+      ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
+    : '-';
   document.getElementById('drawer-summary').textContent = task.fullSummary || task.summary || '-';
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
@@ -929,11 +1371,15 @@ function renderDrawerDynamic(task, detailed = false) {
   const stopBtn = document.getElementById('btn-stop-run');
   const sendBtn = document.getElementById('btn-send-prompt');
   const promptInput = document.getElementById('drawer-prompt-input');
-  const promptHint = document.getElementById('drawer-prompt-hint');
 
   formEl.classList.toggle('hidden', !canPrompt);
   unsupportedEl.classList.toggle('hidden', canPrompt);
+  renderPromptHint();
 
+
+  const confirming = state.externalConfirmId === task.id;
+  document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
+  sendBtn.classList.toggle('hidden', confirming);
 
   const run = task.liveRun;
   if (run) {
@@ -946,7 +1392,7 @@ function renderDrawerDynamic(task, detailed = false) {
       error: '❌ 오류',
       stopped: '⏹ 중단됨',
     }[run.status] || run.status;
-    liveStatus.textContent = run.approval ? t('approval_banner_title') : statusLabel;
+    liveStatus.textContent = run.approval ? t({ plan: 'rq_plan_title', question: 'rq_q_title' }[run.approval.kind] || 'approval_banner_title') : statusLabel;
     liveStatus.style.color =
       run.status === 'running'
         ? 'var(--running)'
@@ -1100,8 +1546,10 @@ async function openDrawer(taskId) {
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
+    setExternalConfirm(null);
     document.getElementById('drawer-permission-mode').value =
       task.liveRun?.permissionMode === 'readonly' ? 'readonly' : 'default';
+    renderPromptHint();
     document.getElementById('drawer-prompt-input').value = '';
     state.drawerImages = [];
     renderImageChips('drawerImages', 'drawer-image-list');
@@ -1231,6 +1679,36 @@ function openEpicModal() {
 function closeEpicModal() {
   document.getElementById('epic-modal-backdrop').classList.add('hidden');
   document.getElementById('epic-modal').classList.add('hidden');
+}
+
+function renderReleases() {
+  document.getElementById('version-number').textContent = `v${CHANGELOG[0].version}`;
+  document.getElementById('release-list').innerHTML = CHANGELOG.map((release, i) => `
+    <section class="release">
+      <div class="release-head">
+        <strong class="mono">v${escapeHtml(release.version)}</strong>
+        ${i === 0 ? `<span class="badge badge-review">${t('version_current')}</span>` : ''}
+        <time class="muted">${escapeHtml(release.date)}</time>
+      </div>
+      <ul class="release-changes">
+        ${release.changes.map((c) => `
+          <li><span class="change-tag change-${c.type}">${t(`change_${c.type}`)}</span><span>${escapeHtml(c[state.lang] || c.ko)}</span></li>
+        `).join('')}
+      </ul>
+    </section>
+  `).join('');
+}
+
+function openVersionModal() {
+  document.getElementById('version-backdrop').classList.remove('hidden');
+  document.getElementById('version-modal').classList.remove('hidden');
+  document.getElementById('btn-close-version').focus();
+}
+
+function closeVersionModal() {
+  document.getElementById('version-backdrop').classList.add('hidden');
+  document.getElementById('version-modal').classList.add('hidden');
+  document.getElementById('btn-version').focus();
 }
 
 function openNewTaskModal() {
@@ -1553,8 +2031,15 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
-async function submitFollowUpPrompt() {
+function setExternalConfirm(taskId) {
+  state.externalConfirmId = taskId;
+  document.getElementById('drawer-external').classList.toggle('hidden', !taskId);
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(taskId));
+}
+
+async function submitFollowUpPrompt({ force = false } = {}) {
   if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
@@ -1573,22 +2058,28 @@ async function submitFollowUpPrompt() {
       sendBtn.textContent = '전송';
       return;
     }
-    await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/prompt`, {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         prompt,
+        force,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
         model,
         reasoningEffort,
         images: state.drawerImages.map((img) => img.path),
       }),
     });
-    input.value = '';
-    state.drawerImages = [];
-    renderImageChips('drawerImages', 'drawer-image-list');
+    if (state.selectedTaskId === taskId) {
+      setExternalConfirm(null);
+      input.value = '';
+      state.drawerImages = [];
+      renderImageChips('drawerImages', 'drawer-image-list');
+    }
     showToast('후속 지시를 전송했습니다.');
   } catch (err) {
-    showToast(`전송 실패: ${err.message}`);
+    // The prompt stays in the box, so cancelling loses nothing.
+    if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
+    else showToast(`전송 실패: ${err.message}`);
     sendBtn.disabled = false;
     sendBtn.textContent = '전송';
   }
@@ -1598,6 +2089,10 @@ document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => 
   e.preventDefault();
   submitFollowUpPrompt();
 });
+
+document.getElementById('drawer-permission-mode').addEventListener('change', renderPromptHint);
+document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
+document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1664,15 +2159,23 @@ document.getElementById('new-task-model').addEventListener('change', (e) => {
   const customInput = document.getElementById('new-task-model-custom');
   const isCustom = e.target.value === '__custom__';
   customInput.classList.toggle('hidden', !isCustom);
+  handleModelChange('new-task-model');
   if (isCustom) customInput.focus();
 });
+document.getElementById('new-task-model-custom').addEventListener('input', () => renderModelNote('new-task-model'));
+document.getElementById('new-task-model-custom').addEventListener('change', () => handleModelChange('new-task-model'));
+document.getElementById('new-task-effort').addEventListener('change', () => renderModelNote('new-task-model'));
 
 document.getElementById('drawer-model').addEventListener('change', (e) => {
   const customInput = document.getElementById('drawer-model-custom');
   const isCustom = e.target.value === '__custom__';
   customInput.classList.toggle('hidden', !isCustom);
+  handleModelChange('drawer-model');
   if (isCustom) customInput.focus();
 });
+document.getElementById('drawer-model-custom').addEventListener('input', () => renderModelNote('drawer-model'));
+document.getElementById('drawer-model-custom').addEventListener('change', () => handleModelChange('drawer-model'));
+document.getElementById('drawer-effort').addEventListener('change', () => renderModelNote('drawer-model'));
 
 document.getElementById('new-task-repo-select').addEventListener('change', (e) => {
   const customInput = document.getElementById('new-task-cwd-custom');
@@ -1775,6 +2278,10 @@ document.getElementById('new-task-prompt').addEventListener('keydown', (e) => {
     submitNewTaskForm();
   }
 });
+
+document.getElementById('btn-version').addEventListener('click', openVersionModal);
+document.getElementById('btn-close-version').addEventListener('click', closeVersionModal);
+document.getElementById('version-backdrop').addEventListener('click', closeVersionModal);
 
 document.getElementById('btn-new-epic').addEventListener('click', openEpicModal);
 document.getElementById('btn-close-epic-modal').addEventListener('click', closeEpicModal);
@@ -1952,6 +2459,7 @@ api('/api/state')
     state.system = snap.system || null;
     state.setup = snap.setup || null;
     state.settings = snap.settings || { notifyMacOS: true };
+    restoreRequests();
     renderBoard();
     connectStream();
   })

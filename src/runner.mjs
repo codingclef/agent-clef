@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { isSafeModelId, modelCatalog } from './models.mjs';
 import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
@@ -58,8 +59,8 @@ export async function handOff(task, open) {
   } finally { handingOff.delete(task.id); }
 }
 
-export function answerApproval(id, token, allow) {
-  pool.answer(runs.get(id)?.resident, token, allow);
+export function answerApproval(id, token, answer) {
+  pool.answer(runs.get(id)?.resident, token, answer);
 }
 
 function transcriptStamp(file) {
@@ -76,6 +77,29 @@ export function observeTranscript(task) {
   if (!s.turn && s.file && s.stamp === undefined) s.stamp = transcriptStamp(s.file);
 }
 
+/** True when every listed process was started by this dashboard. */
+export function ownsProcesses(taskId, pids = []) {
+  const own = new Set([...pool.sessions].map(s => s.child.pid));
+  for (const record of runs.values()) if (record.child) own.add(record.child.pid);
+  if (pids.length > 0 && pids.every(pid => own.has(pid))) return true;
+  if (!pids.length || !(pool.find(taskId) || runs.get(taskId)?.child)) return false;
+  // An npm launcher can put its own process in front of the one the CLI reports. Each CLI is
+  // started as the leader of its own process group, so the group tells whose process it is.
+  if (process.platform === 'win32') return pids.length === 1;
+  return pids.every(pid => own.has(pid) || own.has(processGroup(pid)));
+}
+
+function processGroup(pid) {
+  try {
+    return Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', timeout: 1000 }));
+  } catch { return null; }
+}
+
+/** A resident CLI sends its approval requests here, so other signals about them are redundant. */
+export function hasResident(taskId) {
+  return Boolean(pool.find(taskId));
+}
+
 export function shutdown() {
   for (const record of new Set(runs.values())) {
     if (record.status === 'running') stopFollowUp(record.boundTaskId || record.taskId);
@@ -83,14 +107,21 @@ export function shutdown() {
   return pool.shutdown();
 }
 
+const oneShotOnly = new Set(); // commands whose CLI lacks the needed options
 async function canStay(cmd) {
   if (!supported.has(cmd)) {
     const claude = cmd === 'claude';
     supported.set(cmd, execFileAsync(cmd, claude ? ['--help'] : ['app-server','--help'])
       .then(({stdout}) => claude ? stdout.includes('--input-format') && stdout.includes('--permission-prompt-tool')
-        : stdout.includes('stdio://')).catch(() => false));
+        : stdout.includes('stdio://')).catch(() => false)
+      .then(ok => { if (!ok) oneShotOnly.add(cmd); return ok; }));
   }
   return supported.get(cmd);
+}
+
+/** False once it is known that every prompt for this agent runs as a one-shot process. */
+export function residentAvailable(agent) {
+  return pool.max > 0 && !oneShotOnly.has(agent.toLowerCase());
 }
 
 function launch(record, cmd, args, imagePaths, options, callbacks) {
@@ -133,6 +164,8 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     attach: s => { record.resident = s; },
     bind: id => bindSessionIfNeeded(record, id, onSessionBound),
     approval: view => { record.approval = view; onUpdate?.(serializeRun(record)); },
+    permission: mode => { record.permissionMode = mode; },
+    answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
     log: (line, final) => {
       if (final) record.lastMessage = line;
@@ -144,6 +177,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
       update();
     },
   };
+  record.answered = [];
   runs.set(record.taskId, record);
   async function start() {
     const resident = record.schedule || (owned && await canStay(cmd));
@@ -381,6 +415,7 @@ export function serializeRun(record) {
     model: record.model,
     reasoningEffort: record.reasoningEffort,
     approval: record.approval || null,
+    answered: record.answered || [],
     prompt: record.prompt,
     status: record.status,
     startedAt: record.startedAt,
@@ -471,9 +506,12 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
     }, 250);
   };
 
+  // Streaming decoders keep multi-byte characters intact across chunks.
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
   let stdoutBuf = '';
   child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk.toString('utf8');
+    stdoutBuf += chunk;
     const lines = stdoutBuf.split(/\r?\n/);
     stdoutBuf = lines.pop() || '';
     for (const line of lines) {
@@ -489,7 +527,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
 
   let stderrBuf = '';
   child.stderr.on('data', (chunk) => {
-    stderrBuf += chunk.toString('utf8');
+    stderrBuf += chunk;
     const lines = stderrBuf.split(/\r?\n/);
     stderrBuf = lines.pop() || '';
     for (const line of lines) {
@@ -554,13 +592,10 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 }
 
-const CODEX_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh']);
-const CLAUDE_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-
 export function sanitizeModelOption(model) {
   const clean = String(model || '').trim();
   if (!clean) return '';
-  if (clean.length > 100 || !/^[a-zA-Z0-9._:@/-]+$/.test(clean) || clean.startsWith('-')) {
+  if (!isSafeModelId(clean)) {
     const err = new Error('유효한 모델 이름을 입력해 주세요. (영문, 숫자, ., _, :, /, - 만 허용)');
     err.statusCode = 400;
     throw err;
@@ -568,28 +603,20 @@ export function sanitizeModelOption(model) {
   return clean;
 }
 
-export function sanitizeReasoningEffort(agent, effort) {
-  const clean = String(effort || '').trim().toLowerCase();
-  if (!clean) return '';
-  const allowed = agent === 'Codex' ? CODEX_EFFORT_LEVELS : CLAUDE_EFFORT_LEVELS;
-  if (!allowed.has(clean)) {
-    const err = new Error(`${agent}에서 지원하지 않는 추론 레벨입니다: ${clean}`);
-    err.statusCode = 400;
-    throw err;
-  }
-  return clean;
+export function sanitizeReasoningEffort(agent, effort, model = '') {
+  return modelCatalog.checkEffort(agent, effort, model);
 }
 
-export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '' } = {}) {
+export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '', permissionMode = 'default' } = {}) {
   const cleanModel = sanitizeModelOption(model);
-  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort);
+  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort, cleanModel);
   const args = [];
 
   if (agent === 'Codex') {
     if (cleanModel) args.push('-m', cleanModel);
     if (cleanEffort) args.push('-c', `model_reasoning_effort="${cleanEffort}"`);
   } else if (agent === 'Claude') {
-    if (cleanModel) args.push('--model', cleanModel);
+    if (cleanModel) args.push('--model', modelCatalog.resolveModel(agent, cleanModel, permissionMode));
     if (cleanEffort) args.push('--effort', cleanEffort);
   }
 
@@ -658,7 +685,7 @@ export function startFollowUp(
   const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const permArgs = buildPermissionArgs(task.agent, permissionMode);
-  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort, permissionMode });
   const args =
     task.agent === 'Codex'
       ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, safeId, '-']
@@ -721,7 +748,7 @@ export async function startNewTask(
     throw err;
   }
 
-  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
   const expandedCwd = expandHome(cwd);
   if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {
