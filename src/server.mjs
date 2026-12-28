@@ -947,18 +947,16 @@ function closeServer() {
 }
 
 // Ctrl+C under `npm start` arrives twice: from the terminal and, moments later, passed on by npm.
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
 const REPEAT_SIGNAL_MS = 1000;
-let repeatEnds = false;
-function onStopSignal(signal) {
-  if (!closing) {
-    console.log('\n  Stopping AgentClef. Press Ctrl+C again to stop right away.');
-    closeServer();
-    // A busy server handles signals late. Those that waited are handled before the immediate runs.
-    setTimeout(() => setImmediate(() => { repeatEnds = true; }), REPEAT_SIGNAL_MS).unref();
-  } else if (repeatEnds) {
-    process.removeListener(signal, onStopSignal);
-    process.kill(process.pid, signal); // end as if the signal was never handled
-  }
+function onStopSignal() {
+  if (closing) return;
+  console.log('\n  Stopping AgentClef. Press Ctrl+C again to stop right away.');
+  closeServer();
+  // Without a listener the system itself ends the server at the next signal, even if it hangs by then.
+  // A busy server handles signals late. Those that waited are handled before the immediate runs.
+  setTimeout(() => setImmediate(() => {
+    for (const signal of STOP_SIGNALS) process.removeListener(signal, onStopSignal);
+  }), REPEAT_SIGNAL_MS).unref();
 }
-process.on('SIGTERM', onStopSignal);
-process.on('SIGINT', onStopSignal);
+for (const signal of STOP_SIGNALS) process.on(signal, onStopSignal);

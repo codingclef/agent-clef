@@ -760,3 +760,16 @@ test('a request still being worked on is answered, however long the work takes',
   assert.match(await save.finish(), /^HTTP\/1\.1 201 /);
   assert.deepEqual(await exited, [0, null]);
 });
+
+test('a later signal ends a server that hangs while it stops', { timeout: 30000 }, async (t) => {
+  const { child, port } = await startServer(t, copyApp(t), { preload:
+    "process.once('SIGINT', () => setTimeout(() => { console.log('hangs'); while (true); }, 1600));" });
+  await halfSave(port, '기다리는 저장');
+  const exited = once(child, 'exit');
+  child.kill('SIGINT');
+  await sleep(2600);
+  assert.equal(child.exitCode ?? child.signalCode, null);
+  child.kill('SIGINT');
+  const end = await Promise.race([exited, sleep(3000, 'late', { ref: false })]);
+  assert.deepEqual(end, [null, 'SIGINT']);
+});
