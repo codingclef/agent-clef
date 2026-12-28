@@ -514,6 +514,12 @@ function childState(task) {
   return ['decision', 'blocked', 'unreadable'].includes(task.actionType) ? task.actionType : 'review';
 }
 
+// A running CLI is blocked on this answer, so the card must not offer to clear it.
+function awaitsApproval(task) {
+  return Boolean(task.liveRun?.approval) ||
+    (task.status === 'attention' && Boolean(task.actionHighlight?.startsWith('실행 승인 대기 중')));
+}
+
 // Group only within the current archive partition. A missing parent must never
 // hide a selectable task, and the original task stays intact for the drawer.
 // With `byEpic`, a child that was given another Epic starts its own group there.
@@ -564,11 +570,24 @@ function groupFamilies(tasks, { byEpic = false } = {}) {
   return [...roots.values()];
 }
 
+// The reason a parent is listed under "your turn" when only a child waits for an answer.
+function childQuestionMarkup(task, child) {
+  const question = child.actionHighlight || child.summary;
+  return `<div class="family"><div class="family-alert">
+    <div class="family-question"><b>${escapeHtml(child.title)}</b>
+      ${question ? `<span>${escapeHtml(question)}</span>` : ''}</div>
+    <button type="button" class="family-view">${t('child_view')} ›</button>
+    ${task.archived || awaitsApproval(child) ? '' : `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(child.id)}">${t('child_ack')}</button>`}
+  </div></div>`;
+}
+
+function familyOpen(task) {
+  return state.search.trim() ? !foldedSearchResults.has(task.id) : expandedFamilies.has(task.id);
+}
+
 function familyMarkup(task) {
   if (!task.children?.length) return '';
-  const open = state.search.trim() ? !foldedSearchResults.has(task.id) : expandedFamilies.has(task.id);
-  const decisions = task.children.filter(child => childState(child) === 'decision');
-  const first = decisions[0];
+  const open = familyOpen(task);
   const counts = new Map();
   const rows = task.children.map(child => {
     const key = childState(child);
@@ -591,9 +610,6 @@ function familyMarkup(task) {
     </${tag}>`;
   }).join('');
   return `<section class="family">
-    ${first && !open ? `<button type="button" class="family-alert"><b>●　${t('child_alert', { n: decisions.length })}</b>
-      <span>${escapeHtml([first.title, first.actionHighlight || first.summary].filter(Boolean).join(' · '))}</span>
-      <strong>${t('child_view')} ›</strong></button>` : ''}
     <button type="button" class="family-toggle" aria-expanded="${open}">
       ${t('child_count', { n: task.children.length })}
       <span>${escapeHtml([...counts].map(([label, n]) => label + ' ' + n).join('　·　'))}</span>
@@ -858,11 +874,14 @@ function renderTaskCard(task, { showRepo = true } = {}) {
           </div>`
         : '';
 
+  const decisions = (task.children || []).filter(child => childState(child) === 'decision');
+
   return `
-    <article class="task-card is-${task.status} ${task.children?.some(c => childState(c) === 'decision') ? 'has-decision' : ''} ${task.actionType === 'blocked' ? 'is-blocked' : task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
+    <article class="task-card is-${task.status} ${decisions.length ? 'has-decision' : ''} ${task.actionType === 'blocked' ? 'is-blocked' : task.actionType === 'decision' ? 'is-decision' : ''}" data-task-id="${escapeHtml(task.id)}">
       <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
         <div class="card-top">
           <div class="badge-row">
+            ${decisions.length ? `<span class="badge badge-decision">${t('child_alert', { n: decisions.length })}</span>` : ''}
             <span class="badge badge-${task.status}">
               <span class="status-dot dot-${task.status}"></span>
               ${st.label}
@@ -883,6 +902,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
           ${prChipsHtml}
         </div>
 
+        ${decisions.length && !familyOpen(task) ? childQuestionMarkup(task, decisions[0]) : ''}
         <div class="card-callout is-${calloutVariant}">
           <div class="callout-header">
             <span class="callout-label">${calloutLabel}</span>
@@ -1427,8 +1447,7 @@ function renderApproval(task) {
   const banner = document.getElementById('drawer-approval-banner');
   const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
   const direct = Boolean(request);
-  const external = task.liveRun?.status !== 'running' && task.status === 'attention' &&
-    task.actionHighlight?.startsWith('실행 승인 대기 중');
+  const external = task.liveRun?.status !== 'running' && awaitsApproval(task);
   const jump = document.getElementById('btn-approval-jump');
   document.getElementById('btn-open-resume').disabled = task.liveRun?.status === 'running';
   banner.classList.toggle('hidden', !external && !direct);

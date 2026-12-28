@@ -831,6 +831,48 @@ test('linked sessions share one urgent slot, keep their disclosure and open the 
   assert.equal(page.text('#drawer-title-text'), child.title);
 });
 
+test('a card listed for its children says why first and clears one question at a time', async t => {
+  const parent = task('claude:root', { status: 'waiting' });
+  const ask = (id, text, extra) => task(id, { parentId: parent.id, status: 'attention', actionType: 'decision',
+    title: 'Title ' + id, actionHighlight: text, ...extra });
+  const one = ask('claude:one', 'Merge <PR>?', { acknowledgedAt: 5 });
+  const two = ask('claude:two', 'Which name?');
+  const page = await openPage(t, { snapshot: snap([parent, one, two]) });
+  const ackChild = '.family-alert [data-ack-id]';
+  const firstBadge = () => page.$$('.badge-row .badge')[0];
+  assert.match(firstBadge().textContent, /2/);
+  assert.ok(firstBadge().classList.contains('badge-decision'));
+  assert.match(page.text('.family-alert'), /Title claude:one\s+Merge <PR>\?/);
+
+  await page.click(ackChild);
+  assertBody(page.sent('PATCH', url(one.id))[0], { acknowledgedAt: T0, statusOverride: null });
+  assert.equal(page.sent('PATCH', url(parent.id)).length, 0, 'the parent keeps its own state');
+  assert.equal(page.isVisible('#detail-drawer'), false);
+  assert.equal(page.$$('.family-child').length, 0, 'the list stays folded');
+  await undo(page);
+  assertBody(page.sent('PATCH', url(one.id))[1], { acknowledgedAt: 5 });
+
+  const seen = { ...one, status: 'done', actionType: null };
+  await page.push(snap([parent, seen, two]));
+  assert.match(firstBadge().textContent, /1/);
+  assert.match(page.text('.family-alert'), /Which name/);
+  await page.push(snap([parent, seen, { ...two, status: 'done', actionType: null }]));
+  assert.equal(page.$$('.family-alert').length, 0);
+  assert.equal(page.$$('.badge-decision').length, 0);
+
+  // A CLI is blocked on these two, and an archived card has nothing left to clear.
+  for (const extra of [{ liveRun: { status: 'running', approval: { token: 'x', detail: 'npm test' } } },
+    { actionHighlight: '실행 승인 대기 중: npm test' }]) {
+    await page.push(snap([parent, { ...two, ...extra }]));
+    assert.ok(page.$('.family-view'));
+    assert.equal(page.$$(ackChild).length, 0);
+  }
+  await page.push(snap([{ ...parent, archived: true }, { ...two, archived: true }]));
+  await page.click('[data-view="archive"]');
+  assert.ok(page.$('.family-view'));
+  assert.equal(page.$$(ackChild).length, 0);
+});
+
 test('internal agents stay under their parent and do not expose resume controls', async t => {
   const workers = [{ status: 'running', title: 'Verify', progress: { done: 2, total: 5 } },
     { status: 'unknown', title: 'Layout' }];
