@@ -392,6 +392,24 @@ test('the details of a CLI task show nothing left over', async (t) => {
   }
 });
 
+test('the log of a CLI task shows the answer once, where it was said', async (t) => {
+  const long = 'I will. ' + 'x'.repeat(400);
+  const cut = `[10:00:01] ${long.slice(0, 239)}…`;
+  const why = '승인 요청이 너무 커서 자동으로 취소했습니다.';
+  for (const [run, expected] of [
+    [{ status: 'error', lastMessage: 'I will.', logs: ['[10:00:01] I will.', why] }, ['[10:00:01] I will.', why]],
+    [{ status: 'stopped', lastMessage: long, logs: [cut, '⏹ 중단됨'] }, [`[10:00:01] ${long}`, '⏹ 중단됨']],
+    [{ status: 'error', lastMessage: 'I will.\n\nNow.', logs: ['[10:00:01] I will. Now.', why] }, ['[10:00:01] I will.\n\nNow.', why]],
+    // Nothing logged the answer when the connection was lost, or while it still arrives.
+    [{ status: 'error', lastMessage: 'half', logs: ['연결 끊김'] }, ['연결 끊김', 'half']],
+    [{ status: 'running', lastMessage: 'half', logs: ['시작'] }, ['시작', 'half']],
+  ]) {
+    const page = await openPage(t, { snapshot: snap([task('agy:a', { source: 'agy', summary: why, fullSummary: why, liveRun: { startedAt: 1, prompt: 'x', ...run } })]) });
+    await page.click('[data-task-id="agy:a"]');
+    assert.equal(page.text('#drawer-live-logs'), expected.join(''), JSON.stringify(run).slice(0, 60));
+  }
+});
+
 test('a task handed to the terminal offers to take it back', async (t) => {
   const page = await openPage(t, { snapshot: snap([task('agy:a', { source: 'agy', handed: true })]) });
   await page.click('[data-task-id="agy:a"]');

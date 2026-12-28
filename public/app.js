@@ -1743,8 +1743,16 @@ function renderDrawerDynamic(task, detailed = false) {
 
     const liveLogsEl = document.getElementById('drawer-live-logs');
     const lines = [...(run.logs || [])];
-    // What was said before a declined request is in the log already, and is not the result.
-    if (agy && !run.declined && run.lastMessage && task.fullSummary !== run.lastMessage) lines.push(run.lastMessage);
+    if (agy && run.lastMessage && task.fullSummary !== run.lastMessage) {
+      // An ended answer is in the log already, perhaps shortened and on one line. A second copy at the end would look like the result.
+      const said = run.lastMessage.replace(/\s+/g, ' ').trim();
+      const at = lines.findLastIndex((line) => {
+        const text = line.replace(/^\[[\d:]+\] /, '');
+        return text === said || (text.endsWith('…') && said.startsWith(text.slice(0, -1)));
+      });
+      if (at < 0) lines.push(run.lastMessage);
+      else lines[at] = (lines[at].match(/^\[[\d:]+\] /)?.[0] || '') + run.lastMessage;
+    }
     liveLogsEl.innerHTML = lines
       .map((line) => `<div>${escapeHtml(line)}</div>`)
       .join('');
