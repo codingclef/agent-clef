@@ -999,6 +999,14 @@ window.AGENTCLEF_I18N = {
 // Messages the server sends, by their Korean text ({x} stands for a changing part).
 // tests/translations.test.mjs fails when the server gains a message that is missing here.
 window.AGENTCLEF_SERVER_TEXT = {
+  '승인할 내용이 너무 커서 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.': {
+    ja: '承認内容が大きすぎるため自動的にキャンセルしました。ターミナルで続けてください。',
+    en: 'The request was too large to show, so it was cancelled. Continue in Terminal.',
+  },
+  '승인 내용을 확인할 수 없어 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.': {
+    ja: '承認内容を確認できないため自動的にキャンセルしました。ターミナルで続けてください。',
+    en: 'The request could not be shown clearly, so it was cancelled. Continue in Terminal.',
+  },
   'Antigravity ACP 세션 재개를 지원하지 않습니다.': {
     ja: 'このAntigravity ACPはセッションの再開に対応していません。',
     en: 'This Antigravity ACP version cannot resume sessions.',

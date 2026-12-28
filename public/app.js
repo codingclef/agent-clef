@@ -1610,7 +1610,7 @@ function renderDrawerDynamic(task, detailed = false) {
   renderApproval(task);
 
   // Managed Worktree cleanup button
-  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || task.handed);
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
 
   // Recent conversation mini-timeline (last 3~5 turns)
   const timelineSec = document.getElementById('drawer-timeline-section');
@@ -1892,7 +1892,7 @@ async function openDrawer(taskId) {
   archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
 
   // Managed Worktree cleanup button
-  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || task.handed);
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
 
   // Recent conversation mini-timeline (last 3~5 turns)
   const timelineSec = document.getElementById('drawer-timeline-section');

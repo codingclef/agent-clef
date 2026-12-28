@@ -56,6 +56,14 @@ export function assertAgyTask(task, handed = false) {
   return saved;
 }
 
+/** Ends a hand-off. The folder may be gone by now; the next prompt checks it. */
+export function reclaimAgy(task) {
+  const saved = loadStore().taskMeta[task.id]?.agy;
+  if (!saved?.handed || handingOff.has(task.id)) throw conflict('Antigravity 세션 또는 폴더 상태가 변경되었습니다.');
+  // A run cut off before the hand-off is settled: the terminal went on from there.
+  markAgy(task.id, { handed: false, ...(saved.state === 'running' && { state: 'done' }) });
+}
+
 export async function withWorktreeLock(folder, remove) {
   const root = checkedFolder(folder);
   if (Object.values(loadStore().taskMeta).some(m => m?.agy?.handed && inside(root, m.agy.cwd))) {

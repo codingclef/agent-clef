@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  loadStore, bindLocalTask, markAgy,
+  loadStore, bindLocalTask,
   createEpic,
   deleteEpic,
   updateTaskMeta,
@@ -23,7 +23,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, requireAgy, assertAgyTask, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
+  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -747,8 +747,7 @@ const server = http.createServer(async (req, res) => {
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       if (body.target === 'reclaim') {
         if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
-        assertAgyTask(task, true);
-        markAgy(task.id, {handed:false});
+        reclaimAgy(task);
         await refreshState();
         return sendJson(res, 200, {ok:true});
       }

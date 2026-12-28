@@ -53,7 +53,7 @@ function hasDetail(value) {
 
 export function agyTransport(io) {
   let seq = 0, sessionId, active = false, cancelling = false, text = '';
-  let prefix = '';
+  let prefix = '', afterTool = false, refused = null;
   const pending = new Map();
   const send = data => io.write({ jsonrpc: '2.0', ...data });
   function rpc(method, params, done) {
@@ -66,6 +66,8 @@ export function agyTransport(io) {
     cancelling = false;
     text = '';
     prefix = '';
+    afterTool = false;
+    refused = null;
     io.started();
     io.sent();
     rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: spec.text }] }, result => {
@@ -74,6 +76,7 @@ export function agyTransport(io) {
       if (text) io.log(text, true);
       if (/^\s*⚠\s*(?:Individual )?quota reached/i.test(prefix)) io.finish('Antigravity CLI 사용량 한도에 도달했습니다.');
       else if (reason === 'end_turn') io.finish(null, 'done');
+      else if (reason === 'cancelled' && refused && !cancelling) io.finish(refused);
       else if (reason === 'cancelled') io.finish(null, 'stopped');
       else io.finish('Antigravity 응답이 완료되지 않았습니다.');
     });
@@ -108,15 +111,23 @@ export function agyTransport(io) {
     }
     const cancel = () => send({id,result:{outcome:{outcome:'cancelled'}}});
     if (!active || cancelling || p?.sessionId !== sessionId) return cancel();
+    // Nobody can judge a request that cannot be shown, so it is cancelled, and the user is told.
+    const refuse = why => {
+      refused = why;
+      io.log(why);
+      cancel();
+    };
+    const unclear = '승인 내용을 확인할 수 없어 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.';
     if (!Array.isArray(p.options) || p.options.some(o => typeof o?.optionId !== 'string' || !o.optionId.trim()) ||
-        new Set(p.options.map(o => o.optionId)).size !== p.options.length) return cancel();
+        new Set(p.options.map(o => o.optionId)).size !== p.options.length) return refuse(unclear);
     const allow = p.options.find(o => o.kind === 'allow_once')?.optionId;
     const deny = p.options.find(o => o.kind === 'reject_once')?.optionId;
     const call = p.toolCall;
     if (!hasDetail(call?.rawInput) && !call?.locations?.some(l => l?.path?.trim()) &&
-        !call?.content?.some(c => hasDetail(c?.content?.text) || hasDetail(c?.newText))) return cancel();
+        !call?.content?.some(c => hasDetail(c?.content?.text) || hasDetail(c?.newText))) return refuse(unclear);
     const detail = call && JSON.stringify({input:call.rawInput,locations:call.locations,content:call.content}, null, 2);
-    if (!allow || allow === deny || !call?.title || !detail || detail === '{}' || detail.length > 65536) return cancel();
+    if (!allow || allow === deny || !call?.title || !detail || detail === '{}') return refuse(unclear);
+    if (detail.length > 65536) return refuse('승인할 내용이 너무 커서 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.');
     io.ask(id, String(call.title).slice(0, 512), detail, io.cwd, decision => {
       const optionId = decision ? allow : deny;
       if (!optionId) return cancel();
@@ -155,13 +166,19 @@ export function agyTransport(io) {
       if (!active || cancelling) return;
       if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
         if (prefix.length < 128) prefix = (prefix + u.content.text).slice(0, 128);
+        // Answers before and after a tool are separate messages.
+        if (afterTool && text && !text.endsWith('\n')) text += '\n\n';
+        afterTool = false;
         text += u.content.text;
         if (text.length > 65536) {
           const tail = text.slice(-65532).replace(/^[\uDC00-\uDFFF]/, '');
           text = '[…]\n' + tail;
         }
         io.chunk(text);
-      } else if (u.sessionUpdate === 'tool_call') io.log(u.title);
+      } else if (u.sessionUpdate === 'tool_call') {
+        afterTool = true;
+        io.log(u.title);
+      }
     },
   };
 }

@@ -101,12 +101,20 @@ if (process.argv.includes('--version')) {
   const wait = () => fs.existsSync(process.env.HOME + '/hold') ? setTimeout(wait, 10) : console.log('1.6.4');
   wait();
 } else if (process.argv.includes('--help')) console.log('--stdio --disable-telemetry');
-else require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-  const { id, method, params } = JSON.parse(line);
+let asked;
+const send = o => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
+if (!/--version|--help/.test(process.argv.join())) require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params, result } = JSON.parse(line);
+  if (!method) return send({ id: asked, result: { stopReason: result.outcome.outcome === 'cancelled' ? 'cancelled' : 'end_turn' } });
   fs.appendFileSync(process.env.HOME + '/calls', method + '\\n');
-  const send = o => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   if (method !== 'session/prompt') return send({ id, result: { sessionId: params.sessionId || 'abc', modes: { currentModeId: 'default' } } });
+  if (params.prompt[0].text === 'big') {
+    asked = id;
+    return send({ id: 'ask', method: 'session/request_permission', params: { sessionId: 'abc',
+      options: [{ kind: 'allow_once', optionId: '1' }, { kind: 'reject_once', optionId: '2' }],
+      toolCall: { title: 'Write', rawInput: { text: 'x'.repeat(70000) } } } });
+  }
   const text = params.prompt[0].text === 'quota' ? '⚠ Individual quota reached.' : 'hello';
   send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
   send({ id, result: { stopReason: 'end_turn' } });
@@ -189,6 +197,59 @@ test('without agy the answer is a sentence, not a code', { skip }, async (t) => 
   assert.deepEqual([answer.status, answer.error], [409, '서버에서 agy를 찾지 못했습니다.']);
 });
 
+test('a request too large to show is cancelled and the card says so', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create({ prompt: 'big' });
+  const task = await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.endedAt));
+  assert.deepEqual([task.status, task.actionType, task.liveRun.status], ['attention', 'blocked', 'error']);
+  assert.match(task.actionHighlight, /너무 커서 자동으로 취소/);
+});
+
+test('a task can be taken back from the terminal after its folder is gone', { skip }, async (t) => {
+  const s = await startServer(t);
+  const folder = s.file('work');
+  fs.mkdirSync(folder);
+  await s.create({ cwd: folder });
+  await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status === 'done'));
+  const store = JSON.parse(fs.readFileSync(s.file('data/store.json'), 'utf8'));
+  Object.assign(store.taskMeta['agy:abc'].agy, { handed: true, state: 'running' });
+  fs.writeFileSync(s.file('data/store.json'), JSON.stringify(store));
+  fs.rmdirSync(folder);
+  await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.handed));
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/open', { target: 'reclaim' })).status, 200);
+  const { agy } = JSON.parse(fs.readFileSync(s.file('data/store.json'), 'utf8')).taskMeta['agy:abc'];
+  assert.deepEqual([agy.handed, agy.state], [false, 'done']);
+  // Only a task that was handed over can be taken back, and nothing runs without the folder.
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/open', { target: 'reclaim' })).status, 409);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).status, 409);
+});
+
+const HOUR = 3600_000;
+const merged = (agy, record, now = Date.now()) => mergeAgyTasks(
+  { taskMeta: { 'agy:a': { origin: 'agent-clef', agy: { cwd: '/w', ...agy } } } }, record ? [{ rawId: 'a', ...record }] : [], 14, now)[0];
+
+test('a run cut off with the server stays unconfirmed, whatever its transcript says', () => {
+  const now = Date.now();
+  for (const [status, actionType] of [['attention', 'review'], ['running', null]]) {
+    const record = { status, actionType, summary: 'Let me look first.', updatedAt: now - 30_000 };
+    const task = merged({ state: 'running', time: now - 60_000 }, record);
+    assert.deepEqual([task.status, task.actionType], ['attention', 'blocked']);
+    assert.match(task.summary, /결과 미확인/);
+    // Handed to the terminal, the conversation goes on there.
+    assert.equal(merged({ state: 'running', time: now - 60_000, handed: true }, record).summary, 'Let me look first.');
+  }
+});
+
+test('a finished CLI task follows its transcript and leaves "my turn" after a day', () => {
+  const time = Date.now() - 72 * HOUR;
+  assert.equal(merged({ state: 'done', time }, { status: 'done', actionType: null, updatedAt: time }).status, 'done');
+  assert.equal(merged({ state: 'done', time }).status, 'done');
+  const recent = Date.now() - HOUR;
+  const task = merged({ state: 'done', time: recent }, { status: 'attention', actionType: 'decision', updatedAt: recent });
+  assert.deepEqual([task.status, task.actionType], ['attention', 'decision']);
+  assert.deepEqual([merged({ state: 'done', time: recent }).status, merged({ state: 'error', time }).status], ['attention', 'attention']);
+});
+
 // ---------- The page ----------
 const task = (id, over = {}) => ({
   id, rawId: 'a', agent: 'Gemini', title: `Title ${id}`, repo: 'shop', branch: 'main', cwd: '/w', status: 'attention', actionType: 'review',
@@ -246,4 +307,17 @@ test('messages of CLI tasks follow the language', async (t) => {
   assert.doesNotMatch(page.$$('.callout-text').map((el) => el.textContent).join(), HANGUL);
   await page.click('[data-task-id="agy:0"]');
   assert.doesNotMatch(page.text('#drawer-summary'), HANGUL);
+});
+
+test('the worktree button of any card stays put while updates arrive', async (t) => {
+  for (const [over, shown] of [[{ agent: 'Claude' }, true], [{ source: 'agy' }, true], [{ source: 'agy', handed: true }, false],
+    [{ source: 'agy-external' }, false], [{ agent: 'Claude', isManagedWorktree: false }, false]]) {
+    const at = (updatedAt) => snap([task('claude:a', { isManagedWorktree: true, updatedAt, ...over })]);
+    const page = await openPage(t, { snapshot: at(2) });
+    await page.click('[data-task-id="claude:a"]');
+    for (let i = 3; i < 7; i++) {
+      assert.equal(page.isVisible('#btn-remove-worktree'), shown, JSON.stringify(over));
+      await page.push(at(i));
+    }
+  }
 });

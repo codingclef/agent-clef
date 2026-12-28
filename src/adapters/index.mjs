@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
+import { DAY_MS } from './utils.mjs';
 import { fetchCodexTasks } from './codex.mjs';
 import { fetchClaudeTasks } from './claude.mjs';
 import { fetchAntigravityTasks } from './antigravity.mjs';
@@ -26,7 +27,10 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
     const record = tasks.get(id);
     const updatedAt = Math.max(record?.updatedAt || 0, a.time);
     if (!a.handed && a.state !== 'running' && now - updatedAt > days * 86400000) continue;
-    const newer = record && newerAgyTranscript(record.updatedAt, a.time);
+    // Still "running" here: the server went away in the middle, so what was written later is no result.
+    // While the terminal has the conversation, its transcript is the only source.
+    const newer = record && newerAgyTranscript(record.updatedAt, a.time) && (a.state !== 'running' || a.handed);
+    const finished = a.state === 'done' && record;
     const failed = a.state === 'running' || a.state === 'error';
     const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
       a.state === 'error' ? 'Antigravity CLI 실행 오류' :
@@ -37,8 +41,9 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       ...record, id, rawId:id.slice(4), source:'agy', handed:!!a.handed,
       agent:'Gemini', title:meta.customTitle || 'Antigravity CLI', cwd:a.cwd, repo:a.repo, branch:a.branch,
       createdAt:a.createdAt, updatedAt, summary, fullSummary:useLocalMessage ? summary : record?.fullSummary || summary,
-      status: newer ? record.status : a.state === 'stopped' ? 'done' : 'attention',
-      actionType: newer ? record.actionType : failed ? 'blocked' : a.state === 'stopped' ? null : record?.actionType || 'review',
+      status: newer || finished ? record.status :
+        a.state === 'stopped' || (a.state === 'done' && now - updatedAt > DAY_MS) ? 'done' : 'attention',
+      actionType: newer || finished ? record.actionType : failed ? 'blocked' : a.state === 'stopped' ? null : record?.actionType || 'review',
       actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
       logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
     });

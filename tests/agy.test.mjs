@@ -176,3 +176,26 @@ test('newer terminal results replace stale local status, summary and action toge
     assert.notEqual(older.fullSummary,record.fullSummary);
   }
 });
+
+test('answers before and after a tool are separated, streamed parts are not', () => {
+  const {read,events} = fixture('abc');
+  read({id:2,result:{modes:{currentModeId:'default'}}});
+  const update = u => read({method:'session/update',params:{sessionId:'abc',update:u}});
+  const say = text => update({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
+  update({sessionUpdate:'tool_call',title:'ls'});
+  say('I will '); say('check.');
+  update({sessionUpdate:'tool_call',title:'ls'});
+  say('Do'); say('ne.');
+  assert.equal(events.at(-1), 'I will check.\n\nDone.');
+});
+
+test('a request that cannot be judged is named when the turn ends with it, but not after a stop', () => {
+  for (const stop of [false, true]) {
+    const {read,events,acp} = fixture('abc');
+    read({id:2,result:{modes:{currentModeId:'default'}}});
+    read({id:7,method:'session/request_permission',params:{sessionId:'abc',options:[],toolCall:{title:'Shell',rawInput:{}}}});
+    if (stop) acp.interrupt();
+    read({id:3,result:{stopReason:'cancelled'}});
+    assert.match(events.at(-1), stop ? /^stopped$/ : /확인할 수 없어/);
+  }
+});
