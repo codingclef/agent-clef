@@ -150,7 +150,9 @@ test('a check that does not finish in time holds the prompt until the user sends
   const s = await serve(t, { delay: 30 });
   assert.equal((await s.post('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'x' })).status, 202);
   await s.until(async () => (await s.task('mine'))?.liveRun?.status === 'done');
+  const started = Date.now();
   const [app, mine] = await Promise.all([s.prompt('app', { force: true }), s.prompt('mine')]);
+  assert.ok(Date.now() - started < 20000, 'an lsof that ignores being stopped does not prolong the wait');
   assert.deepEqual(app, { status: 409, code: 'codex_unchecked' });
   assert.equal(mine.status, 202, 'its own process holds this one, so nobody else can');
   await s.until(() => s.lines('turns.log').length === 2);
@@ -193,6 +195,7 @@ test('the notice for a check that timed out can retry, send anyway, or close', a
   await page.click('#btn-locked-retry');
   let answer;
   page.routes[send] = () => new Promise((_, reject) => { answer = () => reject(failure('external_active')); });
+  page.$('#btn-unchecked-send').focus();
   await page.click('#btn-unchecked-send');
   assert.deepEqual(last(), [false, true]);
   assert.deepEqual(['#btn-unchecked-send', '#btn-locked-retry'].map((x) => [page.text(x), page.$(x).disabled]),
@@ -200,6 +203,7 @@ test('the notice for a check that timed out can retry, send anyway, or close', a
   answer();
   await sleep(20);
   assert.deepEqual(visible(), [false, false, true, false]);
+  assert.equal(page.$('body').ownerDocument.activeElement.id, 'btn-external-cancel', 'the keyboard focus moves to the new notice');
   page.routes[send] = failure('codex_unchecked');
   await page.click('#btn-external-send');
   assert.deepEqual(last(), [true, true], 'both choices are kept');
