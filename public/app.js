@@ -5,7 +5,22 @@ function t(key, vars = {}) {
   const dict = I18N[state.lang] || I18N.ko || {};
   let text = dict[key] ?? I18N.ko?.[key] ?? key;
   for (const [k, v] of Object.entries(vars)) {
-    text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+    text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), () => String(v));
+  }
+  return text;
+}
+
+// The server writes its messages in Korean. Known ones are shown in the chosen language, and
+// anything else, such as an error from a CLI or Git, stays as it is.
+function serverText(message) {
+  const text = String(message ?? '');
+  if (state.lang === 'ko') return text;
+  for (const [source, translated] of Object.entries(window.AGENTCLEF_SERVER_TEXT)) {
+    const pattern = source.split('{x}').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(.*)');
+    const found = new RegExp(`^${pattern}$`, 's').exec(text);
+    if (!found) continue;
+    let slot = 0;
+    return translated[state.lang].replace(/\{x\}/g, () => found[++slot]);
   }
   return text;
 }
@@ -31,6 +46,8 @@ function applyStaticTranslations() {
     const key = el.dataset.i18nPlaceholder;
     if (key) el.placeholder = t(key);
   });
+  document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll('[data-i18n-label]').forEach((el) => el.setAttribute('aria-label', t(el.dataset.i18nLabel)));
   renderReleases();
 }
 
@@ -279,7 +296,7 @@ function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('파일 읽기 실패'));
+    reader.onerror = () => reject(new Error(t('err_read_file')));
     reader.readAsDataURL(file);
   });
 }
@@ -294,7 +311,7 @@ function renderImageChips(listKey, containerId) {
       <div class="image-chip">
         <img class="image-chip-thumb" src="${escapeHtml(img.previewUrl)}" alt="${escapeHtml(img.name)}" />
         <span class="image-chip-name" title="${escapeHtml(img.name)}">${escapeHtml(img.name)}</span>
-        <button type="button" class="image-chip-remove" data-img-list="${listKey}" data-img-idx="${idx}" title="첨부 제거">×</button>
+        <button type="button" class="image-chip-remove" data-img-list="${listKey}" data-img-idx="${idx}" title="${t('btn_remove_image')}">×</button>
       </div>
     `
     )
@@ -318,7 +335,7 @@ async function attachImageFiles(files, listKey, containerId) {
   for (const file of imageFiles) {
     if (state[listKey] !== list) return;
     if (list.length >= 4) {
-      showToast('이미지는 최대 4장까지 첨부할 수 있습니다.');
+      showToast(t('toast_image_limit'));
       break;
     }
     try {
@@ -338,7 +355,7 @@ async function attachImageFiles(files, listKey, containerId) {
       });
       renderImageChips(listKey, containerId);
     } catch (err) {
-      showToast(`이미지 첨부 실패: ${err.message}`);
+      showToast(t('toast_image_failed', { reason: err.message }));
     }
   }
 }
@@ -505,9 +522,20 @@ async function api(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw Object.assign(new Error(err.error || `HTTP ${res.status}`), { code: err.code });
+    throw Object.assign(new Error(serverText(err.error) || `HTTP ${res.status}`), { code: err.code, original: err.error });
   }
   return res.json();
+}
+
+/** Saves a change, or says that it was not saved. What the user typed stays where it is. */
+async function trySave(path, options) {
+  try {
+    await api(path, options);
+    return true;
+  } catch {
+    showToast(t('toast_save_failed'));
+    return false;
+  }
 }
 
 const expandedFamilies = new Set();
@@ -703,7 +731,7 @@ function updateHeaderAndKpis(active, archived) {
   if (state.system) {
     const { cpuPct, memPct, memUsedGb, memTotalGb, load1m } = state.system;
     sysEl.textContent = `CPU ${cpuPct}% · RAM ${memUsedGb}/${memTotalGb}GB (${memPct}%)`;
-    sysEl.title = `1분 평균 로드: ${load1m} · 메모리 사용률 ${memPct}%`;
+    sysEl.title = t('system_load', { load: load1m, mem: memPct });
     sysEl.classList.remove('hidden', 'is-warn', 'is-high');
     if (cpuPct >= 85 || memPct >= 88) {
       sysEl.classList.add('is-high');
@@ -736,9 +764,10 @@ function updateHeaderAndKpis(active, archived) {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
 
-  // KPI active highlight
+  // The archive ignores the status filter, so it must not look applied there.
+  const statusFilter = state.view === 'archive' ? null : state.statusFilter;
   document.querySelectorAll('.kpi-card').forEach((card) => {
-    card.classList.toggle('active', state.statusFilter === card.dataset.status);
+    card.classList.toggle('active', statusFilter === card.dataset.status);
   });
 
   // Agent filter chips
@@ -767,7 +796,7 @@ function updateHeaderAndKpis(active, archived) {
   // Filter banner
   const banner = document.getElementById('filter-banner');
   const activeFilters = [];
-  if (state.statusFilter) activeFilters.push(getStatusMeta(state.statusFilter).label);
+  if (statusFilter) activeFilters.push(getStatusMeta(statusFilter).label);
   if (state.agentFilter !== 'all') activeFilters.push(state.agentFilter);
   if (state.search.trim()) activeFilters.push(`"${state.search.trim()}"`);
 
@@ -814,6 +843,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     calloutText = t(task.readFailed ? 'read_failed_text' : 'unreadable_text');
   } else if (task.status === 'attention') {
     if (task.actionType === 'blocked') {
+      if (task.scheduleReason) calloutText = t(`schedule_cut_${task.scheduleReason}`);
       calloutLabel = t('callout_blocked');
       calloutVariant = 'blocked';
     } else if (task.actionType === 'decision') {
@@ -1068,9 +1098,9 @@ function renderBoard() {
     root.querySelectorAll('.btn-delete-epic').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (!confirm('이 Epic 그룹을 삭제할까요? (Task 자체는 삭제되지 않고 미분류로 이동합니다)')) return;
-        await api(`/api/epics/${encodeURIComponent(btn.dataset.epicId)}`, { method: 'DELETE' });
-        showToast('Epic을 삭제했습니다.');
+        if (!confirm(t('confirm_delete_epic'))) return;
+        if (!await trySave(`/api/epics/${encodeURIComponent(btn.dataset.epicId)}`, { method: 'DELETE' })) return;
+        showToast(t('toast_epic_deleted'));
       });
     });
   }
@@ -1132,14 +1162,18 @@ function bindCardClicks() {
         statusOverride: task.statusOverride ?? null,
       };
       btn.disabled = true;
-      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           acknowledgedAt: task.updatedAt || Date.now(),
           statusOverride: null,
         }),
       });
-      showToast('확인 완료 처리했습니다.', {
+      if (!saved) {
+        btn.disabled = false;
+        return;
+      }
+      showToast(t('toast_ack'), {
         undo: () =>
           api(`/api/tasks/${encodeURIComponent(taskId)}`, {
             method: 'PATCH',
@@ -1159,14 +1193,18 @@ function bindCardClicks() {
         statusOverride: task.statusOverride ?? null,
       };
       btn.disabled = true;
-      await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           statusOverride: 'waiting',
           acknowledgedAt: null,
         }),
       });
-      showToast('대기 중으로 이동했습니다.', {
+      if (!saved) {
+        btn.disabled = false;
+        return;
+      }
+      showToast(t('toast_waiting'), {
         undo: () =>
           api(`/api/tasks/${encodeURIComponent(taskId)}`, {
             method: 'PATCH',
@@ -1443,7 +1481,7 @@ function renderPromptHint() {
   const task = state.tasks.find((item) => item.id === state.selectedTaskId);
   const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
   document.getElementById('drawer-prompt-hint').textContent =
-    task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : '로컬 CLI로 세션에 직접 전송됩니다';
+    task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : t('prompt_hint');
 }
 
 function renderApproval(task) {
@@ -1459,7 +1497,7 @@ function renderApproval(task) {
   jump.classList.toggle('hidden', direct);
   document.getElementById('approval-actions').classList.toggle('hidden', !direct);
   const detail = document.getElementById('drawer-approval-detail');
-  detail.textContent = direct ? request.reason || '' : task.actionHighlight || '';
+  detail.textContent = direct ? request.reason || '' : serverText(task.actionHighlight);
   if (!direct) {
     banner.dataset.token = '';
     jump.textContent = task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
@@ -1578,10 +1616,10 @@ function renderDrawerDynamic(task, detailed = false) {
     liveStatus.classList.remove('hidden');
 
     const statusLabel = {
-      running: '⚡ 실행 중...',
-      done: '✅ 전송 완료',
-      error: '❌ 오류',
-      stopped: '⏹ 중단됨',
+      running: t('run_running'),
+      done: t('run_done'),
+      error: t('run_error'),
+      stopped: t('run_stopped'),
     }[run.status] || run.status;
     liveStatus.textContent = run.approval ? t({ plan: 'rq_plan_title', question: 'rq_q_title' }[run.approval.kind] || 'approval_banner_title') : statusLabel;
     liveStatus.style.color =
@@ -1594,7 +1632,7 @@ function renderDrawerDynamic(task, detailed = false) {
             : 'var(--muted)';
 
     stopBtn.dataset.runId=run.scheduleRunId||'';
-    document.getElementById('drawer-live-prompt').textContent = run.prompt ? `지시: ${run.prompt}` : '';
+    document.getElementById('drawer-live-prompt').textContent = run.prompt ? t('run_prompt', { prompt: run.prompt }) : '';
     stopBtn.classList.toggle('hidden', run.status !== 'running');
 
     const liveLogsEl = document.getElementById('drawer-live-logs');
@@ -1607,15 +1645,20 @@ function renderDrawerDynamic(task, detailed = false) {
     const isRunning = run.status === 'running';
     sendBtn.disabled = isRunning || sending;
     promptInput.disabled = isRunning;
-    sendBtn.textContent = isRunning ? '실행 중...' : sending ? '전송 중...' : '전송';
+    sendBtn.textContent = t(isRunning ? 'btn_running' : sending ? 'btn_sending' : 'btn_send');
   } else {
     liveBox.classList.add('hidden');
     liveStatus.classList.add('hidden');
     stopBtn.classList.add('hidden');
     sendBtn.disabled = sending;
     promptInput.disabled = false;
-    sendBtn.textContent = sending ? '전송 중...' : '전송';
+    sendBtn.textContent = t(sending ? 'btn_sending' : 'btn_send');
   }
+}
+
+function renderResumeLabel(task) {
+  document.getElementById('btn-open-resume').textContent =
+    t({ Codex: 'open_codex_resume', Claude: 'open_claude_resume' }[task.agent] || 'open_antigravity');
 }
 
 function renderDrawerIdentity(task) {
@@ -1649,8 +1692,8 @@ async function loadDrawerGitFileDiff(taskId, filePath, rowEl) {
   document.querySelectorAll('.git-file-row.active').forEach((el) => el.classList.remove('active'));
   if (rowEl) rowEl.classList.add('active');
 
-  titleEl.textContent = `${filePath} (불러오는 중...)`;
-  bodyEl.textContent = 'Diff를 불러오는 중...';
+  titleEl.textContent = `${filePath} (${t('loading')})`;
+  bodyEl.textContent = t('diff_loading');
   wrap.classList.remove('hidden');
 
   try {
@@ -1658,12 +1701,12 @@ async function loadDrawerGitFileDiff(taskId, filePath, rowEl) {
       `/api/tasks/${encodeURIComponent(taskId)}/git/diff?file=${encodeURIComponent(filePath)}`
     );
     if (state.selectedTaskId !== taskId) return;
-    titleEl.textContent = `${res.path}${res.truncated ? ' (일부 생략)' : ''}`;
-    bodyEl.innerHTML = formatDiffHtml(res.diff);
+    titleEl.textContent = `${res.path}${res.truncated ? ` (${t('diff_truncated')})` : ''}`;
+    bodyEl.innerHTML = formatDiffHtml(res.source === 'binary' || res.source === 'empty' ? serverText(res.diff) : res.diff);
   } catch (err) {
     if (state.selectedTaskId !== taskId) return;
     titleEl.textContent = filePath;
-    bodyEl.textContent = `Diff 조회 실패: ${err.message}`;
+    bodyEl.textContent = t('diff_failed', { reason: err.message });
   }
 }
 
@@ -1673,8 +1716,8 @@ async function loadDrawerGitSummary(taskId) {
   const boxEl = document.getElementById('drawer-git-files');
   document.getElementById('drawer-git-diff-wrap').classList.add('hidden');
 
-  statEl.textContent = '불러오는 중...';
-  boxEl.innerHTML = `<span class="muted">Git 상태 확인 중...</span>`;
+  statEl.textContent = t('loading');
+  boxEl.innerHTML = `<span class="muted">${t('git_loading')}</span>`;
   section.classList.remove('hidden');
 
   try {
@@ -1682,23 +1725,23 @@ async function loadDrawerGitSummary(taskId) {
     if (state.selectedTaskId !== taskId) return;
 
     if (!git.isGitRepo) {
-      statEl.textContent = git.reason || 'Git 아님';
-      boxEl.innerHTML = `<span class="muted">${escapeHtml(git.reason || 'Git 리포지토리가 아닙니다.')}</span>`;
+      statEl.textContent = serverText(git.reason) || t('git_none');
+      boxEl.innerHTML = `<span class="muted">${escapeHtml(serverText(git.reason) || t('git_none'))}</span>`;
       return;
     }
 
     if (git.totalFiles === 0) {
       statEl.textContent = 'clean';
-      boxEl.innerHTML = `<span class="muted">변경된 파일 없음 (작업 트리 깨끗함)</span>`;
+      boxEl.innerHTML = `<span class="muted">${t('git_clean')}</span>`;
       return;
     }
 
     const parts = [];
-    if (git.counts.modified) parts.push(`수정 ${git.counts.modified}`);
-    if (git.counts.added) parts.push(`추가 ${git.counts.added}`);
-    if (git.counts.deleted) parts.push(`삭제 ${git.counts.deleted}`);
-    if (git.counts.untracked) parts.push(`미추적 ${git.counts.untracked}`);
-    statEl.textContent = parts.join(' · ') || `${git.totalFiles}개 파일`;
+    if (git.counts.modified) parts.push(t('git_modified', { n: git.counts.modified }));
+    if (git.counts.added) parts.push(t('git_added', { n: git.counts.added }));
+    if (git.counts.deleted) parts.push(t('git_deleted', { n: git.counts.deleted }));
+    if (git.counts.untracked) parts.push(t('git_untracked', { n: git.counts.untracked }));
+    statEl.textContent = parts.join(' · ') || t('git_files', { n: git.totalFiles });
 
     const rows = git.files
       .map((f) => {
@@ -1707,7 +1750,7 @@ async function loadDrawerGitSummary(taskId) {
       })
       .join('');
     const more = git.truncated
-      ? `<div class="muted" style="margin-top:2px;">... 외 ${git.totalFiles - git.files.length}개 파일 더 있음</div>`
+      ? `<div class="muted" style="margin-top:2px;">${t('git_more', { n: git.totalFiles - git.files.length })}</div>`
       : '';
     boxEl.innerHTML = rows + more;
 
@@ -1718,8 +1761,8 @@ async function loadDrawerGitSummary(taskId) {
     });
   } catch {
     if (state.selectedTaskId !== taskId) return;
-    statEl.textContent = '조회 실패';
-    boxEl.innerHTML = `<span class="muted">Git 상태를 불러오지 못했습니다.</span>`;
+    statEl.textContent = t('load_failed');
+    boxEl.innerHTML = `<span class="muted">${t('git_failed')}</span>`;
   }
 }
 
@@ -1767,7 +1810,7 @@ async function openDrawer(taskId) {
   // Epic select
   const epicSelect = document.getElementById('drawer-epic-select');
   epicSelect.innerHTML = [
-    `<option value="">미분류 (Epic 없음)</option>`,
+    `<option value="">${t('no_epic_opt')}</option>`,
     ...state.epics.map((e) => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}</option>`),
   ].join('');
   epicSelect.value = task.epicId || '';
@@ -1776,15 +1819,7 @@ async function openDrawer(taskId) {
   document.getElementById('drawer-status-select').value = task.statusOverride || '';
   document.getElementById('drawer-note').value = pendingNotes.get(taskId)?.note ?? task.note ?? '';
 
-  // Quick action buttons
-  const resumeBtn = document.getElementById('btn-open-resume');
-  if (task.agent === 'Codex') {
-    resumeBtn.textContent = t('open_codex_resume');
-  } else if (task.agent === 'Claude') {
-    resumeBtn.textContent = t('open_claude_resume');
-  } else {
-    resumeBtn.textContent = t('open_antigravity');
-  }
+  renderResumeLabel(task);
 
   // Footer buttons
   const archiveBtn = document.getElementById('btn-drawer-archive');
@@ -1979,7 +2014,7 @@ function openNewTaskModal() {
     ...repos.map(
       (r) => `<option value="${escapeHtml(r.cwd)}">${escapeHtml(r.repo)} (${escapeHtml(r.branch)}) — ${escapeHtml(r.cwd)}</option>`
     ),
-    `<option value="__custom__">+ 직접 경로 입력...</option>`,
+    `<option value="__custom__">${t('opt_custom_cwd')}</option>`,
   ].join('');
 
   if (repos.length === 0) {
@@ -1993,7 +2028,7 @@ function openNewTaskModal() {
 
   const epicSelect = document.getElementById('new-task-epic');
   epicSelect.innerHTML = [
-    `<option value="">미분류 (Epic 없음)</option>`,
+    `<option value="">${t('no_epic_opt')}</option>`,
     ...state.epics.map((e) => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}</option>`),
   ].join('');
 
@@ -2061,19 +2096,19 @@ document.getElementById('search-input').addEventListener('input', (e) => {
 document.getElementById('btn-apply-setup-rules').addEventListener('click', async () => {
   const btn = document.getElementById('btn-apply-setup-rules');
   btn.disabled = true;
-  btn.textContent = '등록 중...';
+  btn.textContent = t('btn_setup_applying');
   try {
     const res = await api('/api/setup/rules', {
       method: 'POST',
       body: JSON.stringify({ lang: state.lang }),
     });
     const names = (res.updated || []).map((u) => u.agent).join(' · ');
-    showToast(names ? `${names} 글로벌 규칙을 자동 등록했습니다.` : '이미 모든 에이전트 규칙이 등록되어 있습니다.');
+    showToast(names ? t('toast_setup_done', { names }) : t('toast_setup_none'));
   } catch (err) {
-    showToast(`자동 등록 실패: ${err.message}`);
+    showToast(t('toast_setup_failed', { reason: err.message }));
   } finally {
     btn.disabled = false;
-    btn.textContent = '1클릭 자동 등록';
+    btn.textContent = t('btn_setup_apply');
   }
 });
 
@@ -2104,28 +2139,28 @@ document.getElementById('btn-approval-jump').addEventListener('click', () => tri
 document.getElementById('btn-remove-worktree').addEventListener('click', async () => {
   if (!state.selectedTaskId) return;
   const taskId = state.selectedTaskId;
-  if (!confirm('이 격리 Worktree 폴더를 정리(삭제)할까요?')) return;
+  if (!confirm(t('confirm_worktree'))) return;
   try {
     const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/worktree/remove`, {
       method: 'POST',
       body: JSON.stringify({ force: false }),
     });
-    showToast(res.message || 'Worktree를 정리했습니다.');
+    showToast(serverText(res.message) || t('toast_worktree_removed'));
   } catch (err) {
-    if (err.message.includes('커밋되지 않은 변경')) {
-      if (confirm(`${err.message}\n\n강제로 삭제할까요? (커밋되지 않은 변경이 사라집니다)`)) {
+    if (err.original?.includes('커밋되지 않은 변경')) {
+      if (confirm(`${err.message}\n\n${t('confirm_worktree_force')}`)) {
         try {
           const res2 = await api(`/api/tasks/${encodeURIComponent(taskId)}/worktree/remove`, {
             method: 'POST',
             body: JSON.stringify({ force: true }),
           });
-          showToast(res2.message || 'Worktree를 강제 정리했습니다.');
+          showToast(serverText(res2.message) || t('toast_worktree_removed'));
         } catch (err2) {
-          showToast(`정리 실패: ${err2.message}`);
+          showToast(t('toast_worktree_failed', { reason: err2.message }));
         }
       }
     } else {
-      showToast(`정리 실패: ${err.message}`);
+      showToast(t('toast_worktree_failed', { reason: err.message }));
     }
   }
 });
@@ -2140,13 +2175,14 @@ document.getElementById('drawer-title-form').addEventListener('submit', async (e
   const task = state.tasks.find((t) => t.id === taskId);
   const prevCustomTitle = task?.customTitle ?? null;
   const nextTitle = document.getElementById('drawer-title-input').value.trim();
-  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({ customTitle: nextTitle || null }),
   });
+  if (!saved) return;
   document.getElementById('drawer-title-text').textContent = nextTitle || task?.originalTitle || '';
   closeTitleEdit();
-  showToast('카드 제목을 수정했습니다.', {
+  showToast(t('toast_title_updated'), {
     undo: async () => {
       await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -2161,13 +2197,14 @@ document.getElementById('btn-reset-title').addEventListener('click', async () =>
   const taskId = state.selectedTaskId;
   const task = state.tasks.find((t) => t.id === taskId);
   const prevCustomTitle = task?.customTitle ?? null;
-  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({ customTitle: null }),
   });
+  if (!saved) return;
   document.getElementById('drawer-title-text').textContent = task?.originalTitle || '';
   closeTitleEdit();
-  showToast('원래 제목으로 복원했습니다.', {
+  showToast(t('toast_title_reset'), {
     undo: async () => {
       await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -2182,11 +2219,16 @@ document.getElementById('drawer-epic-select').addEventListener('change', async (
   const taskId = state.selectedTaskId;
   const task = state.tasks.find((t) => t.id === taskId);
   const prevEpicId = task?.epicId || null;
-  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({ epicId: e.target.value || null }),
   });
-  showToast('Epic 분류를 업데이트했습니다.', {
+  if (!saved) {
+    // Back to what is stored, so choosing the same value again is a change.
+    if (state.selectedTaskId === taskId) document.getElementById('drawer-epic-select').value = prevEpicId || '';
+    return;
+  }
+  showToast(t('toast_epic_updated'), {
     undo: async () => {
       await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -2208,11 +2250,16 @@ document.getElementById('drawer-status-select').addEventListener('change', async
     acknowledgedAt: task?.acknowledgedAt ?? null,
   };
   const val = e.target.value || null;
-  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify(val ? { statusOverride: val } : { statusOverride: null, acknowledgedAt: null }),
   });
-  showToast(val ? '상태를 변경했습니다.' : '자동 감지 상태로 복원했습니다.', {
+  if (!saved) {
+    // Back to what is stored, so choosing the same value again is a change.
+    if (state.selectedTaskId === taskId) document.getElementById('drawer-status-select').value = prev.statusOverride || '';
+    return;
+  }
+  showToast(t(val ? 'toast_status_updated' : 'toast_status_auto'), {
     undo: async () => {
       await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -2234,10 +2281,11 @@ document.getElementById('drawer-note').addEventListener('input', (e) => {
   const entry = { taskId, note: e.target.value };
   pendingNotes.set(taskId, entry);
   entry.timer = setTimeout(async () => {
-    await api(`/api/tasks/${encodeURIComponent(entry.taskId)}`, {
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(entry.taskId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ note: entry.note }),
     });
+    if (!saved) return; // stays pending: shown when the task is opened again, saved with the next edit
     const task = state.tasks.find((t) => t.id === entry.taskId);
     if (task) task.note = entry.note;
     if (pendingNotes.get(entry.taskId) === entry) pendingNotes.delete(entry.taskId);
@@ -2252,15 +2300,16 @@ document.getElementById('btn-drawer-done').addEventListener('click', async () =>
     acknowledgedAt: task?.acknowledgedAt ?? null,
     statusOverride: task?.statusOverride ?? null,
   };
-  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({
       acknowledgedAt: task?.updatedAt || Date.now(),
       statusOverride: null,
     }),
   });
+  if (!saved) return;
   closeDrawer();
-  showToast('확인 완료 처리했습니다.', {
+  showToast(t('toast_ack'), {
     undo: () =>
       api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -2276,9 +2325,9 @@ async function triggerQuickOpen(target) {
       method: 'POST',
       body: JSON.stringify({ target }),
     });
-    showToast(res.message || '실행했습니다.');
+    showToast(serverText(res.message) || t('toast_opened'));
   } catch (err) {
-    showToast(`열기 실패: ${err.message}`);
+    showToast(t('toast_open_failed', { reason: err.message }));
   }
 }
 
@@ -2290,7 +2339,7 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   if (!task?.cwd) return;
   try {
     await navigator.clipboard.writeText(task.cwd);
-    showToast('작업 폴더 경로를 복사했습니다.');
+    showToast(t('toast_cwd_copied'));
   } catch {
     showToast(task.cwd);
   }
@@ -2314,14 +2363,14 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   const model = readModelControlValue('drawer-model', 'drawer-model-custom');
   const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
   if (document.getElementById('drawer-model')?.value === '__custom__' && !model) {
-    showToast('직접 입력할 모델 ID를 입력해 주세요.');
+    showToast(t('toast_need_model'));
     return;
   }
 
   const sendBtn = document.getElementById('btn-send-prompt');
   sendingPrompts.add(taskId);
   sendBtn.disabled = true;
-  sendBtn.textContent = '전송 중...';
+  sendBtn.textContent = t('btn_sending');
 
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
@@ -2341,14 +2390,14 @@ async function submitFollowUpPrompt({ force = false } = {}) {
       state.drawerImages = [];
       renderImageChips('drawerImages', 'drawer-image-list');
     }
-    showToast('후속 지시를 전송했습니다.');
+    showToast(t('toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
     if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
-    else showToast(`전송 실패: ${err.message}`);
+    else showToast(t('toast_prompt_failed', { reason: err.message }));
     if (state.selectedTaskId === taskId) {
       sendBtn.disabled = false;
-      sendBtn.textContent = '전송';
+      sendBtn.textContent = t('btn_send');
     }
   } finally {
     sendingPrompts.delete(taskId);
@@ -2376,10 +2425,10 @@ document.getElementById('btn-stop-run').addEventListener('click', async () => {
   try {
     const runId=document.getElementById('btn-stop-run').dataset.runId;
     const result = await api(runId ? '/api/schedules/runs/'+runId+'/stop' : `/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST', body:'{}' });
-    if (result.stopped === false) throw new Error(result.reason);
-    showToast('실행 중단을 요청했습니다.');
+    if (result.stopped === false) throw new Error(serverText(result.reason));
+    showToast(t('toast_stop_sent'));
   } catch (err) {
-    showToast(`중단 실패: ${err.message}`);
+    showToast(t('toast_stop_failed', { reason: err.message }));
   }
 });
 
@@ -2389,12 +2438,13 @@ document.getElementById('btn-drawer-archive').addEventListener('click', async ()
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return;
   const prevArchived = Boolean(task.archived);
-  await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'PATCH',
     body: JSON.stringify({ archived: !prevArchived }),
   });
+  if (!saved) return;
   closeDrawer();
-  showToast(prevArchived ? '보드로 복원했습니다.' : '아카이브로 이동했습니다.', {
+  showToast(t(prevArchived ? 'toast_restored' : 'toast_archived'), {
     undo: () =>
       api(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: 'PATCH',
@@ -2476,29 +2526,31 @@ async function submitNewTaskForm() {
   const prompt = document.getElementById('new-task-prompt').value.trim();
 
   if (document.getElementById('new-task-model')?.value === '__custom__' && !model) {
-    showToast('직접 입력할 모델 ID를 입력해 주세요.');
+    showToast(t('toast_need_model'));
     return;
   }
 
   if (!cwd) {
-    showToast('작업 폴더 경로를 입력해 주세요.');
+    showToast(t('toast_need_cwd'));
     return;
   }
   if (useWorktree && !branchName) {
-    showToast('새 Worktree 브랜치 이름을 입력해 주세요.');
+    showToast(t('toast_need_branch'));
     return;
   }
   if (!prompt) return;
 
   const submitBtn = document.getElementById('btn-submit-new-task');
   submitBtn.disabled = true;
-  submitBtn.textContent = '시작 중...';
+  submitBtn.textContent = t('btn_starting_task');
 
+  const agent = state.newTaskAgent;
+  let res;
   try {
-    const res = await api('/api/tasks/new', {
+    res = await api('/api/tasks/new', {
       method: 'POST',
       body: JSON.stringify({
-        agent: state.newTaskAgent,
+        agent,
         cwd,
         useWorktree,
         branchName,
@@ -2509,32 +2561,40 @@ async function submitNewTaskForm() {
         images: state.newTaskImages.map((img) => img.path),
       }),
     });
-    state.newTaskImages = [];
-    renderImageChips('newTaskImages', 'new-task-image-list');
-    closeNewTaskModal();
-    if (state.view === 'archive') {
-      state.view = 'status';
-      localStorage.setItem('agentclef_view', 'status');
-    }
-    showToast(`${state.newTaskAgent} 새 Task를 시작했습니다.`);
-    if (res.run?.taskId) {
-      const snap = await api('/api/state');
-      state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
-      state.epics = snap.epics || [];
-      state.knownRepos = snap.knownRepos || [];
-      state.adapters = snap.adapters || {};
-      state.system = snap.system || null;
-      state.setup = snap.setup || null;
-      state.settings = snap.settings || { notifyMacOS: true };
-      renderBoard();
-      openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === res.run.taskId)?.id || res.run.taskId);
-    }
   } catch (err) {
-    showToast(`Task 시작 실패: ${err.message}`);
+    showToast(t('toast_task_failed', { reason: err.message }));
+    return;
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = '▶ Task 시작';
+    submitBtn.textContent = t('btn_start_task');
   }
+
+  // From here on the task runs. A failed refresh must not read as a failed start.
+  state.newTaskImages = [];
+  renderImageChips('newTaskImages', 'new-task-image-list');
+  closeNewTaskModal();
+  if (state.view === 'archive') {
+    state.view = 'status';
+    localStorage.setItem('agentclef_view', 'status');
+  }
+  showToast(t('toast_task_started', { agent }));
+  if (!res.run?.taskId) return;
+  let snap;
+  try {
+    snap = await api('/api/state');
+  } catch {
+    showToast(t('toast_task_started_offline', { agent }));
+    return;
+  }
+  state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
+  state.epics = snap.epics || [];
+  state.knownRepos = snap.knownRepos || [];
+  state.adapters = snap.adapters || {};
+  state.system = snap.system || null;
+  state.setup = snap.setup || null;
+  state.settings = snap.settings || { notifyMacOS: true };
+  renderBoard();
+  openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === res.run.taskId)?.id || res.run.taskId);
 }
 
 document.getElementById('new-task-form').addEventListener('submit', (e) => {
@@ -2568,28 +2628,30 @@ document.getElementById('epic-form').addEventListener('submit', async (e) => {
   const name = document.getElementById('epic-name').value.trim();
   const description = document.getElementById('epic-desc').value.trim();
   if (!name) return;
-  await api('/api/epics', {
+  const saved = await trySave('/api/epics', {
     method: 'POST',
     body: JSON.stringify({ name, description, color: state.selectedEpicColor }),
   });
+  if (!saved) return;
   closeEpicModal();
   state.view = 'epic';
   localStorage.setItem('agentclef_view', 'epic');
-  showToast(`Epic "${name}" 생성 완료`);
+  showToast(t('toast_epic_created', { name }));
 });
 
 document.getElementById('btn-test-notify').addEventListener('click', async () => {
-  const res = await api('/api/notify/test', { method: 'POST' });
-  showToast(res.sent ? 'macOS 알림을 발송했습니다.' : `알림 발송 실패: ${res.reason || '확인 필요'}`);
+  const res = await api('/api/notify/test', { method: 'POST' }).catch((err) => ({ reason: err.message }));
+  showToast(res.sent ? t('toast_notify_sent') : t('toast_notify_failed', { reason: res.reason || t('check_needed') }));
 });
 
 document.getElementById('btn-toggle-notify').addEventListener('click', async () => {
   const next = !state.settings?.notifyMacOS;
-  await api('/api/settings', {
+  const saved = await trySave('/api/settings', {
     method: 'PATCH',
     body: JSON.stringify({ notifyMacOS: next }),
   });
-  showToast(next ? 'macOS 알림을 켰습니다.' : 'macOS 알림을 껐습니다.');
+  if (!saved) return;
+  showToast(t(next ? 'toast_notify_on' : 'toast_notify_off'));
 });
 
 document.getElementById('btn-theme').addEventListener('click', () => {
@@ -2619,14 +2681,11 @@ const lookbackSelectEl = document.getElementById('lookback-select');
 if (lookbackSelectEl) {
   lookbackSelectEl.addEventListener('change', async (e) => {
     const days = Number(e.target.value) || 14;
-    try {
-      await api('/api/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({ lookbackDays: days }),
-      });
-    } catch (err) {
-      showToast(err.message);
-    }
+    const saved = await trySave('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ lookbackDays: days }),
+    });
+    if (!saved) e.target.value = String(state.settings?.lookbackDays || 14);
   });
 }
 
@@ -2658,6 +2717,9 @@ langSelect.addEventListener('change', (e) => {
           preserveValue: true,
         });
       }
+      renderResumeLabel(cur);
+      document.getElementById('drawer-epic-select').options[0].textContent = t('no_epic_opt');
+      loadDrawerGitSummary(cur.id);
       renderDrawerDynamic(cur);
     }
   }
@@ -2744,7 +2806,7 @@ const loadBoard = () => api('/api/state')
     connectStream();
   })
   .catch((err) => {
-    document.getElementById('board-root').innerHTML = `<div class="empty-state">서버 연결 실패: ${escapeHtml(err.message)}</div>`;
+    document.getElementById('board-root').innerHTML = `<div class="empty-state">${escapeHtml(t('server_unreachable', { reason: err.message }))}</div>`;
     setTimeout(loadBoard, 3000); // like the live stream
   });
 loadBoard();

@@ -25,14 +25,14 @@
             </div>
             <div class="brand-sub-row">
               <div id="adapter-pills" class="adapter-pills"></div>
-              <div id="system-pill" class="system-pill mono hidden" title="로컬 맥북 실시간 CPU / RAM 사용량"></div>
+              <div id="system-pill" class="system-pill mono hidden" title="로컬 맥북 실시간 CPU / RAM 사용량" data-i18n-title="tip_system"></div>
             </div>
           </div>
         </div>
 
         <div class="topbar-utils">
-          <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트" data-i18n="btn_test_notify">🔔 알림 테스트</button>
-          <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기">알림 ON</button>
+          <button id="btn-test-notify" class="btn btn-ghost" title="macOS 알림 테스트" data-i18n-title="tip_test_notify" data-i18n="btn_test_notify">🔔 알림 테스트</button>
+          <button id="btn-toggle-notify" class="btn btn-ghost" title="macOS 알림 켜기/끄기" data-i18n-title="tip_toggle_notify">알림 ON</button>
           <select id="lang-select" class="select-input lang-select" aria-label="Language">
             <option value="ko">KO</option>
             <option value="ja">JP</option>
@@ -45,12 +45,12 @@
             <button type="button" class="accent-dot" data-accent="amber" title="Warm Amber" style="background:#f59e0b"></button>
             <button type="button" class="accent-dot" data-accent="indigo" title="Indigo" style="background:#6366f1"></button>
           </div>
-          <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환">◐</button>
+          <button id="btn-theme" class="btn btn-ghost" title="라이트/다크 전환" data-i18n-title="tip_theme">◐</button>
         </div>
       </div>
 
       <div class="topbar-row topbar-row-nav">
-        <nav class="view-tabs" role="tablist" aria-label="보드 보기 전환">
+        <nav class="view-tabs" role="tablist" aria-label="보드 보기 전환" data-i18n-label="label_view_tabs">
           <button data-view="status" class="view-tab active" data-i18n="tab_status">상태별</button>
           <button data-view="repo" class="view-tab" data-i18n="tab_repo">리포별</button>
           <button data-view="epic" class="view-tab" data-i18n="tab_epic">Epic별</button>
@@ -89,13 +89,13 @@
 
       <div class="filter-bar">
         <input id="search-input" type="search" class="search-input" data-i18n-placeholder="search_placeholder" placeholder="제목, 리포, 브랜치, 메모 검색..." />
-        <div class="agent-filter" role="group" aria-label="에이전트 필터">
+        <div class="agent-filter" role="group" aria-label="에이전트 필터" data-i18n-label="label_agent_filter">
           <button data-agent="all" class="chip active" data-i18n="filter_all">전체</button>
           <button data-agent="Codex" class="chip">Codex</button>
           <button data-agent="Claude" class="chip">Claude</button>
           <button data-agent="Gemini" class="chip">Gemini</button>
         </div>
-        <select id="lookback-select" class="select-input lookback-select" aria-label="조회 기간">
+        <select id="lookback-select" class="select-input lookback-select" aria-label="조회 기간" data-i18n-label="label_lookback">
           <option value="7" data-i18n="lookback_7">최근 7일</option>
           <option value="14" data-i18n="lookback_14">최근 14일</option>
           <option value="30" data-i18n="lookback_30">최근 30일</option>
@@ -129,7 +129,7 @@
         <div id="drawer-badges" class="badge-row"></div>
         <div id="drawer-title-view" class="drawer-title-row">
           <h2 id="drawer-title" class="drawer-title" tabindex="-1">
-            <span id="drawer-title-text"></span><button type="button" id="btn-edit-title" class="btn-edit-title" title="제목 별칭 수정" aria-label="제목 수정">
+            <span id="drawer-title-text"></span><button type="button" id="btn-edit-title" class="btn-edit-title" title="제목 별칭 수정" data-i18n-title="tip_edit_title" aria-label="제목 수정" data-i18n-label="label_edit_title">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 20h9"></path>
                 <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
@@ -138,11 +138,11 @@
           </h2>
         </div>
         <form id="drawer-title-form" class="drawer-title-form hidden">
-          <input id="drawer-title-input" type="text" class="text-input" maxlength="120" placeholder="카드에 표시할 짧은 제목 입력..." />
+          <input id="drawer-title-input" type="text" class="text-input" maxlength="120" data-i18n-placeholder="title_input_placeholder" placeholder="카드에 표시할 짧은 제목 입력..." />
           <div class="drawer-title-form-actions">
-            <button type="submit" class="btn btn-primary">저장</button>
-            <button type="button" id="btn-reset-title" class="btn btn-ghost hidden">원래 제목</button>
-            <button type="button" id="btn-cancel-title" class="btn btn-ghost">취소</button>
+            <button type="submit" class="btn btn-primary" data-i18n="btn_save">저장</button>
+            <button type="button" id="btn-reset-title" class="btn btn-ghost hidden" data-i18n="btn_reset_title">원래 제목</button>
+            <button type="button" id="btn-cancel-title" class="btn btn-ghost" data-i18n="btn_cancel">취소</button>
           </div>
         </form>
         <div id="drawer-repo-branch" class="drawer-sub mono"></div>
@@ -195,7 +195,7 @@
           <button type="button" id="btn-open-finder" class="btn btn-ghost" data-i18n="btn_open_finder">폴더 열기</button>
           <button type="button" id="btn-open-terminal" class="btn btn-ghost" data-i18n="btn_open_terminal">터미널</button>
           <button type="button" id="btn-copy-cwd" class="btn btn-ghost" data-i18n="btn_copy_cwd">경로 복사</button>
-          <button type="button" id="btn-remove-worktree" class="btn btn-danger hidden" title="AgentClef가 만든 격리 Worktree 삭제" data-i18n="btn_remove_worktree">🌿 Worktree 정리</button>
+          <button type="button" id="btn-remove-worktree" class="btn btn-danger hidden" title="AgentClef가 만든 격리 Worktree 삭제" data-i18n-title="tip_worktree" data-i18n="btn_remove_worktree">🌿 Worktree 정리</button>
         </div>
       </div>
 
@@ -230,7 +230,7 @@
           <span class="field-label"><span data-i18n="label_git_files">Git 변경 파일</span> <span class="muted" style="font-weight:400;" data-i18n="label_git_hint">(클릭해 Diff 보기)</span></span>
           <div style="display:flex;align-items:center;gap:6px;">
             <span id="drawer-git-stat" class="mono muted" style="font-size:11px;"></span>
-            <button type="button" id="btn-refresh-git" class="btn-icon" style="margin-top:0;" title="Git 상태 새로고침">↻</button>
+            <button type="button" id="btn-refresh-git" class="btn-icon" style="margin-top:0;" title="Git 상태 새로고침" data-i18n-title="tip_refresh_git">↻</button>
           </div>
         </div>
         <div id="drawer-git-files" class="git-file-box mono"></div>
@@ -281,9 +281,9 @@
           <textarea id="drawer-prompt-input" class="textarea-input" rows="2" data-i18n-placeholder="followup_placeholder" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
           <input id="drawer-image-file" type="file" accept="image/*" multiple class="hidden" />
           <div class="prompt-options-row">
-            <select id="drawer-model" class="select-input select-sm" title="모델"></select>
-            <select id="drawer-effort" class="select-input select-sm" title="추론 레벨"></select>
-            <select id="drawer-permission-mode" class="select-input select-sm" title="CLI 실행 권한 모드">
+            <select id="drawer-model" class="select-input select-sm" title="모델" data-i18n-title="label_model"></select>
+            <select id="drawer-effort" class="select-input select-sm" title="추론 레벨" data-i18n-title="label_effort"></select>
+            <select id="drawer-permission-mode" class="select-input select-sm" title="CLI 실행 권한 모드" data-i18n-title="tip_permission">
               <option value="default" data-i18n="perm_short_default">권한: 기본</option>
               <option value="workspace_auto" data-i18n="perm_short_auto">권한: 작업공간 자동 승인</option>
               <option value="readonly" data-i18n="perm_short_readonly">권한: 읽기 전용</option>
@@ -301,7 +301,7 @@
           </div>
           <div class="prompt-actions">
             <div class="prompt-tools">
-              <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image_short">📎 이미지</button>
+              <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n-title="tip_attach_image" data-i18n="btn_attach_image_short">📎 이미지</button>
             </div>
             <button type="submit" id="btn-send-prompt" class="btn btn-primary" data-i18n="btn_send">전송</button>
           </div>
@@ -330,7 +330,7 @@
     <form id="new-task-form" class="modal-body">
       <div class="drawer-section">
         <span class="field-label" data-i18n="label_agent">에이전트</span>
-        <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택">
+        <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택" data-i18n-label="label_choose_agent">
           <button type="button" class="agent-toggle-btn active" data-new-agent="Codex">Codex CLI</button>
           <button type="button" class="agent-toggle-btn" data-new-agent="Claude">Claude CLI</button>
         </div>
@@ -352,7 +352,7 @@
       <div class="drawer-section">
         <label class="field-label" for="new-task-repo-select" data-i18n="label_repo_cwd">작업 폴더 (리포지토리)</label>
         <select id="new-task-repo-select" class="select-input"></select>
-        <input id="new-task-cwd-custom" type="text" class="text-input mono hidden" placeholder="예: ~/workspace/my-repo" />
+        <input id="new-task-cwd-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="cwd_placeholder" placeholder="예: ~/workspace/my-repo" />
       </div>
 
       <div class="drawer-section worktree-box">
@@ -388,7 +388,7 @@
       <div class="drawer-section">
         <div class="field-label-row">
           <label class="field-label" for="new-task-prompt" data-i18n="label_prompt">작업 지시 프롬프트</label>
-          <button type="button" id="btn-new-task-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image">📎 이미지 첨부</button>
+          <button type="button" id="btn-new-task-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n-title="tip_attach_image" data-i18n="btn_attach_image">📎 이미지 첨부</button>
         </div>
         <div id="new-task-image-list" class="image-chip-list hidden"></div>
         <textarea id="new-task-prompt" required class="textarea-input" rows="4" data-i18n-placeholder="new_task_prompt_placeholder" placeholder="에이전트에게 맡길 작업을 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 실행)"></textarea>

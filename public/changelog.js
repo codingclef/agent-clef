@@ -3,6 +3,30 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.8.2',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'fix',
+        ko: '30분 시간 초과나 승인 만료로 중지된 예약을 완료 대신 내 차례에 이유와 함께 표시',
+        ja: '30分の時間超過や承認期限切れで停止した予約を、完了ではなく「自分の番」に理由付きで表示',
+        en: 'A schedule stopped by the 30-minute limit or an expired approval now asks for your look and says why, instead of showing as done',
+      },
+      {
+        type: 'fix',
+        ko: '저장에 실패하면 알려 주고 버튼을 다시 켜며, 이미 시작된 작업을 시작 실패로 안내하지 않게 수정',
+        ja: '保存に失敗したら知らせてボタンを再び有効にし、開始済みのタスクを開始失敗と表示しないように修正',
+        en: 'Changes that are not saved now say so and can be tried again, and a started task is no longer reported as failed',
+      },
+      {
+        type: 'improve',
+        ko: '예약 상세에 직접 실행 표시, 아카이브에서 적용되지 않는 상태 필터 숨김, 영어·일본어 화면에 남은 한국어 문구 번역',
+        ja: '予約の詳細に手動実行を表示、アーカイブで適用されない状態フィルターを非表示、英語・日本語画面に残っていた韓国語を翻訳',
+        en: 'Schedule details show runs started by you, the archive hides the status filter it ignores, and leftover Korean text is translated',
+      },
+    ],
+  },
+  {
     version: '0.8.1',
     date: '2026-12-28',
     changes: [

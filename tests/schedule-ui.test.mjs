@@ -122,6 +122,13 @@ test('run now is offered on schedules and on their latest missed run only', asyn
   assert.match(page.$$('#schedules .entry')[0].textContent, /직접 실행/);
   assert.ok(page.$('#schedules [data-action="stop:r4"]'));
   assert.equal(run('job-1').length, 0);
+
+  // The details tell a run started by hand from one at its time.
+  await page.click('#schedules [data-action="detail:r4"]');
+  assert.match(page.text('#schedules'), /읽기 전용 · 직접 실행/);
+  await page.click('#schedules [data-action="close"]');
+  await page.click('#schedules [data-action="detail:r3"]');
+  assert.doesNotMatch(page.text('#schedules'), /직접 실행/);
 });
 
 test('the open list keeps refreshing under a notice, and only a refresh error clears itself', async t => {

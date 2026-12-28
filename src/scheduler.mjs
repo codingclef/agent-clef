@@ -11,6 +11,8 @@ import { bindLocalTask } from './store.mjs';
 const minute=60000, day=86400000;
 // Only these codes reach the history: other CLI errors may quote private content.
 const reasons=new Set(['policy','capacity','late','changed','timeout']);
+// Stopped by the schedule's own limits, not by the user: the work is unfinished and needs a look.
+const cutOff=r=>r.status==='stopped' && ['timeout','expired'].includes(r.reason)?r.reason:null;
 const allowed=['name','prompt','agent','cwd','branch','model','reasoningEffort','mode','epicId',
   'repeat','date','time','weekday','monthday','zone','enabled'];
 const pick=(o,keys)=>Object.fromEntries(keys.map(k=>[k,o[k]]));
@@ -422,7 +424,7 @@ export class Scheduler {
     if (!r?.end) return null;
     // After a restart only the time of the restart is known, not when the CLI stopped.
     const status=r.status==='done'?'done':r.status==='stopped' || r.checked?'stopped':r.reason==='restart'?'unknown':'error';
-    return {status,endedAt:r.end,error:this.results.get(r.id)?.error};
+    return {status,endedAt:r.end,error:this.results.get(r.id)?.error,cutOff:cutOff(r)};
   }
   protectedTask(task, removing=false) {
     if (this.store.problem==='locked') {
@@ -459,7 +461,7 @@ export function publicTask(task, hideContent=false) {
   else if (!task.scheduleRunId) return task;
   const safe=pick(task,['id','rawId','agent','title','repo','branch','cwd','createdAt','updatedAt','status',
     'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree',
-    'interactive','externalActive','statusBasis','readFailed']);
+    'interactive','externalActive','statusBasis','readFailed','scheduleReason']);
   // The group on the card and its shared review button need these; the drawer loads the rest.
   if (!hideContent) {
     safe.reviewKey=task.reviewKey;
@@ -481,8 +483,8 @@ export function attachScheduledTasks(scheduler,tasks,store,managed) {
       const meta=store.taskMeta[key]||{};
       const task={id:key,note:meta.note||'',customTitle:meta.customTitle,originalTitle:r.name,rawId:key.slice(key.indexOf(':')+1),agent:r.agent,repo:r.cwd.split('/').pop(),
         cwd:r.cwd,branch:r.workBranch||r.branch,createdAt:r.claimed,updatedAt:r.end,epicId:meta.epicId,
-        archived:!!meta.archived,status:meta.statusOverride || (meta.acknowledgedAt>=r.end || r.status==='stopped'?'done':'attention'),
-        actionType:r.status==='done'?'review':'blocked',isManagedWorktree:managed(r.cwd),
+        archived:!!meta.archived,status:meta.statusOverride || (meta.acknowledgedAt>=r.end || r.status==='stopped' && !cutOff(r)?'done':'attention'),
+        actionType:r.status==='done'?'review':'blocked',scheduleReason:cutOff(r),isManagedWorktree:managed(r.cwd),
         logs:[],recentTurns:[],prLinks:[],liveRun:cached,summary:cached.lastMessage||r.name};
       tasks.push(task);index.set(key,task);
     }
