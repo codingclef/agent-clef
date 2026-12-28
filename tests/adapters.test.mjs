@@ -13,10 +13,11 @@ import {
   stripMarkdown,
   truncate,
 } from '../src/adapters/utils.mjs';
-import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
-import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
+import { readConversation } from '../src/adapters/index.mjs';
+import { fetchAntigravityTasks, readAntigravityConversation } from '../src/adapters/antigravity.mjs';
+import { fetchClaudeTasks, readClaudeConversation } from '../src/adapters/claude.mjs';
 import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
-import { fetchCodexTasks, extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
+import { fetchCodexTasks, extractCodexRolloutSummary, readCodexConversation } from '../src/adapters/codex.mjs';
 import {
   getSystemMetrics,
   getTaskGitFileDiff,
@@ -1018,4 +1019,165 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
   assert.match(titles.files, /^Fix it now/);
   assert.doesNotMatch(titles.only, /AGENTS|INSTRUCTIONS|rule/);
   assert.equal(tasks.find(item => item.rawId === 'rules').workers.length, 300);
+});
+
+// How each source records a prompt and a reply.
+const at = '2026-01-02T03:04:05Z';
+const SOURCES = {
+  Claude: { read: readClaudeConversation,
+    user: (text) => ({ type: 'user', timestamp: at, message: { role: 'user', content: text } }),
+    reply: (text) => ({ type: 'assistant', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text }] } }) },
+  Codex: { read: readCodexConversation,
+    user: (message) => ({ type: 'event_msg', timestamp: at, payload: { type: 'user_message', message } }),
+    reply: (message) => ({ type: 'event_msg', timestamp: at, payload: { type: 'agent_message', message } }) },
+  Antigravity: { read: readAntigravityConversation,
+    user: (text) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: at, content: `<USER_REQUEST>${text}</USER_REQUEST>` }),
+    reply: (content) => ({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: at, content }) },
+};
+
+for (const [name, { read, user, reply }] of Object.entries(SOURCES)) {
+  test(`${name} conversation keeps full text and line breaks, the latest 50 messages and the length limit`, (t) => {
+    const dir = makeTempDir('clef-conversation-');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'log.jsonl');
+    const long = '제목\n\n- 하나\n    들여쓴 줄\n```js\nconst a = "<b>";\n```\n' + '끝 '.repeat(300) + '.';
+    writeJsonl(file, [user('첫째\n둘째'), reply(long + '\n<!-- clef:status=review | summary=x -->'), reply('```\nonly code\n```')]);
+    let { turns, failed } = read(file);
+    assert.equal(failed, null);
+    assert.deepEqual(turns.map((x) => [x.role, x.text]),
+      [['user', '첫째\n둘째'], ['assistant', long], ['assistant', '```\nonly code\n```']]);
+    assert.match(turns[0].time, /^\d\d:\d\d:\d\d$/);
+
+    // The limit falls inside an emoji, which must not be cut in half.
+    writeJsonl(file, [reply('a'.repeat(20000)), reply('a'.repeat(19999) + '😀 tail')]);
+    ({ turns } = read(file));
+    assert.deepEqual(turns.map((x) => [x.text.length, Boolean(x.truncated)]), [[20000, false], [19999, true]]);
+
+    writeJsonl(file, Array.from({ length: 70 }, (_, i) => (i % 2 ? reply : user)(`m${i} ` + 'x'.repeat(3000))));
+    ({ turns } = read(file));
+    assert.equal(turns.length, 50);
+    assert.deepEqual([turns[0], turns[49]].map((x) => x.text.split(' ')[0]), ['m20', 'm69']);
+
+    assert.equal(read(path.join(dir, 'gone.jsonl')).failed, 'ENOENT');
+    fs.writeFileSync(file, '');
+    assert.deepEqual(read(file), { turns: [], failed: null, partial: false });
+    writeJsonl(file, Array.from({ length: 12 }, () => ({ kind: 'new-format' })));
+    assert.equal(read(file).failed, 'format', 'an unknown format is not an empty conversation');
+  });
+}
+
+test('conversations follow the same rules as the card: no machine prompts, subagents, tools or copies', (t) => {
+  const dir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'log.jsonl');
+  const texts = (name, records) => {
+    writeJsonl(file, records);
+    return SOURCES[name].read(file).turns.map((x) => x.text);
+  };
+  const { Claude, Codex, Antigravity } = SOURCES;
+
+  const sidechain = { ...Claude.reply('subagent'), isSidechain: true };
+  const plan = { type: 'assistant', message: { id: 'm', content: [{ type: 'tool_use', id: 't', name: 'ExitPlanMode', input: { plan: '# Plan\n1. a' } }] } };
+  assert.deepEqual(texts('Claude', [Claude.user('ask'), { ...Claude.user('reminder'), isMeta: true }, sidechain,
+    Claude.user('<task-notification>done</task-notification>'), Claude.user('[Request interrupted by user]'),
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't', content: 'output' }] } }, plan]), ['ask', '# Plan\n1. a']);
+  assert.deepEqual(texts('Claude', [sidechain]), ['subagent'], 'a file of its own shows its turns');
+  writeJsonl(file, [{ type: 'assistant', message: { content: 42 } }]);
+  assert.equal(Claude.read(file).failed, 'format');
+
+  const copies = [Codex.reply('same\ntext'),
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', content: [{ text: 'same\ntext' }] } } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'same\ntext' }] } }];
+  assert.deepEqual(texts('Codex', [Codex.user('ask'), Codex.user('<environment_context>x</environment_context>'),
+    { type: 'response_item', payload: { type: 'function_call_output', output: 'output' } }, ...copies]), ['ask', 'same\ntext']);
+
+  assert.deepEqual(texts('Antigravity', [Antigravity.user('ask'),
+    { type: 'GENERIC', source: 'MODEL', content: 'tool output' }, Antigravity.reply('answer')]), ['ask', 'answer']);
+});
+
+test('a task that has no transcript yet shows what its run knows', () => {
+  const run = { prompt: 'do\nthis', startedAt: Date.now(), lastMessage: '' };
+  assert.deepEqual(readConversation({ agent: 'Claude', liveRun: run }).turns.map((x) => [x.role, x.text]), [['user', 'do\nthis']]);
+  assert.deepEqual(readConversation({ agent: 'Codex' }), { turns: [], failed: null });
+});
+
+test('a message in an unknown format is reported next to the ones that can be read', (t) => {
+  const dir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'log.jsonl');
+  const { user, reply, read } = SOURCES.Claude;
+  for (const [broken, partial] of [
+    [{ type: 'assistant', message: { content: { v2: 'x' } } }, true],
+    [{ type: 'assistant_v2', uuid: 'u', message: { role: 'assistant', content: 'x' } }, true],
+    [{ type: 'assistant', isSidechain: true, message: { content: { v2: 'x' } } }, false],
+  ]) {
+    writeJsonl(file, [user('one'), reply('two'), user('three'), broken]);
+    const result = read(file);
+    assert.deepEqual([result.turns.length, result.failed, result.partial], [3, null, partial]);
+  }
+  writeJsonl(file, [{ type: 'assistant', message: { content: 42 } }, ...Array.from({ length: 50 }, (_, i) => reply('m' + i))]);
+  assert.equal(read(file).partial, false, 'older than what is shown');
+});
+
+test('reading stops at its limit and says so, and a large subagent-only record is still shown', (t) => {
+  const dir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'log.jsonl');
+  const { user, reply, read } = SOURCES.Claude;
+  const output = { type: 'user', message: { content: [{ type: 'tool_result', content: 'x'.repeat(1200000) }] } };
+  writeJsonl(file, [user('far back'), ...Array(30).fill(output)]);
+  assert.deepEqual([read(file).turns, read(file).failed], [[], 'format']);
+  writeJsonl(file, Array(30).fill({ ...reply('y'.repeat(1200000)), isSidechain: true }));
+  assert.ok(read(file).turns.length > 20);
+});
+
+test('copies in a Codex record neither use up the 50 messages nor differ by a status tag', (t) => {
+  const dir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'log.jsonl');
+  const { reply, read } = SOURCES.Codex;
+  writeJsonl(file, Array.from({ length: 60 }, (_, i) => {
+    const text = `m${i} ` + 'x'.repeat(3000);
+    return [reply(text + '\n<!-- clef:status=review | summary=x -->'),
+      { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', content: [{ text }] } } },
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } }];
+  }).flat());
+  const { turns } = read(file);
+  assert.deepEqual([turns.length, turns[0].text.split(' ')[0], turns[49].text.split(' ')[0]], [50, 'm10', 'm59']);
+});
+
+test('an API error is not part of the Claude conversation, like on the card', (t) => {
+  const dir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'log.jsonl');
+  const { user, reply, read } = SOURCES.Claude;
+  writeJsonl(file, [user('ask'), { ...reply('API Error: 500'), isApiErrorMessage: true }]);
+  assert.deepEqual(read(file).turns.map((x) => x.text), ['ask']);
+});
+
+test('collected tasks of every source lead to their full conversation', async (t) => {
+  const homeDir = makeTempDir('clef-conversation-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const { execFileSync } = await import('node:child_process');
+  const { Claude, Codex, Antigravity } = SOURCES;
+  const long = 'line 1\n' + 'x'.repeat(500);
+  writeJsonl(path.join(homeDir, 'projects', 'demo', 'a.jsonl'), [Claude.user('ask'), Claude.reply(long)]);
+  writeJsonl(path.join(homeDir, 'brain', 'a', '.system_generated', 'logs', 'transcript.jsonl'), [Antigravity.user('ask'), Antigravity.reply(long)]);
+  const rollout = path.join(homeDir, 'rollout.jsonl');
+  writeJsonl(rollout, [Codex.user('ask'), Codex.reply(long)]);
+  execFileSync('python3', ['-c', `
+import sqlite3,sys,time
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table threads(id, title, updated_at, source, rollout_path)")
+db.execute("insert into threads values ('a','T',?,null,?)", (time.time(), sys.argv[2]))
+db.commit()`, path.join(homeDir, 'state_5.sqlite'), rollout]);
+  for (const collect of [fetchClaudeTasks, fetchCodexTasks, fetchAntigravityTasks]) {
+    const { tasks: [task] } = await collect({ homeDir });
+    assert.deepEqual(readConversation(task).turns.map((x) => x.text), ['ask', long], task.agent);
+    assert.ok(task.recentTurns.every((x) => x.text.length <= 280), 'the list stays short');
+  }
+  // The record exists before the first prompt is written to it.
+  writeJsonl(path.join(homeDir, 'projects', 'demo', 'a.jsonl'), [{ type: 'custom-title', customTitle: 'T' }]);
+  const { tasks: [task] } = await fetchClaudeTasks({ homeDir });
+  assert.deepEqual(readConversation({ ...task, liveRun: { prompt: 'just sent' } }).turns.map((x) => x.text), ['just sent']);
 });

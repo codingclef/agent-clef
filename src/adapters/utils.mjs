@@ -73,7 +73,7 @@ export function cachedByFile(filePath, compute) {
  * holds the error code when the file could not be read.
  */
 export function readTailRecords(filePath, { relevant, isPrompt = () => true, isBoundary, want = 30,
-  promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024 } = {}) {
+  promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
   const empty = { records: [], lines: 0, found: 0, complete: true, capped: false, failed: null };
   let fd;
   try {
@@ -100,7 +100,7 @@ export function readTailRecords(filePath, { relevant, isPrompt = () => true, isB
       }
       const hits = records.filter(relevant);
       // A few huge lines are ordinary tool output, so look further before calling the format unknown.
-      const limit = hits.length === 0 && records.length < 20 ? maxBytes * 8 : maxBytes;
+      const limit = hits.length === 0 && records.length < 20 ? hardMaxBytes : maxBytes;
       const capped = !complete && length >= limit;
       result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
       if (complete || capped) break;
@@ -113,6 +113,54 @@ export function readTailRecords(filePath, { relevant, isPrompt = () => true, isB
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+const CONVERSATION_TURNS = 50;
+const TURN_CHARS = 20000;
+
+/** One message in full, with its line breaks. Null when nothing is left to show. */
+export function fullTurn(role, raw, ts) {
+  const text = stripClefTags(raw).replace(/\r\n?/g, '\n');
+  if (!text) return null;
+  const time = ts ? formatLogTime(ts) : '';
+  if (text.length <= TURN_CHARS) return { role, text, time };
+  // Do not cut a character in half.
+  const end = /[\uD800-\uDBFF]/.test(text[TURN_CHARS - 1]) ? TURN_CHARS - 1 : TURN_CHARS;
+  return { role, text: text.slice(0, end), time, truncated: true };
+}
+
+/**
+ * The latest messages of a transcript in full, for a reader who asked for them. They are too large
+ * for the task list, which is sent on every update and keeps its short `recentTurns`.
+ * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
+ * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
+ * `partial` means that a message among the returned ones was recorded in such a format.
+ */
+export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, copies = 1 }) {
+  const safely = (obj) => { try { return messages(obj); } catch { return []; } };
+  const tail = readTailRecords(filePath, {
+    relevant: (obj) => safely(obj).length > 0, want: CONVERSATION_TURNS * copies,
+    maxBytes: 32 * 1024 * 1024, hardMaxBytes: 64 * 1024 * 1024,
+  });
+  if (tail.failed) return { turns: [], failed: tail.failed };
+  const turns = [];
+  let last = '';
+  let gapAt = -1;
+  for (const obj of tail.records) {
+    if (isBroken(obj)) gapAt = turns.length;
+    for (const { role, text } of safely(obj)) {
+      const key = `${role}:${stripClefTags(text).replace(/\s+/g, '')}`;
+      if (copies > 1 && key === last) continue;
+      const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at));
+      if (!turn) continue;
+      last = key;
+      turns.push(turn);
+    }
+  }
+  const unreadable = turns.length === 0 &&
+    (tail.capped || tail.records.some(isBroken) || (tail.complete && tail.lines >= 10 && !tail.records.some(isKnown)));
+  return { turns: turns.slice(-CONVERSATION_TURNS), failed: unreadable ? 'format' : null,
+    partial: gapAt >= 0 && turns.length > 0 && (turns.length < CONVERSATION_TURNS || gapAt > turns.length - CONVERSATION_TURNS) };
 }
 
 const MINUTE = 60 * 1000;

@@ -3,7 +3,7 @@
 const MAX_CHARS = 65536;
 const MAX_TEXT = 2000;
 const MAX_FEEDBACK = 8000;
-const CLI_MODES = { default: 'default', workspace_auto: 'acceptEdits' };
+const CLI_MODES = { default: 'default', workspace_auto: 'acceptEdits', auto: 'auto' };
 
 function invalid(message) {
   return Object.assign(new Error(message), { statusCode: 400 });

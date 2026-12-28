@@ -11,6 +11,7 @@ import {
   DAY_MS,
   describeQueryError,
   readTailRecords,
+  readFullTurns,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -180,6 +181,20 @@ function workspaceFromUris(rawUris) {
 
 const isKnownStep = (obj) => ['USER_EXPLICIT', 'MODEL', 'SYSTEM'].includes(obj.source) ||
   ['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC'].includes(obj.type);
+
+function antigravityMessages(obj) {
+  const raw = extractTextFromEntry(obj);
+  if (isUserEntry(obj)) {
+    const text = instruction(requestText(raw));
+    return text ? [{ role: 'user', text }] : [];
+  }
+  const isReply = (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') && obj.type !== 'GENERIC';
+  return isReply && raw.trim() ? [{ role: 'assistant', text: raw }] : [];
+}
+
+export function readAntigravityConversation(filePath) {
+  return readFullTurns(filePath, { messages: antigravityMessages, isKnown: isKnownStep });
+}
 
 export function extractAntigravityUsage(obj) {
   if (typeof obj.input_tokens !== 'number' && typeof obj.output_tokens !== 'number') return null;
@@ -542,6 +557,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     tasks.push({
       id: `antigravity:${item.id}`,
       rawId: item.id,
+      [Symbol.for('clef.transcript')]: item.path,
       agent: 'Gemini',
       title: title || lastUserPrompt || `Antigravity 대화 (${item.id.slice(0, 8)})`,
       summary: summary || 'Antigravity 로컬 대화 세션',

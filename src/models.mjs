@@ -12,6 +12,10 @@ export function isSafeModelId(id) {
   return typeof id === 'string' && id.length <= 100 && /^[a-zA-Z0-9._:@/-]+$/.test(id) && !id.startsWith('-');
 }
 
+export function isEffort(value) {
+  return typeof value === 'string' && EFFORT.test(value);
+}
+
 // An alias and the full ID it stands for describe the same model.
 function findModel(models, id) {
   return models.find(m => m.value === id) || models.find(m => m.detail === id);

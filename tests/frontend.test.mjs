@@ -1076,6 +1076,106 @@ test('the epic view lists a child under its own epic without changing the counts
   assert.match(page.$$('.family-toggle')[1].textContent, /2/);
 });
 
+const turn = (role, text, over) => ({ role, text, time: '10:00:00', ...over });
+const talk = (id, over) => task(id, { recentTurns: [turn('user', 'short')], ...over });
+
+test('the conversation window shows full text safely and only changes on refresh', async (t) => {
+  const id = 'claude:a';
+  const route = `GET ${url(id, '/conversation')}`;
+  let answer;
+  const page = await openPage(t, { snapshot: snap([talk(id)]), routes: { [route]: () => new Promise((resolve) => { answer = resolve; }) } });
+  await page.click(card(id));
+  page.$('#conversation-list').scrollHeight = 900;
+  await page.click('#btn-open-conversation');
+  assert.equal(page.isVisible('#conversation-modal'), true);
+  assert.equal(page.document.activeElement.id, 'btn-close-conversation');
+  const loading = page.text('#conversation-list').trim();
+  assert.ok(loading);
+
+  answer({ turns: [turn('user', 'line 1\n\n  line 2'), turn('assistant', '<img src=x onerror=1>', { truncated: true })] });
+  await page.settle();
+  assert.deepEqual(page.$$('#conversation-list .conversation-text').map((el) => el.textContent), ['line 1\n\n  line 2', '<img src=x onerror=1>']);
+  assert.equal(page.$$('#conversation-list img').length, 0);
+  assert.equal(page.$$('#conversation-list .conversation-cut').length, 1);
+  assert.match(page.text('#conversation-subtitle'), new RegExp(`Title ${id}.*2`));
+  assert.equal(page.$('#conversation-list').scrollTop, 900, 'the latest message is in view');
+
+  page.$('#conversation-list').scrollTop = 100;
+  await page.push(snap([talk(id, { title: 'New title', recentTurns: [turn('user', 'newer')] })]));
+  assert.equal(page.$('#conversation-list').scrollTop, 100);
+  assert.match(page.text('#conversation-list'), /line 1/);
+  assert.equal(page.sent('GET', '/conversation').length, 1);
+
+  await page.click('#btn-refresh-conversation');
+  assert.match(page.text('#conversation-list'), /line 1/, 'the text stays while refreshing');
+  answer(new Error('no'));
+  await page.settle();
+  assert.match(page.text('#conversation-list'), /line 1/);
+  assert.equal(page.isVisible('#conversation-note'), true);
+  assert.notEqual(page.text('#conversation-note'), loading);
+
+  await page.click('#btn-refresh-conversation');
+  answer({ turns: [turn('user', 'fresh')] });
+  await page.settle();
+  assert.deepEqual(page.$$('#conversation-list .conversation-text').map((el) => el.textContent), ['fresh']);
+  assert.equal(page.isVisible('#conversation-note'), false);
+
+  await page.click('#conversation-backdrop');
+  assert.equal(page.isVisible('#conversation-modal'), false);
+  assert.equal(page.isVisible('#detail-drawer'), true);
+  assert.equal(page.document.activeElement.id, 'btn-open-conversation');
+});
+
+test('loading, no messages and a failed read are told apart, and a failure can be retried', async (t) => {
+  const id = 'claude:a';
+  const route = `GET ${url(id, '/conversation')}`;
+  const page = await openPage(t, { snapshot: snap([talk(id)]), routes: { [route]: new Error('no') } });
+  await page.click(card(id));
+  await page.click('#btn-open-conversation');
+  const failed = page.text('#conversation-list').trim();
+  page.routes[route] = { turns: [] };
+  await page.click('#btn-refresh-conversation');
+  const empty = page.text('#conversation-list').trim();
+  page.routes[route] = () => new Promise(() => {});
+  await page.click('#btn-refresh-conversation');
+  const loading = page.text('#conversation-list').trim();
+  assert.equal(new Set([failed, empty, loading, '']).size, 4);
+});
+
+test('a late conversation never appears in the window of another task', async (t) => {
+  const answers = {};
+  const wait = (id) => ({ [`GET ${url(id, '/conversation')}`]: () => new Promise((resolve) => { (answers[id] ||= []).push(resolve); }) });
+  const page = await openPage(t, { snapshot: snap([talk('claude:a'), talk('claude:b')]), routes: { ...wait('claude:a'), ...wait('claude:b') } });
+  await page.click(card('claude:a'));
+  await page.click('#btn-open-conversation');
+  await page.click('#btn-close-conversation');
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  await page.click('#btn-open-conversation');
+  answers['claude:a'][0]({ turns: [turn('user', 'from A')] });
+  await page.settle();
+  assert.doesNotMatch(page.text('#conversation-modal'), /from A|claude:a/);
+  await page.click('#btn-refresh-conversation');
+  answers['claude:b'][1]({ turns: [turn('user', 'newest B')] });
+  await page.settle();
+  answers['claude:b'][0]({ turns: [turn('user', 'older B')] });
+  await page.settle();
+  assert.match(page.text('#conversation-list'), /newest B/);
+  assert.doesNotMatch(page.text('#conversation-list'), /older B/);
+
+  // A late failure is as foreign to the window as a late answer.
+  await page.click('#btn-refresh-conversation');
+  await page.click('#btn-refresh-conversation');
+  answers['claude:b'][3]({ turns: [turn('user', 'last B')], partial: true });
+  await page.settle();
+  const note = page.text('#conversation-note');
+  assert.ok(note, 'missing messages are mentioned');
+  answers['claude:b'][2](new Error('late'));
+  await page.settle();
+  assert.match(page.text('#conversation-list'), /last B/);
+  assert.equal(page.text('#conversation-note'), note);
+});
+
 const toast = (page) => page.text('#toast-container');
 const offline = () => Promise.reject(new TypeError('Failed to fetch'));
 
@@ -1191,4 +1291,81 @@ test('a schedule that was cut off says why on its card', async (t) => {
   assert.match(page.text(card('claude:t')), /30분 안에 끝나지 않아 중지했습니다/);
   assert.match(page.text(card('claude:e')), /승인 대기 시간이 지나 중지했습니다/);
   assert.doesNotMatch(page.text(card('claude:f')), /중지했습니다/);
+});
+
+test('without a preview the drawer still offers the full conversation, and nothing old stays behind', async (t) => {
+  const PROMPT = 'PROMPT OF THE RUN';
+  const started = (id) => task(id, { recentTurns: undefined, status: 'running' });
+  const page = await openPage(t, {
+    snapshot: snap([talk('claude:a'), task('claude:b'), started('new:c')]),
+    routes: { [`GET ${url('claude:b', '/conversation')}`]: { turns: [turn('user', PROMPT)] } },
+  });
+  const isEmpty = (label) => {
+    assert.equal(page.isVisible('#drawer-timeline-section'), true, label);
+    assert.equal(page.isVisible('#btn-open-conversation'), true, label);
+    assert.equal(page.text('#drawer-timeline-count'), '', label);
+    assert.equal(page.$$('#drawer-timeline .timeline-turn').length, 0, label);
+    assert.equal(page.$$('#drawer-timeline .timeline-empty').length, 1, label);
+    return page.text('#drawer-timeline').trim();
+  };
+  const isFilled = (text) => {
+    assert.match(page.text('#drawer-timeline'), new RegExp(text));
+    assert.match(page.text('#drawer-timeline-count'), /1/);
+    assert.equal(page.$$('#drawer-timeline .timeline-empty').length, 0);
+  };
+  await page.click(card('claude:a'));
+  isFilled('short');
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  const hint = isEmpty('another task');
+  assert.ok(hint);
+
+  await page.click('#btn-open-conversation');
+  assert.match(page.text('#conversation-list'), new RegExp(PROMPT));
+  await page.click('#btn-close-conversation');
+
+  // Tool output can push the last messages out of the preview, and a reply brings one back.
+  await page.push(snap([talk('claude:a'), task('claude:b', { recentTurns: [turn('assistant', 'arrived')] }), started('new:c')]));
+  isFilled('arrived');
+  await page.push(snap([talk('claude:a'), task('claude:b'), started('new:c')]));
+  assert.equal(isEmpty('after an update'), hint);
+
+  const hints = new Set([hint]);
+  for (const lang of ['en', 'ja']) {
+    await page.choose('#lang-select', lang);
+    hints.add(isEmpty(lang));
+    assert.doesNotMatch(page.text('#drawer-timeline'), HANGUL);
+  }
+  assert.equal(hints.size, 3);
+
+  await page.click('#btn-close-drawer');
+  await page.click(card('new:c'));
+  isEmpty('a task that has just started');
+});
+
+test('a scheduled task never claims to have no preview while its details are on the way', async (t) => {
+  const id = 'claude:s';
+  const listed = (over) => snap([task(id, { scheduleRunId: 'r1', ...over })]); // the list leaves the content out
+  const full = (text) => task(id, { scheduleRunId: 'r1', recentTurns: [turn('user', text)] });
+  const route = `GET ${url(id, '/detail')}`;
+  const page = await openPage(t, { snapshot: listed(), routes: { [route]: full('first') } });
+  const shows = (text) => {
+    assert.match(page.text('#drawer-timeline'), new RegExp(text));
+    assert.equal(page.$$('#drawer-timeline .timeline-empty').length, 0);
+  };
+  page.$('#drawer-timeline').scrollHeight = 500;
+  await page.click(card(id));
+  shows('first');
+  assert.equal(page.$('#drawer-timeline').scrollTop, 500, 'the latest message is in view');
+
+  let answer;
+  page.routes[route] = () => new Promise((resolve) => { answer = resolve; });
+  await page.push(listed({ updatedAt: T0 + 1 }));
+  shows('first');
+  answer(full('second'));
+  await page.settle();
+  shows('second');
+  page.routes[route] = new Error('no');
+  await page.push(listed({ updatedAt: T0 + 2 }));
+  shows('second');
 });

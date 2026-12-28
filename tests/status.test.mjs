@@ -336,6 +336,15 @@ test('a session running elsewhere is confirmed before sending, and force always 
   for (let i = 0; i < 40 && !s.calls().some(isRun); i++) await sleep(50);
   assert.equal(s.calls().filter(isRun).length, 1);
   assert.match(s.calls().find(isRun), /--model opus --effort high/);
+  assert.doesNotMatch(s.calls().find(isRun), /--permission-mode/, 'the default leaves the permission to the CLI');
+});
+
+test('a chosen auto permission reaches the CLI', async (t) => {
+  const s = await serve(t, { agents: [], records: [user('a', { permissionMode: 'auto' }), reply('ok')], age: 60 });
+  assert.equal((await s.task()).lastSettings.permissionMode, 'auto');
+  assert.equal((await s.prompt({ permissionMode: 'auto', force: true })).status, 202);
+  for (let i = 0; i < 40 && !s.calls().some(isRun); i++) await sleep(50);
+  assert.match(s.calls().find(isRun), /--permission-mode auto/);
 });
 
 test('an open but idle session is sent to directly, using the state at that moment', async (t) => {
