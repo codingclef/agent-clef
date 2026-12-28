@@ -1,4 +1,5 @@
 const I18N = window.AGENTCLEF_I18N || { ko: {} };
+const CHANGELOG = window.AGENTCLEF_CHANGELOG;
 
 function t(key, vars = {}) {
   const dict = I18N[state.lang] || I18N.ko || {};
@@ -30,6 +31,7 @@ function applyStaticTranslations() {
     const key = el.dataset.i18nPlaceholder;
     if (key) el.placeholder = t(key);
   });
+  renderReleases();
 }
 
 const EPIC_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#f43f5e', '#a855f7', '#ec4899'];
@@ -1382,6 +1384,36 @@ function closeEpicModal() {
   document.getElementById('epic-modal').classList.add('hidden');
 }
 
+function renderReleases() {
+  document.getElementById('version-number').textContent = `v${CHANGELOG[0].version}`;
+  document.getElementById('release-list').innerHTML = CHANGELOG.map((release, i) => `
+    <section class="release">
+      <div class="release-head">
+        <strong class="mono">v${escapeHtml(release.version)}</strong>
+        ${i === 0 ? `<span class="badge badge-review">${t('version_current')}</span>` : ''}
+        <time class="muted">${escapeHtml(release.date)}</time>
+      </div>
+      <ul class="release-changes">
+        ${release.changes.map((c) => `
+          <li><span class="change-tag change-${c.type}">${t(`change_${c.type}`)}</span><span>${escapeHtml(c[state.lang] || c.ko)}</span></li>
+        `).join('')}
+      </ul>
+    </section>
+  `).join('');
+}
+
+function openVersionModal() {
+  document.getElementById('version-backdrop').classList.remove('hidden');
+  document.getElementById('version-modal').classList.remove('hidden');
+  document.getElementById('btn-close-version').focus();
+}
+
+function closeVersionModal() {
+  document.getElementById('version-backdrop').classList.add('hidden');
+  document.getElementById('version-modal').classList.add('hidden');
+  document.getElementById('btn-version').focus();
+}
+
 function openNewTaskModal() {
   const repoSelect = document.getElementById('new-task-repo-select');
   const customInput = document.getElementById('new-task-cwd-custom');
@@ -1947,6 +1979,10 @@ document.getElementById('new-task-prompt').addEventListener('keydown', (e) => {
     submitNewTaskForm();
   }
 });
+
+document.getElementById('btn-version').addEventListener('click', openVersionModal);
+document.getElementById('btn-close-version').addEventListener('click', closeVersionModal);
+document.getElementById('version-backdrop').addEventListener('click', closeVersionModal);
 
 document.getElementById('btn-new-epic').addEventListener('click', openEpicModal);
 document.getElementById('btn-close-epic-modal').addEventListener('click', closeEpicModal);

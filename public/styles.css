@@ -1488,3 +1488,20 @@ body {
 #drawer-tokens small { display:block; font-size:10.5px; font-weight:400; color:var(--muted); font-family:-apple-system,sans-serif; }
 .external-box { display:grid; gap:6px; padding:10px 12px; border-radius:10px; font-size:12px; background: color-mix(in srgb, var(--attention) 12%, var(--bg)); border:1px solid color-mix(in srgb, var(--attention) 50%, var(--border)); }
 .external-actions { display:flex; justify-content:flex-end; gap:6px; }
+
+/* Version and release notes */
+.version-pill { display:inline-flex; align-items:center; gap:6px; padding:1px 8px; border-radius:999px; border:1px solid var(--border); background:var(--surface); color:var(--muted); font:inherit; font-size:11px; white-space:nowrap; cursor:pointer; }
+.version-pill:hover { background:var(--surface-2); color:var(--text); }
+.version-more { color:var(--primary); font-weight:600; }
+.release-body { max-height:min(60vh, 520px); overflow:auto; gap:0; }
+.release { padding:14px 0; border-top:1px solid var(--border); }
+.release:first-child { padding-top:0; border-top:0; }
+.release:last-child { padding-bottom:0; }
+.release-head { display:flex; align-items:center; gap:8px; }
+.release-head time { margin-left:auto; font-size:12px; }
+.release-changes { list-style:none; margin:8px 0 0; padding:0; display:grid; gap:7px; font-size:13px; }
+.release-changes li { display:flex; gap:8px; align-items:baseline; }
+.change-tag { flex:none; font-size:11px; font-weight:600; padding:0 6px; border-radius:5px; background:var(--surface-2); }
+.change-add { color:var(--done); }
+.change-improve { color:var(--running); }
+.change-fix { color:var(--attention); }
