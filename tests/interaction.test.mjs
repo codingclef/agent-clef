@@ -338,10 +338,11 @@ const log = (type, content) => {
   out({ type: 'result', session_id: 's1', subtype: 'success' });
 });`;
 
-async function startApp(t, env = {}) {
+async function startApp(t, env = {}, files = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-http-'));
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(root, name), path.join(dir, name), { recursive: true });
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
   fs.mkdirSync(path.join(dir, 'bin'));
   fs.writeFileSync(path.join(dir, 'bin', 'claude'), FAKE_CLAUDE, { mode: 0o755 });
   const probe = net.createServer().listen(0, '127.0.0.1');
@@ -374,9 +375,9 @@ async function startApp(t, env = {}) {
   };
   await until(task => task !== null);
   await fetch(url + '/api/settings', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: '{"notifyMacOS":false}' });
-  const create = () => post('/api/tasks/new', { agent: 'Claude', cwd: dir, title: 'T', prompt: 'x', permissionMode: 'readonly' });
+  const create = over => post('/api/tasks/new', { agent: 'Claude', cwd: dir, title: 'T', prompt: 'x', permissionMode: 'readonly', ...over });
   const restart = async () => { await quit(); serve(); await until(task => task !== null); };
-  return { post, until, create, restart };
+  return { dir, url, post, until, create, restart };
 }
 
 test('the approval endpoint validates, applies and reports an answer', async t => {
@@ -430,3 +431,53 @@ test('a waiting plan outranks hooks, and a kept plan stays in view after a resta
   // Nothing else is using the session, so the next prompt needs no confirmation.
   assert.equal(await post('/api/tasks/claude%3As1/prompt', { prompt: 'again', permissionMode: 'readonly' }), 202);
 });
+
+// Once "arm" exists, the first refresh is held until the new task has its real ID, and every
+// later one until "release" exists. The next snapshot sent is then the one that saw the change.
+const HELD_SOURCE = `import fs from 'node:fs';
+const file = name => new URL('../../' + name, import.meta.url);
+const until = async check => { while (!check()) await new Promise(resolve => setTimeout(resolve, 5)); };
+let first = true;
+export async function fetchAntigravityTasks() {
+  const tasks = [];
+  if (fs.existsSync(file('arm'))) {
+    if (first) {
+      first = false;
+      fs.writeFileSync(file('held'), '');
+      await until(() => fs.readFileSync(file('data/store.json'), 'utf8').includes('"claude:s1"'));
+      if (process.env.LISTED) tasks.push({ id: 'claude:s1', rawId: 's1', agent: 'Claude', title: 'x', status: 'running',
+        cwd: process.cwd(), updatedAt: Date.now(), createdAt: Date.now() });
+    } else await until(() => fs.existsSync(file('release')));
+  }
+  return { available: true, state: 'ok', source: 'test', tasks };
+}`;
+
+for (const listed of [false, true]) {
+  test(`a refresh under way when a task gets its real ID keeps its details (${listed ? 'listed' : 'not yet listed'})`,
+    { timeout: 30000 }, async t => {
+      const { dir, url, create } = await startApp(t, listed ? { LISTED: '1' } : {},
+        { 'src/adapters/antigravity.mjs': HELD_SOURCE });
+      const epic = await fetch(url + '/api/epics', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: '{"name":"E"}' }).then(r => r.json());
+      const epicId = epic.epic?.id ?? epic.id;
+      const stream = await fetch(url + '/api/stream');
+      fs.writeFileSync(path.join(dir, 'arm'), '');
+      const held = fetch(url + '/api/state');
+      while (!fs.existsSync(path.join(dir, 'held'))) await new Promise(resolve => setTimeout(resolve, 5));
+      const created = create({ epicId });
+
+      let text = '';
+      let task;
+      const decoder = new TextDecoder();
+      for await (const chunk of stream.body) {
+        text += decoder.decode(chunk, { stream: true });
+        const events = text.split('\n\n');
+        text = events.pop();
+        task = events.map(e => JSON.parse(e.slice('data: '.length)).tasks.find(x => x.id === 'claude:s1')).find(Boolean);
+        if (task) break;
+      }
+      fs.writeFileSync(path.join(dir, 'release'), '');
+      await Promise.all([held, created]);
+      assert.deepEqual([task.interactive, task.title, task.epicId], [true, 'T', epicId]);
+    });
+}

@@ -166,15 +166,17 @@ let refreshNumber = 0;
 let lastApplied = 0;
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
-  const store = loadStore();
   const [{ tasks: collectedTasks, adapters }, system] = await Promise.all([
-    collectAllTasks(store),
+    collectAllTasks({ lookbackDays: loadStore().settings.lookbackDays || undefined }),
     getSystemMetrics(),
   ]);
 
   if (generation < lastApplied) return latestSnapshot;
   lastApplied = generation;
-  const mergedCollected = collectedTasks.map((task) => {
+  // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
+  const store = loadStore();
+  const mergedCollected = collectedTasks.map((collected) => {
+    const task = applyTaskMeta(collected, store);
     observeTranscript(task);
     const liveRun = getRunState(task.id);
     const hook = hookSignals.get(task.id);
