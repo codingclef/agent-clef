@@ -4,6 +4,8 @@
 
 A local web dashboard for monitoring and steering **Codex · Claude · Gemini (Antigravity)** sessions across multiple repositories, Git branches/worktrees, and Epics from one place.
 
+[Project principles (Korean)](docs/PRINCIPLES.md)
+
 ## Key Features
 
 - **Zero external npm dependencies**: Runs directly on Node.js (`>=18`) with no `npm install` or build step — portable across any macOS environment.
@@ -59,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer configures both on macOS. Terminal shortcuts, desktop notifications and login startup target macOS.
 
-New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
+New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. Claude sessions started here also let you answer questions and review plans in the dashboard. A read-only plan stays read-only unless you approve it and pick a write permission; that permission then applies to the run, and a later read-only prompt starts a new process. Sessions that resume per request can't relay questions or plans. Read-only Codex tasks start a new process for each prompt so that saved "always allow" rules are ignored; this needs a Codex version with `codex exec --ignore-rules`. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
 
 - `AGENTCLEF_RESIDENT_MAX` defaults to 5. Set 0 for one-shot execution. Busy pools and unsupported CLI options also use one-shot execution.
 - `AGENTCLEF_RESIDENT_IDLE_MINUTES` defaults to 30. Cleanup runs every minute and skips active turns and pending approvals.
@@ -100,6 +102,35 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
   ```toml
   notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
   ```
+
+### 3. How Status Is Decided
+
+- **Claude**: When the CLI supports `claude agents --json`, its own busy, idle or waiting state comes first. Otherwise AgentClef uses the transcript and hooks.
+- **Codex**: The approval settings in the transcript show whether a command needs your approval. Whether you already answered comes from Codex's internal log (`logs_*.sqlite`), a few seconds late. That log is undocumented, so if it cannot be read the card stays on waiting for approval. A script that can still ask shows as waiting, even while an earlier command in it runs. If one of its commands was approved and is still running, the card says the approval is unconfirmed, because another command may be waiting beside it. The same applies to a script left in the background by an earlier turn, unless Codex is waiting for it, and to a script that runs functions stored by an earlier one, whose content cannot be seen.
+- **Approval unconfirmed**: When a quiet tool could be either a long command or an approval prompt, the card stays in `Running` with this badge and sends no notification. Gemini gives no signal to confirm, so it always works this way.
+- **Read failed / Unreadable record**: These are shown separately from "not installed". A banner gives the cause and the last cards that were read stay visible. Sessions with a changed record format appear in `Your Turn`.
+- **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app.
+- **Total tokens**: Input, cache and output for the whole session. Claude subagent usage is not included.
+
+## Local scheduled tasks
+
+On a managed Mac, start with `node src/server.mjs` from the checkout. This does not register login startup or global rules. Check Git, CLI versions and sign-in in the schedules panel. Choose a trusted Git repository root and its current branch. New schedules and duplicates start disabled. If permitted, rerun the optional `npm run autostart:install` after PATH or environment changes.
+
+- Automatic execution requires macOS and Claude Code 2.1.351 or later within 2.1.x, or Codex 0.180.0. Keep unsupported configurations as drafts. Managed policies or failed permission checks may block execution. Read-only is the default. Reads may extend beyond the project. Codex allow rules (`.codex/rules`) do not let scheduled runs write.
+- Claude editing creates a fresh worktree from the selected branch’s commit without uncommitted changes. Activation is refused when the selected commit uses external Git filters such as git-lfs. Each write needs approval within five minutes. Runs stop after 30 minutes. Failed edit setup before dispatch pauses the schedule, except for **Run now**. History shows the path and branch. There is no automatic commit, push or cleanup. If no Task exists, inspect `git worktree list` and preserve changes before manual cleanup.
+- Keep the computer awake and server running. The browser can close. Checks run every 15 seconds. Runs at least 60 seconds late are skipped without automatic catch-up. **Run now** in the list or history starts one run without changing the next scheduled time. The saved time zone stays fixed. Missing dates and times are skipped and repeated times run only once at the first occurrence. Pause and delete affect future runs. Stop a current run separately in history.
+- At most two runs can execute together, one per Git repository. Manual residents are never evicted. `AGENTCLEF_RESIDENT_MAX=0` disables execution. The rolling 24-hour budget defaults to 24 attempts. Set `AGENTCLEF_SCHEDULE_LIMIT` to adjust it. Costs can vary.
+- Prompts and material read by the CLI may reach its configured provider (normally Anthropic or OpenAI) and consume quota or incur API charges. No extra relay or result forwarding is added. CLIs may retain transcripts. Plaintext schedules live in `data/schedules.json`. Completed history older than 31 days, except the most recent runs, moves to `data/schedule-runs-YYYY-MM.json`.
+- Use local storage on one host. Do not copy `~/.agentclef/scheduler-install.json`. Reselect the project and enable schedules after installation identity or data path changes. Only the owner of `data/schedules.lock` can modify schedules. Locks left by a crash are recovered automatically, and a waiting server takes over when the owner stops. Preserve corrupted files and restore from backup. Inspect processes and changes before acknowledging an unknown outcome to unblock its repository.
+
+## Versions
+
+The version next to the product name opens the release notes. When merging into `main`, raise `version` in `package.json` and add an entry in Korean, Japanese and English at the top of `public/changelog.js`.
+
+- New feature: raise the middle number (0.4.0 → 0.5.0)
+- Fixes or small improvements only: raise the last number (0.4.0 → 0.4.1)
+
+`npm test` fails when the two versions differ or a translation is missing.
 
 ## Tests
 

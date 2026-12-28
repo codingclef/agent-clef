@@ -1,0 +1,249 @@
+// Antigravity CLI tasks next to the other agents: history, saving, the server's checks and the page.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
+import { mergeAgyTasks } from '../src/adapters/index.mjs';
+import { openPage } from './helpers/page.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HANGUL = /[가-힣]/;
+const skip = process.platform === 'win32';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function tempDir(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-agy-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function history(home, titles, cwd) {
+  for (const id of ['parent', 'child']) {
+    const dir = path.join(home, 'brain', id, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'transcript.jsonl'), [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', cwd, content: 'please' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'answer' },
+    ].map((line) => JSON.stringify({ created_at: new Date().toISOString(), ...line })).join('\n') + '\n');
+  }
+  execFileSync('python3', ['-c', `
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, status TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, not_fully_idle INTEGER)")
+db.execute("INSERT INTO conversation_summaries VALUES ('parent', ?, '[]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0)", [sys.argv[2]])
+db.execute("INSERT INTO conversation_summaries VALUES ('child', ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'parent', 1, 0)", [sys.argv[3]])
+db.commit()`, path.join(home, 'conversation_summaries.db'), ...titles]);
+}
+
+test('CLI conversations keep their child tasks, and each history keeps its own titles', { skip }, async (t) => {
+  const dir = tempDir(t);
+  const [app, cli] = ['app', 'cli'].map((name) => path.join(dir, name));
+  history(app, ['App title', 'App child'], dir);
+  history(cli, ['CLI title', 'CLI child'], dir);
+  const read = () => Promise.all([fetchAntigravityTasks({ homeDir: app }), fetchAntigravityTasks({ homeDir: cli, prefix: 'agy' })]);
+  const [a, c] = await read();
+  assert.deepEqual([a.tasks[0].id, a.tasks[0].title, a.tasks[0].workers[0].id], ['antigravity:parent', 'App title', 'antigravity:child']);
+  for (const taskMeta of [{}, { 'agy:parent': { origin: 'agent-clef', agy: { cwd: dir, time: 1, state: 'done' } } }]) {
+    const [task] = mergeAgyTasks({ taskMeta }, c.tasks, 14);
+    assert.equal(task.id, 'agy:parent');
+    assert.deepEqual(task.workers.map((w) => [w.id, w.parentId, w.title]), [['agy:child', 'agy:parent', 'CLI child']]);
+  }
+  // Titles that cannot be read any more stay, whichever history was read last.
+  for (const home of [app, cli]) fs.writeFileSync(path.join(home, 'conversation_summaries.db'), 'damaged'.repeat(500));
+  const again = await read();
+  assert.deepEqual(again.map((r) => [r.state, r.tasks[0].title]), [['partial', 'App title'], ['partial', 'CLI title']]);
+});
+
+test('a CLI history that cannot be read is reported and keeps its cards', { skip: skip || process.getuid?.() === 0 }, (t) => {
+  const dir = tempDir(t);
+  fs.cpSync(path.join(ROOT, 'src'), path.join(dir, 'src'), { recursive: true });
+  const home = path.join(dir, '.gemini', 'antigravity-cli');
+  history(home, ['CLI title', 'CLI child'], dir);
+  const script = `
+    import fs from 'node:fs';
+    import { collectAllTasks } from './src/adapters/index.mjs';
+    const show = r => console.log(JSON.stringify([r.cliRecords.map(x => x.id), r.adapters.Gemini.state, r.adapters.Gemini.count, r.adapters.Gemini.cli]));
+    show(await collectAllTasks());
+    fs.chmodSync('.gemini/antigravity-cli/brain', 0o300);
+    try { show(await collectAllTasks()); } finally { fs.chmodSync('.gemini/antigravity-cli/brain', 0o700); }`;
+  const lines = execFileSync(process.execPath, ['--input-type=module', '-e', script],
+    { cwd: dir, env: { HOME: dir, PATH: '/usr/bin:/bin' }, encoding: 'utf8' }).trim().split('\n').map((line) => JSON.parse(line));
+  const cli = { available: false, reason: 'agy_missing', terminal: process.platform === 'darwin' };
+  assert.deepEqual(lines, [[['agy:parent'], 'ok', 1, cli], [['agy:parent'], 'error', 1, cli]]);
+});
+
+test('saving a CLI run keeps what another server saves meanwhile', async (t) => {
+  const dir = tempDir(t);
+  fs.cpSync(path.join(ROOT, 'src'), path.join(dir, 'src'), { recursive: true });
+  const run = (code) => promisify(execFile)(process.execPath, ['--input-type=module', '-e',
+    `import { bindLocalTask, markAgy, updateTaskMeta, loadStore } from './src/store.mjs';${code}`], { cwd: dir, timeout: 30000 });
+  await run(`bindLocalTask('agy:a', { agy: { state: 'running', time: 0 } });`);
+  await Promise.all([
+    run(`for (let i = 1; i <= 60; i++) markAgy('agy:a', { time: i });`),
+    run(`for (let i = 1; i <= 60; i++) updateTaskMeta('claude:' + i, { note: 'n' });`),
+  ]);
+  const { taskMeta } = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'store.json'), 'utf8'));
+  assert.equal(taskMeta['agy:a'].agy.time, 60);
+  assert.equal(Object.values(taskMeta).filter((meta) => meta.note === 'n').length, 60);
+});
+
+const FAKE_AGY = `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv.includes('--version')) {
+  fs.appendFileSync(process.env.HOME + '/checks', 'x');
+  const wait = () => fs.existsSync(process.env.HOME + '/hold') ? setTimeout(wait, 10) : console.log('1.6.4');
+  wait();
+} else if (process.argv.includes('--help')) console.log('--stdio --disable-telemetry');
+else require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  fs.appendFileSync(process.env.HOME + '/calls', method + '\\n');
+  const send = o => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
+  if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  if (method !== 'session/prompt') return send({ id, result: { sessionId: params.sessionId || 'abc', modes: { currentModeId: 'default' } } });
+  const text = params.prompt[0].text === 'quota' ? '⚠ Individual quota reached.' : 'hello';
+  send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+  send({ id, result: { stopReason: 'end_turn' } });
+});`;
+
+async function startServer(t, { agy = true, hold = false } = {}) {
+  const dir = tempDir(t);
+  for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
+  // Stands for a schedule that takes the folder: "protect" can appear at any moment.
+  fs.appendFileSync(path.join(dir, 'src/scheduler.mjs'), `
+const original = Scheduler.prototype.protectedTask;
+Scheduler.prototype.protectedTask = function (...args) { return fs.existsSync(process.env.HOME + '/protect') || original.apply(this, args); };`);
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
+  if (agy) fs.writeFileSync(path.join(bin, 'agy'), FAKE_AGY, { mode: 0o755 });
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  probe.close();
+  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+    env: { HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
+  t.after(async () => { if (child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); } });
+  const call = async (target, body) => {
+    const res = await fetch(`http://127.0.0.1:${port}${target}`, body && { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: res.status, ...(await res.json()) };
+  };
+  const until = async (check) => {
+    for (let i = 0; i < 200; i++) {
+      const found = await call('/api/state').then(check, () => null);
+      if (found) return found;
+      await sleep(50);
+    }
+    assert.fail('timed out');
+  };
+  await until((state) => state.adapters);
+  await fetch(`http://127.0.0.1:${port}/api/settings`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: '{"notifyMacOS":false}' });
+  const file = (name) => path.join(dir, name);
+  return { dir, call, until, file, create: (over) => call('/api/tasks/new', { agent: 'Antigravity', cwd: dir, prompt: 'x', ...over }) };
+}
+
+test('a CLI task runs, continues in the same conversation and reports a reached limit', { skip }, async (t) => {
+  const s = await startServer(t);
+  const created = await s.create();
+  assert.equal(created.status, 202, created.error);
+  const done = (state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status !== 'running');
+  let task = await s.until(done);
+  assert.deepEqual([task.source, task.status, task.actionType, task.summary], ['agy', 'attention', 'review', 'hello']);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'quota' })).status, 202);
+  task = await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status === 'error'));
+  assert.deepEqual([task.status, task.actionType], ['attention', 'blocked']);
+  assert.match(task.actionHighlight, /사용량 한도/);
+  assert.deepEqual(fs.readFileSync(s.file('calls'), 'utf8').trim().split('\n'),
+    ['initialize', 'session/new', 'session/prompt', 'session/prompt']);
+});
+
+test('a schedule that starts while agy is being checked still blocks the CLI task', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create();
+  await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status === 'done'));
+  const calls = fs.readFileSync(s.file('calls'), 'utf8');
+  for (const send of [() => s.create(), () => s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })]) {
+    fs.writeFileSync(s.file('hold'), '');
+    fs.appendFileSync(s.file('bin/agy'), '\n'); // a changed file is checked anew
+    const checks = fs.statSync(s.file('checks')).size;
+    const answer = send();
+    while (fs.statSync(s.file('checks')).size === checks) await sleep(5);
+    fs.writeFileSync(s.file('protect'), '');
+    fs.rmSync(s.file('hold'));
+    assert.equal((await answer).status, 409);
+    fs.rmSync(s.file('protect'));
+  }
+  assert.equal(fs.readFileSync(s.file('calls'), 'utf8'), calls, 'nothing was sent');
+});
+
+test('without agy the answer is a sentence, not a code', { skip }, async (t) => {
+  const s = await startServer(t, { agy: false });
+  const answer = await s.create();
+  assert.deepEqual([answer.status, answer.error], [409, '서버에서 agy를 찾지 못했습니다.']);
+});
+
+// ---------- The page ----------
+const task = (id, over = {}) => ({
+  id, rawId: 'a', agent: 'Gemini', title: `Title ${id}`, repo: 'shop', branch: 'main', cwd: '/w', status: 'attention', actionType: 'review',
+  summary: 's', logs: [], recentTurns: [], prLinks: [], createdAt: 1, updatedAt: 2, ...over,
+});
+const snap = (tasks, cli = { available: true, version: '1.6.4', terminal: true }) => ({
+  tasks, epics: [], knownRepos: [{ repo: 'shop', branch: 'main', cwd: '/w' }],
+  adapters: { Gemini: { available: true, count: 1, source: 'x', state: 'ok', cli } }, system: null, setup: { missing: [] }, settings: {},
+});
+
+test('CLI tasks take plain follow-ups; other cards open as before', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('agy:a', { source: 'agy' }), task('claude:a', { agent: 'Claude' }),
+    task('agy:b', { source: 'agy-external' })]) });
+  await page.click('[data-task-id="claude:a"]');
+  assert.equal(page.isVisible('#drawer-prompt-form .prompt-options-row'), true);
+  await page.click('[data-task-id="agy:a"]');
+  assert.equal(page.isVisible('#drawer-prompt-form .prompt-options-row'), false);
+  await page.type('#drawer-prompt-input', 'go on');
+  await page.click('#btn-send-prompt');
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.body), [{ prompt: 'go on' }]);
+  await page.click('[data-task-id="agy:b"]');
+  assert.equal(page.isVisible('#drawer-prompt-form'), false);
+  assert.equal(page.isVisible('#btn-open-resume'), false);
+  assert.equal(page.sent('GET', 'agent=Gemini').length + page.sent('GET', 'agent=Antigravity').length, 0);
+});
+
+test('a task handed to the terminal offers to take it back', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('agy:a', { source: 'agy', handed: true })]) });
+  await page.click('[data-task-id="agy:a"]');
+  assert.equal(page.isVisible('#drawer-prompt-form'), false);
+  await page.click('#drawer-prompt-unsupported button');
+  assert.deepEqual(page.sent('POST', '/open').map((r) => r.body), [{ target: 'reclaim' }]);
+});
+
+test('the new task form offers the CLI only when it can run, without model choices', async (t) => {
+  const page = await openPage(t, { snapshot: snap([]) });
+  await page.click('#btn-new-task');
+  await page.click('[data-new-agent="Antigravity"]');
+  assert.equal(page.$('#new-task-model').disabled, true);
+  assert.equal(page.isVisible('#new-task-model-note'), false);
+  assert.equal(page.isVisible('#agy-disclosure'), true);
+  await page.click('[data-new-agent="Claude"]');
+  assert.equal(page.$('#new-task-model').disabled, false);
+  assert.equal(page.isVisible('#agy-disclosure'), false);
+
+  const without = await openPage(t, { snapshot: snap([], { available: false, reason: 'agy_unsupported' }) });
+  assert.equal(without.$('[data-new-agent="Antigravity"]').disabled, true);
+  assert.match(without.text('#agy-availability'), /ACP/);
+});
+
+test('messages of CLI tasks follow the language', async (t) => {
+  const texts = ['결과 미확인 · 이전 실행을 확인해 주세요.', 'Antigravity CLI 실행 오류', '중단됨', 'Antigravity CLI 사용량 한도에 도달했습니다.'];
+  const page = await openPage(t, { local: { agentclef_lang: 'en' },
+    snapshot: snap(texts.map((text, i) => task(`agy:${i}`, { source: 'agy', actionHighlight: text, summary: text, fullSummary: text }))) });
+  assert.doesNotMatch(page.$$('.callout-text').map((el) => el.textContent).join(), HANGUL);
+  await page.click('[data-task-id="agy:0"]');
+  assert.doesNotMatch(page.text('#drawer-summary'), HANGUL);
+});

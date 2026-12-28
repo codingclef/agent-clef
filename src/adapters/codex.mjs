@@ -1,3 +1,4 @@
+import { instruction, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,7 +6,11 @@ import { execFile } from 'node:child_process';
 import {
   getGitInfo,
   normalizeTimestampMs,
-  readTailLines,
+  cachedByFile,
+  DAY_MS,
+  describeQueryError,
+  openTurnStatus,
+  readTailRecords,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -13,6 +18,10 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import {
+  answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
+  judgeApprovals, mayStillAsk, nextTurn, noteWaits,
+} from './codex-approvals.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_SUBAGENT_TOOLS = new Set(['spawn_agent', 'wait', 'wait_agent']);
@@ -27,21 +36,18 @@ const CODEX_NON_APPROVAL_TOOLS = new Set([
   'grep_files',
 ]);
 
-function findLatestStateDb() {
-  if (!fs.existsSync(CODEX_HOME)) return null;
-  try {
-    const entries = fs.readdirSync(CODEX_HOME);
-    const stateDbs = entries
-      .map((name) => {
-        const m = name.match(/^state_(\d+)\.sqlite$/);
-        return m ? { name, version: Number(m[1]), fullPath: path.join(CODEX_HOME, name) } : null;
-      })
-      .filter(Boolean)
-      .sort((a, b) => b.version - a.version);
-    return stateDbs[0]?.fullPath || null;
-  } catch {
-    return null;
-  }
+function findLatestStateDb(codexHome) {
+  if (!fs.existsSync(codexHome)) return null;
+  // An unreadable folder throws, so that it is not reported as "not installed".
+  const entries = fs.readdirSync(codexHome);
+  const stateDbs = entries
+    .map((name) => {
+      const m = name.match(/^state_(\d+)\.sqlite$/);
+      return m ? { version: Number(m[1]), fullPath: path.join(codexHome, name) } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.version - a.version);
+  return stateDbs[0]?.fullPath || null;
 }
 
 const PY_QUERY_SCRIPT = `
@@ -57,27 +63,54 @@ cur = conn.cursor()
 
 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 if "threads" not in tables:
-    print(json.dumps({"threads": [], "receipts": {}}))
+    print(json.dumps({"schema": sorted(tables)[:5]}))
     sys.exit(0)
 
 cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}
 wanted = [
     "id", "rollout_path", "created_at", "updated_at", "source",
-    "model_provider", "cwd", "title", "tokens_used", "archived",
+    "model_provider", "cwd", "name", "first_user_message", "agent_nickname", "title", "tokens_used", "archived",
     "archived_at", "git_sha", "git_branch", "git_origin_url"
 ]
 select_cols = [c for c in wanted if c in cols]
+# A prompt can be very long. The request may follow project instructions (32 KB by default), so read past them.
+LONG = ("title", "first_user_message")
+
+def field(col, table="threads"):
+    return f"substr({table}.{col}, 1, 40000) AS {col}" if col in LONG else f"{table}.{col}"
+
+fields = ", ".join(field(c) for c in select_cols)
 
 if "source" in cols:
     rows = cur.execute(
-        f"SELECT {', '.join(select_cols)} FROM threads WHERE source IS NULL OR source NOT LIKE ? ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT {fields} FROM threads WHERE source IS NULL OR source NOT LIKE ? ORDER BY threads.updated_at DESC LIMIT ?",
         ('{"subagent"%', limit)
     ).fetchall()
 else:
     rows = cur.execute(
-        f"SELECT {', '.join(select_cols)} FROM threads ORDER BY updated_at DESC LIMIT ?",
+        f"SELECT {fields} FROM threads ORDER BY threads.updated_at DESC LIMIT ?",
         (limit,)
     ).fetchall()
+
+workers = []
+if "thread_spawn_edges" in tables:
+    edge_cols = {r[1] for r in cur.execute("PRAGMA table_info(thread_spawn_edges)")}
+    if {"parent_thread_id", "child_thread_id"}.issubset(edge_cols):
+        roots = [row["id"] for row in rows]
+        child_fields = ", ".join(field(c, "t") for c in select_cols)
+        if roots:
+            query = f"""
+              WITH RECURSIVE family(id) AS (
+                SELECT id FROM threads WHERE id IN ({','.join('?' for _ in roots)})
+                UNION SELECT child_thread_id FROM thread_spawn_edges JOIN family ON parent_thread_id=family.id
+              )
+              SELECT {child_fields}, e.parent_thread_id FROM thread_spawn_edges e
+              JOIN threads t ON t.id=e.child_thread_id JOIN family ON family.id=e.parent_thread_id
+              ORDER BY t.updated_at DESC LIMIT 1000
+            """
+            workers = [dict(r) for r in cur.execute(query, roots)]
+            nested = {r["id"] for r in workers}
+            rows = [r for r in rows if r["id"] not in nested]
 
 receipts = {}
 if "thread_read_receipts" in tables:
@@ -89,9 +122,19 @@ if "thread_read_receipts" in tables:
                 "last_published_turn": r["last_published_turn"]
             }
 
+threads = [dict(r) for r in rows] + workers
+# Many long prompts together must not exceed what the caller accepts. The newest come first.
+budget = 4000000
+for row in threads:
+    for col in LONG:
+        if isinstance(row.get(col), str):
+            if budget <= 0:
+                row[col] = row[col][:1000]
+            budget -= len(row[col])
+
 conn.close()
 print(json.dumps({
-    "threads": [dict(r) for r in rows],
+    "threads": threads,
     "receipts": receipts
 }, default=str))
 `;
@@ -101,23 +144,49 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
     execFile(
       'python3',
       ['-c', PY_QUERY_SCRIPT, dbPath, String(lookbackDays), String(limit)],
-      { timeout: 4000, maxBuffer: 8 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err || !stdout) {
-          resolve({ threads: [], receipts: {}, error: err?.message || 'query failed' });
-          return;
-        }
+      { timeout: 4000, maxBuffer: 64 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err || !stdout) return resolve({ error: describeQueryError(err, stderr) });
         try {
-          resolve(JSON.parse(stdout));
+          const out = JSON.parse(stdout);
+          resolve(out.threads ? out : { error: { reasonCode: 'schema', reason: 'threads table not found' } });
         } catch (e) {
-          resolve({ threads: [], receipts: {}, error: e.message });
+          resolve({ error: { reasonCode: 'db', reason: e.message } });
         }
       }
     );
   });
 }
 
+const TURN_EVENTS = new Set(['task_started', 'task_complete', 'turn_aborted', 'user_message', 'agent_message', 'error']);
+
+function isCodexTurn(obj) {
+  const p = obj.payload;
+  if (!p) return false;
+  if (obj.type === 'event_msg') {
+    return TURN_EVENTS.has(p.type) || (p.type === 'item_completed' && /^(User|Agent)Message$/.test(p.item?.type));
+  }
+  return obj.type === 'response_item' && ((p.type === 'message' && p.role === 'assistant') || isCall(p) || isCallOutput(p));
+}
+// Tool records are recognized by shape: Codex renames its tools and adds new call kinds.
+const isCall = (p) => p.type === 'function_call' || (/_call$/.test(p.type || '') && Boolean(p.call_id));
+const isCallOutput = (p) => /_call_output$/.test(p.type || '');
+const isTurnBoundary = (obj) => obj.type === 'event_msg' &&
+  ['task_started', 'task_complete', 'turn_aborted'].includes(obj.payload?.type);
+const isCodexPrompt = (obj) => obj.type === 'event_msg' &&
+  (obj.payload?.type === 'user_message' || obj.payload?.item?.type === 'UserMessage') &&
+  Boolean(instruction(obj.payload.item ? itemText(obj.payload.item) : obj.payload.message));
+
+function itemText(item) {
+  return (Array.isArray(item?.content) ? item.content : [])
+    .map((part) => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
+}
+
 export function extractCodexRolloutSummary(rolloutPath) {
+  return rolloutPath ? cachedByFile(rolloutPath, parseCodexRollout) : parseCodexRollout('');
+}
+
+function parseCodexRollout(rolloutPath) {
   const result = {
     logs: [],
     recentTurns: [],
@@ -136,149 +205,177 @@ export function extractCodexRolloutSummary(rolloutPath) {
     lastToolName: '',
     lastToolDetail: '',
     progress: null,
+    turnStarted: false, // true only when the record marks where turns begin and end
+    openTools: [],
+    commands: commandLedger(),
+    asksUser: false,
+    unreadable: false,
+    cachedShare: 0,
   };
-  if (!rolloutPath || !fs.existsSync(rolloutPath)) return result;
+  if (!rolloutPath) return result;
 
   try {
     const stat = fs.statSync(rolloutPath);
     result.lastActivityMs = stat.mtimeMs;
-  } catch {
+  } catch (err) {
+    // A deleted rollout has nothing to say; one that cannot be read must not look finished.
+    if (err.code !== 'ENOENT') result.failed = err.code;
     return result;
   }
 
-  const lines = readTailLines(rolloutPath, 65536, 30);
+  const tail = readTailRecords(rolloutPath, { relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
+  if (tail.failed) return { ...result, failed: tail.failed };
+  // Without a boundary in a partly read file, the current turn is longer than what was read.
+  const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
+  const hasBoundaries = longTurn || tail.records.some(isTurnBoundary);
+  result.turnStarted = longTurn;
   const parsedLogs = [];
+  const openTools = new Map(); // call_id -> { name, label, startedAt, ...describeEscalations() }
+  let policy = '';
+  let reviewer = '';
 
-  for (const line of lines) {
+  function say(role, text, ts, timeTag) {
+    const plain = stripMarkdown(text);
+    if (!plain) return;
+    if (role === 'user') {
+      const plainUser = truncate(plain, 260);
+      // The same prompt can be recorded both as an event and as an item.
+      const last = result.recentTurns.at(-1);
+      result.lastUserPrompt = truncate(plainUser, 100);
+      if (last?.role === 'user' && last.text === plainUser) return;
+      result.recentTurns.push({ role, text: plainUser, time: ts ? formatLogTime(ts) : '' });
+      parsedLogs.push(`${timeTag} 👤 ${truncate(text, 110)}`.trim());
+      return;
+    }
+    const msg = truncate(plain, 160);
+    const turnText = truncate(plain, 280);
+    result.rawLastAssistant = text;
+    result.summary = msg;
+    result.currentTurnSummary = msg;
+    result.fullSummary = truncatePreserveLines(text, 2000);
+    const last = result.recentTurns.at(-1);
+    if (last?.role === 'assistant' && last.text === turnText) return;
+    result.recentTurns.push({ role, text: turnText, time: ts ? formatLogTime(ts) : '' });
+    parsedLogs.push(`${timeTag} ${msg}`.trim());
+  }
+
+  function beginUserTurn() {
+    result.lastRole = 'user';
+    result.turnCompleted = false;
+    result.hasError = false;
+    result.progress = null;
+    result.lastToolName = '';
+    result.lastToolDetail = '';
+    result.currentTurnSummary = '';
+    // A message sent while a command runs steers the same turn; the command goes on.
+    if (!hasBoundaries) {
+      openTools.clear();
+      result.commands = commandLedger();
+    }
+  }
+
+  for (const obj of tail.records) {
     try {
-      const obj = JSON.parse(line);
       const ts = normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at);
       const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
+      const settings = obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings;
+      if (settings) {
+        policy = typeof settings.approval_policy === 'string' ? settings.approval_policy : policy;
+        reviewer = settings.approvals_reviewer || reviewer;
+      }
 
       if (obj.type === 'event_msg' && obj.payload) {
         const p = obj.payload;
-        if (p.type === 'error' || p.type === 'turn_aborted') {
+        if (p.type === 'turn_aborted' && p.reason === 'interrupted') {
+          // The user pressed Escape: the turn is over, not failed.
+          result.turnCompleted = true;
+          openTools.clear();
+          result.commands = commandLedger(); // this also stops scripts in the background
+          parsedLogs.push(`${timeTag} ⏹ 중단됨`.trim());
+        } else if (p.type === 'error' || p.type === 'turn_aborted') {
           result.hasError = true;
-          result.lastEntryIsPendingTool = false;
-          result.lastEntryIsSubagentWait = false;
-          result.pendingToolLabel = '';
+          if (p.type === 'turn_aborted') result.turnCompleted = true;
+          openTools.clear();
+          result.commands = p.type === 'error' ? nextTurn(result.commands, ts) : commandLedger();
           const rawMsg = p.message || p.reason || p.type;
           result.rawLastAssistant = rawMsg;
           const msg = truncate(stripMarkdown(rawMsg), 160);
           parsedLogs.push(`${timeTag} ❌ ${msg}`.trim());
           result.summary = msg;
           result.fullSummary = truncatePreserveLines(rawMsg, 2000);
-        } else if (p.type === 'agent_message' && p.message && p.message.trim()) {
-          result.lastRole = 'assistant';
-          result.hasError = false;
-          result.lastEntryIsPendingTool = false;
-          result.lastEntryIsSubagentWait = false;
-          result.pendingToolLabel = '';
-          result.rawLastAssistant = p.message;
-          const plainModel = stripMarkdown(p.message);
-          const msg = truncate(plainModel, 160);
-          if (msg) {
-            parsedLogs.push(`${timeTag} ${msg}`.trim());
-            result.summary = msg;
-            result.currentTurnSummary = msg;
-            result.fullSummary = truncatePreserveLines(p.message, 2000);
-            result.recentTurns.push({
-              role: 'assistant',
-              text: truncate(plainModel, 280),
-              time: ts ? formatLogTime(ts) : '',
-            });
-          }
-        } else if (p.type === 'user_message' && p.message && p.message.trim()) {
-          result.lastRole = 'user';
+        } else if (p.type === 'token_count') {
+          const usage = p.info?.total_token_usage;
+          if (usage?.total_tokens > 0) result.cachedShare = (usage.cached_input_tokens || 0) / usage.total_tokens;
+        } else if (p.type === 'item_completed' && p.item?.type === 'CommandExecution') {
+          commandEnded(result.commands, p.item);
+        } else if (p.type === 'task_started') {
+          result.turnStarted = true;
           result.turnCompleted = false;
-          result.hasError = false;
-          result.lastEntryIsPendingTool = false;
-          result.lastEntryIsSubagentWait = false;
-          result.pendingToolLabel = '';
-          result.progress = null;
-          result.lastToolName = '';
-          result.lastToolDetail = '';
-          result.currentTurnSummary = '';
-          const plainUser = truncate(stripMarkdown(p.message), 260);
-          result.lastUserPrompt = truncate(plainUser, 100);
-          if (plainUser) {
-            result.recentTurns.push({
-              role: 'user',
-              text: plainUser,
-              time: ts ? formatLogTime(ts) : '',
-            });
+          openTools.clear();
+          result.commands = nextTurn(result.commands, ts);
+        } else if (p.type === 'agent_message' || (p.type === 'item_completed' && p.item?.type === 'AgentMessage')) {
+          const text = p.item ? itemText(p.item) : p.message;
+          if (text?.trim()) {
+            result.lastRole = 'assistant';
+            result.hasError = false;
+            say('assistant', text, ts, timeTag);
           }
-          parsedLogs.push(`${timeTag} 👤 ${truncate(p.message, 110)}`.trim());
+        } else if (p.type === 'user_message' || (p.type === 'item_completed' && p.item?.type === 'UserMessage')) {
+          const text = instruction(p.item ? itemText(p.item) : p.message);
+          if (text) {
+            beginUserTurn();
+            say('user', text, ts, timeTag);
+          }
         } else if (p.type === 'task_complete') {
           result.lastRole = 'assistant';
+          result.turnStarted = true;
           result.turnCompleted = true;
           result.hasError = false;
-          result.lastEntryIsPendingTool = false;
-          result.lastEntryIsSubagentWait = false;
-          result.pendingToolLabel = '';
+          openTools.clear();
           parsedLogs.push(`${timeTag} ✅ 작업 턴 완료`.trim());
         }
       } else if (obj.type === 'response_item' && obj.payload) {
         const p = obj.payload;
         if (p.type === 'message' && p.role === 'assistant') {
           result.lastRole = 'assistant';
-          result.lastEntryIsPendingTool = false;
-          result.pendingToolLabel = '';
           const textPart = Array.isArray(p.content)
             ? p.content.find((c) => c.type === 'output_text' || c.type === 'text')?.text
             : '';
-          if (textPart && textPart.trim()) {
-            result.rawLastAssistant = textPart;
-            const plainModel = stripMarkdown(textPart);
-            const msg = truncate(plainModel, 160);
-            if (msg) {
-              parsedLogs.push(`${timeTag} ${msg}`.trim());
-              result.summary = msg;
-              result.currentTurnSummary = msg;
-              result.fullSummary = truncatePreserveLines(textPart, 2000);
-              const lastTurn = result.recentTurns[result.recentTurns.length - 1];
-              const turnText = truncate(plainModel, 280);
-              if (!lastTurn || lastTurn.role !== 'assistant' || lastTurn.text !== turnText) {
-                result.recentTurns.push({
-                  role: 'assistant',
-                  text: turnText,
-                  time: ts ? formatLogTime(ts) : '',
-                });
-              }
-            }
+          if (textPart?.trim()) say('assistant', textPart, ts, timeTag);
+        } else if (isCallOutput(p)) {
+          if (p.call_id) {
+            const closed = openTools.get(p.call_id);
+            openTools.delete(p.call_id);
+            callClosed(result.commands, closed, p.output, ts);
           }
-        } else if (p.type === 'function_call_output') {
-          result.lastEntryIsPendingTool = false;
-          result.lastEntryIsSubagentWait = false;
-          result.pendingToolLabel = '';
-        } else if (p.type === 'function_call' && p.name) {
-          result.lastToolName = p.name;
-          result.lastEntryIsSubagentWait = CODEX_SUBAGENT_TOOLS.has(p.name);
-          result.lastEntryIsPendingTool = !CODEX_NON_APPROVAL_TOOLS.has(p.name);
-          result.pendingToolLabel = p.name;
-          if (p.arguments) {
-            try {
-              const args = typeof p.arguments === 'string' ? JSON.parse(p.arguments) : p.arguments;
-              if (p.name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
-                const doneCount = args.plan.filter((s) => s.status === 'completed').length;
-                const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
-                result.progress = {
-                  done: doneCount,
-                  total: args.plan.length,
-                  currentStep: active?.step ? truncate(active.step, 100) : '',
-                };
-              } else if (args?.cmd || args?.command) {
-                const cmdText = Array.isArray(args.command) ? args.command.join(' ') : String(args.cmd || args.command);
-                result.pendingToolLabel = truncate(cmdText, 100);
-                result.lastToolDetail = truncate(cmdText, 60);
-              } else if (typeof args?.path === 'string' && args.path.trim()) {
-                result.lastToolDetail = path.basename(args.path.trim()) || args.path.trim();
-              }
-            } catch {
-              // ignore
-            }
+          else if ([...openTools.keys()].every((id) => id.startsWith('#'))) openTools.clear();
+        } else if (isCall(p)) {
+          const name = p.name || p.type.replace(/_call$/, '');
+          const input = p.arguments ?? p.input;
+          const tool = { name, label: name, id: p.call_id, startedAt: ts, ...describeEscalations(input, name) };
+          openTools.set(p.call_id || `#${openTools.size}`, tool);
+          callStarted(result.commands, tool);
+          result.hasError = false; // still working after a retried error
+          result.lastToolName = name;
+          result.lastToolDetail = '';
+          let args = input;
+          try { if (typeof input === 'string') args = JSON.parse(input); } catch { args = { cmd: commandFromInput(input) }; }
+          if (name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
+            const doneCount = args.plan.filter((s) => s.status === 'completed').length;
+            const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
+            result.progress = {
+              done: doneCount,
+              total: args.plan.length,
+              currentStep: active?.step ? truncate(active.step, 100) : '',
+            };
+          } else if (args?.cmd || args?.command) {
+            const cmdText = Array.isArray(args.command) ? args.command.join(' ') : String(args.cmd || args.command);
+            tool.label = truncate(cmdText, 100);
+            result.lastToolDetail = truncate(cmdText, 60);
+          } else if (typeof args?.path === 'string' && args.path.trim()) {
+            result.lastToolDetail = path.basename(args.path.trim()) || args.path.trim();
           }
-          parsedLogs.push(`${timeTag} 🔧 ${p.name}`.trim());
+          parsedLogs.push(`${timeTag} 🔧 ${name}`.trim());
         }
       }
     } catch {
@@ -286,30 +383,121 @@ export function extractCodexRolloutSummary(rolloutPath) {
     }
   }
 
+  result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
+  for (const tool of openTools.values()) {
+    // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
+    tool.approval = !policy || !reviewer ? 'unknown'
+      : tool.escalated && result.asksUser ? 'user' : 'none';
+  }
+  result.openTools = [...openTools.values()];
+  noteWaits(result.commands, result.openTools);
+  const approvable = result.openTools.find((tool) => !CODEX_NON_APPROVAL_TOOLS.has(tool.name));
+  result.lastEntryIsPendingTool = Boolean(approvable);
+  result.lastEntryIsSubagentWait = result.openTools.length > 0 && !approvable &&
+    result.openTools.some((tool) => CODEX_SUBAGENT_TOOLS.has(tool.name));
+  result.pendingToolLabel = (result.openTools.find((tool) => tool.approval === 'user') || approvable)?.label || '';
+  // New event kinds are routine; a transcript in which no turn can be found at all is not.
+  result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
   result.logs = parsedLogs.slice(-8);
   result.recentTurns = result.recentTurns.slice(-6);
   return result;
 }
 
-export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
-  const dbPath = findLatestStateDb();
+const ASK_AFTER_MS = 15 * 1000;
+
+const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.script);
+
+function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
+  if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
+  const finished = () => ({ status: rollout.hasError || hasUnread ||
+    (rollout.lastRole === 'assistant' && ageMs < DAY_MS) ? 'attention' : 'done' });
+  if (rollout.turnCompleted || rollout.hasError) return finished();
+
+  const hasOpenTool = rollout.openTools.length > 0;
+  if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
+    const { waiting, unknown } = rollout.asksUser ? judgeApprovals(plainAsks(rollout), rollout.commands, answered) : {};
+    if (waiting) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${truncate(waiting, 100)}` };
+    // Scripts in the background say nothing about a turn that stopped without an open tool.
+    if (unknown && (hasOpenTool || ageMs < 5 * 60 * 1000)) return { status: 'running', statusBasis: 'estimate', turnActive: true };
+  }
+  const mayAsk = rollout.lastEntryIsPendingTool && rollout.openTools.some((tool) => tool.approval === 'unknown');
+  // Older records do not mark turn boundaries, so a reply there may already be the final one.
+  const quietAfter = mayAsk ? 15 * 1000 : hasOpenTool ? 30 * 60 * 1000
+    : rollout.turnStarted || rollout.lastRole === 'user' ? 5 * 60 * 1000 : 45 * 1000;
+  const open = openTurnStatus({ ageMs, hasOpenTool, quietAfter });
+  if (open.status === 'stalled' || open.status === 'done') return finished();
+  return { ...open, turnActive: ageMs < 30 * 60 * 1000 };
+}
+
+export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME } = {}) {
+  const failed = ({ reasonCode, reason }) => ({ available: false, state: 'error', reasonCode, reason, tasks: [] });
+  let dbPath;
+  try {
+    dbPath = findLatestStateDb(homeDir);
+  } catch (err) {
+    return failed({ reasonCode: 'permission', reason: err.code || err.message });
+  }
   if (!dbPath) {
-    return { available: false, reason: '~/.codex/state_*.sqlite not found', tasks: [] };
+    return { available: false, state: 'missing', reason: '~/.codex/state_*.sqlite not found', tasks: [] };
   }
 
-  const { threads, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
+  const { threads: rows, receipts, error } = await queryCodexDb(dbPath, lookbackDays, 80);
   if (error) {
-    return { available: false, reason: error, tasks: [] };
+    return failed(error);
   }
 
   const now = Date.now();
-  const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
+  const cutoffMs = now - lookbackDays * DAY_MS;
+  // Apply the same window before both approval lookup and transcript reads.
+  // A live rollout can be newer than the thread index.
+  const threads = rows.filter(row => {
+    const updated = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
+    if (!updated || updated >= cutoffMs) return true;
+    if (!row.parent_thread_id) return Boolean(row.archived);
+    if (row.archived || !row.rollout_path) return false;
+    try {
+      if (fs.statSync(row.rollout_path).mtimeMs < cutoffMs) return false;
+      const live = extractCodexRolloutSummary(row.rollout_path);
+      return !live.turnCompleted && !live.hasError && (live.turnStarted || live.openTools.length > 0 || live.lastRole === 'user');
+    } catch {
+      return false;
+    }
+  });
+  // An expired session in between is not shown, but its live descendants move up to the nearest one that is.
+  const kept = new Set(threads.map(row => row.id));
+  const parentOf = new Map(rows.map(row => [row.id, row.parent_thread_id]));
+  for (const row of threads) {
+    const seen = new Set([row.id]);
+    let parent = row.parent_thread_id;
+    while (parent && !kept.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      parent = parentOf.get(parent);
+    }
+    if (parent && kept.has(parent)) row.parent_thread_id = parent;
+  }
   const tasks = [];
+  const workers = [];
+  let unreadable = 0;
+  const readErrors = [];
+
+  // Answers are looked up and kept for as long as the call is open, also while the session is busy.
+  const waiting = new Map();
+  for (const row of threads) {
+    if (row.archived) continue;
+    const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
+    const rollout = extractCodexRolloutSummary(row.rollout_path);
+    const { turnCompleted, lastActivityMs } = rollout;
+    const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
+    const asked = (rollout.asksUser ? [...plainAsks(rollout), ...rollout.commands.scripts.filter(mayStillAsk)] : [])
+      .filter((tool) => tool.startedAt);
+    if (turnCompleted || !asked.length || age >= DAY_MS) continue;
+    waiting.set(row.id, Math.floor(Math.min(...asked.map((tool) => tool.startedAt)) / 1000));
+  }
+  const answers = await answeredApprovals(homeDir, waiting);
 
   for (const row of threads) {
     const createdAt = normalizeTimestampMs(row.created_at);
     const updatedAt = normalizeTimestampMs(row.updated_at) || createdAt;
-    if (updatedAt && updatedAt < cutoffMs && !row.archived) continue;
 
     const rollout = extractCodexRolloutSummary(row.rollout_path);
     const effectiveUpdatedAt = Math.max(updatedAt, rollout.lastActivityMs || 0);
@@ -322,63 +510,47 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
       receipt.last_published_turn != null &&
       Number(receipt.first_unread_turn) <= Number(receipt.last_published_turn);
 
-    const gitInfo = getGitInfo(row.cwd);
-    const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
+
     const sourceArchived = Boolean(row.archived);
 
-    const isSubagentRunning =
-      !sourceArchived &&
-      rollout.lastEntryIsSubagentWait &&
-      !rollout.turnCompleted &&
-      ageMs < 30 * 60 * 1000;
+    const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
+    let { status } = state;
+    if (rollout.failed) readErrors.push(rollout.failed);
+    else if (state.unreadable) unreadable++;
 
-    const isAwaitingApproval =
-      !sourceArchived &&
-      !isSubagentRunning &&
-      rollout.lastEntryIsPendingTool &&
-      !rollout.turnCompleted &&
-      ageMs >= 15 * 1000 &&
-      ageMs < 24 * 60 * 60 * 1000;
-
-    let status = 'done';
-    if (sourceArchived) {
-      status = 'done';
-    } else if (isAwaitingApproval) {
-      status = 'attention';
-    } else if (isSubagentRunning || (ageMs < 45 * 1000 && !rollout.turnCompleted)) {
-      status = 'running';
-    } else if (rollout.hasError) {
-      status = 'attention';
-    } else if (hasUnread || (rollout.lastRole === 'assistant' && ageMs < 24 * 60 * 60 * 1000)) {
-      status = 'attention';
-    } else if (rollout.lastRole === 'user' && ageMs < 5 * 60 * 1000) {
-      status = 'running';
-    } else {
-      status = 'done';
-    }
-
-    const approvalQuestion = isAwaitingApproval
-      ? `실행 승인 대기 중: ${rollout.pendingToolLabel || rollout.lastToolName || '도구 실행'}`
-      : '';
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
-      forcedQuestion: approvalQuestion,
+      forcedQuestion: state.question || '',
     });
-    if (status === 'attention' && !rollout.hasError && analysis.actionType === 'waiting') {
+    if (status === 'attention' && !rollout.hasError && !state.unreadable && analysis.actionType === 'waiting') {
       status = 'waiting';
     }
     const runningDetail = pickRunningDetail({
       currentStep: rollout.progress?.currentStep || '',
-      summary: rollout.currentTurnSummary,
+      summary: state.statusBasis ? '' : rollout.currentTurnSummary,
       lastToolName: rollout.lastToolName,
       lastToolDetail: rollout.lastToolDetail,
     });
 
+    const title = sessionTitle(row.name, row.title, row.first_user_message, rollout.lastUserPrompt, row.agent_nickname) || '제목 없는 Codex 세션';
+    if (row.parent_thread_id) {
+      const unknown = rollout.failed || rollout.unreadable || !(rollout.lastRole || rollout.turnStarted || rollout.openTools.length || rollout.hasError);
+      workers.push({
+        id: 'codex:' + row.id, parentId: 'codex:' + row.parent_thread_id, title,
+        ...workerState(rollout.hasError && ageMs >= DAY_MS ? 'done' : status, analysis, rollout.hasError, unknown),
+        updatedAt: effectiveUpdatedAt,
+        actionHighlight: status === 'running' ? runningDetail : analysis.actionHighlight || rollout.summary,
+        progress: rollout.progress, lastUserPrompt: rollout.lastUserPrompt,
+      });
+      continue;
+    }
+    const gitInfo = getGitInfo(row.cwd);
+    const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     tasks.push({
       id: `codex:${row.id}`,
       rawId: row.id,
       [Symbol.for('clef.transcript')]: row.rollout_path,
       agent: 'Codex',
-      title: truncate(stripMarkdown(row.title || '제목 없는 Codex 세션'), 100),
+      title,
       summary:
         rollout.summary ||
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
@@ -388,9 +560,11 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
       actionType:
         status === 'attention'
-          ? rollout.hasError
-            ? 'blocked'
-            : analysis.actionType
+          ? state.unreadable
+            ? 'unreadable'
+            : rollout.hasError
+              ? 'blocked'
+              : analysis.actionType
           : status === 'waiting'
             ? 'waiting'
             : null,
@@ -405,10 +579,14 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
       lastUserPrompt: rollout.lastUserPrompt,
       recentTurns: rollout.recentTurns,
       status,
+      statusBasis: state.statusBasis || null,
+      turnActive: Boolean(state.turnActive),
+      readFailed: Boolean(state.unreadable && rollout.failed),
       repo: gitInfo.repo,
       branch,
       cwd: row.cwd || '',
       tokensUsed: Number(row.tokens_used || 0),
+      tokensCached: Math.round(Number(row.tokens_used || 0) * rollout.cachedShare),
       createdAt,
       updatedAt: effectiveUpdatedAt,
       sourceArchived,
@@ -416,5 +594,7 @@ export async function fetchCodexTasks({ lookbackDays = 14 } = {}) {
     });
   }
 
-  return { available: true, source: path.basename(dbPath), tasks };
+  attachWorkers(tasks, workers);
+  return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
+    readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }

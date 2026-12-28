@@ -5,6 +5,8 @@ import { fetchCodexTasks } from './codex.mjs';
 import { fetchClaudeTasks } from './claude.mjs';
 import { fetchAntigravityTasks } from './antigravity.mjs';
 
+const AGY_HOME = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+
 // Allow for the CLI flushing its own transcript just after the prompt completes.
 export function newerAgyTranscript(updatedAt, runTime) {
   return updatedAt > runTime + 3000;
@@ -44,35 +46,71 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
   return [...tasks.values()];
 }
 
-export async function collectAllTasks(store) {
-  const lookbackDays = store.settings?.lookbackDays || 14;
+const lastGood = new Map(); // agent -> { at, tasks }
 
-  const [codex, claude, antigravity, cli, agy] = await Promise.all([
-    fetchCodexTasks({ lookbackDays }),
-    fetchClaudeTasks({ lookbackDays }),
-    fetchAntigravityTasks({ lookbackDays }),
-    fetchAntigravityTasks({ lookbackDays, homeDir:path.join(os.homedir(), '.gemini','antigravity-cli') }),
+// One source must not take the others down, and a failed read must not make its cards vanish.
+async function collect(agent, fetchTasks, options) {
+  let result;
+  try {
+    result = await fetchTasks(options);
+  } catch (err) {
+    result = { available: false, state: 'error', reasonCode: 'db', reason: err.message, tasks: [] };
+  }
+  if (result.state === 'error') {
+    const good = lastGood.get(agent);
+    return { ...result, tasks: good?.tasks || [], lastReadAt: good?.at || null };
+  }
+  lastGood.set(agent, { at: Date.now(), tasks: result.tasks });
+  return result;
+}
+
+function describeAdapter(a) {
+  return {
+    available: a.available, count: a.tasks.length, source: a.source || a.reason,
+    state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
+    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
+    readFailed: a.readFailed || 0, readError: a.readError || '', version: a.version || '',
+  };
+}
+
+const isTrouble = a => a.state === 'error' || a.state === 'partial';
+
+// The app and the CLI keep separate histories, shown under one name. Trouble with either one is reported.
+function describeGemini(app, cli, agy) {
+  const info = describeAdapter([app, cli].find(a => a.state === 'error') || [app, cli].find(isTrouble) ||
+    [app, cli].find(a => a.available) || app);
+  const sum = key => (app[key] || 0) + (cli[key] || 0);
+  return {
+    ...info,
+    available: app.available || cli.available || !!agy.file,
+    count: app.tasks.length + cli.tasks.length,
+    source: app.source || cli.source || (agy.file ? 'Antigravity CLI' : info.source),
+    unreadable: sum('unreadable'), readFailed: sum('readFailed'), readError: app.readError || cli.readError || '',
+  };
+}
+
+/**
+ * Tasks as their sources report them. Add the user's own data with applyTaskMeta. CLI conversations
+ * come apart in cliRecords: mergeAgyTasks needs the user's data to tell which ones were started here.
+ */
+export async function collectAllTasks({ lookbackDays = 14 } = {}) {
+  const [codex, claude, antigravity, cliHistory, agy] = await Promise.all([
+    collect('Codex', fetchCodexTasks, { lookbackDays }),
+    collect('Claude', fetchClaudeTasks, { lookbackDays }),
+    collect('Gemini', fetchAntigravityTasks, { lookbackDays }),
+    collect('Antigravity CLI', fetchAntigravityTasks, { lookbackDays, homeDir: AGY_HOME, prefix: 'agy' }),
     detectAgy(),
   ]);
 
-  const cliTasks = mergeAgyTasks(store, cli.tasks, lookbackDays);
-  const rawTasks = [...codex.tasks, ...claude.tasks, ...antigravity.tasks, ...cliTasks];
-
-  const merged = rawTasks.map(task => applyTaskMeta(task, store));
-
-  // Sort by most recently updated first
-  merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
   return {
-    tasks: merged,
+    tasks: [...codex.tasks, ...claude.tasks, ...antigravity.tasks],
+    cliRecords: cliHistory.tasks,
     adapters: {
-      Codex: { available: codex.available, count: codex.tasks.length, source: codex.source || codex.reason },
-      Claude: { available: claude.available, count: claude.tasks.length, source: claude.source || claude.reason },
+      Codex: describeAdapter(codex),
+      Claude: describeAdapter(claude),
       Gemini: {
-        available: antigravity.available || !!agy.file || !!cliTasks.length,
-        count: antigravity.tasks.length + cliTasks.length,
-        source: antigravity.source || (cliTasks.length || agy.file ? 'Antigravity CLI' : antigravity.reason),
-        cli: { available:!!agy.file, version:agy.version, reason:agy.reason, terminal:process.platform === 'darwin' },
+        ...describeGemini(antigravity, cliHistory, agy),
+        cli: { available: !!agy.file, version: agy.version, reason: agy.reason, terminal: process.platform === 'darwin' },
       },
     },
   };
@@ -99,12 +137,14 @@ export function applyTaskMeta(task, store) {
 
   return {
     ...task,
+    ...(task.workers && { workers: task.workers.map(worker => applyTaskMeta(worker, store)) }),
     title: meta.customTitle || task.title,
     originalTitle: task.title,
     customTitle: meta.customTitle || null,
     status: effectiveStatus,
     actionType: effectiveActionType,
     statusOverride: rawOverride,
+    statusBasis: rawOverride ? null : task.statusBasis || null,
     acknowledgedAt,
     epicId: meta.epicId || null,
     archived,

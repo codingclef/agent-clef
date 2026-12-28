@@ -1,0 +1,158 @@
+// The schedule editor borrows the model list from app.js, so these open it as a user would.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openPage } from './helpers/page.mjs';
+
+const model = (value, efforts) => ({ value, label: value.toUpperCase(), efforts });
+const list = (...models) => ({ status: 'ok', defaultEfforts: ['low', 'high'], models });
+const job = { id: 'job-1', version: 3, name: 'Morning', prompt: 'Check', agent: 'Codex', cwd: '/work/shop', branch: 'main',
+  model: 'saved', reasoningEffort: 'high', mode: 'readonly', epicId: '', repeat: 'daily', date: '', time: '09:00',
+  weekday: 1, monthday: 1, zone: 'UTC', enabled: false, nextAt: null };
+
+async function openEditor(t, { codex, claude = list(model('opus', ['low'])), jobs = [] } = {}) {
+  const page = await openPage(t, {
+    snapshot: { schedules: true, tasks: [], epics: [], adapters: {}, system: null, setup: { missing: [] }, settings: {},
+      knownRepos: [{ repo: 'shop', branch: 'main', cwd: '/work/shop' }] },
+    routes: {
+      'GET /api/models?agent=Codex': codex,
+      'GET /api/models?agent=Claude': claude,
+      'GET /api/schedules': { problem: null, limit: 24, used: 0, now: Date.now(), capacity: 5, zone: 'UTC', jobs },
+      'GET /api/schedules/job-1': job,
+      'GET /api/schedules/environment': { git: true, python: true, zone: 'UTC', capacity: 5,
+        caps: ['Claude', 'Codex'].map(agent => ({ agent, available: true, edit: agent === 'Claude' })) },
+      'POST /api/schedules/project': { cwd: '/work/shop', branch: 'main', head: '0123456789' },
+    },
+  });
+  await page.click('#btn-schedules');
+  await page.click(`#schedules [data-action="${jobs.length ? 'edit:job-1' : 'new'}"]`);
+  return page;
+}
+const field = name => `#schedules [name="${name}"]`;
+const efforts = page => page.$(field('reasoningEffort')).options.map(o => o.value);
+
+test('a new schedule offers the models and efforts of the installed CLI and sends the choice', async t => {
+  const page = await openEditor(t, { codex: list(model('new-a', ['low', 'high']), model('new-b', ['low'])) });
+  assert.deepEqual(page.$$('#schedule-models option').map(o => o.value), ['new-a', 'new-b']);
+  await page.type(field('name'), 'Daily');
+  await page.type(field('prompt'), 'Look');
+  await page.type(field('model'), 'new-a');
+  await page.choose(field('reasoningEffort'), 'high');
+  page.$('#schedule-form').requestSubmit();
+  await page.settle();
+  const { body } = page.sent('POST', '/api/schedules').at(-1);
+  assert.deepEqual([body.model, body.reasoningEffort, body.branch], ['new-a', 'high', 'main']);
+
+  await page.click('#schedules [data-action="new"]');
+  await page.choose(field('agent'), 'Claude');
+  assert.deepEqual(page.$$('#schedule-models option').map(o => o.value), ['opus']);
+});
+
+test('the editor follows a language change made after the page was opened', async t => {
+  const page = await openEditor(t, { codex: list(model('a', ['low'])) });
+  const modes = () => page.$(field('mode')).options.map(o => o.textContent);
+  const before = modes();
+  await page.click('#schedules [data-action="cancel"]');
+  await page.click('#schedules [data-action="close"]');
+  for (const [lang, expected] of [['ja', ['読み取り専用', '専用 worktree で編集']], ['en', ['Read only', 'Edit in isolated worktree']]]) {
+    assert.notDeepEqual(before, expected);
+    await page.choose('#lang-select', lang);
+    await page.click('#btn-schedules');
+    await page.click('#schedules [data-action="new"]');
+    assert.deepEqual(modes(), expected);
+    assert.doesNotMatch(page.text('#schedules'), /[가-힣]/);
+    await page.click('#schedules [data-action="cancel"]');
+    await page.click('#schedules [data-action="close"]');
+  }
+});
+
+test('a saved model and effort survive a slow or failed list', async t => {
+  let answer;
+  const page = await openEditor(t, { codex: () => new Promise(resolve => { answer = resolve; }), jobs: [job] });
+  assert.equal(page.$(field('reasoningEffort')).value, 'high');
+  answer(new Error('offline'));
+  await page.settle();
+  assert.equal(page.$(field('model')).value, 'saved');
+  assert.equal(page.$(field('reasoningEffort')).value, 'high');
+  assert.equal(page.text('#schedules .notice'), '');
+});
+
+test('an effort the model no longer supports is reset with a notice', async t => {
+  let answer;
+  const page = await openEditor(t, { codex: () => new Promise(resolve => { answer = resolve; }), jobs: [job] });
+  answer(list(model('saved', ['low'])));
+  await page.settle();
+  assert.deepEqual(efforts(page), ['', 'low']);
+  assert.equal(page.$(field('reasoningEffort')).value, '');
+  assert.match(page.text('#schedules .notice'), /SAVED.*High/);
+  await page.choose(field('reasoningEffort'), 'low');
+  assert.equal(page.text('#schedules .notice'), '');
+});
+
+test('run now is offered on schedules and on their latest missed run only', async t => {
+  const missed = { ...job, id: 'job-1', last: { id: 'r2', status: 'skipped', due: 2 } };
+  const fine = { ...job, id: 'job-2', name: 'Weekly', last: { id: 'r3', status: 'done', due: 3 } };
+  const moved = { ...job, id: 'job-3', name: 'Moved', moved: true };
+  const entry = (id, jobId, status, extra) => ({ ...job, id, jobId, status, due: 2, end: 3, ...extra });
+  const rows = [entry('r3', 'job-2', 'done'), entry('r2', 'job-1', 'skipped', { reason: 'late', count: 3 }),
+    entry('r1', 'job-1', 'skipped', { reason: 'late' }), entry('r0', 'deleted', 'skipped', { reason: 'late' })];
+  const page = await openEditor(t, { codex: list(), jobs: [missed, fine, moved] });
+  await page.click('#schedules [data-action="cancel"]');
+  const run = id => page.$$(`#schedules [data-action="run:${id}"]`);
+  assert.ok(run('job-1')[0].classList.contains('btn-primary'));
+  assert.ok(run('job-2')[0].classList.contains('btn-ghost'));
+  assert.equal(run('job-3')[0].disabled, true);
+
+  page.routes['GET /api/schedules/history?job=&status=&offset=0'] = { rows, more: false };
+  await page.click('#schedules [data-action="history"]');
+  assert.equal(run('job-1').length, 1);
+  assert.equal(run('job-2').length, 0);
+  assert.equal(run('deleted').length, 0);
+
+  page.routes['POST /api/schedules/job-1/run'] = new Error('occupied');
+  await page.click('#schedules [data-action="run:job-1"]');
+  assert.match(page.text('#schedules .notice'), /실행 중인 예약/);
+
+  page.routes['POST /api/schedules/job-1/run'] = { id: 'r4' };
+  page.routes['GET /api/schedules'] = { problem: null, limit: 24, used: 1, now: 4, capacity: 5, zone: 'UTC',
+    jobs: [{ ...missed, last: { id: 'r4', status: 'running', due: 4 } }, fine, moved] };
+  page.routes['GET /api/schedules/history?job=&status=&offset=0'] = {
+    rows: [entry('r4', 'job-1', 'running', { end: undefined, manual: true }), ...rows], more: false };
+  await page.click('#schedules [data-action="run:job-1"]');
+  assert.deepEqual(page.sent('POST', '/api/schedules/job-1/run').map(r => r.body.version), [3, 3]);
+  assert.match(page.$$('#schedules .entry')[0].textContent, /직접 실행/);
+  assert.ok(page.$('#schedules [data-action="stop:r4"]'));
+  assert.equal(run('job-1').length, 0);
+
+  // The details tell a run started by hand from one at its time.
+  await page.click('#schedules [data-action="detail:r4"]');
+  assert.match(page.text('#schedules'), /읽기 전용 · 직접 실행/);
+  await page.click('#schedules [data-action="close"]');
+  await page.click('#schedules [data-action="detail:r3"]');
+  assert.doesNotMatch(page.text('#schedules'), /직접 실행/);
+});
+
+test('the open list keeps refreshing under a notice, and only a refresh error clears itself', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  await page.click('#schedules [data-action="cancel"]');
+  const notice = () => page.text('#schedules .notice');
+  const answer = (extra, change) => { page.routes['GET /api/schedules'] = { problem: null, limit: 24, used: 0, now: 1,
+    capacity: 5, zone: 'UTC', jobs: [{ ...job, ...change }], ...extra }; };
+  page.routes['POST /api/schedules/job-1/run'] = new Error('occupied');
+  await page.click('#schedules [data-action="run:job-1"]');
+  const text = notice();
+  assert.match(text, /실행 중인 예약/);
+  answer({}, { name: 'Renamed' });
+  await page.advance(5000);
+  assert.match(page.text('#schedules'), /Renamed/);
+  assert.equal(notice(), text);
+
+  await page.click('#schedules [data-action="list"]');
+  assert.equal(notice(), '');
+  page.routes['GET /api/schedules'] = new Error('storage');
+  await page.advance(5000);
+  assert.notEqual(notice(), '');
+  answer({ problem: 'storage' });
+  await page.advance(5000);
+  assert.equal(notice(), '');
+  assert.equal(page.$('#schedules [data-action="run:job-1"]').disabled, true);
+});

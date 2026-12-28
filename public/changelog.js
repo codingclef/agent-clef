@@ -1,0 +1,335 @@
+// Release notes shown from the version next to the product name, newest first.
+// The first entry is the current version and must match "version" in package.json.
+// type: add | improve | fix. Every note needs ko, ja and en.
+window.AGENTCLEF_CHANGELOG = [
+  {
+    version: '0.9.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: 'Antigravity CLI(agy) 작업을 대시보드에서 시작하고 이어서 지시, 승인·거절, 중지, 터미널로 넘기기',
+        ja: 'Antigravity CLI(agy)のタスクをダッシュボードから開始し、追加指示、承認・拒否、停止、ターミナルへの引き継ぎに対応',
+        en: 'Start Antigravity CLI (agy) tasks from the dashboard, then follow up, approve or decline, stop, or hand them to Terminal',
+      },
+      {
+        type: 'add',
+        ko: '터미널에서 직접 시작한 Antigravity CLI 대화도 조회 전용 카드로 표시',
+        ja: 'ターミナルで直接始めたAntigravity CLIの会話も閲覧専用カードで表示',
+        en: 'Antigravity CLI conversations started in a terminal also appear, as view-only cards',
+      },
+    ],
+  },
+  {
+    version: '0.8.2',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'fix',
+        ko: '30분 시간 초과나 승인 만료로 중지된 예약을 완료 대신 내 차례에 이유와 함께 표시',
+        ja: '30分の時間超過や承認期限切れで停止した予約を、完了ではなく「自分の番」に理由付きで表示',
+        en: 'A schedule stopped by the 30-minute limit or an expired approval now asks for your look and says why, instead of showing as done',
+      },
+      {
+        type: 'fix',
+        ko: '저장에 실패하면 알려 주고 버튼을 다시 켜며, 이미 시작된 작업을 시작 실패로 안내하지 않게 수정',
+        ja: '保存に失敗したら知らせてボタンを再び有効にし、開始済みのタスクを開始失敗と表示しないように修正',
+        en: 'Changes that are not saved now say so and can be tried again, and a started task is no longer reported as failed',
+      },
+      {
+        type: 'improve',
+        ko: '예약 상세에 직접 실행 표시, 아카이브에서 적용되지 않는 상태 필터 숨김, 영어·일본어 화면에 남은 한국어 문구 번역',
+        ja: '予約の詳細に手動実行を表示、アーカイブで適用されない状態フィルターを非表示、英語・日本語画面に残っていた韓国語を翻訳',
+        en: 'Schedule details show runs started by you, the archive hides the status filter it ignores, and leftover Korean text is translated',
+      },
+    ],
+  },
+  {
+    version: '0.8.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'fix',
+        ko: '작업을 빠르게 옮겨 다녀도 메모가 사라지거나 이미지가 다른 작업에 붙지 않게 수정',
+        ja: 'タスクを素早く切り替えても、メモが消えたり画像が別のタスクに付いたりしないように修正',
+        en: 'Moving quickly between tasks no longer loses a note or attaches an image to another task',
+      },
+      {
+        type: 'fix',
+        ko: '전송 중 같은 지시를 다시 보낼 수 있던 문제와, 첫 연결 실패 후 다시 연결하지 않던 문제 수정',
+        ja: '送信中に同じ指示を再送できた問題と、最初の接続に失敗すると再接続しなかった問題を修正',
+        en: 'A follow-up can no longer be sent twice while sending, and the dashboard retries when its first load fails',
+      },
+    ],
+  },
+  {
+    version: '0.8.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '예약 봇: 건너뛴 예약이나 원하는 예약을 지금 실행 버튼으로 바로 한 번 실행',
+        ja: '予約ボット：スキップされた予約や任意の予約を「今すぐ実行」で一度だけ実行',
+        en: 'Scheduled bots: run a missed schedule, or any other, once right away with Run now',
+      },
+    ],
+  },
+  {
+    version: '0.7.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'improve',
+        ko: '하위 세션의 질문 때문에 내 차례에 오른 카드에 이유를 먼저 표시하고, 카드에서 바로 질문을 확인 처리',
+        ja: '子セッションの質問で自分の番になったカードは理由を先に表示し、カード上で質問を確認済みに',
+        en: 'When a subsession’s question puts a card under Your Turn, show that first and let you mark it seen on the card',
+      },
+    ],
+  },
+  {
+    version: '0.7.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '예약 봇: Claude·Codex 작업을 정한 시간에 실행하고 목록과 실행 기록에서 관리 (macOS)',
+        ja: '予約ボット：Claude・Codexのタスクを指定時刻に実行し、一覧と実行履歴で管理（macOS）',
+        en: 'Scheduled bots: run Claude and Codex tasks at set times and manage them with a list and run history (macOS)',
+      },
+      {
+        type: 'add',
+        ko: '예약 실행은 읽기 전용이 기본이며, Claude 편집은 별도 worktree에서 쓰기마다 승인',
+        ja: '予約実行は読み取り専用が既定。Claudeの編集は専用worktreeで書き込みごとに承認',
+        en: 'Scheduled runs are read-only by default, and Claude edits need approval for each write in a separate worktree',
+      },
+    ],
+  },
+  {
+    version: '0.6.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'improve',
+        ko: '상태별 보기의 진행 중·대기 중 카드를 내 차례처럼 한 줄에 2개씩 넓게 표시',
+        ja: 'ステータス別表示の進行中・待機中のカードも、自分の番と同じく1行2枚の幅で表示',
+        en: 'Show running and waiting cards two per row in the status view, as wide as the cards that need you',
+      },
+    ],
+  },
+  {
+    version: '0.6.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '하위 세션과 에이전트를 부모 카드 아래에 묶어 상태, 진행 단계와 필요한 결정을 표시',
+        ja: '子セッションとエージェントを親カードの下にまとめ、状態・進行ステップ・必要な判断を表示',
+        en: 'Group subsessions and agents under their parent card with their status, progress and needed decisions',
+      },
+      {
+        type: 'add',
+        ko: '묶음에 있는 결과를 한 번에 확인 처리하고 실행 취소',
+        ja: 'まとめられた結果を一括で確認済みにし、元に戻すことも可能',
+        en: 'Acknowledge all results in a group at once, with undo',
+      },
+      {
+        type: 'improve',
+        ko: '상태별 목록과 상단 집계를 묶음 단위로 표시',
+        ja: '状態別リストと上部の集計をグループ単位で表示',
+        en: 'Count groups instead of single sessions in the status list and the totals',
+      },
+      {
+        type: 'improve',
+        ko: '세션에 저장된 제목을 우선 사용하고, 최근 지시에서 시스템 알림 제외',
+        ja: 'セッションに保存されたタイトルを優先し、最近の指示からシステム通知を除外',
+        en: 'Prefer the title saved in the session and leave system notifications out of the latest prompt',
+      },
+    ],
+  },
+  {
+    version: '0.5.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'fix',
+        ko: 'Codex 읽기 전용 작업에서 ‘항상 허용’한 명령이 파일을 바꿀 수 있던 문제 수정',
+        ja: 'Codexの読み取り専用タスクで「常に許可」したコマンドがファイルを変更できた問題を修正',
+        en: 'Fix commands marked “always allow” being able to change files in read-only Codex tasks',
+      },
+    ],
+  },
+  {
+    version: '0.5.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: 'Claude의 질문에 대시보드에서 선택하거나 직접 입력해 답변',
+        ja: 'Claudeの質問にダッシュボードから選択または入力して回答',
+        en: 'Answer Claude’s questions from the dashboard by choosing or typing',
+      },
+      {
+        type: 'add',
+        ko: 'Claude의 계획 전문을 읽고 승인, 의견 보내기, 계획만 받고 끝내기 중에서 선택',
+        ja: 'Claudeの計画全文を読み、承認・意見の送信・計画のみで終了から選択',
+        en: 'Read Claude’s full plan, then approve it, send feedback or finish with the plan only',
+      },
+      {
+        type: 'improve',
+        ko: '작성 중인 답을 새로고침이나 전송 실패 뒤에도 유지',
+        ja: '入力中の回答を再読み込みや送信失敗の後も保持',
+        en: 'Keep an unfinished answer after a reload or failed send',
+      },
+      {
+        type: 'improve',
+        ko: '변경 내역에 이전 버전의 업데이트를 보충',
+        ja: '変更履歴に以前のバージョンの更新内容を追記',
+        en: 'Fill in earlier updates in the release notes',
+      },
+      {
+        type: 'fix',
+        ko: '새 작업을 시작한 직후 제목과 Epic이 잠깐 사라지던 문제 수정',
+        ja: '新規タスクの開始直後にタイトルとEpicが一時的に消える問題を修正',
+        en: 'Fix the title and Epic briefly disappearing just after a new task starts',
+      },
+    ],
+  },
+  {
+    version: '0.4.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '화면 상단에 버전을 표시하고, 상세에서 변경 내역 확인',
+        ja: '画面上部にバージョンを表示し、詳細から変更履歴を確認',
+        en: 'Show the version at the top, with release notes under Details',
+      },
+    ],
+  },
+  {
+    version: '0.3.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '설치된 Codex·Claude에서 쓸 수 있는 모델과 추론 단계를 목록으로 표시',
+        ja: 'インストール済みのCodex・Claudeで使えるモデルと推論レベルを一覧表示',
+        en: 'List the models and reasoning levels available in the installed Codex and Claude',
+      },
+      {
+        type: 'add',
+        ko: '다른 터미널이나 앱에서 실행 중인 세션에 지시를 보내기 전에 확인',
+        ja: '他のターミナルやアプリで実行中のセッションに指示を送る前に確認',
+        en: 'Ask before sending to a session that is running in another terminal or app',
+      },
+      {
+        type: 'improve',
+        ko: '세션 상태를 실제 작업 신호로 판단하고 Claude 토큰 합계 표시',
+        ja: 'セッションの状態を実際の作業シグナルで判定し、Claudeのトークン合計を表示',
+        en: 'Base session status on real activity signals and show total Claude tokens',
+      },
+      {
+        type: 'improve',
+        ko: '기록을 읽지 못한 경우를 미설치와 구분하고 원인 표시',
+        ja: '記録を読み取れない場合を未インストールと区別し、原因を表示',
+        en: 'Tell unreadable records apart from tools that are not installed, and show the cause',
+      },
+      {
+        type: 'fix',
+        ko: '저장 파일이 손상돼도 백업에서 복구',
+        ja: '保存ファイルが破損してもバックアップから復元',
+        en: 'Recover from the backup when the saved data file is damaged',
+      },
+      {
+        type: 'fix',
+        ko: '읽기 전용 작업에서 Haiku를 골라도 Sonnet으로 실행되던 문제 수정',
+        ja: '読み取り専用タスクでHaikuを選んでもSonnetで実行される問題を修正',
+        en: 'Fix read-only tasks running Sonnet when Haiku was chosen',
+      },
+    ],
+  },
+  {
+    version: '0.2.0',
+    date: '2026-12-27',
+    changes: [
+      {
+        type: 'add',
+        ko: 'AgentClef에서 시작한 Claude·Codex 세션을 이어서 사용하고 승인 요청에 응답',
+        ja: 'AgentClefで開始したClaude・Codexセッションを継続し、承認リクエストに応答',
+        en: 'Continue Claude and Codex sessions started in AgentClef and answer approval requests',
+      },
+      {
+        type: 'add',
+        ko: '내 차례 카드에 대기 버튼 추가',
+        ja: '「自分の番」カードに待機ボタンを追加',
+        en: 'Add a Wait button to Your Turn cards',
+      },
+      {
+        type: 'fix',
+        ko: '하위 에이전트를 기다리는 세션을 진행 중으로 유지',
+        ja: 'サブエージェントを待つセッションを実行中のまま維持',
+        en: 'Keep sessions waiting on subagents in Running',
+      },
+    ],
+  },
+  {
+    version: '0.1.0',
+    date: '2026-12-25',
+    changes: [
+      {
+        type: 'add',
+        ko: 'Codex·Claude·Gemini 세션을 한 화면에서 보는 대시보드 첫 버전',
+        ja: 'Codex・Claude・Geminiのセッションを1画面で見られるダッシュボードの初版',
+        en: 'First version of the dashboard for Codex, Claude and Gemini sessions on one screen',
+      },
+      {
+        type: 'add',
+        ko: '대시보드에서 새 작업을 시작하고 후속 지시 전송, 실행 중단',
+        ja: 'ダッシュボードから新規タスクの開始、追加指示の送信、実行の停止',
+        en: 'Start new tasks, send follow-ups and stop runs from the dashboard',
+      },
+      {
+        type: 'add',
+        ko: '작업을 별도 Git worktree에서 실행하고 끝나면 정리',
+        ja: 'タスクを別のGit worktreeで実行し、終了後に削除',
+        en: 'Run a task in its own Git worktree and clean it up afterwards',
+      },
+      {
+        type: 'add',
+        ko: '작업 상세에서 변경된 파일과 최근 대화 확인',
+        ja: 'タスクの詳細で変更ファイルと最近のやり取りを確認',
+        en: 'See changed files and recent turns in the task details',
+      },
+      {
+        type: 'add',
+        ko: '지시에 이미지 첨부, 카드 제목 직접 수정',
+        ja: '指示への画像添付、カードのタイトル編集',
+        en: 'Attach images to prompts and edit card titles',
+      },
+      {
+        type: 'add',
+        ko: 'CI나 리뷰를 기다리는 세션을 위한 대기 중 상태와 조회 기간 선택',
+        ja: 'CIやレビューを待つセッション用の待機中ステータスと表示期間の選択',
+        en: 'A Waiting status for sessions held by CI or review, and a choice of lookback period',
+      },
+      {
+        type: 'add',
+        ko: '한국어·일본어·영어 화면과 강조색 5종',
+        ja: '韓国語・日本語・英語の画面と5種類のアクセントカラー',
+        en: 'Korean, Japanese and English, with five accent colors',
+      },
+      {
+        type: 'add',
+        ko: 'CPU·RAM 사용량 표시, 한 줄 설치와 macOS 자동 실행',
+        ja: 'CPU・RAM使用量の表示、1コマンドのインストール、macOSでの自動起動',
+        en: 'CPU and RAM usage, one-command install and automatic start on macOS',
+      },
+      {
+        type: 'fix',
+        ko: '동시에 실행한 도구 중 하나가 승인을 기다려도 놓치던 문제 수정',
+        ja: '並行実行したツールの1つが承認待ちでも検出されない問題を修正',
+        en: 'Fix missed approval requests when several tools run at once',
+      },
+    ],
+  },
+];

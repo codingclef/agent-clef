@@ -6,10 +6,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { isSafeModelId, modelCatalog } from './models.mjs';
 import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
+export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
+export function scheduleLimit() { return pool.max; }
+export function releaseScheduledRun(id,runId) {
+  const record=runs.get(id);
+  if (record?.schedule?.id===runId && record.status!=='running') runs.delete(id);
+}
 const blockedRoots = new Set();
 const handingOff = new Map();
 const supported = new Map();
@@ -30,7 +37,8 @@ function checkedFolder(folder) {
 
 export async function requireAgy() {
   const agy = await detectAgy();
-  if (!agy.file) throw conflict(agy.reason);
+  if (agy.reason === 'agy_unsupported') throw conflict('현재 agy의 ACP 지원을 확인할 수 없습니다.');
+  if (!agy.file) throw conflict('서버에서 agy를 찾지 못했습니다.');
   return agy;
 }
 
@@ -86,8 +94,8 @@ export async function handOff(task, open) {
   } finally { handingOff.delete(task.id); }
 }
 
-export function answerApproval(id, token, allow) {
-  pool.answer(runs.get(id)?.resident, token, allow);
+export function answerApproval(id, token, answer) {
+  pool.answer(runs.get(id)?.resident, token, answer);
 }
 
 function transcriptStamp(file) {
@@ -104,6 +112,29 @@ export function observeTranscript(task) {
   if (!s.turn && s.file && s.stamp === undefined) s.stamp = transcriptStamp(s.file);
 }
 
+/** True when every listed process was started by this dashboard. */
+export function ownsProcesses(taskId, pids = []) {
+  const own = new Set([...pool.sessions].map(s => s.child.pid));
+  for (const record of runs.values()) if (record.child) own.add(record.child.pid);
+  if (pids.length > 0 && pids.every(pid => own.has(pid))) return true;
+  if (!pids.length || !(pool.find(taskId) || runs.get(taskId)?.child)) return false;
+  // An npm launcher can put its own process in front of the one the CLI reports. Each CLI is
+  // started as the leader of its own process group, so the group tells whose process it is.
+  if (process.platform === 'win32') return pids.length === 1;
+  return pids.every(pid => own.has(pid) || own.has(processGroup(pid)));
+}
+
+function processGroup(pid) {
+  try {
+    return Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', timeout: 1000 }));
+  } catch { return null; }
+}
+
+/** A resident CLI sends its approval requests here, so other signals about them are redundant. */
+export function hasResident(taskId) {
+  return Boolean(pool.find(taskId));
+}
+
 export function shutdown() {
   for (const record of new Set(runs.values())) {
     if (record.status === 'running') stopFollowUp(record.boundTaskId || record.taskId);
@@ -111,14 +142,21 @@ export function shutdown() {
   return pool.shutdown();
 }
 
+const oneShotOnly = new Set(); // commands whose CLI lacks the needed options
 async function canStay(cmd) {
   if (!supported.has(cmd)) {
     const claude = cmd === 'claude';
     supported.set(cmd, execFileAsync(cmd, claude ? ['--help'] : ['app-server','--help'])
       .then(({stdout}) => claude ? stdout.includes('--input-format') && stdout.includes('--permission-prompt-tool')
-        : stdout.includes('stdio://')).catch(() => false));
+        : stdout.includes('stdio://')).catch(() => false)
+      .then(ok => { if (!ok) oneShotOnly.add(cmd); return ok; }));
   }
   return supported.get(cmd);
+}
+
+/** False once it is known that every prompt for this agent runs as a one-shot process. */
+export function residentAvailable(agent) {
+  return pool.max > 0 && !oneShotOnly.has(agent.toLowerCase());
 }
 
 function launch(record, cmd, args, imagePaths, options, callbacks) {
@@ -126,7 +164,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   const text = buildFinalPrompt(record.prompt, record.agent, imagePaths);
   record.permissionMode = permissionMode;
   const { rawId, agent, model, reasoningEffort, cwd } = record;
-  const spec = { agy: record.agy, rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
+  const spec = { schedule:record.schedule, agy:record.agy, rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
   let timer;
   const update = () => {
     if (!timer) timer = setTimeout(() => {
@@ -169,6 +207,8 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     attach: s => { record.resident = s; },
     bind: id => bindSessionIfNeeded(record, id, onSessionBound),
     approval: view => { record.approval = view; onUpdate?.(serializeRun(record)); },
+    permission: mode => { record.permissionMode = mode; },
+    answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
     sent: () => { record.sent = true; },
     log: (line, final) => {
@@ -181,15 +221,24 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
       update();
     },
   };
+  record.answered = [];
   runs.set(record.taskId, record);
   async function start() {
-    const resident = record.agy || (owned && await canStay(cmd));
+    // Only `codex exec` can ignore "always allow" rules, so read-only Codex runs never stay.
+    // Scheduled runs block those rules with their own permission profile (schedule-policy.mjs)
+    // and need the resident path, which checks the schedule right before sending.
+    const confined = !record.schedule && agent === 'Codex' && permissionMode === 'readonly';
+    const resident = record.schedule || record.agy || (owned && !confined && await canStay(cmd));
     if (record.stoppedByUser || pool.closing) return finish('중단됨');
     checkedFolder(record.cwd);
     const previous = pool.find(record.taskId);
     if (previous?.file && (previous.stamp === 'unavailable' || previous.stamp !== transcriptStamp(previous.file))) previous.dirty = true;
-    if (resident) await pool.run(turn);
-    else once();
+    if (resident) return pool.run(turn);
+    if (confined && previous) {
+      await pool.retire(previous);
+      if (record.stoppedByUser || pool.closing) return finish('중단됨');
+    }
+    once();
   }
   start().catch(e => finish(e.message));
   return serializeRun(record);
@@ -412,11 +461,13 @@ export function serializeRun(record) {
   return {
     taskId: record.boundTaskId || record.taskId,
     agent: record.agent,
+    scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
     permissionMode: record.permissionMode,
     model: record.model,
     reasoningEffort: record.reasoningEffort,
     approval: record.approval || null,
+    answered: record.answered || [],
     prompt: record.prompt,
     status: record.status,
     startedAt: record.startedAt,
@@ -508,9 +559,12 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
     }, 250);
   };
 
+  // Streaming decoders keep multi-byte characters intact across chunks.
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
   let stdoutBuf = '';
   child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk.toString('utf8');
+    stdoutBuf += chunk;
     const lines = stdoutBuf.split(/\r?\n/);
     stdoutBuf = lines.pop() || '';
     for (const line of lines) {
@@ -526,7 +580,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
 
   let stderrBuf = '';
   child.stderr.on('data', (chunk) => {
-    stderrBuf += chunk.toString('utf8');
+    stderrBuf += chunk;
     const lines = stderrBuf.split(/\r?\n/);
     stderrBuf = lines.pop() || '';
     for (const line of lines) {
@@ -591,13 +645,10 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 }
 
-const CODEX_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh']);
-const CLAUDE_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-
 export function sanitizeModelOption(model) {
   const clean = String(model || '').trim();
   if (!clean) return '';
-  if (clean.length > 100 || !/^[a-zA-Z0-9._:@/-]+$/.test(clean) || clean.startsWith('-')) {
+  if (!isSafeModelId(clean)) {
     const err = new Error('유효한 모델 이름을 입력해 주세요. (영문, 숫자, ., _, :, /, - 만 허용)');
     err.statusCode = 400;
     throw err;
@@ -605,28 +656,20 @@ export function sanitizeModelOption(model) {
   return clean;
 }
 
-export function sanitizeReasoningEffort(agent, effort) {
-  const clean = String(effort || '').trim().toLowerCase();
-  if (!clean) return '';
-  const allowed = agent === 'Codex' ? CODEX_EFFORT_LEVELS : CLAUDE_EFFORT_LEVELS;
-  if (!allowed.has(clean)) {
-    const err = new Error(`${agent}에서 지원하지 않는 추론 레벨입니다: ${clean}`);
-    err.statusCode = 400;
-    throw err;
-  }
-  return clean;
+export function sanitizeReasoningEffort(agent, effort, model = '') {
+  return modelCatalog.checkEffort(agent, effort, model);
 }
 
-export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '' } = {}) {
+export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '', permissionMode = 'default' } = {}) {
   const cleanModel = sanitizeModelOption(model);
-  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort);
+  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort, cleanModel);
   const args = [];
 
   if (agent === 'Codex') {
     if (cleanModel) args.push('-m', cleanModel);
     if (cleanEffort) args.push('-c', `model_reasoning_effort="${cleanEffort}"`);
   } else if (agent === 'Claude') {
-    if (cleanModel) args.push('--model', cleanModel);
+    if (cleanModel) args.push('--model', modelCatalog.resolveModel(agent, cleanModel, permissionMode));
     if (cleanEffort) args.push('--effort', cleanEffort);
   }
 
@@ -643,8 +686,10 @@ function buildPermissionArgs(agent, permissionMode = 'default') {
       : ['--permission-mode', 'acceptEdits'];
   }
   if (permissionMode === 'readonly') {
+    // A command that a saved "always allow" rule matches runs outside the sandbox. A CLI without
+    // --ignore-rules rejects the option and exits, which is safer than running unprotected.
     return agent === 'Codex'
-      ? ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+      ? ['--ignore-rules', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
       : ['--permission-mode', 'plan'];
   }
   return [];
@@ -672,7 +717,7 @@ export function startFollowUp(
 
   if (task.source === 'agy') {
     assertAgyTask(task);
-    if (!agy?.file) throw conflict('agy_missing');
+    if (!agy?.file) throw conflict('서버에서 agy를 찾지 못했습니다.');
     checkAgyOptions(images, permissionMode, model, reasoningEffort);
   } else if (task.agent !== 'Codex' && task.agent !== 'Claude') {
     const err = new Error('이 세션은 대시보드에서 후속 지시를 지원하지 않습니다.');
@@ -699,7 +744,7 @@ export function startFollowUp(
   const cmd = agy ? 'agy' : task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const permArgs = buildPermissionArgs(task.agent, permissionMode);
-  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort, permissionMode });
   const args =
     task.agent === 'Codex'
       ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, safeId, '-']
@@ -756,19 +801,18 @@ export async function startNewTask(
     model = '',
     reasoningEffort = '',
   },
-  { onSessionBound, onUpdate, onComplete } = {}
+  { onSessionBound, onUpdate, onComplete, schedule, agy } = {}
 ) {
-  let agy;
   if (agent === 'Antigravity') {
     checkAgyOptions(images, permissionMode, model, reasoningEffort);
-    agy = await requireAgy();
+    agy ||= await requireAgy();
   } else if (agent !== 'Codex' && agent !== 'Claude') {
     const err = new Error('Codex, Claude 또는 Antigravity CLI를 선택해 주세요.');
     err.statusCode = 400;
     throw err;
   }
 
-  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
   const expandedCwd = expandHome(cwd);
   if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {
@@ -784,7 +828,7 @@ export async function startNewTask(
     throw err;
   }
 
-  const permArgs = buildPermissionArgs(agent, permissionMode);
+  const permArgs = schedule ? [] : buildPermissionArgs(agent, permissionMode);
   let execCwd = checkedFolder(expandedCwd);
   if (useWorktree) {
     execCwd = checkedFolder(await createIsolatedWorktree(execCwd, branchName));
@@ -799,10 +843,11 @@ export async function startNewTask(
       ? ['exec', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, '-']
       : ['-p', '--output-format', 'stream-json', '--verbose', ...modelOpt.args, ...permArgs];
 
-  const tempId = `new:${crypto.randomBytes(6).toString('hex')}`;
+  const tempId = schedule ? 'new:'+schedule.id : `new:${crypto.randomBytes(6).toString('hex')}`;
   const cleanTitle = String(title || '').trim() || (agy ? 'Antigravity CLI' : truncate(stripMarkdown(trimmedPrompt), 90));
 
   const record = {
+    schedule,
     taskId: tempId,
     isNewTask: true,
     boundTaskId: null,
@@ -842,9 +887,9 @@ export async function startNewTask(
   });
 }
 
-export function stopFollowUp(taskId) {
+export function stopFollowUp(taskId, runId) {
   const record = runs.get(taskId) || [...runs.values()].find(r => r.taskId === taskId);
-  if (!record || record.status !== 'running') {
+  if (!record || record.status !== 'running' || (runId && record.schedule?.id !== runId)) {
     return { stopped: false, reason: '실행 중인 작업이 없습니다.' };
   }
 

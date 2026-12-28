@@ -11,6 +11,10 @@ export function conflict(message) {
   return Object.assign(new Error(message), { statusCode: 409 });
 }
 
+function sessionKey(spec) {
+  return JSON.stringify([spec.agy?.key, spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
+}
+
 export class SessionManager {
   sessions = new Set();
   closing = false;
@@ -36,7 +40,8 @@ export class SessionManager {
   // The runner reserves the logical task before help probes or asynchronous eviction.
   async run(turn) {
     const { spec } = turn;
-    const key = JSON.stringify([spec.agy?.key, spec.cwd, spec.permissionMode, spec.model, spec.reasoningEffort]);
+    if (spec.schedule && (this.sessions.size >= this.max || this.find(spec.id))) throw conflict('capacity');
+    const key = sessionKey(spec);
     let s = this.find(spec.id);
     if (s?.turn) throw conflict('이미 실행 중입니다.');
     if (s && (s.key !== key || s.retiring || s.dirty || s.child.exitCode != null || s.child.signalCode)) {
@@ -70,7 +75,10 @@ export class SessionManager {
     const args = spec.agy ? ['acp', '--disable-telemetry'] : claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
       '--verbose', '--permission-prompt-tool', 'stdio', ...spec.options,
       ...(spec.rawId ? ['--resume', spec.rawId] : [])] : ['app-server', '--listen', 'stdio://'];
-    const child = this.launch(spec.agy?.file || (claude ? 'claude' : 'codex'), args, {
+    const policy = spec.schedule?.policy;
+    const launchArgs = !policy ? args : claude ? [...args, ...policy.args] : policy.args;
+    const child = this.launch(policy?.bin || spec.agy?.file || (claude ? 'claude' : 'codex'), launchArgs, {
+      env: policy?.env,
       cwd: spec.cwd, stdio: 'pipe', detached: process.platform !== 'win32',
     });
     const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), rawId: spec.rawId };
@@ -97,9 +105,13 @@ export class SessionManager {
     child.stdout.on('error', fail);
     child.stderr.on('error', fail);
     const io = s.io = {
-      cwd: spec.cwd, changes: new Map(),
+      cwd: spec.cwd, changes: new Map(), schedule: spec.schedule,
       write: msg => {
         if (!child.stdin.writable || s.retiring) throw new Error('CLI 연결이 닫혔습니다.');
+        if (spec.schedule && (msg.type === 'user' || msg.method === 'turn/start')) {
+          if (!s.turn || s.turn.stopped()) throw conflict('stopped');
+          spec.schedule.beforeSend();
+        }
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
       started: () => clearTimeout(s.initTimer),
@@ -114,15 +126,33 @@ export class SessionManager {
       log: (line, final) => s.turn.log(line, final),
       claude: msg => s.turn.claude(msg),
       chunk: text => s.turn.chunk(text),
-      finish: (error, status) => this.complete(s, error, status),
+      finish: (error, status) => {
+        if (spec.schedule) spec.schedule.terminal=true;
+        this.complete(s,error,status);
+      },
       ask: (id, reason, detail, cwd, reply, cancel) => {
+        if (spec.schedule && s.approvals.size) throw conflict('approval');
         if (s.turn.spec.permissionMode === 'readonly') return reply(false);
+        // Too long to review: decline this request instead of losing the whole run.
+        if (spec.schedule && detail?.length > 65536) return reply(false);
         if (id == null || typeof detail !== 'string' || !detail || detail.length > 65536 ||
             s.turn.stopped() || s.approvals.has(id)) throw new Error('승인 요청을 처리할 수 없습니다.');
         clearTimeout(s.initTimer);
         const view = { token: randomUUID(), reason, detail, cwd };
         s.approvals.set(id, { view, reply, cancel });
         this.publish(s);
+      },
+      permissionMode: () => s.turn.spec.permissionMode,
+      // Plans and questions grant nothing by themselves, so read-only turns relay them too.
+      interact: (id, content, resolve, reply) => {
+        if (id == null || s.turn.stopped() || s.approvals.has(id)) throw new Error('요청을 처리할 수 없습니다.');
+        clearTimeout(s.initTimer);
+        s.approvals.set(id, { view: { ...content, token: randomUUID(), cwd: spec.cwd }, resolve, reply });
+        this.publish(s);
+      },
+      keepPlan: () => {
+        // The CLI stays in plan mode; only a read-only session may reuse it.
+        if (s.turn.spec.permissionMode !== 'readonly') s.dirty = true;
       },
       clear: id => { if (s.approvals.delete(id)) this.publish(s); },
     };
@@ -157,15 +187,24 @@ export class SessionManager {
     s.turn?.approval(s.approvals.values().next().value?.view || null);
   }
 
-  answer(s, token, allow) {
+  answer(s, token, answer) {
     const first = s?.approvals.entries().next().value;
-    if (!first || first[1].view.token !== token || typeof allow !== 'boolean' ||
-        s.retiring || s.turn.stopped()) throw conflict('만료되었거나 처리된 요청입니다.');
+    if (!first || first[1].view.token !== token ||
+        (!first[1].resolve && typeof answer !== 'boolean') || s.retiring || s.turn.stopped()) throw conflict('만료되었거나 처리된 요청입니다.');
+    // An invalid answer throws here, leaving the request open for another try.
+    const outcome = first[1].resolve ? first[1].resolve(answer) : answer;
     s.approvals.delete(first[0]);
-    try { first[1].reply(allow); } catch (err) {
+    try { first[1].reply(outcome); } catch (err) {
       this.retire(s, err.message);
-      throw err;
+      throw conflict('CLI 연결이 끊겨 답변을 전달하지 못했습니다.');
     }
+    if (outcome.permissionMode) {
+      s.turn.spec.permissionMode = outcome.permissionMode;
+      // The process leaves plan mode for good, so a later read-only turn must not reuse it.
+      s.key = sessionKey(s.turn.spec);
+      s.turn.permission(outcome.permissionMode);
+    }
+    s.turn.answered?.(token);
     this.publish(s);
   }
 
@@ -177,6 +216,10 @@ export class SessionManager {
     const turn = s.turn;
     s.turn = null;
     s.last = Date.now();
+    if (turn.spec.schedule) {
+      this.retire(s).then(() => turn.finish(error, status));
+      return;
+    }
     if (s.transient || status === 'stopped' || turn.stopped() || error || !s.rawId) this.retire(s);
     turn.finish(error, status);
   }

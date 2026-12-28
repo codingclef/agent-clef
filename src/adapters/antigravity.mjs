@@ -1,3 +1,4 @@
+import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +7,10 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   readHeadLines,
-  readTailLines,
+  cachedByFile,
+  DAY_MS,
+  describeQueryError,
+  readTailRecords,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
@@ -14,6 +18,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
+import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
 const ANTIGRAVITY_HOME =
   process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
@@ -30,13 +35,19 @@ const IGNORED_PATH_PREFIXES = [
   path.join(HOME_DIR, '.agents'),
 ];
 
-function cleanUserText(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  const reqMatch = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-  let text = reqMatch ? reqMatch[1] : raw;
-  text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '');
-  text = text.replace(/<\/?USER_REQUEST>/g, '');
-  return text.trim();
+// Antigravity wraps what the user typed and may put context before or after the wrapper.
+function requestText(raw) {
+  const start = raw.indexOf('<USER_REQUEST>');
+  const end = start < 0 ? -1 : raw.indexOf('</USER_REQUEST>', start);
+  return end < 0 ? raw : raw.slice(start + '<USER_REQUEST>'.length, end);
+}
+
+function isUserEntry(obj) {
+  return obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT' || obj.role === 'user';
+}
+
+function isPrompt(obj) {
+  return isUserEntry(obj) && Boolean(instruction(requestText(extractTextFromEntry(obj))));
 }
 
 function extractTextFromEntry(obj) {
@@ -44,13 +55,11 @@ function extractTextFromEntry(obj) {
   if (typeof obj.content === 'string') return obj.content;
   if (typeof obj.text === 'string') return obj.text;
   if (typeof obj.message === 'string') return obj.message;
-  if (Array.isArray(obj.parts)) {
-    const t = obj.parts.find((p) => typeof p?.text === 'string')?.text;
-    if (t) return t;
-  }
-  if (Array.isArray(obj.content)) {
-    const t = obj.content.find((p) => typeof p?.text === 'string')?.text;
-    if (t) return t;
+  for (const blocks of [obj.parts, obj.content]) {
+    if (!Array.isArray(blocks)) continue;
+    const texts = blocks.map(part => typeof part === 'string' ? part : part?.text)
+      .filter(text => typeof text === 'string' && text.trim());
+    if (texts.length) return isUserEntry(obj) ? texts.join('\n') : texts[0];
   }
   return '';
 }
@@ -128,20 +137,26 @@ for r in rows:
 print(json.dumps(out, default=str))
 `;
 
+const lastSummaries = new Map(); // home folder -> titles and parents of its conversations
+
+// On failure the previous map keeps subagent transcripts recognizable.
 function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
   const dbPath = path.join(homeDir, 'conversation_summaries.db');
-  if (!fs.existsSync(dbPath)) return Promise.resolve({});
+  if (!fs.existsSync(dbPath)) return Promise.resolve({ map: {} });
   return new Promise((resolve) => {
     execFile(
       'python3',
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
       { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err || !stdout) return resolve({});
+      (err, stdout, stderr) => {
+        const failed = (error) => resolve({ map: lastSummaries.get(homeDir) || {}, error });
+        if (err || !stdout) return failed(describeQueryError(err, stderr));
         try {
-          resolve(JSON.parse(stdout));
-        } catch {
-          resolve({});
+          const map = JSON.parse(stdout);
+          lastSummaries.set(homeDir, map);
+          resolve({ map });
+        } catch (e) {
+          failed({ reasonCode: 'db', reason: e.message });
         }
       }
     );
@@ -164,19 +179,67 @@ function workspaceFromUris(rawUris) {
   return '';
 }
 
-export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME } = {}) {
+const isKnownStep = (obj) => ['USER_EXPLICIT', 'MODEL', 'SYSTEM'].includes(obj.source) ||
+  ['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC'].includes(obj.type);
+
+export function extractAntigravityUsage(obj) {
+  if (typeof obj.input_tokens !== 'number' && typeof obj.output_tokens !== 'number') return null;
+  const cached = obj.cache_read_tokens || 0;
+  return { id: obj.step_index, total: (obj.input_tokens || 0) + cached + (obj.output_tokens || 0), cached };
+}
+
+/** Title, folder and start time from the first records. */
+function readHead(file) {
+  const lines = readHeadLines(file, 32768, 15);
+  const head = { empty: lines.length === 0, internal: false, title: '', cwd: '', createdAt: Infinity };
+  for (const [i, line] of lines.entries()) {
+    try {
+      const obj = JSON.parse(line);
+      // Internal subagent transcripts start with SYSTEM_MESSAGE rather than USER_INPUT.
+      if (i === 0 && (obj.source === 'SYSTEM' || obj.type === 'SYSTEM_MESSAGE')) head.internal = true;
+      const ts = normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts);
+      if (ts && ts < head.createdAt) head.createdAt = ts;
+      if (!head.cwd && (obj.cwd || obj.workspace)) head.cwd = obj.cwd || obj.workspace;
+
+      const txt = extractTextFromEntry(obj);
+      if (!head.cwd && txt) head.cwd = guessWorkspaceFromText(txt);
+      if (!head.cwd && obj.tool_calls) head.cwd = guessWorkspaceFromToolCalls(obj.tool_calls);
+
+      const isUser =
+        obj.source === 'USER_EXPLICIT' ||
+        obj.type === 'USER_INPUT' ||
+        String(obj.role || '').toLowerCase() === 'user';
+
+      if (!head.title && isUser && txt) {
+        const cleaned = instruction(requestText(txt));
+        if (cleaned) head.title = truncate(cleaned, 100);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return head;
+}
+
+export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME, prefix = 'antigravity' } = {}) {
   const brainDir = path.join(homeDir, 'brain');
   if (!fs.existsSync(brainDir)) {
-    return { available: false, reason: '~/.gemini/antigravity/brain not found', tasks: [] };
+    return { available: false, state: 'missing', reason: `~/.gemini/${path.basename(homeDir)}/brain not found`, tasks: [] };
   }
 
-  const summariesMap = await loadConversationSummaries(homeDir);
+  const { map: summariesMap, error: summariesError } = await loadConversationSummaries(homeDir);
   const activeChildByParent = new Map();
+  const workers = new Map();
   for (const meta of Object.values(summariesMap)) {
     const parentId = meta?.parent_conversation_id;
     if (!parentId) continue;
     const childRunning =
       meta.status === 'CASCADE_RUN_STATUS_RUNNING' || Boolean(meta.not_fully_idle);
+    workers.set(meta.conversation_id, {
+      id: `${prefix}:${meta.conversation_id}`, parentId: `${prefix}:${parentId}`,
+      title: sessionTitle(meta.title) || 'Antigravity',
+      status: childRunning ? 'running' : 'unknown',
+    });
     if (childRunning) {
       activeChildByParent.set(parentId, meta.title || '하위 에이전트');
     }
@@ -185,6 +248,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const entries = [];
+  const activity = new Map(); // conversation id -> last write, also outside the lookback window
 
   try {
     for (const dirEntry of fs.readdirSync(brainDir, { withFileTypes: true })) {
@@ -199,6 +263,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       if (!fs.existsSync(transcriptPath)) continue;
       try {
         const stat = fs.statSync(transcriptPath);
+        activity.set(dirEntry.name, stat.mtimeMs);
         if (stat.mtimeMs >= cutoffMs) {
           entries.push({
             id: dirEntry.name,
@@ -211,74 +276,51 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         // ignore
       }
     }
-  } catch {
-    return { available: false, reason: 'cannot read brain directory', tasks: [] };
+  } catch (err) {
+    return { available: false, state: 'error', reasonCode: 'permission', reason: err.code || err.message, tasks: [] };
   }
 
   entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const tasks = [];
+  const budget = tokenBudget();
+  let unreadable = 0;
+  const readErrors = [];
 
   for (const item of entries) {
-    if (tasks.length >= 40) break;
+    const worker = workers.get(item.id);
+    if (!worker && tasks.length >= 40) continue;
 
     const summaryMeta = summariesMap[item.id] || null;
     if (
-      summaryMeta &&
-      (Number(summaryMeta.nesting_depth || 0) > 0 || summaryMeta.parent_conversation_id)
+      !worker && Number(summaryMeta?.nesting_depth || 0) > 0
     ) {
       continue;
     }
 
-    const headLines = readHeadLines(item.path, 32768, 15);
-    if (headLines.length === 0) continue;
+    const tail = cachedByFile(item.path, (file) => {
+      const { records, lines, found, complete, capped, failed } = readTailRecords(file, {
+        relevant: isKnownStep, isPrompt, want: 30,
+      });
+      // Keep the cache small: only the most recent steps matter here.
+      const prompt = [...records].reverse().find(isPrompt);
+      const recent = records.slice(-120);
+      if (prompt && !recent.includes(prompt)) recent.unshift(prompt);
+      return { head: readHead(file), failed, records: recent, unreadable: capped || (complete && lines >= 10 && found === 0) };
+    });
 
-    // Skip internal subagent transcripts (which start with SYSTEM_MESSAGE rather than USER_INPUT)
-    try {
-      const firstObj = JSON.parse(headLines[0]);
-      if (firstObj.source === 'SYSTEM' || firstObj.type === 'SYSTEM_MESSAGE') {
-        continue;
-      }
-    } catch {
-      // continue parsing
-    }
+    // A file that cannot be read still gets its card; an empty one, or one just deleted, does not.
+    if (tail.failed === 'ENOENT' || (tail.head.empty && !tail.failed)) continue;
+    if (tail.head.internal && !worker) continue;
 
-    const tailLines = readTailLines(item.path, 65536, 30);
-
-    let title = summaryMeta?.title ? String(summaryMeta.title).trim() : '';
-    let cwd = workspaceFromUris(summaryMeta?.workspace_uris);
-    let createdAt = item.birthtimeMs || item.mtimeMs;
-
-    for (const line of headLines) {
-      try {
-        const obj = JSON.parse(line);
-        const ts = normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts);
-        if (ts && ts < createdAt) createdAt = ts;
-        if (!cwd && (obj.cwd || obj.workspace)) cwd = obj.cwd || obj.workspace;
-
-        const txt = extractTextFromEntry(obj);
-        if (!cwd && txt) cwd = guessWorkspaceFromText(txt);
-        if (!cwd && obj.tool_calls) cwd = guessWorkspaceFromToolCalls(obj.tool_calls);
-
-        const isUser =
-          obj.source === 'USER_EXPLICIT' ||
-          obj.type === 'USER_INPUT' ||
-          String(obj.role || '').toLowerCase() === 'user';
-
-        if (!title && isUser && txt) {
-          const cleaned = cleanUserText(txt);
-          if (cleaned) title = truncate(cleaned, 100);
-        }
-      } catch {
-        // ignore
-      }
-    }
+    const title = sessionTitle(summaryMeta?.title, tail.head.title);
+    let cwd = workspaceFromUris(summaryMeta?.workspace_uris) || tail.head.cwd;
+    const createdAt = Math.min(item.birthtimeMs || item.mtimeMs, tail.head.createdAt);
 
     const logs = [];
     const recentTurns = [];
     let lastRole = null;
     let lastPlannerHasTools = false;
     let pendingToolCount = 0;
-    let pendingToolLabel = '';
     let hasRunningStep = false;
     let hasError = false;
     let summary = '';
@@ -291,11 +333,9 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     let pendingQuestion = '';
     let lastToolName = '';
     let lastToolDetail = '';
-    let tokensUsed = 0;
 
-    for (const line of tailLines) {
+    for (const obj of tail.records) {
       try {
-        const obj = JSON.parse(line);
         const ts = normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts);
         const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
         const txt = extractTextFromEntry(obj);
@@ -313,11 +353,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           }
         }
 
-        if (obj.source === 'USER_EXPLICIT' || obj.type === 'USER_INPUT') {
+        if (isUserEntry(obj)) {
+          const request = requestText(txt || '');
+          const cleaned = instruction(request);
+          if (!cleaned && !resumesTurn(request)) continue;
           lastRole = 'user';
           lastPlannerHasTools = false;
           pendingToolCount = 0;
-          pendingToolLabel = '';
           hasRunningStep = false;
           hasError = false;
           pendingQuestion = '';
@@ -326,7 +368,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           lastToolName = '';
           lastToolDetail = '';
           currentTurnSummary = '';
-          const cleaned = cleanUserText(txt);
           if (cleaned) {
             const plainUser = truncate(stripMarkdown(cleaned), 260);
             lastUserPrompt = truncate(plainUser, 100);
@@ -338,7 +379,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
         } else if (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') {
           if (obj.type === 'GENERIC') {
             pendingToolCount = Math.max(0, pendingToolCount - 1);
-            if (pendingToolCount === 0) pendingToolLabel = '';
             if (
               obj.status === 'RUNNING' &&
               !(typeof obj.content === 'string' && obj.content.includes('Tool is running as a background task'))
@@ -352,14 +392,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
           const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
           lastPlannerHasTools = toolCalls.length > 0;
           pendingToolCount = toolCalls.length;
-          pendingToolLabel = '';
           if (obj.status === 'DONE' && toolCalls.length === 0) {
             hasRunningStep = false;
-          }
-
-          if (typeof obj.input_tokens === 'number' || typeof obj.output_tokens === 'number') {
-            tokensUsed =
-              (obj.input_tokens || 0) + (obj.cache_read_tokens || 0) + (obj.output_tokens || 0);
           }
 
           for (const tc of toolCalls) {
@@ -400,9 +434,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
                   lastToolDetail = path.basename(pathArg.trim()) || pathArg.trim();
                 } else if (typeof summaryArg === 'string' && summaryArg.trim()) {
                   lastToolDetail = truncate(summaryArg, 60);
-                }
-                if (!pendingToolLabel && typeof summaryArg === 'string' && summaryArg.trim()) {
-                  pendingToolLabel = truncate(summaryArg, 100);
                 }
               }
               logs.push(`${timeTag} 🔧 ${tc.name}`.trim());
@@ -447,17 +478,23 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       !isDbRunning &&
       (Boolean(summaryMeta?.not_fully_idle) || Boolean(activeSubagentTitle)) &&
       ageMs < 30 * 60 * 1000;
-    const isAwaitingApproval =
+    // Nothing here says whether the user was asked, so a quiet tool call is only an estimate.
+    const isQuietTool =
       pendingToolCount > 0 &&
       ageMs >= 15 * 1000 &&
-      ageMs < 24 * 60 * 60 * 1000 &&
+      ageMs < DAY_MS &&
       (isDbRunning || !summaryMeta);
 
     let status = 'done';
-    if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
+    if (tail.failed) readErrors.push(tail.failed);
+    const isUnreadable = (tail.unreadable || tail.failed) && ageMs < DAY_MS;
+    if (isUnreadable) {
+      if (!tail.failed) unreadable++;
       status = 'attention';
-    } else if (isAwaitingApproval) {
+    } else if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
+    } else if (isQuietTool) {
+      status = 'running';
     } else if (
       isWaitingSubagent ||
       (hasRunningStep && ageMs < 5 * 60 * 1000) ||
@@ -472,13 +509,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     }
 
     const gitInfo = cwd ? getGitInfo(cwd) : { repo: 'antigravity', branch: '-' };
-    const approvalQuestion = isAwaitingApproval
-      ? `실행 승인 대기 중: ${pendingToolLabel || lastToolName || '도구 실행'}`
-      : '';
     const analysis = analyzeAssistantMessage(rawLastAssistant, {
-      forcedQuestion: pendingQuestion || approvalQuestion,
+      forcedQuestion: pendingQuestion,
     });
-    if (status === 'attention' && !hasError && analysis.actionType === 'waiting') {
+    if (status === 'attention' && !hasError && !isUnreadable && analysis.actionType === 'waiting') {
       status = 'waiting';
     }
     const runningDetail = isWaitingSubagent
@@ -488,24 +522,39 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       : pickRunningDetail({
           currentFocus,
           currentStep: progress?.currentStep || '',
-          summary: currentTurnSummary,
+          summary: isQuietTool ? '' : currentTurnSummary,
           lastToolName,
           lastToolDetail,
         });
 
+    if (worker) {
+      if (title || lastUserPrompt) worker.title = title || lastUserPrompt;
+      if (!isUnreadable && (lastRole || hasError || pendingQuestion || status === 'running')) {
+        Object.assign(worker, workerState(hasError && ageMs >= DAY_MS ? 'done' : status, analysis, hasError, false));
+        worker.updatedAt = item.mtimeMs;
+        worker.actionHighlight = status === 'running' ? runningDetail : analysis.actionHighlight || summary;
+        worker.progress = progress;
+        worker.lastUserPrompt = lastUserPrompt;
+      }
+      continue;
+    }
+    const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
+
     tasks.push({
-      id: `antigravity:${item.id}`,
+      id: `${prefix}:${item.id}`,
       [Symbol.for('clef.transcript')]: item.path,
       rawId: item.id,
       agent: 'Gemini',
-      title: truncate(stripMarkdown(title), 100) || `Antigravity 대화 (${item.id.slice(0, 8)})`,
+      title: title || lastUserPrompt || `Antigravity 대화 (${item.id.slice(0, 8)})`,
       summary: summary || 'Antigravity 로컬 대화 세션',
       fullSummary: fullSummary || summary || 'Antigravity 로컬 대화 세션',
       actionType:
         status === 'attention'
-          ? hasError
-            ? 'blocked'
-            : analysis.actionType
+          ? isUnreadable
+            ? 'unreadable'
+            : hasError
+              ? 'blocked'
+              : analysis.actionType
           : status === 'waiting'
             ? 'waiting'
             : null,
@@ -518,10 +567,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       lastUserPrompt,
       recentTurns: recentTurns.slice(-6),
       status,
+      readFailed: Boolean(isUnreadable && tail.failed),
+      statusBasis: status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
       repo: gitInfo.repo,
       branch: gitInfo.branch,
       cwd,
-      tokensUsed,
+      tokensUsed: usage?.total || 0,
+      tokensCached: usage?.cached || 0,
       createdAt,
       updatedAt: item.mtimeMs,
       sourceArchived: false,
@@ -529,5 +581,18 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     });
   }
 
-  return { available: true, source: 'brain/*/transcript.jsonl', tasks };
+  // The summary may keep saying "running" after a crash. Without a transcript that confirms it,
+  // believe it only as long as the parent does: while the child or its parent was written recently.
+  for (const [id, worker] of workers) {
+    if (worker.updatedAt || worker.status !== 'running') continue;
+    const last = Math.max(activity.get(id) || 0, activity.get(worker.parentId.slice(prefix.length + 1)) || 0);
+    if (now - last >= 30 * 60 * 1000) worker.status = 'unknown';
+  }
+  attachWorkers(tasks, [...workers.values()]);
+  return {
+    available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
+    readFailed: readErrors.length, readError: readErrors[0],
+    reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
+    source: 'brain/*/transcript.jsonl', tasks,
+  };
 }
