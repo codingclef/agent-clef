@@ -2500,8 +2500,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false } = {
   }
 
   const sendBtn = document.getElementById('btn-send-prompt');
-  const retry = document.getElementById('btn-locked-retry');
-  const retryFocused = document.activeElement === retry;
+  const pressed = document.activeElement?.closest('.external-box') ? document.activeElement : null;
   const images = [...state.drawerImages];
   sendingPrompts.set(taskId, { skipLockCheck });
   sendBtn.disabled = true;
@@ -2544,8 +2543,11 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false } = {
   } finally {
     sendingPrompts.delete(taskId);
     renderSendBlock();
-    // Disabling the button dropped the keyboard focus; hidden elements ignore this.
-    if (retryFocused && state.selectedTaskId === taskId && document.activeElement === document.body) retry.focus();
+    // Disabling or hiding the pressed button drops the keyboard focus, at once or a moment later. Unless the
+    // user moved on, it goes back to that button or to the first choice of the notice that took its place.
+    if (pressed && state.selectedTaskId === taskId && [document.body, pressed].includes(document.activeElement)) {
+      [pressed, ...document.querySelectorAll('.external-box button')].find((el) => !el.closest('.hidden'))?.focus();
+    }
   }
 }
 

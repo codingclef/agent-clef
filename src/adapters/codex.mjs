@@ -498,7 +498,7 @@ export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
   // A login service may start without /usr/sbin, where macOS keeps lsof.
   const env = { ...process.env, PATH: `${process.env.PATH || ''}${path.delimiter}/usr/sbin` };
   return new Promise((resolve) => {
-    execFile('lsof', ['-t', '--', file], { env, timeout: 10000 }, (err, stdout) => {
+    execFile('lsof', ['-t', '--', file], { env, timeout: 10000, killSignal: 'SIGKILL' }, (err, stdout) => {
       const pids = String(stdout || '').split('\n').map(Number).filter((pid) => pid > 0);
       resolve(err?.killed && !pids.length ? null : pids);
     });

@@ -71,7 +71,7 @@ async function serve(t, { lsof = true, delay = 0 } = {}) {
   fs.writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
   fs.writeFileSync(path.join(bin, 'codex'), FAKE_CODEX, { mode: 0o755 });
   // Stands in for lsof, which not every test machine has.
-  fs.writeFileSync(path.join(bin, 'lsof'), lsof ? `#!/bin/sh\nsleep ${delay}\ncat '${bin}/holder' 2>/dev/null` : '#!/bin/sh\nexit 1', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'lsof'), lsof ? `#!/bin/sh\ntrap '' TERM\nsleep ${delay}\ncat '${bin}/holder' 2>/dev/null` : '#!/bin/sh\nexit 1', { mode: 0o755 });
   const codex = path.join(dir, '.codex');
   fs.mkdirSync(path.join(codex, 'thread-writer-locks'), { recursive: true });
   const at = Date.now() - 60000;
@@ -148,7 +148,12 @@ test('a holder that takes seconds to find on a busy computer is still found', as
 
 test('a check that does not finish in time holds the prompt until the user sends it anyway', async (t) => {
   const s = await serve(t, { delay: 30 });
-  assert.deepEqual(await s.prompt('app', { force: true }), { status: 409, code: 'codex_unchecked' });
+  assert.equal((await s.post('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'x' })).status, 202);
+  await s.until(async () => (await s.task('mine'))?.liveRun?.status === 'done');
+  const [app, mine] = await Promise.all([s.prompt('app', { force: true }), s.prompt('mine')]);
+  assert.deepEqual(app, { status: 409, code: 'codex_unchecked' });
+  assert.equal(mine.status, 202, 'its own process holds this one, so nobody else can');
+  await s.until(() => s.lines('turns.log').length === 2);
   assert.deepEqual(s.lines('exec.log'), []);
   assert.equal((await s.prompt('app', { skipLockCheck: true })).status, 202);
   await s.until(() => s.lines('exec.log').length === 1);
