@@ -30,7 +30,7 @@ PORT=4200 npm start
 
 ## 1コマンド自動セットアップ (macOS)
 
-クローン・グローバルルール登録・macOSログイン自動起動・ブラウザ起動までを1コマンドで完了します:
+AgentClef をダウンロードした後、グローバルルールと macOS ログイン時の自動起動を追加するかをそれぞれ選びます:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
@@ -38,15 +38,50 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 *(手動クローンして実行する場合: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
+スクリプトを読んでからインストールする場合:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh -o agentclef-install.sh
+less agentclef-install.sh
+bash agentclef-install.sh
+```
+
+### インストール時に変わるもの
+
+| 変わるもの | 場所 | 事前の確認 |
+| --- | --- | --- |
+| アプリとデータ | `~/.agentclef/app`（または `AGENTCLEF_DIR`） | なし |
+| [状態タグのルール](#1-グローバルルールインライン隠し状態タグ) | 導入済みエージェントの `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` | あり |
+| ログイン時の自動起動 | `~/Library/LaunchAgents/com.agentclef.dashboard.plist`、ログは `~/Library/Logs/agentclef.log` | あり |
+
+- 下の 2 つは、変更するファイルと追加する内容をそのまま表示してから、それぞれ確認します。`y` または `yes` だけを同意とみなします。断ってもインストールは完了し、ダッシュボードの起動方法と後から追加するコマンドを案内します。
+- 確認できるターミナルがない場合は、どちらも行いません。自動化では事前に回答できます: `curl -fsSL … | AGENTCLEF_RULES=yes AGENTCLEF_AUTOSTART=no bash`
+- 再実行するとアプリを更新します。設定済みの項目は確認せずそのまま残し、自動起動に登録済みのダッシュボードは再起動します。
+
+### 元に戻す
+
+アプリのフォルダ（`cd ~/.agentclef/app`）で実行します:
+
+```bash
+npm run setup:remove         # 状態タグのルールだけを削除
+npm run autostart:uninstall  # ログイン時の自動起動だけを解除し、そのサーバーを終了
+npm run teardown             # 両方
+```
+
+- AgentClef が追加した内容と完全に一致する部分だけを削除します（英語・韓国語・日本語、以前のバージョンを含む）。編集した内容は削除せず、ファイルと行番号を表示します。ほかに内容がなかったファイルは空のまま残します。
+- `CODEX_HOME`, `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `ANTIGRAVITY_HOME` を使っている場合は、削除時にも同じ値を指定してください。
+- アプリのフォルダと `data/` は削除しません。メモや予約が不要になったら、ご自身で削除してください。
+
 ## 手動セットアップ (macOS)
 
 1. Mac環境にこのリポジトリを `git clone` します。
 2. 必要に応じて初期設定とログイン時自動起動を登録します:
    ```bash
+   npm run setup:preview -- --lang=ja  # 変更内容の確認のみ（ファイルは変更しない）
    npm run setup -- --lang=ja  # 導入済みエージェントのグローバルルールに状態タグを自動登録 (デフォルト: en)
    npm run autostart:install   # macOS launchd によるログイン時バックグラウンド自動起動を登録（任意）
    ```
-   *（状態確認: `npm run autostart:status`、解除: `npm run autostart:uninstall`）*
+   *（自動起動の状態確認: `npm run autostart:status`、解除とルールの削除: [元に戻す](#元に戻す)）*
 3. `npm run setup` をスキップして `npm start` を起動した場合でも、未登録エージェントがあればダッシュボード上部に **1クリック自動登録** バナーが自動表示されます。
 
 ### 任意の環境変数
@@ -59,7 +94,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 ### 別の Mac での実行
 
-Node.js 18 以上、Git と使用する CLI をインストールし、その CLI にログインしてください。Codex の履歴と Antigravity の要約には SQLite 対応の Python 3 が必要です。会社の端末でグローバルルール登録や自動起動を避けたい場合は、リポジトリを複製して `node src/server.mjs` を実行してください。ワンライナーは macOS で両方を設定します。ターミナルを開く機能、通知、ログイン時の自動起動は macOS 向けです。
+Node.js 18 以上、Git と使用する CLI をインストールし、その CLI にログインしてください。Codex の履歴と Antigravity の要約には SQLite 対応の Python 3 が必要です。会社の端末でグローバルルール登録や自動起動を避けたい場合は、リポジトリを複製して `node src/server.mjs` を実行してください。ワンライナーはそれぞれ確認してから設定します。ターミナルを開く機能、通知、ログイン時の自動起動は macOS 向けです。
 
 直接開始した Claude と Codex のセッションでは標準入出力で常駐プロセスを再利用します。外部セッションや出所不明のセッションは毎回再開します。指示と CLI が読んだファイルは設定済みのモデル提供者へ送信される場合があります。追加の中継サーバーはありません。内容を確認して今回のみ許可または拒否してください。ここで開始した Claude セッションでは、質問への回答と計画の確認もダッシュボードで行えます。読み取り専用の計画は、承認して書き込み権限を選んだ場合にだけ権限が変わり、その後の読み取り専用の指示は新しいプロセスで実行します。毎回再開するセッションでは質問と計画を中継できません。Codex の読み取り専用タスクは、保存済みの「常に許可」ルールを無視するため指示ごとに新しいプロセスで実行します。`codex exec --ignore-rules` に対応したバージョンが必要です。切断後は次の入力で保存済みのセッションを再開します。再実行前に変更内容を確認してください。
 

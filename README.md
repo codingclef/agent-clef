@@ -30,7 +30,7 @@ PORT=4200 npm start
 
 ## One-Command Install (macOS)
 
-Clone, register global agent rules, enable macOS login autostart, and open the dashboard in one command:
+Clone AgentClef, then choose whether to add the global agent rule and macOS login autostart:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
@@ -38,15 +38,50 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 *(Or clone manually: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
+To read the script before running it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh -o agentclef-install.sh
+less agentclef-install.sh
+bash agentclef-install.sh
+```
+
+### What the installer changes
+
+| Change | Where | Asks first |
+| --- | --- | --- |
+| App and its data | `~/.agentclef/app` (or `AGENTCLEF_DIR`) | No |
+| [Status tag rule](#1-global-agent-rules-inline-hidden-status-tag) | `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, for installed agents only | Yes |
+| Login autostart | `~/Library/LaunchAgents/com.agentclef.dashboard.plist`, log in `~/Library/Logs/agentclef.log` | Yes |
+
+- For the last two, the installer shows the files and the exact text, then asks about each. Only `y` or `yes` agrees. The installation finishes either way and tells you how to start the dashboard or add the rest later.
+- Without a terminal to ask on, both are skipped. For automation, answer in advance: `curl -fsSL … | AGENTCLEF_RULES=yes AGENTCLEF_AUTOSTART=no bash`.
+- Running it again updates the app. Items that are already set up are left as they are without asking, and a registered dashboard restarts.
+
+### Undoing the changes
+
+Run these in the app folder (`cd ~/.agentclef/app`):
+
+```bash
+npm run setup:remove         # Removes only the status tag rule
+npm run autostart:uninstall  # Removes only login autostart, and stops that server
+npm run teardown             # Both
+```
+
+- Only text that is exactly what AgentClef added (English, Korean or Japanese, including earlier versions) is removed. If you edited it, it stays, and the file and line are shown. If the file held nothing else, an empty file is left.
+- If you use `CODEX_HOME`, `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR` or `ANTIGRAVITY_HOME`, set the same values when removing.
+- Your app folder and `data/` are never deleted. Delete them yourself when you no longer need your notes and schedules.
+
 ## Manual Setup (macOS)
 
 1. Clone this repository to your Mac.
 2. Run the optional setup and login autostart scripts:
    ```bash
+   npm run setup:preview      # Shows what setup would change, without changing it
    npm run setup              # Adds AgentClef status tag rule (supports --lang=en|ko|ja)
    npm run autostart:install  # Registers macOS launchd background autostart (optional)
    ```
-   *(To check or remove autostart: `npm run autostart:status`, `npm run autostart:uninstall`)*
+   *(To check autostart: `npm run autostart:status`. To undo either one, see [Undoing the changes](#undoing-the-changes))*
 3. If you skip `npm run setup` and run `npm start` directly, the dashboard automatically displays a **1-Click Setup** banner when any installed agent is missing the status tag rule.
 
 ### Optional Environment Variables
@@ -59,7 +94,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 ### Running on another Mac
 
-Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer configures both on macOS. Terminal shortcuts, desktop notifications and login startup target macOS.
+Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer asks before each of them. Terminal shortcuts, desktop notifications and login startup target macOS.
 
 New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. Claude sessions started here also let you answer questions and review plans in the dashboard. A read-only plan stays read-only unless you approve it and pick a write permission; that permission then applies to the run, and a later read-only prompt starts a new process. Sessions that resume per request can't relay questions or plans. Read-only Codex tasks start a new process for each prompt so that saved "always allow" rules are ignored; this needs a Codex version with `codex exec --ignore-rules`. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
 

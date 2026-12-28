@@ -66,6 +66,40 @@ ${extra}
 `;
 }
 
+const xmlUnescape = (str) => str.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+
+/**
+ * Compares the registered plist with this folder. `current` means nothing about it would
+ * need to change: same server file, a Node.js that still exists, and the requested port.
+ */
+export function readRegistration({ plistPath = PLIST_PATH, projectRoot = PROJECT_ROOT, port = process.env.PORT } = {}) {
+  let xml;
+  try {
+    xml = fs.readFileSync(plistPath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return { state: 'none' };
+    throw err;
+  }
+  const args = xml.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1] || '';
+  const [node, server] = [...args.matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => xmlUnescape(m[1]));
+  const registeredPort = xml.match(/<key>PORT<\/key>\s*<string>(\d+)<\/string>/)?.[1];
+  const current = server === path.join(projectRoot, 'src', 'server.mjs')
+    && Boolean(node) && fs.existsSync(node)
+    && Boolean(registeredPort) && (!port || String(port) === registeredPort);
+  return { state: current ? 'current' : 'different', server, port: registeredPort };
+}
+
+function preview() {
+  const { state, server, port } = readRegistration();
+  console.log(state === 'none' ? '\n  This file would be created:' : '\n  This file would be replaced:');
+  console.log(`     - ${PLIST_PATH}`);
+  if (state !== 'none') console.log(`       (now starts ${server || 'an unknown program'}, port ${port || 'unknown'})`);
+  console.log('\n  macOS would start the dashboard now, at every login, and again if it stops.');
+  console.log(`  Log file: ${LOG_PATH}`);
+  console.log('\n  Contents:\n');
+  console.log(`${buildLaunchAgentPlist().trimEnd().split('\n').map((line) => `     | ${line}`).join('\n')}\n`);
+}
+
 function runLaunchctl(args) {
   try {
     return execFileSync('launchctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -81,6 +115,25 @@ function main() {
   }
 
   const action = (process.argv[2] || 'status').toLowerCase();
+
+  // For install.sh: "none", "different", or "current <port>".
+  if (action === 'check') {
+    const { state, port } = readRegistration();
+    console.log(state === 'current' ? `${state} ${port}` : state);
+    return;
+  }
+
+  if (action === 'preview') {
+    preview();
+    return;
+  }
+
+  // Runs updated code without touching the registration. No -w: a disabled one stays disabled.
+  if (action === 'restart') {
+    runLaunchctl(['unload', PLIST_PATH]);
+    runLaunchctl(['load', PLIST_PATH]);
+    return;
+  }
 
   if (action === 'install') {
     fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
