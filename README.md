@@ -102,6 +102,15 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
 - **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app.
 - **Total tokens**: Input, cache and output for the whole session. Claude subagent usage is not included.
 
+## Versions
+
+The version next to the product name opens the release notes. When merging into `main`, raise `version` in `package.json` and add an entry in Korean, Japanese and English at the top of `public/changelog.js`.
+
+- New feature: raise the middle number (0.4.0 → 0.5.0)
+- Fixes or small improvements only: raise the last number (0.4.0 → 0.4.1)
+
+`npm test` fails when the two versions differ or a translation is missing.
+
 ## Tests
 
 ```bash

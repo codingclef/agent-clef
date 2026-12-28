@@ -18,6 +18,9 @@
           <div>
             <div class="brand-title-row">
               <h1 class="brand-title">AgentClef</h1>
+              <button id="btn-version" type="button" class="version-pill" aria-haspopup="dialog">
+                <span id="version-number" class="mono"></span><span class="version-more" data-i18n="version_details">상세</span>
+              </button>
               <span id="live-pill" class="live-pill"><span class="dot"></span><span data-i18n="live">실시간</span></span>
             </div>
             <div class="brand-sub-row">
@@ -422,7 +425,18 @@
     </form>
   </div>
 
+  <!-- Release Notes Modal -->
+  <div id="version-backdrop" class="backdrop hidden"></div>
+  <div id="version-modal" class="modal modal-lg hidden" role="dialog" aria-modal="true" aria-labelledby="version-title">
+    <div class="modal-header">
+      <h2 id="version-title" data-i18n="modal_version_title">변경 내역</h2>
+      <button id="btn-close-version" type="button" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <div id="release-list" class="modal-body release-body" tabindex="0" role="region" aria-labelledby="version-title"></div>
+  </div>
+
   <script src="/i18n.js"></script>
+  <script src="/changelog.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
