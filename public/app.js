@@ -420,6 +420,29 @@ function formatElapsed(startMs, endMs) {
   return `${hr}시간 ${min % 60}분`;
 }
 
+// Shows the toast in the free part of the sticky top bar, between the tabs and the buttons, so it
+// never sits on a card's buttons. Without room there it goes over the logo.
+function placeToast() {
+  const container = document.getElementById('toast-container');
+  if (!container.firstElementChild) return;
+  const tabs = document.querySelector('.view-tabs').getBoundingClientRect();
+  const actions = document.querySelector('.topbar-primary-actions').getBoundingClientRect();
+  const gap = 8;
+  const room = actions.left - tabs.right - gap * 2;
+  const beside = window.innerWidth > 760 && room >= 220;
+  container.style.maxWidth = `${beside ? Math.min(460, room) : window.innerWidth - 40}px`;
+  // Measure from the left edge: a shifted box would be narrowed by the window.
+  container.style.left = '0px';
+  const { width, height } = container.getBoundingClientRect();
+  const left = beside
+    ? Math.min(Math.max((window.innerWidth - width) / 2, tabs.right + gap), actions.left - gap - width)
+    : 20;
+  const top = beside ? Math.max(gap, (tabs.top + tabs.bottom - height) / 2) : 10;
+  container.style.left = `${Math.round(left)}px`;
+  container.style.top = `${Math.round(top)}px`;
+}
+window.addEventListener('resize', placeToast);
+
 function showToast(msg, { undo, bulk = false } = {}) {
   const container = document.getElementById('toast-container');
   const el = document.createElement('div');
@@ -465,7 +488,9 @@ function showToast(msg, { undo, bulk = false } = {}) {
   el.addEventListener('mouseenter', () => clearTimeout(timer));
   el.addEventListener('mouseleave', startTimer);
 
-  container.appendChild(el);
+  // Only the latest toast is shown.
+  container.replaceChildren(el);
+  placeToast();
   startTimer();
 }
 

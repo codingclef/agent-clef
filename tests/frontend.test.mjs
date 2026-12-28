@@ -857,6 +857,33 @@ test('a decision moves its branch with it and internal results can be acknowledg
   assertBody(page.requests.find(req => req.method === 'PATCH'), { acknowledgedAt: T0 });
 });
 
+test('the toast stays in the top bar, off the cards, and only the latest one is shown', async (t) => {
+  const review = { status: 'attention', actionType: 'review' };
+  const page = await openPage(t, { snapshot: snap([task('claude:a', review), task('claude:b', review)]) });
+  const rect = (left, top, right, bottom) => ({ left, top, right, bottom, width: right - left, height: bottom - top });
+  page.$('.view-tabs').rect = rect(20, 74, 270, 107);
+  page.$('.topbar-primary-actions').rect = rect(834, 77, 980, 104);
+  const box = page.$('#toast-container');
+  box.rect = rect(0, 0, 223, 37);
+
+  await page.click('[data-ack-id="claude:a"]');
+  assert.deepEqual([box.style.left, box.style.top], ['389px', '72px'], 'centred between the tabs and the buttons');
+  await page.advance(4000);
+  await page.click('[data-ack-id="claude:b"]');
+  assert.equal(page.$$('.toast').length, 1);
+  await page.advance(4000);
+  assert.equal(page.$$('.toast').length, 1, 'the replaced toast does not take the new one with it');
+
+  page.$('.topbar-primary-actions').rect = rect(520, 77, 666, 104);
+  page.resize(780);
+  assert.equal(box.style.left, '279px', 'kept clear of the tabs');
+  page.resize(390);
+  assert.deepEqual([box.style.left, box.style.top], ['20px', '10px'], 'over the logo when there is no room');
+
+  await undo(page);
+  assertBody(page.sent('PATCH', url('claude:b')).at(-1), { acknowledgedAt: null });
+});
+
 test('bulk confirmation includes only displayed results and offers undo for the actual batch', async t => {
   const parent = task('claude:main', { status: 'running', workers: [
     { id: 'agent:a', title: 'Agent A', parentId: 'claude:main', status: 'attention', actionType: 'review', reviewKey: 'one', updatedAt: T0 },

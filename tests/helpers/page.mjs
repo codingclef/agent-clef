@@ -117,6 +117,8 @@ class Element extends Target {
     this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this);
     this.parentNode = null;
   }
+  // There is no layout here: a test that needs positions sets `rect`.
+  getBoundingClientRect() { return this.rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   get textContent() { return this.childNodes.map((n) => n.textContent).join(''); }
   set textContent(value) { this.replaceChildren(...(String(value ?? '') ? [String(value)] : [])); }
   get innerHTML() {
@@ -406,6 +408,9 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
     },
   };
   env.window = env;
+  env.innerWidth = 1000;
+  const windowEvents = new Target();
+  env.addEventListener = (type, fn) => windowEvents.addEventListener(type, fn);
 
   const visible = (el) => {
     for (let up = el; up; up = up.parentNode) {
@@ -427,6 +432,10 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
   };
 
   const page = {
+    resize(width) {
+      env.innerWidth = width;
+      windowEvents.fire(makeEvent('resize'));
+    },
     document,
     requests,
     routes,
