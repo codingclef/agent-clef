@@ -17,14 +17,29 @@ function atomic(file, value) {
   const dir = fs.openSync(path.dirname(file),'r');
   try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
 }
-function exclusive(file,value) {
+// A lock is a folder that holds its owner. It is filled first and then renamed into place, so it
+// appears complete, and a rename never replaces a folder with content. Unlike a hard link, this
+// works on every disk, exFAT included, so all servers use the same method.
+function exclusive(file,owner) {
   const temp = file+'.'+randomUUID();
-  const fd = fs.openSync(temp,'wx',0o600);
-  try { fs.writeFileSync(fd,JSON.stringify(value)); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  try { fs.linkSync(temp,file); return true; }
-  catch (e) { if (e.code !== 'EEXIST') throw e; return false; }
-  finally { fs.unlinkSync(temp); }
+  fs.mkdirSync(temp,{mode:0o700});
+  try {
+    const fd = fs.openSync(path.join(temp,'owner'),'wx',0o600);
+    try { fs.writeFileSync(fd,JSON.stringify(owner)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(temp,file);
+    return true;
+  } catch (e) {
+    fs.rmSync(temp,{recursive:true,force:true});
+    if (['ENOTEMPTY','EEXIST','ENOTDIR'].includes(e.code) || (process.platform==='win32' && fs.existsSync(file))) return false;
+    throw e;
+  }
+}
+// Moving the lock away first means nobody ever sees it half removed.
+function release(file) {
+  const old = file+'.'+randomUUID();
+  fs.renameSync(file,old);
+  fs.rmSync(old,{recursive:true,force:true});
 }
 // A process ID alone is not an identity: after a crash or reboot another program may have it.
 function startedAt(pid) {
@@ -50,14 +65,20 @@ function running(owner) {
   // Without both start times the holder cannot be ruled out.
   return !owner.started || !started || owner.started===started;
 }
-// Returns null for a lock left empty or damaged by a power loss.
+// Returns null for a lock left empty or damaged by a power loss, and throws ENOENT without a lock.
+// Earlier versions wrote the lock as a file.
 function holder(file) {
-  try {
-    const owner=read(file);
-    return Number.isInteger(owner?.pid) && owner.pid>0 && /^[a-f0-9-]{36}$/.test(owner.token) ? owner : null;
-  } catch (e) {
-    if (e instanceof SyntaxError) return null;
-    throw e;
+  for (let tries=0;;tries++) {
+    const folder=fs.statSync(file).isDirectory();
+    try {
+      const owner=read(folder ? path.join(file,'owner') : file);
+      return Number.isInteger(owner?.pid) && owner.pid>0 && /^[a-f0-9-]{36}$/.test(owner.token) ? owner : null;
+    } catch (e) {
+      if (e instanceof SyntaxError) return null;
+      // Released, and perhaps taken again, between the two reads: look again before calling it damaged.
+      if (e.code!=='ENOENT') throw e;
+      if (tries>=5) return null;
+    }
   }
 }
 function acquire(file, owner) {
@@ -72,17 +93,17 @@ function acquire(file, owner) {
     // Its holder died while retiring the lock. The next attempt can continue.
     try {
       const left=holder(gate);
-      if (!left || !running(left)) fs.unlinkSync(gate);
+      if (!left || !running(left)) release(gate);
     } catch (e) { if (e.code!=='ENOENT') throw e; }
     return false;
   }
   try {
-    if (fs.existsSync(file)) {
+    try {
       if (fs.statSync(file).ino!==inode || holder(file)?.token!==prior?.token) return false;
-      fs.unlinkSync(file);
-    }
+      release(file);
+    } catch (e) { if (e.code!=='ENOENT') throw e; }
     return exclusive(file,owner);
-  } finally { fs.unlinkSync(gate); }
+  } finally { release(gate); }
 }
 const owns = (file,owner) => fs.existsSync(file) && holder(file)?.token===owner.token;
 
@@ -95,7 +116,7 @@ export function withFileLock(file, operation) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);
   }
   try {return operation();}
-  finally {if (owns(file,owner)) fs.unlinkSync(file);}
+  finally {if (owns(file,owner)) release(file);}
 }
 
 const validRuns=rows=>Array.isArray(rows) && rows.every(r=>r?.id && r.jobId && Number.isSafeInteger(r.due));
@@ -121,7 +142,7 @@ export class ScheduleStore {
         const base=path.join(this.home,'.agentclef');
         fs.mkdirSync(base,{recursive:true,mode:0o700});
         const key=path.join(base,'scheduler-install.json');
-        if (!fs.existsSync(key)) exclusive(key,{id:randomUUID()});
+        withFileLock(key+'.lock',()=>{if (!fs.existsSync(key)) atomic(key,{id:randomUUID()});});
         const id=read(key).id;
         if (!id) throw new Error('install');
         this.install=createHash('sha256').update(id+'\n'+this.dir).digest('hex');
@@ -149,7 +170,7 @@ export class ScheduleStore {
   save() {
     if (!this.writable) throw new Error('locked');
     try {
-      if (read(this.lock).token!==this.owner.token) throw new Error('lock lost');
+      if (!owns(this.lock,this.owner)) throw new Error('lock lost');
       atomic(this.file,this.db);
     } catch { this.fail(); throw new Error('storage'); }
   }
@@ -207,7 +228,7 @@ export class ScheduleStore {
     return {rows:rows.slice(0,30),more:rows.length>30};
   }
   close() {
-    if (this.owned && owns(this.lock,this.owner)) fs.unlinkSync(this.lock);
+    if (this.owned && owns(this.lock,this.owner)) release(this.lock);
     this.writable=false;
   }
 }

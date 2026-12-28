@@ -210,9 +210,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const task = applyTaskMeta(collected, store);
     observeTranscript(task);
     const liveRun = getRunState(task.id);
+    // A finished schedule gives up its run details; how it ended still decides what the card says.
+    const run = liveRun || scheduler.ended(task.id);
     const hook = hookSignals.get(task.id);
     let next = task;
-    const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, liveRun);
+    const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
     const asks = hookIsCurrent && hook.status === 'attention' && !hook.acknowledged && !task.statusOverride;
 
     if (hookIsCurrent && task.statusOverride) {
@@ -232,26 +234,33 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
-    const externalActive = isActiveElsewhere(next, liveRun);
-    if (!liveRun) {
+    const externalActive = isActiveElsewhere(next, run);
+    if (!run) {
       return { ...next, externalActive, isManagedWorktree: isManagedWorktree(next.cwd) };
     }
-    if (liveRun.approval) {
+    if (run.approval) {
       next = { ...next, status: 'attention', actionType: 'decision',
-        actionHighlight: '실행 승인 대기 중: ' + liveRun.approval.detail.slice(0, 120) };
-    } else if (liveRun.status === 'running' && !asks) {
+        actionHighlight: '실행 승인 대기 중: ' + run.approval.detail.slice(0, 120) };
+    } else if (run.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };
-    } else if (!next.statusOverride && !(next.acknowledgedAt >= liveRun.endedAt)
-        && next.updatedAt <= liveRun.endedAt + 1000 && (liveRun.status === 'error' || next.status === 'running')) {
-      const failed = liveRun.status === 'error';
-      next = { ...next, status: liveRun.status === 'stopped' ? 'done' : 'attention', statusBasis: null,
-        actionType: failed ? 'blocked' : 'review', actionHighlight: liveRun.error || liveRun.lastMessage };
+    } else if (!next.statusOverride && next.updatedAt <= run.endedAt + 1000
+        && (run.status === 'error' || next.status === 'running') && !(run.status === 'unknown' && next.cli)) {
+      if (next.acknowledgedAt >= run.endedAt) {
+        // The transcript still looks unfinished, but the user has already seen how the run ended.
+        if (next.status === 'running') next = { ...next, status: 'done', statusBasis: null };
+      } else {
+        const failed = run.status === 'error' || run.status === 'unknown';
+        // Acknowledging the card stores this time, so it has to cover the end of the run.
+        next = { ...next, status: run.status === 'stopped' ? 'done' : 'attention', statusBasis: null,
+          updatedAt: Math.max(next.updatedAt, run.endedAt),
+          actionType: failed ? 'blocked' : 'review', actionHighlight: run.error || run.lastMessage };
+      }
     }
     return {
       ...next,
       externalActive,
       isManagedWorktree: isManagedWorktree(next.cwd),
-      liveRun,
+      ...(liveRun && { liveRun }),
     };
   });
 

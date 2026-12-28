@@ -147,7 +147,7 @@ const editWarning=()=>tr('매번 새 브랜치와 worktree를 만듭니다. 쓰�
   '毎回新しいブランチと worktree を作ります。書き込み承認は 5 分で失効します。フォルダとブランチは手動で削除してください。');
 const nextLabel=()=>tr('다음 3회','Next 3 runs','次の 3 回');
 const periods=['once','daily','weekdays','weekly','monthly'];
-const modes=[['readonly',word('readonly')],['edit',word('editMode')]];
+const modes=()=>[['readonly',word('readonly')],['edit',word('editMode')]];
 function timeFields() {
   return {time:el('time').value,zone:el('zone').value.trim(),repeat:el('repeat').value,
     date:el('date').value,weekday:Number(el('weekday').value),monthday:Number(el('monthday').value)};
@@ -229,7 +229,7 @@ async function editor(id,duplicate=false) {
     field(tr('날짜','Date','日付'),input('date',j.date||'','type="date"')),
     field(tr('요일','Day','曜日'),select('weekday',weekdays(),j.weekday??1)),
     field(tr('매월 날짜','Day of month','日'),select('monthday',Array.from({length:31},(_,i)=>[i+1,i+1]),j.monthday||1)),
-    pair(field(modeLabel(),select('mode',modes,j.mode||'readonly')),
+    pair(field(modeLabel(),select('mode',modes(),j.mode||'readonly')),
       field(zoneLabel(),input('zone',zone,'list="schedule-zones" required')+'<datalist id="schedule-zones">'+[...zones].map(z=>option(z,z)).join('')+'</datalist>')),
     '<div class="box" id="schedule-preview"></div>',
     row('<label><input type="checkbox" name="enabled" '+(j.enabled&&!duplicate&&!j.moved?'checked':'')+'> '+

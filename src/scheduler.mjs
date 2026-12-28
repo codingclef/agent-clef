@@ -378,6 +378,14 @@ export class Scheduler {
     }
     return {ok:true};
   }
+  /** How the run behind a Task ended, in the terms of a run started by hand. It outlives a restart. */
+  ended(taskId) {
+    const r=this.db.runs.find(x=>x.taskId===taskId);
+    if (!r?.end) return null;
+    // After a restart only the time of the restart is known, not when the CLI stopped.
+    const status=r.status==='done'?'done':r.status==='stopped' || r.checked?'stopped':r.reason==='restart'?'unknown':'error';
+    return {status,endedAt:r.end,error:this.results.get(r.id)?.error};
+  }
   protectedTask(task, removing=false) {
     if (this.store.problem==='locked') {
       try {this.store.reload();} catch {this.fail();}
@@ -389,8 +397,13 @@ export class Scheduler {
       const rel=path.relative(canonical(task.cwd),canonical(dir));
       return !rel || (!path.isAbsolute(rel) && rel!=='..' && !rel.startsWith('..'+path.sep));
     };
-    return this.db.runs.some(r=>(active(r) || (r.status==='unknown' && !r.checked)) &&
-      (r.taskId===task.id || r.tempId===task.id || (removing ? contains(r.cwd) : r.workBranch && r.cwd===task.cwd)));
+    return this.db.runs.some(r=>{
+      const own=r.taskId===task.id || r.tempId===task.id;
+      const near=removing ? contains(r.cwd) : r.workBranch && r.cwd===task.cwd;
+      if (active(r)) return own || near;
+      // Continuing the session itself is how an unknown outcome gets checked.
+      return r.status==='unknown' && !r.checked && (removing ? own || near : !own && near);
+    });
   }
   async close() {
     this.closing=true;clearInterval(this.timer);
@@ -430,7 +443,7 @@ export function attachScheduledTasks(scheduler,tasks,store,managed) {
       const meta=store.taskMeta[key]||{};
       const task={id:key,note:meta.note||'',customTitle:meta.customTitle,originalTitle:r.name,rawId:key.slice(key.indexOf(':')+1),agent:r.agent,repo:r.cwd.split('/').pop(),
         cwd:r.cwd,branch:r.workBranch||r.branch,createdAt:r.claimed,updatedAt:r.end,epicId:meta.epicId,
-        archived:!!meta.archived,status:meta.statusOverride || (meta.acknowledgedAt>=r.end?'done':'attention'),
+        archived:!!meta.archived,status:meta.statusOverride || (meta.acknowledgedAt>=r.end || r.status==='stopped'?'done':'attention'),
         actionType:r.status==='done'?'review':'blocked',isManagedWorktree:managed(r.cwd),
         logs:[],recentTurns:[],prLinks:[],liveRun:cached,summary:cached.lastMessage||r.name};
       tasks.push(task);index.set(key,task);

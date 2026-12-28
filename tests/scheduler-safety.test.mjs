@@ -183,6 +183,41 @@ test('a damaged store.json is not restored over another writer',async t=>{
   assert.equal(store.loadStore().epics[0].name,'kept');
 });
 
+test('locks work on disks without hard links and still exclude, recover and finish older locks',async t=>{
+  const {linkSync}=fs;
+  fs.linkSync=()=>{throw Object.assign(new Error('no links'),{code:'ENOTSUP'});};
+  t.after(()=>{fs.linkSync=linkSync;});
+  const {s,make,dir}=setup(t);
+  s.open();await s.edit('create',null,job);
+  assert.equal(s.problem,null);
+  const next=make();next.open();
+  assert.equal(next.problem,'locked');
+  s.store.close();next.tick();
+  assert.deepEqual([next.problem,next.db.jobs.length],[null,1]);
+  const lock=path.join(dir,'x.lock'), pid=await other(t);
+  const hold=(owner,folder)=>{
+    if (folder) fs.mkdirSync(lock);
+    if (owner!==undefined) fs.writeFileSync(folder?path.join(lock,'owner'):lock,owner);
+  };
+  for (const folder of [true,false]) {
+    hold(JSON.stringify({pid,token}),folder);
+    assert.throws(()=>withFileLock(lock,()=>{}),/busy/);
+    fs.rmSync(lock,{recursive:true});
+    // Left by a process that is gone, or damaged by a power loss.
+    for (const owner of [JSON.stringify({pid:99999999,token}),'{"pid":','']) {
+      hold(owner,folder);
+      assert.equal(withFileLock(lock,()=>'ok'),'ok',owner);
+    }
+  }
+  // macOS keeps attributes in extra files on exFAT, so a folder without an owner may not be empty.
+  for (const extra of [false,true]) {
+    hold(undefined,true);
+    if (extra) fs.writeFileSync(path.join(lock,'._owner'),'x');
+    assert.equal(withFileLock(lock,()=>'ok'),'ok');
+  }
+  assert.deepEqual(fs.readdirSync(dir).filter(name=>name.startsWith('x.lock')),[]);
+});
+
 test('acknowledging a group and undoing it wait for another writer and keep its changes',async t=>{
   const root=temp(t);
   for (const d of ['src','public']) fs.cpSync(fileURLToPath(new URL('../'+d,import.meta.url)),path.join(root,d),{recursive:true});
@@ -244,6 +279,30 @@ test('a scheduled result shown without its transcript can be acknowledged as a r
   const key=show({}).reviewKey;
   assert.ok(key);
   assert.equal(show({'claude:1':{reviewAck:{key,batch:'b'}}}).status,'done');
+});
+
+test('how a run ended stays known after a restart, and its session can be continued',async t=>{
+  const {s,make,calls,tick,set}=setup(t);
+  s.open();await s.edit('create',null,job);
+  await tick(base+minute);
+  const id=s.db.runs[0].taskId;
+  assert.equal(s.ended(id),null);
+  assert.equal(s.protectedTask({id}),true);
+  set(base+2*minute);
+  calls[0].cb.onComplete({status:'error',error:'gone'});
+  assert.equal(s.db.runs[0].status,'unknown');
+  assert.deepEqual(s.ended(id),{status:'error',endedAt:base+2*minute,error:'gone'});
+  assert.equal(s.protectedTask({id}),false);
+  assert.equal(s.protectedTask({id},true),true);
+  s.store.close();
+  const next=make();next.open();
+  assert.deepEqual(next.ended(id),{status:'error',endedAt:base+2*minute,error:undefined});
+  next.control(next.db.runs[0].id,'check',{});
+  assert.equal(next.ended(id).status,'stopped');
+  Object.assign(next.db.runs[0],{checked:undefined,reason:'restart'});
+  assert.equal(next.ended(id).status,'unknown');
+  Object.assign(next.db.runs[0],{status:'stopped',reason:'timeout'});
+  assert.equal(next.ended(id).status,'stopped');
 });
 
 test('a waiting server takes over after the owner stops',async t=>{

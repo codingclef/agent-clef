@@ -207,7 +207,7 @@ test('a stream disconnect without a final event keeps a repository on hold',asyn
 test('losing the disk lock while waiting for approval stops only scheduled work',async t=>{
   const {s,calls,tick}=setup(t);
   await s.edit('create',null,job);await tick(base+60000);
-  fs.unlinkSync(s.store.lock);
+  fs.rmSync(s.store.lock,{recursive:true});
   calls[0].cb.onUpdate({approval:{token:'test'}});
   assert.equal(s.store.problem,'storage');
   assert.equal(s.db.runs[0].status,'unknown');

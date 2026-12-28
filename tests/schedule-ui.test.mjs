@@ -47,6 +47,24 @@ test('a new schedule offers the models and efforts of the installed CLI and send
   assert.deepEqual(page.$$('#schedule-models option').map(o => o.value), ['opus']);
 });
 
+test('the editor follows a language change made after the page was opened', async t => {
+  const page = await openEditor(t, { codex: list(model('a', ['low'])) });
+  const modes = () => page.$(field('mode')).options.map(o => o.textContent);
+  const before = modes();
+  await page.click('#schedules [data-action="cancel"]');
+  await page.click('#schedules [data-action="close"]');
+  for (const [lang, expected] of [['ja', ['読み取り専用', '専用 worktree で編集']], ['en', ['Read only', 'Edit in isolated worktree']]]) {
+    assert.notDeepEqual(before, expected);
+    await page.choose('#lang-select', lang);
+    await page.click('#btn-schedules');
+    await page.click('#schedules [data-action="new"]');
+    assert.deepEqual(modes(), expected);
+    assert.doesNotMatch(page.text('#schedules'), /[가-힣]/);
+    await page.click('#schedules [data-action="cancel"]');
+    await page.click('#schedules [data-action="close"]');
+  }
+});
+
 test('a saved model and effort survive a slow or failed list', async t => {
   let answer;
   const page = await openEditor(t, { codex: () => new Promise(resolve => { answer = resolve; }), jobs: [job] });
