@@ -192,6 +192,8 @@ test('a second server blocks removal of a readonly run under an alias or ancesto
     assert.equal(other.protectedTask({id:'old',cwd:dir},true),true);
   }
   assert.equal(other.protectedTask({id:'old',cwd:home+'-other'},true),false);
+  const letters=path.join(home,'CHILD'); // the same folder on a disk that ignores case
+  if (fs.existsSync(letters)) assert.equal(other.protectedTask({id:'old',cwd:letters},true),true);
   await other.close();
 });
 

@@ -4,10 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import {
+  ANTIGRAVITY_HOME,
   getGitInfo,
   normalizeTimestampMs,
   readHeadLines,
   cachedByFile,
+  cachedByDb,
   DAY_MS,
   describeQueryError,
   readTailRecords,
@@ -20,9 +22,6 @@ import {
   formatLogTime,
 } from './utils.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
-
-const ANTIGRAVITY_HOME =
-  process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
 
 const HOME_DIR = os.homedir();
 const ESCAPED_HOME = HOME_DIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -144,7 +143,7 @@ const lastSummaries = new Map(); // home folder -> titles and parents of its con
 function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
   const dbPath = path.join(homeDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return Promise.resolve({ map: {} });
-  return new Promise((resolve) => {
+  return cachedByDb(dbPath, [], () => new Promise((resolve) => {
     execFile(
       'python3',
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
@@ -161,7 +160,7 @@ function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
         }
       }
     );
-  });
+  }));
 }
 
 function workspaceFromUris(rawUris) {

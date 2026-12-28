@@ -14,26 +14,30 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, sourceStamp } from './adapters/index.mjs';
 import { DAY_MS } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
+  resolveFolder,
   getRunState,
   startFollowUp,
   startNewTask,
   stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
+  closePicker,
   getSystemMetrics,
   getTaskGitFileDiff,
   getTaskGitSummary,
   isAllowedLocalRequest,
   isManagedWorktree,
+  pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
+import { PollPace } from './poll-pace.mjs';
 import { modelCatalog } from './models.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
@@ -42,6 +46,8 @@ const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const UPLOADS_DIR = path.resolve(__dirname, '../data/uploads');
 const PORT = Number(process.env.PORT || 4173);
 const POLL_INTERVAL_MS = Number(process.env.AGENTCLEF_POLL_MS || 4000);
+// An interval the user chose is kept as it is. Otherwise nothing is collected for up to this long while idle.
+const IDLE_POLL_MS = process.env.AGENTCLEF_POLL_MS ? POLL_INTERVAL_MS : 30 * 1000;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -572,6 +578,9 @@ const server = http.createServer(async (req, res) => {
       res.write(`data: ${JSON.stringify(publicSnapshot(latestSnapshot))}\n\n`);
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
+      // A page that reconnects does not ask for the state first.
+      // One collection under way is enough: its result goes to every page.
+      if (!polling && Date.now() - latestSnapshot.updatedAt >= 4000) poll().catch(() => {});
       return;
     }
 
@@ -647,6 +656,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await modelCatalog.get(url.searchParams.get('agent'), { refresh: req.method === 'POST' }));
     }
 
+    if (req.method === 'POST' && pathname === '/api/pick-folder') {
+      return sendJson(res, 200, { path: await pickFolder() });
+    }
+
     if (req.method === 'POST' && pathname === '/api/uploads') {
       const body = await readJsonBody(req, 25 * 1024 * 1024);
       const saved = saveUploadedImage(body);
@@ -656,8 +669,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
       const agy = body.agent === 'Antigravity' ? await requireAgy() : undefined; // may wait, so before the check
-      if (typeof body.cwd==='string' && fs.existsSync(body.cwd) &&
-          scheduler.protectedTask({id:'',cwd:fs.realpathSync(body.cwd)})) return sendJson(res,409,{error:'예약 실행 중'});
+      const folder = resolveFolder(body.cwd, { exact: body.exactCwd === true }); // the one the task would run in
+      if (folder && scheduler.protectedTask({id:'',cwd:folder})) return sendJson(res,409,{error:'예약 실행 중'});
       const run = await startNewTask(body, {
         agy,
         onSessionBound: (realTaskId, record) => {
@@ -855,9 +868,32 @@ server.on('connection', (socket) => {
 
 await refreshState({ notifyTransitions: false });
 
-const pollTimer = setInterval(() => {
-  refreshState({ notifyTransitions: true }).catch(() => {});
-}, POLL_INTERVAL_MS);
+const pace = new PollPace({ base: POLL_INTERVAL_MS, idle: IDLE_POLL_MS });
+let polling = 0;
+// Reading the store also holds the schedules back at once when it cannot be read.
+const currentStamp = () => JSON.stringify(dashboardStore()) + sourceStamp(latestSnapshot.tasks);
+
+async function poll() {
+  polling++;
+  try {
+    // Taken first: what changes while collecting must count as a change at the next tick.
+    pace.started(currentStamp());
+    pace.finished(await refreshState({ notifyTransitions: true }));
+  } finally {
+    polling--;
+  }
+}
+
+async function tick() {
+  if (pace.isDue(latestSnapshot, currentStamp)) return poll();
+  if (!sseClients.size) return;
+  // Nothing to collect, but an open page shows the load of this Mac live.
+  const system = await getSystemMetrics();
+  latestSnapshot.system = system; // read again: a refresh may have replaced it meanwhile
+  broadcastSse(latestSnapshot);
+}
+
+const pollTimer = setInterval(() => tick().catch(() => {}), POLL_INTERVAL_MS);
 
 server.listen(PORT, '127.0.0.1', async () => {
   if (dashboardStore().settings.readOnly) console.warn('store.json 읽기 실패 · 읽기 전용 관제');
@@ -889,6 +925,7 @@ function closeServer() {
   }
   for (const socket of sockets) if (!answering.has(socket)) socket.destroy();
   modelCatalog.shutdown();
+  closePicker();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
 process.once('SIGTERM', closeServer);

@@ -22,7 +22,7 @@ import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
-const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+export const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const CLAUDE_SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
 // These tools always wait for the user, however quickly they were called.
 const CLAUDE_USER_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
@@ -92,7 +92,7 @@ export function extractClaudeUsage(obj) {
     total: n(u.input_tokens) + n(u.cache_creation_input_tokens) + cached + n(u.output_tokens) };
 }
 
-function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
+export function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
   if (depth > 3) return out;
   try {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

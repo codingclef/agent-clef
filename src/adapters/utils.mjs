@@ -1,5 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+
+export const ANTIGRAVITY_HOME = process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
 
 export function normalizeTimestampMs(val) {
   if (val == null) return 0;
@@ -62,6 +65,44 @@ export function cachedByFile(filePath, compute) {
     if (fileCache.size <= CACHE_SIZE || now - usedAt < CACHE_KEEP_MS) break;
     fileCache.delete(oldest);
   }
+  return value;
+}
+
+const dbCache = new Map(); // database path -> { key, value } of its last successful query
+// SQLite writes a commit to the file shortly before other processes can read it.
+const DB_SETTLE_MS = 2000;
+
+/** Changes with every write to a SQLite database, also one that is still only in its -wal file. */
+export function dbStamp(dbPath) {
+  let file = dbPath;
+  // Behind a symbolic link, SQLite keeps the -wal file next to the real one.
+  try { file = fs.realpathSync(dbPath); } catch { /* missing */ }
+  const stamps = [file, `${file}-wal`].map((name) => {
+    const stat = fs.statSync(name, { bigint: true, throwIfNoEntry: false });
+    // Readers may create an empty -wal file. It says as little as a missing one.
+    return stat?.size ? { key: [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'), at: Number(stat.ctimeMs) } : { key: '-', at: 0 };
+  });
+  return { key: stamps.map((s) => s.key).join('|'), at: Math.max(...stamps.map((s) => s.at)) };
+}
+
+/**
+ * Reuse the result of `query()` until the database or `args` change. `args` must hold everything
+ * else the result depends on. A result with `error` set is never kept, nor is one read while the
+ * database was changing or had only just changed: it may be older than the file it was read from.
+ * The result is shared between calls, so callers must not modify it.
+ */
+export async function cachedByDb(dbPath, args, query) {
+  const stamp = () => {
+    try { return dbStamp(dbPath); } catch { return null; }
+  };
+  const before = stamp();
+  const startedAt = Date.now();
+  const key = before && JSON.stringify([before.key, args]);
+  const hit = dbCache.get(dbPath);
+  if (key && hit?.key === key) return hit.value;
+  const value = await query();
+  const settled = before && startedAt - before.at >= DB_SETTLE_MS && stamp()?.key === before.key;
+  if (settled && !value.error) dbCache.set(dbPath, { key, value });
   return value;
 }
 
