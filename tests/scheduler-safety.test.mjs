@@ -281,6 +281,22 @@ test('a scheduled result shown without its transcript can be acknowledged as a r
   assert.equal(show({'claude:1':{reviewAck:{key,batch:'b'}}}).status,'done');
 });
 
+test('a schedule cut off by its own limits asks for a look, also without its transcript',()=>{
+  const now=Date.now();
+  const show=(reason,meta={})=>{
+    const run={id:'r',taskId:'claude:1',name:'Name',agent:'Claude',cwd:'/a',branch:'main',claimed:now-9,end:now,status:'stopped',reason};
+    const scheduler={db:{runs:[run]},results:new Map([['r',{status:'stopped',scheduleRunId:'r'}]])}, tasks=[];
+    attachScheduledTasks(scheduler,tasks,{taskMeta:{'claude:1':meta},settings:{}},()=>false);
+    const task=publicTask(tasks[0]);
+    return [task.status,task.actionType,task.scheduleReason];
+  };
+  for (const reason of ['timeout','expired']) {
+    assert.deepEqual(show(reason),['attention','blocked',reason]);
+    assert.equal(show(reason,{acknowledgedAt:now})[0],'done');
+  }
+  assert.deepEqual([show('user')[0],show('user')[2]],['done',null]);
+});
+
 test('how a run ended stays known after a restart, and its session can be continued',async t=>{
   const {s,make,calls,tick,set}=setup(t);
   s.open();await s.edit('create',null,job);
@@ -291,18 +307,20 @@ test('how a run ended stays known after a restart, and its session can be contin
   set(base+2*minute);
   calls[0].cb.onComplete({status:'error',error:'gone'});
   assert.equal(s.db.runs[0].status,'unknown');
-  assert.deepEqual(s.ended(id),{status:'error',endedAt:base+2*minute,error:'gone'});
+  assert.deepEqual(s.ended(id),{status:'error',endedAt:base+2*minute,error:'gone',cutOff:null});
   assert.equal(s.protectedTask({id}),false);
   assert.equal(s.protectedTask({id},true),true);
   s.store.close();
   const next=make();next.open();
-  assert.deepEqual(next.ended(id),{status:'error',endedAt:base+2*minute,error:undefined});
+  assert.deepEqual(next.ended(id),{status:'error',endedAt:base+2*minute,error:undefined,cutOff:null});
   next.control(next.db.runs[0].id,'check',{});
   assert.equal(next.ended(id).status,'stopped');
   Object.assign(next.db.runs[0],{checked:undefined,reason:'restart'});
   assert.equal(next.ended(id).status,'unknown');
   Object.assign(next.db.runs[0],{status:'stopped',reason:'timeout'});
-  assert.equal(next.ended(id).status,'stopped');
+  assert.deepEqual([next.ended(id).status,next.ended(id).cutOff],['stopped','timeout']);
+  next.db.runs[0].reason='user';
+  assert.equal(next.ended(id).cutOff,null);
 });
 
 test('a waiting server takes over after the owner stops',async t=>{
@@ -438,6 +456,9 @@ require('readline').createInterface({input:process.stdin}).on('line',l=>{const m
     out({type:'result',subtype:'success',is_error:false,result:'ok',session_id});}
 });`;
 test('the server guards schedule requests and scheduled approvals',{skip:process.platform!=='darwin'},async t=>{
+  // Registered before the folder's own cleanup: a running server would write into it meanwhile.
+  let server;
+  t.after(()=>server && stop());
   const home=temp(t), app=path.join(home,'app'), bin=path.join(home,'bin'), repo=path.join(home,'repo');
   for (const d of ['src','public']) fs.cpSync(fileURLToPath(new URL('../'+d,import.meta.url)),path.join(app,d),{recursive:true});
   fs.writeFileSync(path.join(app,'package.json'),'{"type":"module"}');
@@ -450,7 +471,6 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));
   const {port}=probe.address();
   await new Promise(resolve=>probe.close(resolve));
-  let server;
   const stop=()=>new Promise(resolve=>{if(server.exitCode!==null)return resolve();server.once('close',resolve);server.kill();});
   const start=()=>new Promise((resolve,reject)=>{
     const env={...process.env,HOME:home,PORT:String(port),PATH:bin+path.delimiter+process.env.PATH};
@@ -459,7 +479,6 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
     server.stdout.on('data',b=>{if(String(b).includes('running at'))resolve();});
     server.once('close',()=>reject(new Error('server closed')));
   });
-  t.after(()=>stop());
   const call=(method,url,body,headers={})=>new Promise((resolve,reject)=>{
     const req=http.request({host:'127.0.0.1',port,method,path:url,headers:{host:'localhost:'+port,
       ...(method==='GET'?{}:{origin:'http://localhost:'+port,'content-type':'application/json'}),...headers}},res=>{

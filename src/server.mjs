@@ -244,16 +244,16 @@ async function refreshState({ notifyTransitions = false } = {}) {
     } else if (run.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };
     } else if (!next.statusOverride && next.updatedAt <= run.endedAt + 1000
-        && (run.status === 'error' || next.status === 'running') && !(run.status === 'unknown' && next.cli)) {
+        && (run.status === 'error' || run.cutOff || next.status === 'running') && !(run.status === 'unknown' && next.cli)) {
       if (next.acknowledgedAt >= run.endedAt) {
         // The transcript still looks unfinished, but the user has already seen how the run ended.
         if (next.status === 'running') next = { ...next, status: 'done', statusBasis: null };
       } else {
-        const failed = run.status === 'error' || run.status === 'unknown';
+        const failed = run.status === 'error' || run.status === 'unknown' || run.cutOff;
         // Acknowledging the card stores this time, so it has to cover the end of the run.
-        next = { ...next, status: run.status === 'stopped' ? 'done' : 'attention', statusBasis: null,
+        next = { ...next, status: run.status === 'stopped' && !run.cutOff ? 'done' : 'attention', statusBasis: null,
           updatedAt: Math.max(next.updatedAt, run.endedAt),
-          actionType: failed ? 'blocked' : 'review', actionHighlight: run.error || run.lastMessage };
+          actionType: failed ? 'blocked' : 'review', scheduleReason: run.cutOff, actionHighlight: run.error || run.lastMessage };
       }
     }
     return {

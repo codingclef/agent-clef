@@ -370,6 +370,8 @@ test('a scheduled session that was cut off leaves "running" and keeps what the u
   add('checked', { status: 'unknown', reason: 'disconnected', checked: end });
   add('stopped', { status: 'stopped', reason: 'user' });
   add('timeout', { status: 'stopped', reason: 'timeout' });
+  add('expired', { status: 'stopped', reason: 'expired' });
+  add('resumed', { status: 'stopped', reason: 'timeout' }, end + 5000);
   add('done', { status: 'done' });
   add('chosen', { status: 'failed', reason: 'failed' });
   add('continued', { status: 'failed', reason: 'failed' }, end + 5000);
@@ -405,18 +407,23 @@ c.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, String(Math.fl
     restarted: ['attention', 'blocked', false],
     checked: ['done', null, false],
     stopped: ['done', null, false],
-    timeout: ['done', null, false],
+    timeout: ['attention', 'blocked', false],
+    expired: ['attention', 'blocked', false],
+    resumed: ['running', null, true],
     done: ['attention', 'review', false],
     chosen: ['waiting', null, false],
     continued: ['running', null, true],
     open: ['running', null, true],
     cut: ['attention', 'blocked', false],
   });
+  // The card says why its schedule was cut off. A stop by the user needs no explanation.
+  assert.deepEqual(['timeout', 'expired', 'stopped', 'failed', 'resumed'].map(id => shown[id].scheduleReason ?? null),
+    ['timeout', 'expired', null, null, null]);
   assert.ok(shown.done.reviewKey);
   assert.equal(shown.failed.reviewKey, undefined);
   assert.doesNotMatch(JSON.stringify(shown.failed), /PRIVATE/);
   // The card stays acknowledged although the transcript still looks unfinished.
-  for (const id of ['failed', 'restarted']) {
+  for (const id of ['failed', 'restarted', 'timeout', 'expired']) {
     await call('PATCH', 'tasks/' + encodeURIComponent('claude:' + id), { acknowledgedAt: shown[id].updatedAt, statusOverride: null });
     assert.equal((await cards())[id].status, 'done', id);
   }
