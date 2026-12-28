@@ -252,10 +252,9 @@ function populateAgentModelControls({
   const used = compact ? state.drawerUsed : {};
   // Transcripts hold full IDs, the list mostly aliases.
   if (used.recorded && !typing && prevModel === used.model) prevModel = findListedModel(models, prevModel)?.value || prevModel;
-  // Until the list arrives we cannot say the earlier model is missing from it.
-  if (status === 'loading' && prevModel && !typing && !models.some((m) => m.value === prevModel)) {
-    models.push({ value: prevModel, label: prevModel });
-  }
+  // Without a current list we cannot say an earlier model is missing from it.
+  const unlisted = [status === 'loading' && !typing && prevModel, status !== 'ok' && used.model];
+  for (const id of unlisted) if (id && !findListedModel(models, id)) models.push({ value: id, label: id });
 
   const kept = used.model && findListedModel(models, used.model);
   const prefix = compact ? `${t('model_short_prefix')}: ` : '';

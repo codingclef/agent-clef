@@ -18,7 +18,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
-import { isSafeModelId } from '../models.mjs';
+import { isEffort, isSafeModelId } from '../models.mjs';
 import {
   answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
   judgeApprovals, mayStillAsk, nextTurn, noteWaits,
@@ -212,7 +212,7 @@ function noteSettings(last, settings) {
   if (isSafeModelId(settings.model)) {
     const effort = settings.effort ?? settings.reasoning_effort;
     last.model = settings.model;
-    last.reasoningEffort = typeof effort === 'string' ? effort : '';
+    last.reasoningEffort = isEffort(effort) ? effort : '';
   }
   // Wider sandboxes depend on folders and reviewers that a follow-up cannot repeat exactly, so they are not named.
   if (settings.sandbox_policy || settings.permission_profile) last.permissionMode = isReadOnly(settings) ? 'readonly' : '';

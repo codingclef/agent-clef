@@ -17,7 +17,7 @@ import {
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
-import { isSafeModelId } from '../models.mjs';
+import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
@@ -134,7 +134,7 @@ function withPlanText(content) {
     ? [block, { type: 'text', text: block.input.plan, isPlan: true }] : [block]));
 }
 
-function parseClaudeTranscript(filePath) {
+function parseClaudeTranscript(filePath, { worker = false } = {}) {
   const headLines = readHeadLines(filePath, 65536, 50);
   // Older versions wrote subagent turns into the parent transcript; look past them.
   const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj), want: 25 });
@@ -354,7 +354,8 @@ function parseClaudeTranscript(filePath) {
   return { cwd, gitBranch, parentId, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
-    lastUserPrompt, lastToolName, lastToolDetail, progress, lastSettings: readSettings(filePath, tail) };
+    lastUserPrompt, lastToolName, lastToolDetail, progress,
+    lastSettings: worker ? null : readSettings(filePath, tail) };
 }
 
 // The dashboard's names for the modes it can continue. Modes it does not offer stay unnamed.
@@ -383,7 +384,7 @@ function noteSettings(settings, obj, planExits) {
     // The CLI writes its own notices under the model name <synthetic>.
     if (isSafeModelId(obj.message?.model)) {
       settings.model = obj.message.model;
-      settings.reasoningEffort = typeof obj.effort === 'string' ? obj.effort : '';
+      settings.reasoningEffort = isEffort(obj.effort) ? obj.effort : '';
     }
     for (const block of content) if (block?.type === 'tool_use' && block.name === 'ExitPlanMode') planExits.add(block.id);
     return;
@@ -506,7 +507,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       }
       const files = found.filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
       for (const child of files) {
-        const detail = cachedByFile(child.path, parseClaudeTranscript);
+        const detail = cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true }));
         const childAge = now - child.mtimeMs;
         const phase = classifyClaude(detail, childAge, null, null);
         // A parent may finish before its background work. Only discount an

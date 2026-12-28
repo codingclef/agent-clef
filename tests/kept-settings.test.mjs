@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fetchClaudeTasks } from '../src/adapters/claude.mjs';
 import { extractCodexRolloutSummary } from '../src/adapters/codex.mjs';
-import { startFollowUp } from '../src/runner.mjs';
+import { shutdown, startFollowUp } from '../src/runner.mjs';
 import { openPage as open } from './helpers/page.mjs';
 
 function write(t, name, records) {
@@ -56,11 +56,22 @@ test('Claude: an approved plan is no longer read-only, a declined one is', async
   assert.equal((await claude(t, user('a', { permissionMode: 'plan' }), exit, answer(true))).permissionMode, 'readonly');
 });
 
+test('an effort that no CLI would accept is not continued, nor one from another model', async (t) => {
+  for (const effort of ['Very High!', 'A B', 7, null]) {
+    assert.deepEqual(await claude(t, user('a'), reply('claude-opus-5-6', effort)), settings('claude-opus-5-6', '', ''));
+    assert.deepEqual(codex(t, turn('gpt-6', effort, 'read-only')), settings('gpt-6', '', 'readonly'));
+  }
+  assert.deepEqual(await claude(t, reply('claude-opus-5-6', 'max'), reply('claude-haiku-4-5', undefined)), settings('claude-haiku-4-5', '', ''));
+  assert.deepEqual(codex(t, turn('gpt-5', 'max', 'read-only'), turn('gpt-6', null, 'read-only')), settings('gpt-6', '', 'readonly'));
+});
+
 const LONG = 'x'.repeat(60_000);
 test('settings from before a very long turn are still found', async (t) => {
   const work = Array.from({ length: 40 }, () => reply('claude-opus-5-6', 'high',
     { message: { ...reply('claude-opus-5-6').message, content: [{ type: 'text', text: LONG }] } }));
   assert.deepEqual(await claude(t, user('a', { permissionMode: 'plan' }), ...work), settings('claude-opus-5-6', 'high', 'readonly'));
+  const worker = user('x', { isSidechain: true, permissionMode: 'auto' });
+  assert.equal((await claude(t, user('a', { permissionMode: 'plan' }), worker, ...work, worker)).permissionMode, 'readonly');
   const said = Array.from({ length: 40 }, () => ({ type: 'event_msg', payload: { type: 'agent_message', message: LONG } }));
   assert.deepEqual(codex(t, turn('gpt-6', 'xhigh', 'read-only'), ...said, { type: 'event_msg', payload: { type: 'task_complete' } }),
     settings('gpt-6', 'xhigh', 'readonly'));
@@ -86,6 +97,7 @@ test('Codex: settings changed after the last turn count', (t) => {
     applied({ model: 'gpt-6', reasoning_effort: 'xhigh', permission_profile }));
   assert.deepEqual(after(profile('read')), settings('gpt-6', 'xhigh', 'readonly'));
   assert.deepEqual(after(profile('read', 'write')), settings('gpt-6', 'xhigh', ''));
+  assert.deepEqual(after(profile()), settings('gpt-6', 'xhigh', ''), 'an empty profile says nothing');
   assert.deepEqual(after({ type: 'disabled' }), settings('gpt-6', 'xhigh', ''));
 });
 
@@ -93,6 +105,38 @@ test('auto is a Claude permission; nothing here accepts a mode that skips approv
   const send = (agent, permissionMode) => () => startFollowUp({ id: `${agent}:x`, rawId: 'x', agent, cwd: os.tmpdir() }, 'go', { permissionMode });
   for (const args of [['Codex', 'auto'], ['Claude', 'bypassPermissions'], ['Codex', 'danger-full-access']]) {
     assert.throws(send(...args), { statusCode: 400 }, args.join());
+  }
+});
+
+test('a resident process and a one-shot run get the same chosen options', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir } = write(t, 'package.json', [{ type: 'commonjs' }]);
+  const log = path.join(dir, 'calls.log');
+  fs.writeFileSync(path.join(dir, 'claude'), `#!${process.execPath}
+const args = process.argv.slice(2), print = (o) => console.log(JSON.stringify(o));
+if (args.includes('--help')) { console.log('--input-format --permission-prompt-tool'); process.exit(); }
+require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+const done = () => print({ type: 'result', session_id: args[args.indexOf('--resume') + 1], result: 'ok' });
+if (!args.includes('--input-format')) { process.stdin.resume().on('end', done); return; }
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') print({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
+  if (msg.type === 'user') done();
+});`, { mode: 0o755 });
+  const before = process.env.PATH;
+  process.env.PATH = dir + path.delimiter + before;
+  t.after(async () => { process.env.PATH = before; await shutdown(); });
+  let n = 0;
+  for (const owned of [true, false]) {
+    for (const [permissionMode, flag] of [['default', null], ['auto', 'auto'], ['readonly', 'plan'], ['workspace_auto', 'acceptEdits']]) {
+      const rawId = `s${++n}`;
+      const run = await new Promise((onComplete) => startFollowUp({ id: `claude:${rawId}`, rawId, agent: 'Claude', cwd: dir }, 'go',
+        { owned, permissionMode, model: 'opus', reasoningEffort: 'high', onComplete }));
+      assert.equal(run.status, 'done', run.error);
+      const args = JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1));
+      const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
+      assert.equal(args.includes('--input-format'), owned);
+      assert.deepEqual(['--resume', '--model', '--effort', '--permission-mode'].map(value), [rawId, 'opus', 'high', flag]);
+    }
   }
 });
 
@@ -202,6 +246,36 @@ test('a late list turns the recorded ID into its entry but keeps what the user p
     assert.deepEqual(chosen(page), [pick || 'opus', 'high', 'default']);
     assert.equal(labels(page)[0], pick ? '모델: Sonnet 9' : '모델: Opus 9 (계속)');
   }
+});
+
+test('without a list the recorded model stays marked and selectable, and a retry finds its entry', async (t) => {
+  const page = await openPage(t, [used('claude:a', 'claude-opus-9', 'high', '')], new Error('down'));
+  await page.click(card('claude:a'));
+  assert.deepEqual(labels(page).slice(0, 2), ['모델: claude-opus-9 (계속)', '추론: High (계속)']);
+  await page.choose('#drawer-model', 'sonnet');
+  await page.choose('#lang-select', 'ko');
+  assert.equal(page.$('#drawer-model').value, 'sonnet');
+  await page.choose('#drawer-model', 'claude-opus-9');
+  page.routes['POST /api/models?agent=Claude'] = LIST;
+  await page.click('#drawer-model-note button');
+  assert.equal(labels(page)[0], '모델: Opus 9 (계속)');
+});
+
+test('nothing of the last task reaches one without a record, or the new task form', async (t) => {
+  const page = await openPage(t, [used('claude:a', 'claude-opus-9', 'high', 'auto'), task('claude:none')]);
+  await page.click(card('claude:a'));
+  await page.click('#btn-close-drawer');
+  await page.click('#btn-new-task');
+  await page.click('[data-new-agent="Claude"]');
+  for (const s of ['#new-task-model', '#new-task-effort']) {
+    assert.ok(page.$(s).options.length > 2);
+    assert.ok(page.$(s).options.every((o) => !o.textContent.includes('계속')), s);
+  }
+  await page.click('#btn-close-new-task');
+  await page.click(card('claude:none'));
+  assert.deepEqual(chosen(page), ['', '', 'default']);
+  assert.deepEqual(modes(page), ['default', 'workspace_auto', 'readonly']);
+  assert.equal(page.isVisible(NOTE), false);
 });
 
 test('live updates and a language change keep the choices; another task starts from its own', async (t) => {
