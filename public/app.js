@@ -1958,6 +1958,33 @@ if (savedTheme) {
   document.documentElement.setAttribute('data-theme', savedTheme);
 }
 
+// A new session got its real ID: what was typed under the temporary one goes along.
+function carryPendingNotes() {
+  for (const { id, liveRun } of state.tasks) {
+    const entry = liveRun?.temporaryId !== id && pendingNotes.get(liveRun?.temporaryId);
+    if (!entry) continue;
+    pendingNotes.delete(entry.taskId);
+    entry.taskId = id;
+    pendingNotes.set(id, entry);
+  }
+}
+
+// Shows the latest server state in the open details, under the real ID once the session has one.
+function refreshDrawer() {
+  if (state.selectedTaskId) {
+    const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
+    if (bound && bound.id !== state.selectedTaskId) {
+      state.selectedTaskId = bound.id;
+      loadDrawerGitSummary(bound.id);
+    }
+    const current = state.tasks.find((t) => t.id === state.selectedTaskId);
+    if (current) {
+      renderDrawerIdentity(current);
+      renderDrawerDynamic(current);
+    }
+  }
+}
+
 // Live SSE connection
 function connectStream() {
   const es = new EventSource('/api/stream');
@@ -1965,27 +1992,9 @@ function connectStream() {
     let snap;
     try { snap = JSON.parse(event.data); } catch { return; } // the next update is complete again
     applySnapshot(snap);
-    // A new session got its real ID: what was typed under the temporary one goes along.
-    for (const { id, liveRun } of state.tasks) {
-      const entry = liveRun?.temporaryId !== id && pendingNotes.get(liveRun?.temporaryId);
-      if (!entry) continue;
-      pendingNotes.delete(entry.taskId);
-      entry.taskId = id;
-      pendingNotes.set(id, entry);
-    }
+    carryPendingNotes();
     renderBoard();
-    if (state.selectedTaskId) {
-      const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
-      if (bound && bound.id !== state.selectedTaskId) {
-        state.selectedTaskId = bound.id;
-        loadDrawerGitSummary(bound.id);
-      }
-      const current = state.tasks.find((t) => t.id === state.selectedTaskId);
-      if (current) {
-        renderDrawerIdentity(current);
-        renderDrawerDynamic(current);
-      }
-    }
+    refreshDrawer();
   };
   es.onerror = () => {
     es.close();
