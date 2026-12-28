@@ -1,4 +1,4 @@
-// Every text exists in the three languages, and no Korean is written straight into app.js.
+// Every text exists in the three languages, and no Korean is written straight into the page scripts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,6 +7,10 @@ import { openPage } from './helpers/page.mjs';
 
 const read = (file) => fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const HANGUL = /[가-힣]/;
+// app.js and everything split out of it. schedule-ui.js keeps its three languages side by side.
+const parts = new URL('../public/app/', import.meta.url);
+const scripts = ['public/app.js', ...(fs.existsSync(parts) ? fs.readdirSync(parts).map((name) => `public/app/${name}`) : [])];
+const app = scripts.map(read).join('\n');
 const window = {};
 vm.runInNewContext(read('public/i18n.js'), { window });
 const { ko, ja, en } = window.AGENTCLEF_I18N;
@@ -30,14 +34,13 @@ test('every text has a Japanese and an English version with the same placeholder
 });
 
 test('texts used by the page exist', () => {
-  const app = read('public/app.js');
   const used = [...app.matchAll(/\bt\('(\w+)'(?!\s*\+)/g), ...read('public/index.html').matchAll(/data-i18n(?:-\w+)?="(\w+)"/g)];
   assert.ok(used.length > 100);
   for (const [, key] of used) assert.ok(key in ko, key);
 });
 
-test('app.js shows no Korean of its own', () => {
-  const lines = read('public/app.js').split('\n').filter((line) => HANGUL.test(line.replace(/\/\/.*/, '')));
+test('the page scripts show no Korean of their own', () => {
+  const lines = app.split('\n').filter((line) => HANGUL.test(line.replace(/\/\/.*/, '')));
   // Elapsed time in Korean, and two checks of what the server wrote.
   const known = /formatElapsed|\$\{(sec|min|hr)\}|startsWith\('실행 승인 대기 중'\)|original\?\.includes/;
   assert.deepEqual(lines.filter((line) => !known.test(line)), []);
