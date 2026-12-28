@@ -13,13 +13,15 @@ import {
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks } from './adapters/index.mjs';
+import { DAY_MS } from './adapters/utils.mjs';
+import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript,
+  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -75,6 +77,12 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
   const ev = String(event || '').toLowerCase();
   const now = Date.now();
 
+  // Claude repeats an open request as a notification a few seconds later. That is not a new one.
+  const open = hookSignals.get(taskId);
+  if (ev === 'notification' && open?.acknowledged && now - open.receivedAt < 60 * 1000) {
+    return { taskId, signal: open };
+  }
+
   if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approve|허용|승인/i.test(message))) {
     const signal = {
       status: 'attention',
@@ -104,6 +112,28 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
   }
 
   return null;
+}
+
+// The newest report wins: a hook fires at once, while the CLI state is polled and also shows
+// when an approval was answered. The transcript stays silent until the tool has finished.
+function isHookCurrent(hook, task, liveRun) {
+  if (!hook || (task.updatedAt || 0) > hook.receivedAt + 3000) return false;
+  if (task.cli && task.cli.checkedAt > hook.receivedAt + 3000) return false;
+  // Our own run answers for itself: its approvals arrive directly, and its end settles them.
+  if (liveRun?.endedAt >= hook.receivedAt || (liveRun?.status === 'running' && hasResident(task.id))) return false;
+  const age = Date.now() - hook.receivedAt;
+  // The CLI no longer lists a session it knew: it was closed. One it never listed may just be unlisted.
+  if (task.cliAbsent?.closed && task.cliAbsent.checkedAt > hook.receivedAt + 3000) return false;
+  const lifetime = hook.status === 'attention' && !task.cliAbsent ? DAY_MS : 10 * 60 * 1000;
+  return age < lifetime;
+}
+
+// Is another program (a terminal or a desktop app) in the middle of a turn in this session?
+function isActiveElsewhere(task, liveRun) {
+  if (!task.turnActive || liveRun?.status === 'running') return false;
+  if (task.cli) return !ownsProcesses(task.id, task.cli.pids);
+  // A stopped dashboard run can leave an unfinished turn behind in the transcript.
+  return !(liveRun?.endedAt && task.updatedAt <= liveRun.endedAt + 1000);
 }
 
 function collectKnownRepos(tasks) {
@@ -148,12 +178,19 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const liveRun = getRunState(task.id);
     const hook = hookSignals.get(task.id);
     let next = task;
+    const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, liveRun);
+    const asks = hookIsCurrent && hook.status === 'attention' && !hook.acknowledged && !task.statusOverride;
 
-    // Apply fresh hook signal until the transcript updates noticeably after the hook
-    if (hook && Date.now() - hook.receivedAt < 10 * 60 * 1000 && (task.updatedAt || 0) <= hook.receivedAt + 3000) {
+    if (hookIsCurrent && task.statusOverride) {
+      next = { ...next, turnActive: true }; // the user has decided what this card says
+    } else if (hookIsCurrent && hook.acknowledged) {
+      next = { ...next, status: 'done', statusBasis: null, turnActive: true };
+    } else if (hookIsCurrent) {
       next = {
         ...next,
         status: hook.status || next.status,
+        statusBasis: hook.status === 'attention' ? null : next.statusBasis,
+        turnActive: true,
         actionType: hook.actionType ?? next.actionType,
         actionHighlight: hook.actionHighlight || next.actionHighlight,
       };
@@ -161,22 +198,24 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
+    const externalActive = isActiveElsewhere(next, liveRun);
     if (!liveRun) {
-      return { ...next, isManagedWorktree: isManagedWorktree(next.cwd) };
+      return { ...next, externalActive, isManagedWorktree: isManagedWorktree(next.cwd) };
     }
     if (liveRun.approval) {
       next = { ...next, status: 'attention', actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + liveRun.approval.detail.slice(0, 120) };
-    } else if (liveRun.status === 'running' && hook?.status !== 'attention') {
-      next = { ...next, status: 'running' };
+    } else if (liveRun.status === 'running' && !asks) {
+      next = { ...next, status: 'running', statusBasis: null };
     } else if (!next.statusOverride && !(next.acknowledgedAt >= liveRun.endedAt)
         && next.updatedAt <= liveRun.endedAt + 1000 && (liveRun.status === 'error' || next.status === 'running')) {
       const failed = liveRun.status === 'error';
-      next = { ...next, status: liveRun.status === 'stopped' ? 'done' : 'attention',
+      next = { ...next, status: liveRun.status === 'stopped' ? 'done' : 'attention', statusBasis: null,
         actionType: failed ? 'blocked' : 'review', actionHighlight: liveRun.error || liveRun.lastMessage };
     }
     return {
       ...next,
+      externalActive,
       isManagedWorktree: isManagedWorktree(next.cwd),
       liveRun,
     };
@@ -194,12 +233,14 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const tasks = [...pendingNew, ...mergedCollected];
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
+  // An unreadable transcript is shown on its card, but it is not a known request to the user.
+  const alertKey = (task) => (task.actionType === 'unreadable' && task.status === 'attention' ? 'unreadable' : task.status);
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
       if (task.archived) continue;
       const prev = prevStatuses.get(task.id);
-      if (prev && prev !== task.status) {
-        if (task.status === 'attention') {
+      if (prev && prev !== alertKey(task)) {
+        if (alertKey(task) === 'attention') {
           const isError = task.actionType === 'blocked';
           sendMacNotification({
             title: isError
@@ -214,8 +255,10 @@ async function refreshState({ notifyTransitions = false } = {}) {
   }
 
   for (const task of tasks) {
-    if (notifyTransitions || task.status !== 'attention' || !prevStatuses.has(task.id)) {
-      prevStatuses.set(task.id, task.status);
+    if (notifyTransitions || alertKey(task) !== 'attention' || !prevStatuses.has(task.id)) {
+      // A card that is unreadable for a moment and then asks again is not a new request.
+      if (alertKey(task) === 'unreadable' && prevStatuses.get(task.id) === 'attention') continue;
+      prevStatuses.set(task.id, alertKey(task));
     }
   }
 
@@ -257,20 +300,27 @@ function sendJson(res, status, data) {
 
 function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    let chunks = [];
+    let size = 0;
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > maxBytes) {
+      size += chunk.length;
+      if (size <= maxBytes) {
+        chunks.push(chunk);
+      } else {
+        chunks = [];
         const err = new Error('요청 크기가 너무 큽니다.');
         err.statusCode = 413;
         reject(err);
       }
     });
     req.on('end', () => {
+      // Decode once: a multi-byte character can be split across chunks.
+      const body = Buffer.concat(chunks).toString('utf8');
       if (!body.trim()) return resolve({});
       try {
         resolve(JSON.parse(body));
       } catch (e) {
+        e.statusCode = 400;
         reject(e);
       }
     });
@@ -363,7 +413,7 @@ async function openTaskTarget(task, target) {
 function serveStatic(req, res, pathname) {
   const safePath = pathname === '/' ? '/index.html' : pathname;
   const filePath = path.resolve(PUBLIC_DIR, `.${safePath}`);
-  if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath)) {
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;
@@ -373,13 +423,22 @@ function serveStatic(req, res, pathname) {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
     'Cache-Control': 'no-store',
   });
-  fs.createReadStream(filePath).pipe(res);
+  fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+}
+
+function parseRequestUrl(raw) {
+  // Prefixing the origin keeps "//host" a path instead of a new authority.
+  if (!raw?.startsWith('/')) return null;
+  try {
+    const url = new URL(`http://localhost:${PORT}${raw}`);
+    decodeURIComponent(url.pathname);
+    return url;
+  } catch {
+    return null;
+  }
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://localhost:${PORT}`);
-  const pathname = url.pathname;
-
   if (
     !isAllowedLocalRequest({
       method: req.method,
@@ -390,6 +449,10 @@ const server = http.createServer(async (req, res) => {
   ) {
     return sendJson(res, 403, { error: 'Forbidden: cross-origin local request blocked' });
   }
+
+  const url = parseRequestUrl(req.url);
+  if (!url) return sendJson(res, 400, { error: 'Bad Request' });
+  const pathname = url.pathname;
 
   try {
     if (req.method === 'GET' && pathname === '/api/state') {
@@ -504,9 +567,19 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/prompt'.length)
       );
-      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+
+      if (!body.force && getRunState(task.id)?.status !== 'running') {
+        // Decide on the state right now, not on a snapshot that may be several seconds old.
+        if (task.agent === 'Claude') await claudeAgents({ fresh: true });
+        const snapshot = await refreshState({ notifyTransitions: false });
+        task = snapshot.tasks.find((t) => t.id === taskId) || task;
+        if (task.externalActive) {
+          return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
+        }
+      }
 
       if (getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
       const run = startFollowUp(task, body.prompt, {
@@ -568,6 +641,13 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length));
       const body = await readJsonBody(req);
       const meta = updateTaskMeta(taskId, body);
+      const hook = hookSignals.get(taskId);
+      if (hook && 'acknowledgedAt' in body) {
+        // Undo sends back the previous value, which may be an acknowledgement of an earlier turn.
+        const current = latestSnapshot.tasks.find((t) => t.id === taskId);
+        hook.acknowledged = hook.status === 'attention' && meta.acknowledgedAt != null
+          && meta.acknowledgedAt >= (current?.updatedAt || 0);
+      }
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, { meta });
     }
@@ -594,6 +674,7 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 405, { error: 'Method Not Allowed' });
   } catch (err) {
+    if (res.headersSent) return res.destroy();
     sendJson(res, err.statusCode || 500, {
       error: err.message || 'Internal Server Error',
       needsForce: Boolean(err.needsForce),

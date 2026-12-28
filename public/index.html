@@ -99,6 +99,8 @@
       </div>
     </section>
 
+    <div id="source-banner" class="source-banner hidden" role="status"></div>
+
     <div id="setup-banner" class="setup-banner hidden">
       <span id="setup-banner-text"></span>
       <div class="setup-banner-actions">
@@ -171,7 +173,7 @@
           <div id="drawer-updated" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
-          <div class="meta-label" data-i18n="meta_tokens">토큰 사용량</div>
+          <div class="meta-label" data-i18n="meta_tokens">누적 토큰</div>
           <div id="drawer-tokens" class="meta-value mono">-</div>
         </div>
         <div class="meta-box">
@@ -279,6 +281,14 @@
             </select>
           </div>
           <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="모델 ID 직접 입력 (예: gpt-5.4, claude-sonnet-4-6)" />
+          <div id="drawer-external" class="external-box hidden" role="alert">
+            <strong data-i18n="external_title">⚠️ 다른 곳에서 실행 중인 세션입니다</strong>
+            <div data-i18n="external_desc">지금 보내면 두 프로세스가 같은 세션에 동시에 기록합니다. 터미널이나 앱의 작업이 끝난 뒤 보내는 것이 안전합니다.</div>
+            <div class="external-actions">
+              <button type="button" id="btn-external-cancel" class="btn btn-ghost btn-sm" data-i18n="btn_cancel">취소</button>
+              <button type="button" id="btn-external-send" class="btn btn-danger btn-sm" data-i18n="btn_send_anyway">그래도 전송</button>
+            </div>
+          </div>
           <div class="prompt-actions">
             <div class="prompt-tools">
               <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n="btn_attach_image_short">📎 이미지</button>
