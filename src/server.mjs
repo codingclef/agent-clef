@@ -31,6 +31,7 @@ import {
   isManagedWorktree,
   removeManagedWorktree,
 } from './system.mjs';
+import { modelCatalog } from './models.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -534,6 +535,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, applied });
     }
 
+    // POST skips the cache, so it stays behind the Origin check.
+    if ((req.method === 'GET' || req.method === 'POST') && pathname === '/api/models') {
+      return sendJson(res, 200, await modelCatalog.get(url.searchParams.get('agent'), { refresh: req.method === 'POST' }));
+    }
+
     if (req.method === 'POST' && pathname === '/api/uploads') {
       const body = await readJsonBody(req, 25 * 1024 * 1024);
       const saved = saveUploadedImage(body);
@@ -700,6 +706,7 @@ function closeServer() {
   clearInterval(pollTimer);
   server.close();
   for (const client of sseClients) client.end();
+  modelCatalog.shutdown();
   shutdown().catch(console.error);
 }
 process.once('SIGTERM', closeServer);

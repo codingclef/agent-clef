@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { isSafeModelId, modelCatalog } from './models.mjs';
 import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
@@ -573,13 +574,10 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
   });
 }
 
-const CODEX_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh']);
-const CLAUDE_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-
 export function sanitizeModelOption(model) {
   const clean = String(model || '').trim();
   if (!clean) return '';
-  if (clean.length > 100 || !/^[a-zA-Z0-9._:@/-]+$/.test(clean) || clean.startsWith('-')) {
+  if (!isSafeModelId(clean)) {
     const err = new Error('유효한 모델 이름을 입력해 주세요. (영문, 숫자, ., _, :, /, - 만 허용)');
     err.statusCode = 400;
     throw err;
@@ -587,28 +585,20 @@ export function sanitizeModelOption(model) {
   return clean;
 }
 
-export function sanitizeReasoningEffort(agent, effort) {
-  const clean = String(effort || '').trim().toLowerCase();
-  if (!clean) return '';
-  const allowed = agent === 'Codex' ? CODEX_EFFORT_LEVELS : CLAUDE_EFFORT_LEVELS;
-  if (!allowed.has(clean)) {
-    const err = new Error(`${agent}에서 지원하지 않는 추론 레벨입니다: ${clean}`);
-    err.statusCode = 400;
-    throw err;
-  }
-  return clean;
+export function sanitizeReasoningEffort(agent, effort, model = '') {
+  return modelCatalog.checkEffort(agent, effort, model);
 }
 
-export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '' } = {}) {
+export function buildModelAndReasoningArgs(agent, { model = '', reasoningEffort = '', permissionMode = 'default' } = {}) {
   const cleanModel = sanitizeModelOption(model);
-  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort);
+  const cleanEffort = sanitizeReasoningEffort(agent, reasoningEffort, cleanModel);
   const args = [];
 
   if (agent === 'Codex') {
     if (cleanModel) args.push('-m', cleanModel);
     if (cleanEffort) args.push('-c', `model_reasoning_effort="${cleanEffort}"`);
   } else if (agent === 'Claude') {
-    if (cleanModel) args.push('--model', cleanModel);
+    if (cleanModel) args.push('--model', modelCatalog.resolveModel(agent, cleanModel, permissionMode));
     if (cleanEffort) args.push('--effort', cleanEffort);
   }
 
@@ -677,7 +667,7 @@ export function startFollowUp(
   const cmd = task.agent === 'Codex' ? 'codex' : 'claude';
   const codexImgArgs = imagePaths.flatMap((p) => ['-i', p]);
   const permArgs = buildPermissionArgs(task.agent, permissionMode);
-  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(task.agent, { model, reasoningEffort, permissionMode });
   const args =
     task.agent === 'Codex'
       ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...modelOpt.args, ...permArgs, ...codexImgArgs, safeId, '-']
@@ -740,7 +730,7 @@ export async function startNewTask(
     throw err;
   }
 
-  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort });
+  const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
   const expandedCwd = expandHome(cwd);
   if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {

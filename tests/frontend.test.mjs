@@ -8,7 +8,7 @@ const HOUR = 3600_000;
 const T0 = Date.now() - HOUR;
 const HANGUL = /[가-힣]/;
 
-// The model list is moving from app.js to the server; answer it so both versions can be checked.
+// What /api/models answers unless a test brings its own list.
 const EFFORTS = ['low', 'high'];
 const models = { status: 'ok', defaultEfforts: EFFORTS, models: [{ value: 'model-a', label: 'Model A', efforts: EFFORTS }] };
 const openPage = (t, { routes, ...options }) => open(t, {
@@ -607,4 +607,202 @@ test('header settings and new epics reach the server, and appearance is remember
   await page.click('.accent-dot[data-accent="amber"]');
   assert.deepEqual(root(page), ['light', 'amber']);
   assert.deepEqual(root(await openPage(t, { snapshot: snap([]), local: page.local })), ['light', 'amber']);
+});
+
+const CODEX_LIST = { status: 'ok', defaultEfforts: ['low'], models: [
+  { value: 'big', label: 'Big', efforts: ['low', 'high', 'ultra'], defaultEffort: 'low' },
+  { value: 'small', label: 'Small', efforts: ['low', 'high'], defaultEffort: 'low' },
+  { value: 'plain', label: 'Plain', efforts: [] },
+] };
+const CLAUDE_LIST = { status: 'ok', defaultEfforts: ['low'], models: [
+  { value: 'opus', label: 'Opus', detail: 'claude-opus-9', efforts: ['low', 'max'] },
+] };
+const listRoutes = (codex = CODEX_LIST, claude = CLAUDE_LIST) => (
+  { 'GET /api/models?agent=Codex': codex, 'GET /api/models?agent=Claude': claude });
+const later = () => {
+  let answer;
+  const promise = new Promise((resolve) => { answer = resolve; });
+  return { route: () => promise, answer };
+};
+const optionValues = (page, selector) => page.$(selector).options.map((o) => o.value);
+const chosen = (page, form) => [page.$(`#${form}-model`).value, page.$(`#${form}-effort`).value];
+const warnings = (page, form) => page.$$(`#${form}-model-note .model-note-warn`).map((el) => el.textContent).join('\n');
+/** Typing alone does not finish an edit; leaving the field does. */
+const typeAndLeave = async (page, selector, value) => {
+  await page.type(selector, value);
+  page.$(selector).dispatchEvent({ type: 'change', bubbles: true });
+  await page.settle();
+};
+const openNewTask = async (t, agent, options = {}) => {
+  const page = await openPage(t, { snapshot: snap([]), routes: listRoutes(), ...options });
+  await page.click('#btn-new-task');
+  await page.click(`[data-new-agent="${agent}"]`);
+  return page;
+};
+
+test('changing the model keeps a supported effort and explains a dropped one', async (t) => {
+  const page = await openNewTask(t, 'Codex');
+  await page.choose('#new-task-model', 'big');
+  await page.choose('#new-task-effort', 'high');
+  await page.choose('#new-task-model', 'small');
+  assert.deepEqual(chosen(page, 'new-task'), ['small', 'high']);
+  assert.equal(warnings(page, 'new-task'), '');
+
+  await page.choose('#new-task-model', 'big');
+  await page.choose('#new-task-effort', 'ultra');
+  await page.choose('#new-task-model', 'small');
+  assert.deepEqual(chosen(page, 'new-task'), ['small', '']);
+  assert.deepEqual(optionValues(page, '#new-task-effort'), ['', 'low', 'high']);
+  assert.match(warnings(page, 'new-task'), /Small[\s\S]*Ultra/);
+});
+
+test('typing a listed model ID checks the effort like choosing it', async (t) => {
+  const page = await openNewTask(t, 'Codex');
+  await page.choose('#new-task-model', 'big');
+  await page.choose('#new-task-effort', 'ultra');
+  await page.choose('#new-task-model', '__custom__');
+  assert.equal(page.$('#new-task-effort').value, 'ultra', 'an unknown model may support it');
+  await typeAndLeave(page, '#new-task-model-custom', 'big');
+  assert.equal(page.$('#new-task-effort').value, 'ultra');
+  assert.equal(warnings(page, 'new-task'), '');
+  await typeAndLeave(page, '#new-task-model-custom', 'small');
+  assert.equal(page.$('#new-task-effort').value, '');
+  assert.match(warnings(page, 'new-task'), /Small[\s\S]*Ultra/);
+});
+
+test('a previous model missing from the list stays filled in with a note, a known full ID has none', async (t) => {
+  const run = (model, reasoningEffort) => ({ status: 'done', prompt: 'p', logs: [], permissionMode: 'default', model, reasoningEffort });
+  const page = await openPage(t, { routes: listRoutes(), snapshot: snap([
+    task('codex:gone', { agent: 'Codex', liveRun: run('gone-model', 'high') }),
+    task('claude:full', { liveRun: run('claude-opus-9', 'max') }),
+  ]) });
+  await page.click(card('codex:gone'));
+  assert.deepEqual(chosen(page, 'drawer'), ['__custom__', 'high']);
+  assert.equal(page.isVisible('#drawer-model-custom'), true);
+  assert.equal(page.$('#drawer-model-custom').value, 'gone-model');
+  assert.match(warnings(page, 'drawer'), /gone-model/);
+
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:full'));
+  assert.equal(page.$('#drawer-model-custom').value, 'claude-opus-9');
+  assert.equal(page.$('#drawer-effort').value, 'max');
+  assert.equal(warnings(page, 'drawer'), '');
+});
+
+test('a list that arrives late keeps the model being typed and earlier choices', async (t) => {
+  const typing = later();
+  const page = await openNewTask(t, 'Codex', { routes: listRoutes(typing.route) });
+  await page.choose('#new-task-effort', 'high');
+  await page.choose('#new-task-model', '__custom__');
+  // On the way to a longer ID, the text can match a listed model.
+  await page.type('#new-task-model-custom', 'big');
+  typing.answer(CODEX_LIST);
+  await page.settle();
+  assert.ok(optionValues(page, '#new-task-model').includes('small'), 'the list has arrived');
+  assert.deepEqual(chosen(page, 'new-task'), ['__custom__', 'high']);
+  assert.equal(page.$('#new-task-model-custom').value, 'big');
+  assert.equal(page.document.activeElement, page.$('#new-task-model-custom'));
+
+  const previous = later();
+  const id = 'codex:a';
+  const details = await openPage(t, { routes: listRoutes(previous.route), snapshot: snap([task(id, { agent: 'Codex',
+    liveRun: { status: 'done', prompt: 'p', logs: [], permissionMode: 'default', model: 'big', reasoningEffort: 'ultra' } })]) });
+  await details.click(card(id));
+  assert.deepEqual(chosen(details, 'drawer'), ['big', 'ultra']);
+  assert.equal(warnings(details, 'drawer'), '');
+  previous.answer(CODEX_LIST);
+  await details.settle();
+  assert.ok(optionValues(details, '#drawer-model').includes('small'));
+  assert.deepEqual(chosen(details, 'drawer'), ['big', 'ultra']);
+  assert.equal(warnings(details, 'drawer'), '');
+});
+
+test('a slow Codex list does not replace the choices of the agent now selected', async (t) => {
+  const slow = later();
+  const page = await openNewTask(t, 'Codex', { routes: listRoutes(slow.route) });
+  await page.click('[data-new-agent="Claude"]');
+  await page.choose('#new-task-model', 'opus');
+  await page.choose('#new-task-effort', 'max');
+  slow.answer(CODEX_LIST);
+  await page.settle();
+  assert.deepEqual(optionValues(page, '#new-task-model'), ['', 'opus', '__custom__']);
+  assert.deepEqual(chosen(page, 'new-task'), ['opus', 'max']);
+  await page.click('[data-new-agent="Codex"]');
+  assert.deepEqual(optionValues(page, '#new-task-model'), ['', 'big', 'small', 'plain', '__custom__']);
+});
+
+test('a failed lookup leaves usable choices or the last list, and can be retried', async (t) => {
+  const page = await openNewTask(t, 'Codex', { routes: listRoutes(new Error('down'), new Error('down')) });
+  const retry = '#new-task-model-note button';
+  assert.deepEqual(optionValues(page, '#new-task-model'), ['', '__custom__']);
+  assert.notEqual(warnings(page, 'new-task'), '');
+  await page.click('[data-new-agent="Claude"]');
+  assert.deepEqual(optionValues(page, '#new-task-model'), ['', 'opus', 'sonnet', 'haiku', '__custom__']);
+  assert.notEqual(warnings(page, 'new-task'), '');
+
+  page.routes['POST /api/models?agent=Claude'] = CLAUDE_LIST;
+  await page.click(retry);
+  assert.deepEqual(optionValues(page, '#new-task-model'), ['', 'opus', '__custom__']);
+  assert.equal(warnings(page, 'new-task'), '');
+
+  for (const answer of [new Error('down'), { ...CLAUDE_LIST, status: 'error' }]) {
+    await page.choose('#new-task-model', 'opus');
+    page.routes['POST /api/models?agent=Claude'] = answer;
+    await page.click(retry);
+    assert.deepEqual(optionValues(page, '#new-task-model'), ['', 'opus', '__custom__']);
+    assert.equal(page.$('#new-task-model').value, 'opus');
+    assert.notEqual(warnings(page, 'new-task'), '', 'the old list is marked');
+    assert.equal(page.isVisible(retry), true);
+  }
+});
+
+test('a dropped effort note follows the language and goes away after choosing again', async (t) => {
+  const page = await openNewTask(t, 'Codex');
+  await page.choose('#new-task-model', 'big');
+  await page.choose('#new-task-effort', 'ultra');
+  await page.choose('#new-task-model', 'small');
+  const korean = warnings(page, 'new-task');
+  assert.match(korean, HANGUL);
+  for (const lang of ['en', 'ja']) {
+    await page.choose('#lang-select', lang);
+    assert.match(warnings(page, 'new-task'), /Small[\s\S]*Ultra|Ultra[\s\S]*Small/, lang);
+    assert.doesNotMatch(page.text('#new-task-model-note'), HANGUL, lang);
+  }
+  await page.choose('#new-task-effort', 'high');
+  assert.equal(warnings(page, 'new-task'), '');
+  assert.deepEqual(chosen(page, 'new-task'), ['small', 'high']);
+});
+
+test('a model without reasoning levels locks the effort choice', async (t) => {
+  const page = await openNewTask(t, 'Codex');
+  await page.choose('#new-task-model', 'big');
+  await page.choose('#new-task-effort', 'high');
+  await page.choose('#new-task-model', 'plain');
+  assert.equal(page.$('#new-task-effort').disabled, true);
+  assert.equal(page.$('#new-task-effort').value, '');
+  assert.match(warnings(page, 'new-task'), /Plain/);
+  await page.choose('#new-task-model', 'small');
+  assert.equal(page.$('#new-task-effort').disabled, false);
+});
+
+test('sending to a session open elsewhere asks first, then sends the chosen model and effort', async (t) => {
+  const id = 'codex:a';
+  const send = `POST ${url(id, '/prompt')}`;
+  const page = await openPage(t, { snapshot: snap([task(id, { agent: 'Codex' })]),
+    routes: { ...listRoutes(), [send]: Object.assign(new Error('busy'), { code: 'external_active' }) } });
+  await page.click(card(id));
+  await page.choose('#drawer-model', 'big');
+  await page.choose('#drawer-effort', 'ultra');
+  await page.type('#drawer-prompt-input', 'go on');
+  await page.click('#btn-send-prompt');
+  assert.equal(page.isVisible('#drawer-external'), true);
+  await page.push(page.snapshot);
+  assert.deepEqual(chosen(page, 'drawer'), ['big', 'ultra']);
+
+  page.routes[send] = {};
+  await page.click('#btn-external-send');
+  const requests = page.sent('POST', '/prompt');
+  assertBody(requests[0], { force: false, model: 'big', reasoningEffort: 'ultra' });
+  assertBody(requests[1], { force: true, prompt: 'go on', model: 'big', reasoningEffort: 'ultra' });
+  assert.equal(page.isVisible('#drawer-external'), false);
 });

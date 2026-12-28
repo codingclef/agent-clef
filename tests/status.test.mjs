@@ -331,9 +331,11 @@ test('a session running elsewhere is confirmed before sending, and force always 
   const blocked = await s.prompt();
   assert.deepEqual([blocked.status, blocked.body.code], [409, 'external_active']);
   assert.equal(s.calls().filter(isRun).length, 0);
-  assert.equal((await s.prompt({ force: true })).status, 202);
+  assert.equal((await s.prompt({ force: true, reasoningEffort: 'high"' })).status, 400, 'force skips no other check');
+  assert.equal((await s.prompt({ force: true, model: 'opus', reasoningEffort: 'high' })).status, 202);
   for (let i = 0; i < 40 && !s.calls().some(isRun); i++) await sleep(50);
   assert.equal(s.calls().filter(isRun).length, 1);
+  assert.match(s.calls().find(isRun), /--model opus --effort high/);
 });
 
 test('an open but idle session is sent to directly, using the state at that moment', async (t) => {
