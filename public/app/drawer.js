@@ -1,0 +1,848 @@
+import { awaitsApproval, state } from './state.js';
+import {
+  agentLabel, agyText, api, escapeHtml, formatElapsed, formatRelativeTime, getStatusMeta, serverText,
+  showToast, t, trySave,
+} from './common.js';
+import {
+  bindImageInputHandlers, handleModelChange, keptLabel, populateAgentModelControls, readModelControlValue,
+  renderImageChips, renderModelNote,
+} from './controls.js';
+import { renderRequest } from './request.js';
+
+// What the task in the details last ran with: our own last run, otherwise its transcript.
+function usedSettings(task) {
+  if (task.liveRun) return task.liveRun;
+  return task.lastSettings ? { ...task.lastSettings, recorded: true } : {};
+}
+
+const PERMISSION_LABELS = {
+  default: 'perm_short_default', auto: 'perm_short_cli_auto', workspace_auto: 'perm_short_auto', readonly: 'perm_short_readonly',
+};
+
+export function renderPermissionOptions(value) {
+  const used = state.drawerUsed.permissionMode;
+  const modes = Object.keys(PERMISSION_LABELS).filter((mode) => mode !== 'auto' || used === 'auto');
+  const select = document.getElementById('drawer-permission-mode');
+  select.innerHTML = modes.map((mode) =>
+    `<option value="${mode}">${escapeHtml(keptLabel(t(PERMISSION_LABELS[mode]), mode !== 'default' && mode === used))}</option>`).join('');
+  select.value = value;
+  renderPermissionNote();
+}
+
+// Wider permissions are never continued silently: the note names them and the user picks.
+function renderPermissionNote() {
+  const used = state.drawerUsed.permissionMode;
+  const show = ['auto', 'workspace_auto'].includes(used) &&
+    document.getElementById('drawer-permission-mode').value === 'default';
+  const note = document.getElementById('drawer-permission-note');
+  note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  note.classList.toggle('hidden', !show);
+}
+
+function renderPromptHint() {
+  const task = state.tasks.find((item) => item.id === state.selectedTaskId);
+  const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
+  document.getElementById('drawer-prompt-hint').textContent =
+    task?.source === 'agy' ? t('agy_hint')
+      : task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : t('prompt_hint');
+}
+
+function renderApproval(task) {
+  renderRequest(task);
+  const banner = document.getElementById('drawer-approval-banner');
+  const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
+  const direct = Boolean(request);
+  const external = !task.source?.startsWith('agy') && task.liveRun?.status !== 'running' && awaitsApproval(task);
+  const jump = document.getElementById('btn-approval-jump');
+  document.getElementById('btn-open-resume').disabled = task.liveRun?.status === 'running';
+  banner.classList.toggle('hidden', !external && !direct);
+  banner.classList.toggle('direct', direct);
+  jump.classList.toggle('hidden', direct);
+  document.getElementById('approval-actions').classList.toggle('hidden', !direct);
+  const detail = document.getElementById('drawer-approval-detail');
+  detail.textContent = direct ? request.reason || '' : serverText(task.actionHighlight);
+  if (!direct) {
+    banner.dataset.token = '';
+    jump.textContent = task.agent === 'Gemini' ? t('jump_antigravity') : t('jump_terminal', { agent: task.agent });
+    return;
+  }
+  if (banner.dataset.token === request.token) return;
+  banner.dataset.token = request.token;
+  document.getElementById('approval-command').textContent = request.detail;
+  document.getElementById('approval-cwd').textContent = request.cwd;
+  const buttons = banner.querySelectorAll('[data-allow]');
+  for (const button of buttons) {
+    button.disabled = false;
+    button.onclick = async () => {
+      if (banner.dataset.token !== request.token) return;
+      for (const b of buttons) b.disabled = true;
+      try {
+        const runId = task.liveRun?.scheduleRunId;
+        await api(runId ? '/api/schedules/runs/'+runId+'/approval' : '/api/tasks/' + encodeURIComponent(task.id) + '/approval', {
+          method: 'POST', body: JSON.stringify({ token: request.token, allow: button.dataset.allow === 'yes' }),
+        });
+      } catch (err) {
+        showToast(err.message);
+        if (banner.dataset.token === request.token) for (const b of buttons) b.disabled = false;
+      }
+    };
+  }
+}
+
+// The last few turns, shortened. Without any, the full record may still hold a conversation: tool
+// output can fill the part the preview is made from, and a new task has no record yet.
+function renderTimeline(task) {
+  const timelineEl = document.getElementById('drawer-timeline');
+  const turns = Array.isArray(task.recentTurns) ? task.recentTurns : [];
+  document.getElementById('drawer-timeline-count').textContent = turns.length ? t('timeline_count', { n: turns.length }) : '';
+  timelineEl.innerHTML = turns.length === 0
+    ? `<span class="timeline-empty">${t('timeline_empty')}</span>`
+    : turns
+      .map(
+        (turn) => `
+        <div class="timeline-turn is-${turn.role === 'user' ? 'user' : 'assistant'}">
+          <div class="timeline-turn-meta">
+            <strong>${turn.role === 'user' ? t('me_label') : `🤖 ${escapeHtml(task.agent)}`}</strong>
+            <span class="mono">${escapeHtml(turn.time || '')}</span>
+          </div>
+          <div>${escapeHtml(turn.text)}</div>
+        </div>
+      `
+      )
+      .join('');
+  timelineEl.scrollTop = timelineEl.scrollHeight;
+}
+
+let detailRequest = 0;
+
+export function renderDrawerDynamic(task, detailed = false) {
+  if (task.scheduleRunId && !detailed) {
+    const generation=++detailRequest;
+    api('/api/tasks/'+encodeURIComponent(task.id)+'/detail').then(full=>{
+      if (generation===detailRequest && state.selectedTaskId===task.id) renderDrawerDynamic(full,true);
+    }).catch(()=>{});
+    if (document.getElementById('detail-drawer').dataset.detailId===task.id) return;
+  }
+  document.getElementById('detail-drawer').dataset.detailId=task.id;
+  const st = getStatusMeta(task.status);
+  document.getElementById('drawer-badges').innerHTML = `
+    <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
+    <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(agentLabel(task))}</span>
+    ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
+    ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
+  `;
+  document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
+  document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
+  document.getElementById('drawer-tokens').innerHTML = task.tokensUsed
+    ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
+      ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
+    : '-';
+  document.getElementById('drawer-summary').textContent = agyText(task, task.fullSummary || task.summary || '-');
+  document.getElementById('drawer-logs').innerHTML = (task.logs || [])
+    .map((line) => `<div>${escapeHtml(line)}</div>`)
+    .join('');
+
+  // Show "확인 완료" only when the task actually needs attention or is waiting
+  const doneBtn = document.getElementById('btn-drawer-done');
+  const needsAck = !task.archived && (task.status === 'attention' || task.status === 'waiting');
+  doneBtn.classList.toggle('hidden', !needsAck);
+
+  const archiveBtn = document.getElementById('btn-drawer-archive');
+  archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
+
+  renderApproval(task);
+
+  // Managed Worktree cleanup button
+  document.getElementById('btn-remove-worktree').classList.toggle('hidden', !task.isManagedWorktree || task.source === 'agy-external' || Boolean(task.handed));
+
+  renderTimeline(task);
+
+  // Follow-up prompt UI
+  const cli = state.adapters?.Gemini?.cli;
+  const agy = task.source === 'agy';
+  const external = task.source === 'agy-external';
+  const canPrompt = task.agent === 'Codex' || task.agent === 'Claude' ||
+    (agy && cli?.available && !task.handed && task.id.startsWith('agy:'));
+  const formEl = document.getElementById('drawer-prompt-form');
+  const unsupportedEl = document.getElementById('drawer-prompt-unsupported');
+  const liveBox = document.getElementById('drawer-live-run');
+  const liveStatus = document.getElementById('drawer-live-status');
+  const stopBtn = document.getElementById('btn-stop-run');
+  const sendBtn = document.getElementById('btn-send-prompt');
+  const promptInput = document.getElementById('drawer-prompt-input');
+
+  formEl.classList.toggle('hidden', !canPrompt);
+  unsupportedEl.classList.toggle('hidden', canPrompt);
+  renderPromptHint();
+
+  document.querySelector('#drawer-prompt-form .prompt-options-row').classList.toggle('hidden', agy);
+  document.getElementById('btn-drawer-attach-image').classList.toggle('hidden', agy);
+  if (agy) document.getElementById('drawer-model-custom').classList.add('hidden');
+  promptInput.placeholder = t(agy ? 'agy_continue' : 'followup_placeholder');
+  const terminal = document.getElementById('btn-open-resume');
+  terminal.classList.toggle('hidden', external || (agy && !cli?.terminal));
+  if (agy) {
+    terminal.disabled = !!task.handed || !cli?.available || task.liveRun?.status === 'running';
+  }
+  if (agy && task.handed) {
+    unsupportedEl.innerHTML = '<div class="agy-note">' + t('agy_handed') + '</div>' +
+      t('agy_wait') + '<div class="agy-note"><button class="btn btn-ghost">' + t('agy_reclaim') + '</button></div>';
+    unsupportedEl.querySelector('button').onclick = () => triggerQuickOpen('reclaim');
+  } else {
+    unsupportedEl.textContent = t(external ? 'agy_external' : agy ? cli?.reason || 'agy_missing' : 'gemini_followup_hint');
+  }
+
+  renderSendBlock();
+
+  const sending = sendingPrompts.has(task.id);
+  const run = task.liveRun;
+  if (run) {
+    liveBox.classList.remove('hidden');
+    liveStatus.classList.remove('hidden');
+
+    const statusLabel = {
+      running: t('run_running'),
+      done: t('run_done'),
+      error: t('run_error'),
+      stopped: t('run_stopped'),
+    }[run.status] || run.status;
+    liveStatus.textContent = run.approval ? t({ plan: 'rq_plan_title', question: 'rq_q_title' }[run.approval.kind] || 'approval_banner_title') : statusLabel;
+    liveStatus.style.color =
+      run.status === 'running'
+        ? 'var(--running)'
+        : run.status === 'done'
+          ? 'var(--done)'
+          : run.status === 'error'
+            ? 'var(--blocked)'
+            : 'var(--muted)';
+
+    stopBtn.dataset.runId=run.scheduleRunId||'';
+    document.getElementById('drawer-live-prompt').textContent = run.prompt ? t('run_prompt', { prompt: run.prompt }) : '';
+    stopBtn.classList.toggle('hidden', run.status !== 'running');
+
+    const liveLogsEl = document.getElementById('drawer-live-logs');
+    const lines = [...(run.logs || [])];
+    if (agy && run.lastMessage && task.fullSummary !== run.lastMessage) {
+      // An ended answer is in the log already, perhaps shortened and on one line. A second copy at the end would look like the result.
+      const said = run.lastMessage.replace(/\s+/g, ' ').trim();
+      const at = lines.findLastIndex((line) => {
+        const text = line.replace(/^\[[\d:]+\] /, '');
+        return text === said || (text.endsWith('…') && said.startsWith(text.slice(0, -1)));
+      });
+      if (at < 0) lines.push(run.lastMessage);
+      else lines[at] = (lines[at].match(/^\[[\d:]+\] /)?.[0] || '') + run.lastMessage;
+    }
+    liveLogsEl.innerHTML = lines
+      .map((line) => `<div>${escapeHtml(line)}</div>`)
+      .join('');
+    liveLogsEl.scrollTop = liveLogsEl.scrollHeight;
+
+    const isRunning = run.status === 'running';
+    sendBtn.disabled = isRunning || sending;
+    promptInput.disabled = isRunning;
+    sendBtn.textContent = t(isRunning ? 'btn_running' : sending ? 'btn_sending' : 'btn_send');
+  } else {
+    liveBox.classList.add('hidden');
+    liveStatus.classList.add('hidden');
+    stopBtn.classList.add('hidden');
+    sendBtn.disabled = sending;
+    promptInput.disabled = false;
+    sendBtn.textContent = t(sending ? 'btn_sending' : 'btn_send');
+  }
+}
+
+export function renderResumeLabel(task) {
+  document.getElementById('btn-open-resume').textContent =
+    t(task.source === 'agy' ? 'agy_terminal' : { Codex: 'open_codex_resume', Claude: 'open_claude_resume' }[task.agent] || 'open_antigravity');
+}
+
+function renderDrawerIdentity(task) {
+  document.getElementById('drawer-title-text').textContent = task.title;
+  document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
+  document.getElementById('drawer-cwd').textContent = task.cwd || '-';
+  document.getElementById('drawer-cwd').title = task.cwd || '';
+  for (const id of ['btn-open-finder', 'btn-open-terminal', 'btn-copy-cwd']) {
+    document.getElementById(id).disabled = !task.cwd;
+  }
+}
+
+function formatDiffHtml(diffText) {
+  return String(diffText || '')
+    .split('\n')
+    .map((line) => {
+      const safe = escapeHtml(line);
+      if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-line-add">${safe}</span>`;
+      if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-line-del">${safe}</span>`;
+      if (line.startsWith('@@')) return `<span class="diff-line-hunk">${safe}</span>`;
+      return `<span>${safe}</span>\n`;
+    })
+    .join('');
+}
+
+async function loadDrawerGitFileDiff(taskId, filePath, rowEl) {
+  const wrap = document.getElementById('drawer-git-diff-wrap');
+  const titleEl = document.getElementById('drawer-git-diff-title');
+  const bodyEl = document.getElementById('drawer-git-diff-body');
+
+  document.querySelectorAll('.git-file-row.active').forEach((el) => el.classList.remove('active'));
+  if (rowEl) rowEl.classList.add('active');
+
+  titleEl.textContent = `${filePath} (${t('loading')})`;
+  bodyEl.textContent = t('diff_loading');
+  wrap.classList.remove('hidden');
+
+  try {
+    const res = await api(
+      `/api/tasks/${encodeURIComponent(taskId)}/git/diff?file=${encodeURIComponent(filePath)}`
+    );
+    if (state.selectedTaskId !== taskId) return;
+    titleEl.textContent = `${res.path}${res.truncated ? ` (${t('diff_truncated')})` : ''}`;
+    bodyEl.innerHTML = formatDiffHtml(res.source === 'binary' || res.source === 'empty' ? serverText(res.diff) : res.diff);
+  } catch (err) {
+    if (state.selectedTaskId !== taskId) return;
+    titleEl.textContent = filePath;
+    bodyEl.textContent = t('diff_failed', { reason: err.message });
+  }
+}
+
+export async function loadDrawerGitSummary(taskId) {
+  const section = document.getElementById('drawer-git-section');
+  const statEl = document.getElementById('drawer-git-stat');
+  const boxEl = document.getElementById('drawer-git-files');
+  document.getElementById('drawer-git-diff-wrap').classList.add('hidden');
+
+  statEl.textContent = t('loading');
+  boxEl.innerHTML = `<span class="muted">${t('git_loading')}</span>`;
+  section.classList.remove('hidden');
+
+  try {
+    const git = await api(`/api/tasks/${encodeURIComponent(taskId)}/git`);
+    if (state.selectedTaskId !== taskId) return;
+
+    if (!git.isGitRepo) {
+      statEl.textContent = serverText(git.reason) || t('git_none');
+      boxEl.innerHTML = `<span class="muted">${escapeHtml(serverText(git.reason) || t('git_none'))}</span>`;
+      return;
+    }
+
+    if (git.totalFiles === 0) {
+      statEl.textContent = 'clean';
+      boxEl.innerHTML = `<span class="muted">${t('git_clean')}</span>`;
+      return;
+    }
+
+    const parts = [];
+    if (git.counts.modified) parts.push(t('git_modified', { n: git.counts.modified }));
+    if (git.counts.added) parts.push(t('git_added', { n: git.counts.added }));
+    if (git.counts.deleted) parts.push(t('git_deleted', { n: git.counts.deleted }));
+    if (git.counts.untracked) parts.push(t('git_untracked', { n: git.counts.untracked }));
+    statEl.textContent = parts.join(' · ') || t('git_files', { n: git.totalFiles });
+
+    const rows = git.files
+      .map((f) => {
+        const cls = f.code === '?' ? 'is-Q' : `is-${f.code}`;
+        return `<div class="git-file-row" data-diff-file="${escapeHtml(f.path)}"><span class="git-code ${cls}">${escapeHtml(f.code)}</span><span class="truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span></div>`;
+      })
+      .join('');
+    const more = git.truncated
+      ? `<div class="muted" style="margin-top:2px;">${t('git_more', { n: git.totalFiles - git.files.length })}</div>`
+      : '';
+    boxEl.innerHTML = rows + more;
+
+    boxEl.querySelectorAll('.git-file-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        loadDrawerGitFileDiff(taskId, row.dataset.diffFile, row);
+      });
+    });
+  } catch {
+    if (state.selectedTaskId !== taskId) return;
+    statEl.textContent = t('load_failed');
+    boxEl.innerHTML = `<span class="muted">${t('git_failed')}</span>`;
+  }
+}
+
+let openingTask=0;
+
+export async function openDrawer(taskId) {
+  const sequence=++openingTask;
+  let task = state.tasks.find((t) => t.id === taskId);
+  if (task?.scheduleRunId) {
+    try {
+      task=await api('/api/tasks/'+encodeURIComponent(taskId)+'/detail');
+      if (sequence!==openingTask) return;
+    } catch (e) {showToast(e.message);return;}
+  }
+  if (!task) return;
+  const isDifferentTask = state.selectedTaskId !== taskId;
+  state.selectedTaskId = taskId;
+
+  renderDrawerIdentity(task);
+  closeTitleEdit();
+
+  renderDrawerDynamic(task,true);
+  loadDrawerGitSummary(taskId);
+
+  if (isDifferentTask) {
+    setSendBlock(null);
+    state.drawerUsed = usedSettings(task);
+    renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
+    renderPromptHint();
+    document.getElementById('drawer-prompt-input').value = '';
+    state.drawerImages = [];
+    renderImageChips('drawerImages', 'drawer-image-list');
+    if (task.agent === 'Codex' || task.agent === 'Claude') {
+      populateAgentModelControls({
+        agent: task.agent,
+        previousRun: state.drawerUsed,
+        modelSelectId: 'drawer-model',
+        customInputId: 'drawer-model-custom',
+        effortSelectId: 'drawer-effort',
+        compact: true,
+        preserveValue: false,
+      });
+    } else {
+      renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
+    }
+  }
+
+  // Epic select
+  const epicSelect = document.getElementById('drawer-epic-select');
+  epicSelect.innerHTML = [
+    `<option value="">${t('no_epic_opt')}</option>`,
+    ...state.epics.map((e) => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}</option>`),
+  ].join('');
+  epicSelect.value = task.epicId || '';
+
+  // Status select
+  document.getElementById('drawer-status-select').value = task.statusOverride || '';
+  document.getElementById('drawer-note').value = pendingNotes.get(taskId)?.note ?? task.note ?? '';
+
+  renderResumeLabel(task);
+
+  document.getElementById('drawer-backdrop').classList.remove('hidden');
+  const drawerEl = document.getElementById('detail-drawer');
+  drawerEl.classList.add('open');
+  drawerEl.setAttribute('aria-hidden', 'false');
+}
+
+function openTitleEdit() {
+  const task = state.tasks.find((t) => t.id === state.selectedTaskId);
+  if (!task) return;
+  document.getElementById('drawer-title-view').classList.add('hidden');
+  document.getElementById('drawer-title-form').classList.remove('hidden');
+  const input = document.getElementById('drawer-title-input');
+  input.value = task.title || '';
+  document.getElementById('btn-reset-title').classList.toggle('hidden', !task.customTitle && !task.scheduleRunId);
+  input.focus();
+  input.select();
+}
+
+function closeTitleEdit() {
+  document.getElementById('drawer-title-view').classList.remove('hidden');
+  document.getElementById('drawer-title-form').classList.add('hidden');
+}
+
+function closeDrawer() {
+  closeTitleEdit();
+  state.selectedTaskId = null;
+  openingTask++;
+  detailRequest++;
+  document.getElementById('detail-drawer').dataset.detailId='';
+  document.getElementById('drawer-backdrop').classList.add('hidden');
+  const drawerEl = document.getElementById('detail-drawer');
+  drawerEl.classList.remove('open');
+  drawerEl.setAttribute('aria-hidden', 'true');
+}
+
+// Each task waits for its own pause in typing, so moving to another task never drops a note.
+const pendingNotes = new Map(); // taskId -> { taskId, note, timer }, kept until it is saved
+
+// A new session got its real ID: what was typed under the temporary one goes along.
+export function carryPendingNotes() {
+  for (const { id, liveRun } of state.tasks) {
+    const entry = liveRun?.temporaryId !== id && pendingNotes.get(liveRun?.temporaryId);
+    if (!entry) continue;
+    pendingNotes.delete(entry.taskId);
+    entry.taskId = id;
+    pendingNotes.set(id, entry);
+  }
+}
+
+// Shows the latest server state in the open details, under the real ID once the session has one.
+export function refreshDrawer() {
+  if (state.selectedTaskId) {
+    const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
+    if (bound && bound.id !== state.selectedTaskId) {
+      state.selectedTaskId = bound.id;
+      loadDrawerGitSummary(bound.id);
+    }
+    const current = state.tasks.find((t) => t.id === state.selectedTaskId);
+    if (current) {
+      renderDrawerIdentity(current);
+      renderDrawerDynamic(current);
+    }
+  }
+}
+
+async function triggerQuickOpen(target) {
+  if (!state.selectedTaskId) return;
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/open`, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    });
+    showToast(serverText(res.message) || t('toast_opened'));
+  } catch (err) {
+    showToast(t('toast_open_failed', { reason: err.message }));
+  }
+}
+
+// Why the last send was held back: { taskId, code }. The notice takes the place of the send button.
+function setSendBlock(block) {
+  state.sendBlock = block;
+  renderSendBlock();
+}
+
+function renderSendBlock() {
+  const code = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock?.code : null;
+  document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
+  document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked');
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
+}
+
+const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
+
+async function submitFollowUpPrompt({ force = false } = {}) {
+  if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
+  const input = document.getElementById('drawer-prompt-input');
+  const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
+  if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
+  const prompt = input.value.trim();
+  if (!prompt || sendingPrompts.has(taskId)) return;
+
+  const model = readModelControlValue('drawer-model', 'drawer-model-custom');
+  const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
+  if (!agy && document.getElementById('drawer-model')?.value === '__custom__' && !model) {
+    showToast(t('toast_need_model'));
+    return;
+  }
+
+  const sendBtn = document.getElementById('btn-send-prompt');
+  sendingPrompts.add(taskId);
+  sendBtn.disabled = true;
+  sendBtn.textContent = t('btn_sending');
+
+  try {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify(agy ? { prompt } : {
+        prompt,
+        force,
+        permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
+        model,
+        reasoningEffort,
+        images: state.drawerImages.map((img) => img.path),
+      }),
+    });
+    if (state.selectedTaskId === taskId) {
+      setSendBlock(null);
+      input.value = '';
+      state.drawerImages = [];
+      renderImageChips('drawerImages', 'drawer-image-list');
+    }
+    showToast(t('toast_prompt_sent'));
+  } catch (err) {
+    // The prompt stays in the box, so cancelling loses nothing.
+    const selected = state.selectedTaskId === taskId;
+    const held = selected && ['external_active', 'codex_locked'].includes(err.code);
+    if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
+    if (selected) {
+      setSendBlock(held ? { taskId, code: err.code } : null); // an earlier reason no longer applies
+      sendBtn.disabled = false;
+      sendBtn.textContent = t('btn_send');
+    }
+  } finally {
+    sendingPrompts.delete(taskId);
+  }
+}
+
+// Connects the controls of the details. app.js calls it once.
+export function initDrawer() {
+  document.getElementById('btn-close-drawer').addEventListener('click', closeDrawer);
+  document.getElementById('drawer-backdrop').addEventListener('click', closeDrawer);
+  document.getElementById('btn-refresh-git').addEventListener('click', () => {
+    if (state.selectedTaskId) loadDrawerGitSummary(state.selectedTaskId);
+  });
+  document.getElementById('btn-close-diff').addEventListener('click', () => {
+    document.getElementById('drawer-git-diff-wrap').classList.add('hidden');
+    document.querySelectorAll('.git-file-row.active').forEach((el) => el.classList.remove('active'));
+  });
+  document.getElementById('btn-approval-jump').addEventListener('click', () => triggerQuickOpen('resume'));
+  document.getElementById('btn-remove-worktree').addEventListener('click', async () => {
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    if (!confirm(t('confirm_worktree'))) return;
+    try {
+      const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/worktree/remove`, {
+        method: 'POST',
+        body: JSON.stringify({ force: false }),
+      });
+      showToast(serverText(res.message) || t('toast_worktree_removed'));
+    } catch (err) {
+      if (err.original?.includes('커밋되지 않은 변경')) {
+        if (confirm(`${err.message}\n\n${t('confirm_worktree_force')}`)) {
+          try {
+            const res2 = await api(`/api/tasks/${encodeURIComponent(taskId)}/worktree/remove`, {
+              method: 'POST',
+              body: JSON.stringify({ force: true }),
+            });
+            showToast(serverText(res2.message) || t('toast_worktree_removed'));
+          } catch (err2) {
+            showToast(t('toast_worktree_failed', { reason: err2.message }));
+          }
+        }
+      } else {
+        showToast(t('toast_worktree_failed', { reason: err.message }));
+      }
+    }
+  });
+
+  document.getElementById('btn-edit-title').addEventListener('click', openTitleEdit);
+  document.getElementById('btn-cancel-title').addEventListener('click', closeTitleEdit);
+
+  document.getElementById('drawer-title-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    const task = state.tasks.find((t) => t.id === taskId);
+    const prevCustomTitle = task?.customTitle ?? null;
+    const nextTitle = document.getElementById('drawer-title-input').value.trim();
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ customTitle: nextTitle || null }),
+    });
+    if (!saved) return;
+    document.getElementById('drawer-title-text').textContent = nextTitle || task?.originalTitle || '';
+    closeTitleEdit();
+    showToast(t('toast_title_updated'), {
+      undo: async () => {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ customTitle: prevCustomTitle }),
+        });
+      },
+    });
+  });
+
+  document.getElementById('btn-reset-title').addEventListener('click', async () => {
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    const task = state.tasks.find((t) => t.id === taskId);
+    const prevCustomTitle = task?.customTitle ?? null;
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ customTitle: null }),
+    });
+    if (!saved) return;
+    document.getElementById('drawer-title-text').textContent = task?.originalTitle || '';
+    closeTitleEdit();
+    showToast(t('toast_title_reset'), {
+      undo: async () => {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ customTitle: prevCustomTitle }),
+        });
+      },
+    });
+  });
+
+  document.getElementById('drawer-epic-select').addEventListener('change', async (e) => {
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    const task = state.tasks.find((t) => t.id === taskId);
+    const prevEpicId = task?.epicId || null;
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ epicId: e.target.value || null }),
+    });
+    if (!saved) {
+      // Back to what is stored, so choosing the same value again is a change.
+      if (state.selectedTaskId === taskId) document.getElementById('drawer-epic-select').value = prevEpicId || '';
+      return;
+    }
+    showToast(t('toast_epic_updated'), {
+      undo: async () => {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ epicId: prevEpicId }),
+        });
+        if (state.selectedTaskId === taskId) {
+          document.getElementById('drawer-epic-select').value = prevEpicId || '';
+        }
+      },
+    });
+  });
+
+  document.getElementById('drawer-status-select').addEventListener('change', async (e) => {
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    const task = state.tasks.find((t) => t.id === taskId);
+    const prev = {
+      statusOverride: task?.statusOverride ?? null,
+      acknowledgedAt: task?.acknowledgedAt ?? null,
+    };
+    const val = e.target.value || null;
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(val ? { statusOverride: val } : { statusOverride: null, acknowledgedAt: null }),
+    });
+    if (!saved) {
+      // Back to what is stored, so choosing the same value again is a change.
+      if (state.selectedTaskId === taskId) document.getElementById('drawer-status-select').value = prev.statusOverride || '';
+      return;
+    }
+    showToast(t(val ? 'toast_status_updated' : 'toast_status_auto'), {
+      undo: async () => {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(prev),
+        });
+        if (state.selectedTaskId === taskId) {
+          document.getElementById('drawer-status-select').value = prev.statusOverride || '';
+        }
+      },
+    });
+  });
+
+  document.getElementById('drawer-note').addEventListener('input', (e) => {
+    const taskId = state.selectedTaskId;
+    if (!taskId) return;
+    clearTimeout(pendingNotes.get(taskId)?.timer);
+    const entry = { taskId, note: e.target.value };
+    pendingNotes.set(taskId, entry);
+    entry.timer = setTimeout(async () => {
+      const saved = await trySave(`/api/tasks/${encodeURIComponent(entry.taskId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ note: entry.note }),
+      });
+      if (!saved) return; // stays pending: shown when the task is opened again, saved with the next edit
+      const task = state.tasks.find((t) => t.id === entry.taskId);
+      if (task) task.note = entry.note;
+      if (pendingNotes.get(entry.taskId) === entry) pendingNotes.delete(entry.taskId);
+    }, 500);
+  });
+
+  document.getElementById('btn-drawer-done').addEventListener('click', async () => {
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    const task = state.tasks.find((t) => t.id === taskId);
+    const prev = {
+      acknowledgedAt: task?.acknowledgedAt ?? null,
+      statusOverride: task?.statusOverride ?? null,
+    };
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        acknowledgedAt: task?.updatedAt || Date.now(),
+        statusOverride: null,
+      }),
+    });
+    if (!saved) return;
+    closeDrawer();
+    showToast(t('toast_ack'), {
+      undo: () =>
+        api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(prev),
+        }),
+    });
+  });
+
+  document.getElementById('btn-open-resume').addEventListener('click', () => triggerQuickOpen('resume'));
+  document.getElementById('btn-open-finder').addEventListener('click', () => triggerQuickOpen('finder'));
+  document.getElementById('btn-open-terminal').addEventListener('click', () => triggerQuickOpen('terminal'));
+  document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
+    const task = state.tasks.find((t) => t.id === state.selectedTaskId);
+    if (!task?.cwd) return;
+    try {
+      await navigator.clipboard.writeText(task.cwd);
+      showToast(t('toast_cwd_copied'));
+    } catch {
+      showToast(task.cwd);
+    }
+  });
+
+  document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitFollowUpPrompt();
+  });
+
+  document.getElementById('drawer-permission-mode').addEventListener('change', () => {
+    renderPromptHint();
+    renderPermissionNote();
+  });
+  document.getElementById('btn-external-cancel').addEventListener('click', () => setSendBlock(null));
+  document.getElementById('btn-locked-close').addEventListener('click', () => setSendBlock(null));
+  document.getElementById('btn-locked-retry').addEventListener('click', () => submitFollowUpPrompt());
+  document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
+
+  document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitFollowUpPrompt();
+    }
+  });
+
+  document.getElementById('btn-stop-run').addEventListener('click', async () => {
+    if (!state.selectedTaskId) return;
+    try {
+      const runId=document.getElementById('btn-stop-run').dataset.runId;
+      const result = await api(runId ? '/api/schedules/runs/'+runId+'/stop' : `/api/tasks/${encodeURIComponent(state.selectedTaskId)}/stop`, { method: 'POST', body:'{}' });
+      if (result.stopped === false) throw new Error(serverText(result.reason));
+      showToast(t('toast_stop_sent'));
+    } catch (err) {
+      showToast(t('toast_stop_failed', { reason: err.message }));
+    }
+  });
+
+  document.getElementById('btn-drawer-archive').addEventListener('click', async () => {
+    if (!state.selectedTaskId) return;
+    const taskId = state.selectedTaskId;
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const prevArchived = Boolean(task.archived);
+    const saved = await trySave(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ archived: !prevArchived }),
+    });
+    if (!saved) return;
+    closeDrawer();
+    showToast(t(prevArchived ? 'toast_restored' : 'toast_archived'), {
+      undo: () =>
+        api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ archived: prevArchived }),
+        }),
+    });
+  });
+
+  document.getElementById('drawer-model').addEventListener('change', (e) => {
+    const customInput = document.getElementById('drawer-model-custom');
+    const isCustom = e.target.value === '__custom__';
+    customInput.classList.toggle('hidden', !isCustom);
+    handleModelChange('drawer-model');
+    if (isCustom) customInput.focus();
+  });
+  document.getElementById('drawer-model-custom').addEventListener('input', () => renderModelNote('drawer-model'));
+  document.getElementById('drawer-model-custom').addEventListener('change', () => handleModelChange('drawer-model'));
+  document.getElementById('drawer-effort').addEventListener('change', () => renderModelNote('drawer-model'));
+
+  bindImageInputHandlers({
+    textareaId: 'drawer-prompt-input',
+    buttonId: 'btn-drawer-attach-image',
+    fileInputId: 'drawer-image-file',
+    listKey: 'drawerImages',
+    containerId: 'drawer-image-list',
+  });
+}

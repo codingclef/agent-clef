@@ -4,7 +4,7 @@ import { api, escapeHtml, showToast, t } from './app/common.js';
 import {
   effortLabel, FALLBACK_MODELS, findListedModel, getModelCatalog, getModelEfforts, loadModelCatalog,
 } from './app/controls.js';
-import { openDrawer } from './app.js';
+import { openDrawer } from './app/drawer.js';
 
 const pane=document.getElementById('schedules');
 const trigger=document.getElementById('btn-schedules');
