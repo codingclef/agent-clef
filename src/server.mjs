@@ -16,6 +16,7 @@ import {
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation } from './adapters/index.mjs';
 import { DAY_MS } from './adapters/utils.mjs';
+import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
@@ -688,6 +689,14 @@ const server = http.createServer(async (req, res) => {
       let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+
+      if (task.agent === 'Codex' && getRunState(task.id)?.status !== 'running') {
+        // Codex refuses a second writer, so `force` cannot help here.
+        const holders = await codexThreadHolders(task.rawId);
+        if (holders.length > 0 && !ownsProcesses(task.id, holders)) {
+          return sendJson(res, 409, { code: 'codex_locked', error: '다른 곳의 Codex가 이 대화를 열어 두고 있어 보낼 수 없습니다.' });
+        }
+      }
 
       // Asked first: it may wait for the CLI, and nothing may change after the checks below.
       const agy = task.source === 'agy' ? await requireAgy() : null;
