@@ -220,6 +220,11 @@ test('a run from here that ended says how, whatever the transcript looks like', 
     assert.equal(settleSuspect(task({ updatedAt: now + slack }), run()).statusBasis, null, agent);
     assert.equal(settleSuspect(task({ updatedAt: now + slack + 1 }), run()).statusBasis, 'suspect', agent);
     assert.equal(show(task({ status: 'done' }), run({ status: 'stopped' }))[0], 'done', agent);
+    // Nothing here says how a run that did not finish shows, so the doubt stays as well.
+    for (const status of ['stopped', 'error']) {
+      const open = task({ status: 'running', actionType: null });
+      assert.equal(settleSuspect(open, run({ status })), open, `${agent}: ${status}`);
+    }
     for (const [label, t, r] of [['still running', task(), run({ endedAt: null })], ['end unknown', task(), run({ status: 'unknown' })],
       ['went on elsewhere', task({ updatedAt: now + 5000 }), run()]]) assert.equal(settleSuspect(t, r), t, `${agent}: ${label}`);
   }
