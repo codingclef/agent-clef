@@ -313,8 +313,11 @@ async function attachImageFiles(files, listKey, containerId) {
   const imageFiles = [...(files || [])].filter((f) => f && f.type && f.type.startsWith('image/'));
   if (imageFiles.length === 0) return;
 
+  // Opening another task or a new form starts another list. A late upload belongs to this one.
+  const list = state[listKey];
   for (const file of imageFiles) {
-    if (state[listKey].length >= 4) {
+    if (state[listKey] !== list) return;
+    if (list.length >= 4) {
       showToast('이미지는 최대 4장까지 첨부할 수 있습니다.');
       break;
     }
@@ -327,7 +330,8 @@ async function attachImageFiles(files, listKey, containerId) {
           dataUrl,
         }),
       });
-      state[listKey].push({
+      if (state[listKey] !== list) return;
+      list.push({
         name: uploaded.name,
         path: uploaded.path,
         previewUrl: dataUrl,
@@ -1567,6 +1571,7 @@ function renderDrawerDynamic(task, detailed = false) {
   document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
   sendBtn.classList.toggle('hidden', confirming);
 
+  const sending = sendingPrompts.has(task.id);
   const run = task.liveRun;
   if (run) {
     liveBox.classList.remove('hidden');
@@ -1600,16 +1605,26 @@ function renderDrawerDynamic(task, detailed = false) {
     liveLogsEl.scrollTop = liveLogsEl.scrollHeight;
 
     const isRunning = run.status === 'running';
-    sendBtn.disabled = isRunning;
+    sendBtn.disabled = isRunning || sending;
     promptInput.disabled = isRunning;
-    sendBtn.textContent = isRunning ? '실행 중...' : '전송';
+    sendBtn.textContent = isRunning ? '실행 중...' : sending ? '전송 중...' : '전송';
   } else {
     liveBox.classList.add('hidden');
     liveStatus.classList.add('hidden');
     stopBtn.classList.add('hidden');
-    sendBtn.disabled = false;
+    sendBtn.disabled = sending;
     promptInput.disabled = false;
-    sendBtn.textContent = '전송';
+    sendBtn.textContent = sending ? '전송 중...' : '전송';
+  }
+}
+
+function renderDrawerIdentity(task) {
+  document.getElementById('drawer-title-text').textContent = task.title;
+  document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
+  document.getElementById('drawer-cwd').textContent = task.cwd || '-';
+  document.getElementById('drawer-cwd').title = task.cwd || '';
+  for (const id of ['btn-open-finder', 'btn-open-terminal', 'btn-copy-cwd']) {
+    document.getElementById(id).disabled = !task.cwd;
   }
 }
 
@@ -1722,10 +1737,7 @@ async function openDrawer(taskId) {
   const isDifferentTask = state.selectedTaskId !== taskId;
   state.selectedTaskId = taskId;
 
-  document.getElementById('drawer-title-text').textContent = task.title;
-  document.getElementById('drawer-repo-branch').textContent = `${task.repo}  ·  ${task.branch}`;
-  document.getElementById('drawer-cwd').textContent = task.cwd || '-';
-  document.getElementById('drawer-cwd').title = task.cwd || '';
+  renderDrawerIdentity(task);
   closeTitleEdit();
 
   renderDrawerDynamic(task,true);
@@ -1762,7 +1774,7 @@ async function openDrawer(taskId) {
 
   // Status select
   document.getElementById('drawer-status-select').value = task.statusOverride || '';
-  document.getElementById('drawer-note').value = task.note || '';
+  document.getElementById('drawer-note').value = pendingNotes.get(taskId)?.note ?? task.note ?? '';
 
   // Quick action buttons
   const resumeBtn = document.getElementById('btn-open-resume');
@@ -1773,10 +1785,6 @@ async function openDrawer(taskId) {
   } else {
     resumeBtn.textContent = t('open_antigravity');
   }
-  const hasCwd = Boolean(task.cwd);
-  document.getElementById('btn-open-finder').disabled = !hasCwd;
-  document.getElementById('btn-open-terminal').disabled = !hasCwd;
-  document.getElementById('btn-copy-cwd').disabled = !hasCwd;
 
   // Footer buttons
   const archiveBtn = document.getElementById('btn-drawer-archive');
@@ -2152,17 +2160,22 @@ document.getElementById('drawer-status-select').addEventListener('change', async
   });
 });
 
-let noteTimer = null;
+// Each task waits for its own pause in typing, so moving to another task never drops a note.
+const pendingNotes = new Map(); // taskId -> { taskId, note, timer }, kept until it is saved
 document.getElementById('drawer-note').addEventListener('input', (e) => {
-  clearTimeout(noteTimer);
   const taskId = state.selectedTaskId;
-  const note = e.target.value;
-  noteTimer = setTimeout(async () => {
-    if (!taskId) return;
-    await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
+  if (!taskId) return;
+  clearTimeout(pendingNotes.get(taskId)?.timer);
+  const entry = { taskId, note: e.target.value };
+  pendingNotes.set(taskId, entry);
+  entry.timer = setTimeout(async () => {
+    await api(`/api/tasks/${encodeURIComponent(entry.taskId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ note: entry.note }),
     });
+    const task = state.tasks.find((t) => t.id === entry.taskId);
+    if (task) task.note = entry.note;
+    if (pendingNotes.get(entry.taskId) === entry) pendingNotes.delete(entry.taskId);
   }, 500);
 });
 
@@ -2224,27 +2237,28 @@ function setExternalConfirm(taskId) {
   document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(taskId));
 }
 
+const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
 async function submitFollowUpPrompt({ force = false } = {}) {
   if (!state.selectedTaskId) return;
   const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
-  if (!prompt) return;
+  if (!prompt || sendingPrompts.has(taskId)) return;
+
+  const model = readModelControlValue('drawer-model', 'drawer-model-custom');
+  const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
+  if (document.getElementById('drawer-model')?.value === '__custom__' && !model) {
+    showToast('직접 입력할 모델 ID를 입력해 주세요.');
+    return;
+  }
 
   const sendBtn = document.getElementById('btn-send-prompt');
+  sendingPrompts.add(taskId);
   sendBtn.disabled = true;
   sendBtn.textContent = '전송 중...';
 
   try {
-    const model = readModelControlValue('drawer-model', 'drawer-model-custom');
-    const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
-    if (document.getElementById('drawer-model')?.value === '__custom__' && !model) {
-      showToast('직접 입력할 모델 ID를 입력해 주세요.');
-      sendBtn.disabled = false;
-      sendBtn.textContent = '전송';
-      return;
-    }
     await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
@@ -2267,8 +2281,12 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     // The prompt stays in the box, so cancelling loses nothing.
     if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
     else showToast(`전송 실패: ${err.message}`);
-    sendBtn.disabled = false;
-    sendBtn.textContent = '전송';
+    if (state.selectedTaskId === taskId) {
+      sendBtn.disabled = false;
+      sendBtn.textContent = '전송';
+    }
+  } finally {
+    sendingPrompts.delete(taskId);
   }
 }
 
@@ -2604,30 +2622,35 @@ if (savedTheme) {
 function connectStream() {
   const es = new EventSource('/api/stream');
   es.onmessage = (event) => {
-    try {
-      const snap = JSON.parse(event.data);
-      state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
-      state.epics = snap.epics || [];
-      state.knownRepos = snap.knownRepos || [];
-      state.adapters = snap.adapters || {};
-      state.system = snap.system || null;
-      state.setup = snap.setup || null;
-      state.settings = snap.settings || { notifyMacOS: true };
-      renderBoard();
-      if (state.selectedTaskId) {
-        const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
-        if (bound && bound.id !== state.selectedTaskId) {
-          state.selectedTaskId = bound.id;
-          loadDrawerGitSummary(bound.id);
-        }
-        const current = state.tasks.find((t) => t.id === state.selectedTaskId);
-        if (current) {
-          document.getElementById('drawer-title-text').textContent = current.title;
-          renderDrawerDynamic(current);
-        }
+    let snap;
+    try { snap = JSON.parse(event.data); } catch { return; } // the next update is complete again
+    state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
+    state.epics = snap.epics || [];
+    state.knownRepos = snap.knownRepos || [];
+    state.adapters = snap.adapters || {};
+    state.system = snap.system || null;
+    state.setup = snap.setup || null;
+    state.settings = snap.settings || { notifyMacOS: true };
+    // A new session got its real ID: what was typed under the temporary one goes along.
+    for (const { id, liveRun } of state.tasks) {
+      const entry = liveRun?.temporaryId !== id && pendingNotes.get(liveRun?.temporaryId);
+      if (!entry) continue;
+      pendingNotes.delete(entry.taskId);
+      entry.taskId = id;
+      pendingNotes.set(id, entry);
+    }
+    renderBoard();
+    if (state.selectedTaskId) {
+      const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
+      if (bound && bound.id !== state.selectedTaskId) {
+        state.selectedTaskId = bound.id;
+        loadDrawerGitSummary(bound.id);
       }
-    } catch {
-      // ignore parse error
+      const current = state.tasks.find((t) => t.id === state.selectedTaskId);
+      if (current) {
+        renderDrawerIdentity(current);
+        renderDrawerDynamic(current);
+      }
     }
   };
   es.onerror = () => {
@@ -2637,7 +2660,7 @@ function connectStream() {
 }
 
 // Initial fetch + SSE
-api('/api/state')
+const loadBoard = () => api('/api/state')
   .then((snap) => {
     state.schedules = !!snap.schedules; state.tasks = snap.tasks || [];
     state.epics = snap.epics || [];
@@ -2652,4 +2675,6 @@ api('/api/state')
   })
   .catch((err) => {
     document.getElementById('board-root').innerHTML = `<div class="empty-state">서버 연결 실패: ${escapeHtml(err.message)}</div>`;
+    setTimeout(loadBoard, 3000); // like the live stream
   });
+loadBoard();

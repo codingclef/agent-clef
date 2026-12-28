@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.8.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'fix',
+        ko: '작업을 빠르게 옮겨 다녀도 메모가 사라지거나 이미지가 다른 작업에 붙지 않게 수정',
+        ja: 'タスクを素早く切り替えても、メモが消えたり画像が別のタスクに付いたりしないように修正',
+        en: 'Moving quickly between tasks no longer loses a note or attaches an image to another task',
+      },
+      {
+        type: 'fix',
+        ko: '전송 중 같은 지시를 다시 보낼 수 있던 문제와, 첫 연결 실패 후 다시 연결하지 않던 문제 수정',
+        ja: '送信中に同じ指示を再送できた問題と、最初の接続に失敗すると再接続しなかった問題を修正',
+        en: 'A follow-up can no longer be sent twice while sending, and the dashboard retries when its first load fails',
+      },
+    ],
+  },
+  {
     version: '0.8.0',
     date: '2026-12-28',
     changes: [

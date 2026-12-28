@@ -295,6 +295,97 @@ test('a note is saved once after typing stops', async (t) => {
   assert.deepEqual(page.sent('PATCH').map((r) => [r.path, r.body.note]), [[url('claude:a'), 'new note']]);
 });
 
+test('notes of two tasks written in quick succession are both saved', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('claude:a', { note: 'old' }), task('claude:b')]) });
+  await page.click(card('claude:a'));
+  await page.type('#drawer-note', 'for a');
+  await page.click(card('claude:b'));
+  assert.equal(page.$('#drawer-note').value, '');
+  await page.type('#drawer-note', 'for b');
+  await page.click(card('claude:a'));
+  assert.equal(page.$('#drawer-note').value, 'for a', 'the unsaved note is still there');
+  await page.advance(5000);
+  assert.deepEqual(page.sent('PATCH').map((r) => [r.path, r.body.note]),
+    [[url('claude:a'), 'for a'], [url('claude:b'), 'for b']]);
+  await page.click(card('claude:b'));
+  assert.equal(page.$('#drawer-note').value, 'for b');
+});
+
+test('a note typed just before a new session gets its real ID is saved there', async (t) => {
+  const run = { status: 'running', prompt: 'x', logs: [], temporaryId: 'codex:new' };
+  const page = await openPage(t, { snapshot: snap([task('codex:new', { agent: 'Codex', liveRun: run, branch: 'main', cwd: '' })]) });
+  await page.click(card('codex:new'));
+  assert.equal(page.$('#btn-copy-cwd').disabled, true);
+  await page.type('#drawer-note', 'keep');
+  await page.push(snap([task('codex:real', { agent: 'Codex', liveRun: run, branch: 'feature', cwd: '/work/tree' })]));
+  await page.advance(5000);
+  assert.deepEqual(page.sent('PATCH').map((r) => [r.path, r.body.note]), [[url('codex:real'), 'keep']]);
+  assert.match(page.text('#drawer-repo-branch'), /feature/);
+  assert.equal(page.text('#drawer-cwd'), '/work/tree');
+  assert.equal(page.$('#btn-copy-cwd').disabled, false);
+});
+
+test('an image that finishes uploading late is not added to another task or form', async (t) => {
+  let finish;
+  const page = await openPage(t, { snapshot: snap([task('claude:a'), task('claude:b')]),
+    routes: { 'POST /api/uploads': () => new Promise((resolve) => { finish = resolve; }) } });
+  const image = [{ name: 'a.png', type: 'image/png', content: 'AAAA' }];
+  const uploaded = { name: 'a.png', path: '/uploads/a.png' };
+  await page.click(card('claude:a'));
+  await page.attach('#drawer-image-file', [...image, ...image]);
+  await page.click(card('claude:b'));
+  finish(uploaded);
+  await page.settle();
+  assert.equal(page.$$('#drawer-image-list .image-chip').length, 0);
+  assert.equal(page.sent('POST', '/api/uploads').length, 1, 'the rest is not uploaded');
+  await page.attach('#drawer-image-file', image);
+  finish(uploaded);
+  await page.settle();
+  assert.equal(page.$$('#drawer-image-list .image-chip').length, 1);
+
+  await page.click('#btn-new-task');
+  await page.attach('#new-task-image-file', image);
+  await page.click('#btn-close-new-task');
+  await page.click('#btn-new-task');
+  finish(uploaded);
+  await page.settle();
+  assert.equal(page.$$('#new-task-image-list .image-chip').length, 0);
+});
+
+test('a live update while sending does not allow the same follow-up twice', async (t) => {
+  const id = 'claude:a';
+  let finish;
+  const page = await openPage(t, { snapshot: snap([task(id), task('claude:b')]),
+    routes: { [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { finish = resolve; }) } });
+  await page.click(card(id));
+  await page.type('#drawer-prompt-input', 'once');
+  await page.click('#btn-send-prompt');
+  await page.push(page.snapshot);
+  assert.equal(page.$('#btn-send-prompt').disabled, true);
+  await page.press('#drawer-prompt-input', 'Enter', { metaKey: true });
+  assert.equal(page.sent('POST', '/prompt').length, 1);
+
+  await page.click(card('claude:b'));
+  assert.equal(page.$('#btn-send-prompt').disabled, false, 'another task can be used meanwhile');
+  await page.click(card(id));
+  assert.equal(page.$('#btn-send-prompt').disabled, true);
+  finish(new Error('offline'));
+  await page.settle();
+  assert.equal(page.$('#btn-send-prompt').disabled, false);
+});
+
+test('the first load is tried again until the server answers', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('claude:a')]), routes: { 'GET /api/state': new Error('offline') } });
+  assert.deepEqual(board(page), []);
+  await page.advance(3000);
+  assert.deepEqual(board(page), []);
+  delete page.routes['GET /api/state'];
+  await page.advance(3000);
+  assert.deepEqual(board(page), ['claude:a']);
+  await page.push(snap([task('claude:b')]));
+  assert.deepEqual(board(page), ['claude:b']);
+});
+
 test('live updates refresh the open details without touching what is being written', async (t) => {
   const id = 'codex:a';
   const first = task(id, { agent: 'Codex', status: 'running', fullSummary: 'Before' });
