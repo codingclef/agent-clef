@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { isSafeModelId, modelCatalog } from './models.mjs';
-import { formatLogTime, getGitInfo, stripClefTags, stripMarkdown, truncate } from './adapters/utils.mjs';
+import { formatLogTime, getGitInfo, stripClefTags, stripCutTags, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
 export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
@@ -225,7 +225,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     sent: () => { record.sent = true; },
     log: (line, final) => {
       if (final) record.lastMessage = line;
-      pushLog(record, line);
+      pushLog(record, final ? stripCutTags(line) : line);
       update();
     },
     claude: msg => {
@@ -468,10 +468,9 @@ function parseClaudeJsonLine(record, line, onSessionBound) {
   }
 }
 
-// The status tag is for the dashboard, not for the reader. While an answer arrives, its end may be half a tag.
+// The status tag is for the dashboard, not for the reader. Only a finished answer is sure to be whole.
 function shownAnswer(record) {
-  const text = stripClefTags(record.lastMessage);
-  return record.status === 'running' ? text.replace(/\s*<!(?:-|--(?:(?!-->)[\s\S])*)?$/, '') : text;
+  return record.status === 'done' ? stripClefTags(record.lastMessage) : stripCutTags(record.lastMessage);
 }
 
 export function serializeRun(record) {

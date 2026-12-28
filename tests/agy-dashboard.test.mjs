@@ -108,6 +108,7 @@ if (!/--version|--help/.test(process.argv.join())) require('node:readline').crea
   const { id, method, params, result } = JSON.parse(line);
   if (!method) return send({ id: asked, result: { stopReason: result.outcome.outcome === 'cancelled' ? 'cancelled' : 'end_turn' } });
   fs.appendFileSync(process.env.HOME + '/calls', method + '\\n');
+  if (method === 'session/cancel') return send({ id: asked, result: { stopReason: 'cancelled' } });
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   if (method !== 'session/prompt') return send({ id, result: { sessionId: params.sessionId || 'abc', modes: { currentModeId: 'default' } } });
   if (params.prompt[0].text === 'wait') {
@@ -123,6 +124,11 @@ if (!/--version|--help/.test(process.argv.join())) require('node:readline').crea
     return send({ id: 'ask', method: 'session/request_permission', params: { sessionId: 'abc',
       options: [{ kind: 'allow_once', optionId: '1' }, { kind: 'reject_once', optionId: '2' }],
       toolCall: { title: 'Write', rawInput: { text: 'x'.repeat(70000) } } } });
+  }
+  if (params.prompt[0].text === 'cut' || params.prompt[0].text === 'html') {
+    asked = id; // a stop ends the turn
+    return send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text',
+      text: params.prompt[0].text === 'cut' ? 'answer\\n<!-- clef:status=rev' : 'Comments start with <!-- and end later.' } } } });
   }
   if (params.prompt[0].text === 'delete') {
     asked = id;
@@ -246,6 +252,21 @@ test('the status tag at the end of an answer is never shown', { skip }, async (t
   }
 });
 
+test('a stopped answer hides half a status tag, and other comments stay visible', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create({ prompt: 'html' });
+  const at = (check) => s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.lastMessage && check(x.liveRun)));
+  assert.equal((await at((run) => run.status === 'running')).summary, 'Comments start with <!-- and end later.');
+  await s.call('/api/tasks/agy%3Aabc/stop', {});
+  await at((run) => run.endedAt);
+  await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'cut' });
+  await at((run) => run.prompt === 'cut' && run.status === 'running');
+  await s.call('/api/tasks/agy%3Aabc/stop', {});
+  const { liveRun } = await at((run) => run.prompt === 'cut' && run.endedAt);
+  assert.deepEqual([liveRun.status, liveRun.lastMessage], ['stopped', 'answer']);
+  assert.doesNotMatch(liveRun.logs.join(), /<!/);
+});
+
 test('a declined request leaves the next step, not an earlier answer', { skip }, async (t) => {
   const s = await startServer(t);
   await s.create();
@@ -356,6 +377,19 @@ test('CLI tasks take plain follow-ups; other cards open as before', async (t) =>
   assert.equal(page.isVisible('#drawer-prompt-form'), false);
   assert.equal(page.isVisible('#btn-open-resume'), false);
   assert.equal(page.sent('GET', 'agent=Gemini').length + page.sent('GET', 'agent=Antigravity').length, 0);
+});
+
+test('the details of a CLI task show nothing left over', async (t) => {
+  const said = '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.';
+  const liveRun = { status: 'done', declined: true, startedAt: 1, endedAt: 2, lastMessage: 'I will.', logs: ['I will.', '⏹ 요청을 거절해 끝남'] };
+  const page = await openPage(t, { snapshot: snap([task('agy:a', { source: 'agy', summary: said, fullSummary: said, liveRun }),
+    task('claude:a', { agent: 'Claude' })]) });
+  // The model list cannot be read here, which only concerns the Claude task.
+  for (const [id, note] of [['claude:a', true], ['agy:a', false], ['claude:a', true]]) {
+    await page.click(`[data-task-id="${id}"]`);
+    assert.equal(page.isVisible('#drawer-model-note'), note, id);
+    if (id === 'agy:a') assert.equal(page.text('#drawer-live-logs'), liveRun.logs.join(''));
+  }
 });
 
 test('a task handed to the terminal offers to take it back', async (t) => {

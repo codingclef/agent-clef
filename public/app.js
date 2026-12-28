@@ -1743,7 +1743,8 @@ function renderDrawerDynamic(task, detailed = false) {
 
     const liveLogsEl = document.getElementById('drawer-live-logs');
     const lines = [...(run.logs || [])];
-    if (agy && run.lastMessage && task.fullSummary !== run.lastMessage) lines.push(run.lastMessage);
+    // What was said before a declined request is in the log already, and is not the result.
+    if (agy && !run.declined && run.lastMessage && task.fullSummary !== run.lastMessage) lines.push(run.lastMessage);
     liveLogsEl.innerHTML = lines
       .map((line) => `<div>${escapeHtml(line)}</div>`)
       .join('');
@@ -1911,6 +1912,8 @@ async function openDrawer(taskId) {
         compact: true,
         preserveValue: false,
       });
+    } else {
+      renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
     }
   }
 

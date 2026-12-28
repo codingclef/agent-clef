@@ -65,6 +65,12 @@ test('a declined request that ends without an answer is not a result',()=>{
   for(const [after,reason,expected] of [
     [[false],'end_turn','declined'], [[false],'cancelled','declined'], [[false,'OK, I left it.'],'end_turn','done'],
     [[false,'\n'],'end_turn','declined'], [[false,true],'end_turn','done'], [[true],'end_turn','done'],
+    // A status tag alone is no answer, in one piece or several.
+    [[false,'<!-- clef:status=review -->'],'end_turn','declined'], [[false,'<!-- clef:sta','tus=review -->'],'end_turn','declined'],
+    [[false,'<!-- kept -->'],'end_turn','done'],
+    // A request too large to show is cancelled for the user, who has to hear about it.
+    [['BIG'],'end_turn',/너무 커서/], [[false,'BIG'],'end_turn',/너무 커서/], [['BIG',false],'end_turn',/너무 커서/],
+    [['BIG','I did it another way.'],'end_turn','done'], [['BIG'],'cancelled',/너무 커서/],
   ]){
     const {read,events,io,acp}=fixture('abc');
     read({id:2,result:{modes:{currentModeId:'default'}}});
@@ -72,13 +78,14 @@ test('a declined request that ends without an answer is not a result',()=>{
       sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}});
     say('I will delete it.');
     for(const step of after){
-      if(typeof step==='string'){ say(step); continue; }
-      read({id:'ask',method:'session/request_permission',params:{sessionId:'abc',toolCall:{title:'Shell',rawInput:{command:'rm x'}},
+      if(typeof step==='string' && step!=='BIG'){ say(step); continue; }
+      read({id:'ask',method:'session/request_permission',params:{sessionId:'abc',toolCall:{title:'Shell',rawInput:{command:step==='BIG'?'x'.repeat(70000):'rm x'}},
         options:[{kind:'allow_once',optionId:'1'},{kind:'reject_once',optionId:'2'}]}});
-      io.permission[4](step);
+      if(step!=='BIG') io.permission[4](step);
     }
     read({id:3,result:{stopReason:reason}});
-    assert.equal(events.at(-1),expected,JSON.stringify(after));
+    if(expected instanceof RegExp) assert.match(events.at(-1),expected,JSON.stringify(after));
+    else assert.equal(events.at(-1),expected,JSON.stringify(after));
     // It says nothing about the next turn, and a stop by the user stays a stop.
     acp.start({text:'again'});
     read({id:4,result:{stopReason:'end_turn'}});

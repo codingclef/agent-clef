@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { stripCutTags } from './adapters/utils.mjs';
 
 const exec = promisify(execFile);
 let cached;
@@ -54,6 +55,7 @@ function hasDetail(value) {
 export function agyTransport(io) {
   let seq = 0, sessionId, active = false, cancelling = false, text = '';
   let prefix = '', afterTool = false, refused = null, declined = false;
+  let since = ''; // written after the last declined or cancelled request
   const pending = new Map();
   const send = data => io.write({ jsonrpc: '2.0', ...data });
   function rpc(method, params, done) {
@@ -69,6 +71,7 @@ export function agyTransport(io) {
     afterTool = false;
     refused = null;
     declined = false;
+    since = '';
     io.started();
     io.sent();
     rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: spec.text }] }, result => {
@@ -76,10 +79,10 @@ export function agyTransport(io) {
       const reason = result.stopReason;
       if (text) io.log(text, true);
       if (/^\s*⚠\s*(?:Individual )?quota reached/i.test(prefix)) io.finish('Antigravity CLI 사용량 한도에 도달했습니다.');
-      // After a decline the CLI may end without a word. What it wrote before that is not the result.
-      else if (declined && !cancelling && !refused && ['end_turn', 'cancelled'].includes(reason)) io.finish(null, 'declined');
+      // After such a request the CLI may end without a word. What it wrote before that is not the result.
+      else if (refused && !cancelling && (reason === 'cancelled' || (reason === 'end_turn' && !stripCutTags(since)))) io.finish(refused);
+      else if (declined && !cancelling && !stripCutTags(since) && ['end_turn', 'cancelled'].includes(reason)) io.finish(null, 'declined');
       else if (reason === 'end_turn') io.finish(null, 'done');
-      else if (reason === 'cancelled' && refused && !cancelling) io.finish(refused);
       else if (reason === 'cancelled') io.finish(null, 'stopped');
       else io.finish('Antigravity 응답이 완료되지 않았습니다.');
     });
@@ -117,6 +120,7 @@ export function agyTransport(io) {
     // Nobody can judge a request that cannot be shown, so it is cancelled, and the user is told.
     const refuse = why => {
       refused = why;
+      since = '';
       io.log(why);
       cancel();
     };
@@ -134,6 +138,7 @@ export function agyTransport(io) {
     io.ask(id, String(call.title).slice(0, 512), detail, io.cwd, decision => {
       const optionId = decision ? allow : deny;
       declined = !decision;
+      if (declined) since = '';
       if (!optionId) return cancel();
       send({id,result:{outcome:{outcome:'selected', optionId}}});
     }, cancel);
@@ -173,7 +178,7 @@ export function agyTransport(io) {
         // Answers before and after a tool are separate messages.
         if (afterTool && text && !text.endsWith('\n')) text += '\n\n';
         afterTool = false;
-        if (u.content.text.trim()) declined = false;
+        if ((refused || declined) && since.length < 65536) since += u.content.text;
         text += u.content.text;
         if (text.length > 65536) {
           const tail = text.slice(-65532).replace(/^[\uDC00-\uDFFF]/, '');
