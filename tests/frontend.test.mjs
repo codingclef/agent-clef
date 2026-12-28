@@ -42,7 +42,7 @@ const url = (id, rest = '') => `/api/tasks/${encodeURIComponent(id)}${rest}`;
 const card = (id) => `[data-task-id="${id}"]`;
 const board = (page) => page.$$('#board-root [data-task-id]').map((el) => el.dataset.taskId);
 const kpis = (page) => ['attention', 'running', 'waiting', 'done'].map((k) => Number(page.text(`#kpi-${k}`)));
-const undo = (page) => page.click('#toast-container button');
+const undo = (page) => page.click('.toast-undo-btn');
 
 /** Compare only the named fields: later work may send more. */
 function assertBody(request, expected) {
@@ -1064,6 +1064,39 @@ test('the toast stays in the top bar, off the cards, and only the latest one is 
   assertBody(page.sent('PATCH', url('claude:b')).at(-1), { acknowledgedAt: null });
 });
 
+test('every toast can be closed with the X at its end, which keeps the change', async (t) => {
+  const id = 'claude:a';
+  const root = task('claude:root');
+  const leaf = task('claude:leaf', { parentId: root.id, status: 'attention', actionType: 'review', reviewKey: 'key' });
+  const page = await openPage(t, {
+    snapshot: snap([task(id, { status: 'attention', actionType: 'review' }),
+      task('claude:b', { status: 'attention', actionType: 'review' }), root, leaf]),
+    routes: { 'POST /api/reviews/ack': { batch: 'batch-1', count: 1 } },
+  });
+  const close = async () => {
+    const buttons = page.$$('.toast button');
+    assert.equal(buttons.at(-1).className, 'toast-close-btn', 'the X comes last');
+    assert.equal(buttons.at(-1).getAttribute('aria-label'), '닫기');
+    await page.click('.toast-close-btn');
+    assert.equal(page.$$('.toast').length, 0);
+  };
+
+  await page.click(`[data-ack-id="${id}"]`);
+  assert.equal(page.$$('.toast-undo-btn').length, 1);
+  await close();
+  assert.equal(page.sent('PATCH', url(id)).length, 1, 'closing does not undo');
+
+  await page.click('.bulk-review');
+  assert.equal(page.$$('.bulk-toast').length, 1);
+  await close();
+  assert.equal(page.sent('POST', '/api/reviews/undo').length, 0);
+
+  page.routes[`PATCH ${url('claude:b')}`] = new Error('offline');
+  await page.click('[data-ack-id="claude:b"]');
+  assert.equal(page.$$('.toast-undo-btn').length, 0, 'a plain message');
+  await close();
+});
+
 test('bulk confirmation includes only displayed results and offers undo for the actual batch', async t => {
   const parent = task('claude:main', { status: 'running', workers: [
     { id: 'agent:a', title: 'Agent A', parentId: 'claude:main', status: 'attention', actionType: 'review', reviewKey: 'one', updatedAt: T0 },
@@ -1233,7 +1266,7 @@ test('a card says so when a change is not saved, and its button works again', as
   for (const button of ['.btn-ack', '.btn-wait']) {
     await page.click(`${card(id)} ${button}`);
     assert.match(toast(page), /저장하지 못했습니다/);
-    assert.equal(page.$$('#toast-container button').length, 0, 'nothing to undo');
+    assert.equal(page.$$('.toast-undo-btn').length, 0, 'nothing to undo');
     assert.equal(page.$(`${card(id)} ${button}`).disabled, false);
   }
   page.routes[`PATCH ${url(id)}`] = {};

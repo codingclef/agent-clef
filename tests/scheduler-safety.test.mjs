@@ -473,7 +473,7 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   await new Promise(resolve=>probe.close(resolve));
   const stop=()=>new Promise(resolve=>{if(server.exitCode!==null)return resolve();server.once('close',resolve);server.kill();});
   const start=()=>new Promise((resolve,reject)=>{
-    const env={...process.env,HOME:home,PORT:String(port),PATH:bin+path.delimiter+process.env.PATH};
+    const env={...process.env,HOME:home,PORT:String(port),PATH:bin+path.delimiter+process.env.PATH,AGENTCLEF_NOTIFY:'off'};
     for (const key of ['CODEX_HOME','CLAUDE_HOME','CLAUDE_CONFIG_DIR']) delete env[key];
     server=spawn(process.execPath,['src/server.mjs'],{cwd:app,env});
     server.stdout.on('data',b=>{if(String(b).includes('running at'))resolve();});

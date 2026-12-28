@@ -576,6 +576,15 @@ function showToast(msg, { undo, bulk = false } = {}) {
     el.appendChild(undoBtn);
   }
 
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close-btn';
+  closeBtn.textContent = '×';
+  closeBtn.title = t('btn_close');
+  closeBtn.setAttribute('aria-label', t('btn_close'));
+  closeBtn.addEventListener('click', dismiss);
+  el.appendChild(closeBtn);
+
   el.addEventListener('mouseenter', () => clearTimeout(timer));
   el.addEventListener('mouseleave', startTimer);
 
@@ -1711,9 +1720,7 @@ function renderDrawerDynamic(task, detailed = false) {
     unsupportedEl.textContent = t(external ? 'agy_external' : agy ? cli?.reason || 'agy_missing' : 'gemini_followup_hint');
   }
 
-  const confirming = state.externalConfirmId === task.id;
-  document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
-  sendBtn.classList.toggle('hidden', confirming);
+  renderSendBlock();
 
   const sending = sendingPrompts.has(task.id);
   const run = task.liveRun;
@@ -1903,7 +1910,7 @@ async function openDrawer(taskId) {
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
-    setExternalConfirm(null);
+    setSendBlock(null);
     state.drawerUsed = usedSettings(task);
     renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
@@ -2441,10 +2448,27 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
-function setExternalConfirm(taskId) {
-  state.externalConfirmId = taskId;
-  document.getElementById('drawer-external').classList.toggle('hidden', !taskId);
-  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(taskId));
+// Why the last send was held back: { taskId, code, checkedAt }. The notice takes the place of the
+// send button. checkedAt is set when a retry met the same lock, which would otherwise look like nothing happened.
+function setSendBlock(block) {
+  state.sendBlock = block;
+  renderSendBlock();
+}
+
+function renderSendBlock() {
+  const { code = null, checkedAt } = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
+  const checking = sendingPrompts.has(state.selectedTaskId);
+  document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
+  document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked');
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
+  const retry = document.getElementById('btn-locked-retry');
+  retry.disabled = checking;
+  // Written only when it changes: the notice is an alert, and live updates would have it read out again.
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  setText(retry, t(checking ? 'btn_checking' : 'btn_try_again'));
+  const note = document.getElementById('drawer-locked-checked');
+  note.classList.toggle('hidden', !checkedAt || checking);
+  setText(note, checkedAt ? t('locked_still', { time: new Date(checkedAt).toTimeString().slice(0, 8) }) : '');
 }
 
 const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
@@ -2465,9 +2489,12 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   }
 
   const sendBtn = document.getElementById('btn-send-prompt');
+  const retry = document.getElementById('btn-locked-retry');
+  const retryFocused = document.activeElement === retry;
   sendingPrompts.add(taskId);
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
+  renderSendBlock();
 
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
@@ -2482,22 +2509,29 @@ async function submitFollowUpPrompt({ force = false } = {}) {
       }),
     });
     if (state.selectedTaskId === taskId) {
-      setExternalConfirm(null);
-      input.value = '';
+      setSendBlock(null);
+      if (input.value.trim() === prompt) input.value = ''; // keep what was typed while it was being sent
       state.drawerImages = [];
       renderImageChips('drawerImages', 'drawer-image-list');
     }
     showToast(t('toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
-    if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
-    else showToast(t('toast_prompt_failed', { reason: err.message }));
-    if (state.selectedTaskId === taskId) {
+    const selected = state.selectedTaskId === taskId;
+    const held = selected && ['external_active', 'codex_locked'].includes(err.code);
+    if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
+    if (selected) {
+      const again = err.code === 'codex_locked' && state.sendBlock?.code === err.code;
+      // An earlier reason no longer applies.
+      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null } : null);
       sendBtn.disabled = false;
       sendBtn.textContent = t('btn_send');
     }
   } finally {
     sendingPrompts.delete(taskId);
+    renderSendBlock();
+    // Disabling the button dropped the keyboard focus; hidden elements ignore this.
+    if (retryFocused && state.selectedTaskId === taskId && document.activeElement === document.body) retry.focus();
   }
 }
 
@@ -2510,7 +2544,9 @@ document.getElementById('drawer-permission-mode').addEventListener('change', () 
   renderPromptHint();
   renderPermissionNote();
 });
-document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
+document.getElementById('btn-external-cancel').addEventListener('click', () => setSendBlock(null));
+document.getElementById('btn-locked-close').addEventListener('click', () => setSendBlock(null));
+document.getElementById('btn-locked-retry').addEventListener('click', () => submitFollowUpPrompt());
 document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
