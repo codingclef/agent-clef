@@ -150,27 +150,35 @@ function isLoaded() {
 }
 
 // load and unload can exit with 0 even though they failed, so launchd is asked afterwards.
-// Returns {} if the service is loaded, { doubt } if load reported no error but that could not be
-// confirmed, or { error }, with `absent` if launchd says that the service is not loaded.
+// `problem` is why the service may not run, with `absent` if launchd says that it is not loaded.
+// `error` is what load reported, which an earlier server that is still listed can hide.
 function start(...flags) {
   const result = launchctl('load', ...flags, PLIST_PATH);
   const { loaded, unknown } = isLoaded();
-  if (loaded) return {};
-  const error = result.error || (result.status !== 0 && `exit code ${result.status}`);
-  if (!error) return { doubt: unknown || 'launchctl list does not show it' };
-  return { error: `launchctl load: ${error}${unknown ? ` (${unknown})` : ''}`, absent: loaded === false };
+  const failure = result.error || (result.status !== 0 && `exit code ${result.status}`);
+  const error = failure && `launchctl load: ${failure}`;
+  if (loaded) return { error };
+  const listed = unknown || 'launchctl list does not show the dashboard';
+  return { error, problem: error ? `${error} (${listed})` : listed, absent: !unknown };
 }
 
-const startCommand = () => `To start it: launchctl load -w '${PLIST_PATH.replace(/'/g, "'\\''")}'`;
+const startCommand = () => `launchctl load -w '${PLIST_PATH.replace(/'/g, "'\\''")}'`;
 
-// Starts the registered server again after a failure, and says how that went.
-function startAgain(...flags) {
-  const { error, doubt } = start(...flags);
-  if (!error && !doubt) return '\n     The dashboard was started again.';
-  return `\n     The dashboard may not be running now. ${error || doubt}\n     ${startCommand()}`;
+// The one thing to say whenever it is not certain that the dashboard runs as registered.
+const unsure = (why) => `${why}
+     The dashboard may be stopped or stop soon, or run with other settings.
+     To check: npm run autostart:status
+     To start it: ${startCommand()}`;
+
+// Starts the registered server again after a failure, and says how that went. Unless the earlier
+// one is known to be gone (`stopped`), a service in the list may just be that one, stopping.
+function startAgain(stopped, ...flags) {
+  const { error, problem } = start(...flags);
+  if (stopped && !error && !problem) return 'The dashboard was started again.';
+  return unsure(problem || error || 'Whether it was started again could not be confirmed.');
 }
 
-// Returns once the service is gone. Otherwise throws, and does not silently leave the server off.
+// Returns once the service is gone, otherwise throws and says what may have become of it.
 // Stopping may take a while, as the server ends its own processes first.
 function stop(...flags) {
   const wasLoaded = Boolean(service()); // throws before anything changes if launchd cannot be asked
@@ -178,11 +186,9 @@ function stop(...flags) {
   const deadline = Date.now() + (result.error ? 0 : 25000);
   while (true) {
     const { loaded, unknown } = isLoaded();
-    if (unknown) throw new Error(`${unknown}${wasLoaded ? startAgain(...flags) : ''}`);
+    if (unknown) throw new Error(`${unknown}${wasLoaded ? `\n     ${startAgain(false, ...flags)}` : ''}`);
     if (!loaded) return;
-    if (Date.now() >= deadline) {
-      throw new Error(`launchctl unload: ${result.error || `the service is still loaded. It may still stop later.\n     ${startCommand()}`}`);
-    }
+    if (Date.now() >= deadline) throw new Error(unsure(`launchctl unload: ${result.error || 'the service is still loaded'}`));
     wait(200);
   }
 }
@@ -206,18 +212,18 @@ function install() {
       throw err;
     }
   }
-  let result;
   try {
     replacement.commit();
-    result = start('-w');
   } catch (err) {
-    throw new Error(`${err.message}${wasLoaded ? startAgain() : ''}`);
+    throw new Error(`${err.message}${wasLoaded ? `\n     ${startAgain(true)}` : ''}`);
   }
-  if (result.error) throw new Error(`${result.error}${undoInstall({ prev, next, wasLoaded, absent: result.absent })}`);
-  if (result.doubt) {
+  const { error, problem, absent } = start('-w');
+  if (error && problem) throw new Error(`${problem}\n     ${undoInstall({ prev, next, wasLoaded, absent })}`);
+  if (problem) {
     console.log('\n  ⚠️ 자동 실행 등록 파일을 저장했지만, 대시보드가 실행 중인지는 확인하지 못했습니다.');
-    console.log(`     - 이유:  ${result.doubt}`);
+    console.log(`     - 이유:  ${problem}`);
     console.log('     - 확인:  npm run autostart:status');
+    console.log(`     - 직접 시작:  ${startCommand()}`);
   } else {
     console.log(`\n  ✅ AgentClef 로그인 시 자동 실행이 등록되었습니다.`);
   }
@@ -230,18 +236,18 @@ function install() {
 // Returns what to tell. A new file is only deleted if launchd says that nothing runs from it.
 function undoInstall({ prev, next, wasLoaded, absent }) {
   try {
-    if (prev !== null) {
-      replaceFile(PLIST_PATH, next, prev);
-      return `\n     The previous registration file was restored.${wasLoaded ? startAgain() : ''}`;
-    }
-    if (absent) {
+    if (prev === null) {
+      if (!absent) return `${unsure('The registration file was kept, because the dashboard may use it.')}\n     To remove it: npm run autostart:uninstall`;
       fs.rmSync(PLIST_PATH, { force: true });
-      return '';
+      return 'The new registration file was removed.';
     }
-    return `\n     Whether it runs could not be checked, so the registration file was kept.\n     To remove it: npm run autostart:uninstall`;
+    replaceFile(PLIST_PATH, next, prev);
   } catch (err) {
-    return `\n     The previous registration could not be restored: ${err.message}${wasLoaded ? `\n     The dashboard may not be running now. ${startCommand()}` : ''}`;
+    return unsure(`The previous state could not be restored: ${err.message}`);
   }
+  const restored = 'The previous registration file was restored.';
+  if (wasLoaded) return `${restored}\n     ${startAgain(absent)}`;
+  return absent ? restored : unsure(restored);
 }
 
 // Also releases a registration of another folder: that folder may be gone already, and this
@@ -309,9 +315,9 @@ function main() {
   } else if (action === 'restart') {
     // Runs updated code without touching the registration. No -w: a disabled one stays disabled.
     stop();
-    const { error, doubt } = start();
-    if (error) throw new Error(`${error}\n     The dashboard may not be running now. ${startCommand()}`);
-    if (doubt) console.log(`  ⚠️ Whether the dashboard runs could not be confirmed: ${doubt}`);
+    const { error, problem, absent } = start();
+    if (problem && (error || absent)) throw new Error(unsure(problem));
+    if (problem) console.log(`  ⚠️ ${unsure(problem)}`);
   } else if (action === 'install') {
     install();
   } else if (action === 'uninstall') {

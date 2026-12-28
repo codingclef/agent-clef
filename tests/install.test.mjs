@@ -18,12 +18,20 @@ const windows = process.platform === 'win32';
 // Remembers whether the service is loaded. FAIL=load,unload makes those fail the way the real
 // ones do: a message, but exit code 0. FAIL=list fails to list the services, FAIL=list-after-load
 // (or -unload) only right after that. empty and empty-after-load print an empty list instead, and
-// load-once fails only the first load. PID stands for the process launchd started.
+// load-once fails only the first load. silent-load does nothing and says nothing, like a disabled
+// service. slow keeps the service listed after unload until finishStop(), with load failing
+// meanwhile; lists-while-stopping fails the first five lists of that time. PID stands for the process launchd started.
 const LAUNCHCTL = `#!/bin/sh
 state="$HOME/loaded"
 if [ "$1" = list ]; then
   last=$(tail -n 1 "$HOME/calls.log" 2>/dev/null | cut -d ' ' -f 2)
   case ",$FAIL," in *,list,*|*",list-after-$last,"*) echo 'list failed' >&2; exit 1 ;; esac
+  if [ -f "$HOME/stopping" ]; then
+    case ",$FAIL," in *,lists-while-stopping,*)
+      echo x >> "$HOME/stopping"
+      [ "$(wc -l < "$HOME/stopping")" -gt 5 ] || { echo 'list failed' >&2; exit 1; } ;;
+    esac
+  fi
   case ",$FAIL," in *,empty,*|*",empty-after-$last,"*) exit 0 ;; esac
   if [ -n "$2" ]; then
     [ -f "$state" ] || { echo 'Could not find service' >&2; exit 113; }
@@ -36,6 +44,11 @@ if [ "$1" = list ]; then
 fi
 echo "launchctl $*" >> "$HOME/calls.log"
 case ",$FAIL," in *",$1,"*) echo "$1 failed: 5: Input/output error" >&2; exit 0 ;; esac
+case ",$FAIL, $1" in
+  *,slow,*" unload") : > "$HOME/stopping"; case ",$FAIL," in *,unload-error,*) echo 'unload failed: 5' >&2 ;; esac; exit 0 ;;
+  *,silent-load,*" load") exit 0 ;;
+esac
+[ "$1" != load ] || [ ! -f "$HOME/stopping" ] || { echo 'load failed: 37: Operation already in progress' >&2; exit 0; }
 case ",$FAIL, $1" in *,load-once,*" load") [ -f "$HOME/failed" ] || { touch "$HOME/failed"; echo "$1 failed: 37: Operation already in progress" >&2; exit 0; } ;; esac
 case "$1" in
   load) touch "$state" ;;
@@ -97,6 +110,9 @@ function sandbox(t) {
     },
     npm: (script, cwd, vars = {}) => run(['npm', 'run', script], { cwd, env: { ...env, PORT: '4998', ...vars } }), // never the real dashboard's port
     forgetCalls: () => fs.rmSync(path.join(home, 'calls.log'), { force: true }),
+    finishStop() {
+      for (const name of ['stopping', 'loaded']) fs.rmSync(path.join(home, name));
+    },
     loaded: () => fs.existsSync(path.join(home, 'loaded')),
   };
 }
@@ -399,7 +415,7 @@ describe('install.sh', { concurrency: 4 }, () => {
       box.forgetCalls();
       const { code, out } = await box.npm(script, box.repo, { FAIL: 'load,list-after-unload,list-after-load', PORT: '4999' });
       assert.notEqual(code, 0, script);
-      assert.match(out, /may not be running/, script);
+      assert.match(out, /may be stopped/, script);
       assert.match(out, /load failed: 5/);
       assert.equal(fs.readFileSync(box.plist, 'utf8'), before, script);
       // The printed command works, although the path has a quote in it.
@@ -408,6 +424,58 @@ describe('install.sh', { concurrency: 4 }, () => {
       execFileSync('bash', ['-c', command], { env: box.env });
       assert.ok(box.loaded(), command);
     }
+  });
+
+  test('a server that is still stopping is not said to be started again', { skip: !mac }, async (t) => {
+    for (const [script, FAIL] of [
+      ['autostart:uninstall', 'slow,lists-while-stopping'],
+      ['autostart:install', 'slow,lists-while-stopping'],
+      ['autostart:uninstall', 'slow,unload-error'],
+      ['autostart:install', 'slow,unload-error'],
+    ]) {
+      const box = sandbox(t);
+      await box.npm('autostart:install', box.repo);
+      const before = fs.readFileSync(box.plist, 'utf8');
+      const { code, out } = await box.npm(script, box.repo, { FAIL, PORT: '4999' });
+      const name = `${script} ${FAIL}\n${out}`;
+      assert.notEqual(code, 0, name);
+      assert.doesNotMatch(out, /started again/, name);
+      assert.match(out, /may be stopped or stop soon, or run with other settings/, name);
+      assert.match(out, FAIL.includes('unload-error') ? /unload failed: 5/ : /load failed: 37/, name);
+      assert.match(out, /To check: npm run autostart:status/, name);
+      assert.equal(fs.readFileSync(box.plist, 'utf8'), before, name);
+      // It does stop later. The printed command then starts it.
+      box.finishStop();
+      execFileSync('bash', ['-c', out.match(/To start it: (launchctl load .*)/)[1]], { env: box.env });
+      assert.ok(box.loaded(), name);
+    }
+  });
+
+  test('a load that silently does nothing is not a restart, and the command to start is shown', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    const restart = await box.install({ clone: true, vars: { FAIL: 'silent-load' } });
+    assert.equal(restart.code, 0, restart.out);
+    assert.match(restart.out, /could not be restarted/);
+    assert.match(restart.out, /To start it: launchctl load -w /);
+
+    const { code, out } = await box.npm('autostart:install', box.repo, { FAIL: 'silent-load', PORT: '4999' });
+    assert.equal(code, 0, out);
+    assert.match(out, /확인하지 못했습니다/);
+    assert.match(out, /launchctl load -w /);
+    assert.ok(fs.existsSync(box.plist));
+  });
+
+  test('a registration that was off may run after a failed change, and that is said', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    const before = fs.readFileSync(box.plist, 'utf8');
+    fs.rmSync(path.join(box.home, 'loaded'));
+    box.forgetCalls();
+    const { code, out } = await box.npm('autostart:install', box.repo, { FAIL: 'load,list-after-load', PORT: '4999' });
+    assert.notEqual(code, 0);
+    assert.match(out, /or run with other settings/);
+    assert.equal(fs.readFileSync(box.plist, 'utf8'), before);
   });
 
   test('a failed change of port brings the previous registration back, even if unconfirmed', { skip: !mac }, async (t) => {
