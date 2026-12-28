@@ -63,6 +63,8 @@ limit = int(sys.argv[3])
 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
 conn.row_factory = sqlite3.Row
 cur = conn.cursor()
+# Sorting long prompts in a temporary file can wait on a busy disk past the caller's time limit.
+cur.execute("PRAGMA temp_store = MEMORY")
 
 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 if "threads" not in tables:

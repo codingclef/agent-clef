@@ -34,16 +34,16 @@ function copyApp(t) {
   return dir;
 }
 
-async function startServer(t, dir, reuse = 0) {
+async function startServer(t, dir, { args = [], bin, reuse = 0 } = {}) {
   const probe = net.createServer().listen(reuse, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
 
-  const child = spawn(process.execPath, ['src/server.mjs'], {
+  const child = spawn(process.execPath, [...args, 'src/server.mjs'], {
     cwd: dir,
-    env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' },
+    env: { HOME: dir, PORT: String(port), PATH: (bin ? bin + ':' : '') + '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' },
   });
   let output = '';
   child.stdout.on('data', (d) => { output += d; });
@@ -105,6 +105,47 @@ test('malformed request targets get an error response and never stop the server'
   }
   assert.equal((await get('/')).status, 200);
   assert.equal((await get('/app.js?v=1')).status, 200);
+});
+
+test('the folder picker answers through the server, only for this page, and never blocks a stop', async (t) => {
+  const dir = copyApp(t);
+  const bin = path.join(dir, 'bin');
+  const at = (name) => path.join(dir, name);
+  fs.mkdirSync(bin);
+  // Stands in for the macOS dialog on any system: notes that it opened, then waits for an answer or for the folder to go.
+  fs.writeFileSync(path.join(bin, 'osascript'),
+    `#!/bin/sh\necho $$ >> '${at('opened')}'\nwhile [ ! -f '${at('answer')}' ]; do [ -f '${at('opened')}' ] || exit 1; sleep 0.05; done\ncat '${at('answer')}'\n`, { mode: 0o755 });
+  fs.writeFileSync(at('mac.cjs'), "Object.defineProperty(process, 'platform', { value: 'darwin' });");
+  const { child, port } = await startServer(t, dir, { args: ['--require', at('mac.cjs')], bin });
+  const pick = (origin = `http://localhost:${port}`) => new Promise((resolve, reject) => {
+    http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/pick-folder', agent: false,
+      headers: { Host: `localhost:${port}`, Origin: origin } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; }).on('end', () => resolve({ status: res.statusCode, body }));
+    }).on('error', reject).end();
+  });
+  const opened = async (count) => {
+    const pids = () => fs.existsSync(at('opened')) ? fs.readFileSync(at('opened'), 'utf8').trim().split('\n') : [];
+    for (let i = 0; i < 200 && pids().length < count; i++) await sleep(50);
+    assert.equal(pids().length, count);
+    return Number(pids().at(-1));
+  };
+
+  assert.equal((await pick('http://evil.example')).status, 403);
+  assert.equal(fs.existsSync(at('opened')), false, 'no dialog for another site');
+
+  const answer = pick();
+  await opened(1);
+  fs.writeFileSync(at('answer'), '/Users/me/내 프로젝트/\n');
+  assert.deepEqual(JSON.parse((await answer).body), { path: '/Users/me/내 프로젝트' });
+
+  fs.rmSync(at('answer'));
+  const unanswered = pick().catch(() => {});
+  const dialog = await opened(2);
+  child.kill('SIGTERM');
+  assert.ok(await Promise.race([once(child, 'exit').then(() => true), sleep(10000, false, { ref: false })]), 'the server stops');
+  await unanswered;
+  assert.throws(() => process.kill(dialog, 0), 'the dialog closes with it');
 });
 
 test('foreign Host headers cannot read the page, state or live stream', async (t) => {
@@ -558,7 +599,7 @@ test('a stopped server drops kept connections, finishes a running save and hands
   assert.notEqual(late, 'late', 'the server ends without waiting for the keep-alive timeout');
   assert.deepEqual(late, [0, null]);
 
-  const next = await startServer(t, dir, port);
+  const next = await startServer(t, dir, { reuse: port });
   const again = await open({ path: '/api/stream' });
   again.on('error', () => {}).setEncoding('utf8');
   let seen = '';
