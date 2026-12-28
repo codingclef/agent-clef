@@ -46,15 +46,16 @@ later() {
   echo "     cd '$(printf '%s' "$TARGET_DIR" | sed "s/'/'\\\\''/g")' && $1"
 }
 
-responds() {
+# What is on the port: 0 AgentClef, 1 nothing, 2 something else, or it does not answer yet.
+probe() {
   node -e '
     const req = require("http").get({ host: "127.0.0.1", port: process.argv[1], path: "/", timeout: 1000 }, (res) => {
       let body = "";
       res.on("data", (part) => { body += part; });
-      res.on("end", () => process.exit(body.includes("AgentClef") ? 0 : 1));
+      res.on("end", () => process.exit(body.includes("AgentClef") ? 0 : 2));
     });
-    req.on("timeout", () => process.exit(1));
-    req.on("error", () => process.exit(1));
+    req.on("timeout", () => process.exit(2));
+    req.on("error", (err) => process.exit(err.code === "ECONNREFUSED" ? 1 : 2));
   ' "$1" </dev/null >/dev/null 2>&1
 }
 
@@ -95,6 +96,12 @@ setup_autostart() {
       fi
       return 0 ;;
   esac
+  if [ "$state" = orphan ]; then
+    echo "  ⚠️ The registration file is gone, but macOS still runs that dashboard. Nothing was changed."
+    echo "     To stop it, run this and then install again:"
+    echo "     launchctl remove com.agentclef.dashboard"
+    return 0
+  fi
   # Through npm like the installation below, which puts npm's PATH into the file.
   PORT="${PORT:-4173}" npm run --silent autostart:preview
   if consent AGENTCLEF_AUTOSTART "Register login autostart?"; then
@@ -156,20 +163,37 @@ main() {
 
   echo ""
   if [ -z "$AUTOSTART" ]; then
-    echo "  ✅ Installed in $TARGET_DIR. To start the dashboard:"
+    echo "  ✅ Installed in $TARGET_DIR."
+    if [ "$(uname -s)" = "Darwin" ] && node scripts/autostart.mjs loaded 2>/dev/null; then
+      echo "  A dashboard registered earlier is still running or being restarted by macOS."
+      echo "  Stop it first, or use another port, before starting this one."
+    fi
+    echo "  To start the dashboard:"
     if [ "$PORT" = 4173 ]; then later "npm start"; else later "PORT=$PORT npm start"; fi
     echo "  Then open http://localhost:${PORT}"
     echo ""
     return 0
   fi
 
-  local tries=0
-  # Another program, or another copy of AgentClef, may be the one that answers on this port.
-  until responds "$PORT" && node scripts/autostart.mjs serving "$PORT"; do
+  # Another program, or another copy of AgentClef, may be the one on this port.
+  local tries=0 found owner
+  while true; do
+    found=0; probe "$PORT" || found=$?
+    owner=1
+    if [ "$found" != 1 ]; then
+      owner=0; node scripts/autostart.mjs serving "$PORT" || owner=$?
+    fi
+    [ "$found$owner" != 00 ] || break
     tries=$((tries + 1))
-    if [ "$tries" -ge 10 ]; then
-      echo "  ⚠️ Installed and registered, but the registered dashboard does not respond at http://localhost:${PORT} yet."
-      echo "     Another program may be using port ${PORT}."
+    if [ "$owner" = 2 ] || [ "$tries" -ge 10 ]; then
+      if [ "$owner" = 2 ]; then
+        echo "  ⚠️ Installed and registered. Something is on port ${PORT}, but whether it is the registered dashboard could not be checked."
+        echo "     Open http://localhost:${PORT} to see."
+      elif [ "$found" != 1 ] && [ "$owner" = 1 ]; then
+        echo "  ⚠️ Installed and registered, but another program is using port ${PORT}."
+      else
+        echo "  ⚠️ Installed and registered, but the dashboard does not respond at http://localhost:${PORT} yet. It may still be starting."
+      fi
       echo "     Log file: $HOME/Library/Logs/agentclef.log"
       echo ""
       return 0

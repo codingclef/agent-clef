@@ -68,7 +68,7 @@ npm run autostart:uninstall  # Removes only login autostart, and stops that serv
 npm run teardown             # Both
 ```
 
-- Only text that is exactly what AgentClef added (English, Korean or Japanese, including earlier versions) is removed. If you edited it, it stays, and the file and line are shown. If the file held nothing else, an empty file is left.
+- Only text that is exactly what AgentClef added (English, Korean or Japanese, including earlier versions) is removed. If you edited it, or it may be quoted in a code block, it stays, and the file and line are shown. If the file held nothing else, an empty file is left.
 - If you use `CODEX_HOME`, `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR` or `ANTIGRAVITY_HOME`, set the same values when removing.
 - The rule is shared by every copy of AgentClef on this Mac. Login autostart of another copy is left alone by `teardown`; `autostart:uninstall` removes it whichever folder it belongs to.
 - Your app folder and `data/` are never deleted. Delete them yourself when you no longer need your notes and schedules.

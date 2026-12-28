@@ -20,8 +20,13 @@ const windows = process.platform === 'win32';
 const LAUNCHCTL = `#!/bin/sh
 state="$HOME/loaded"
 if [ "$1" = list ]; then
-  [ -f "$state" ] || { echo 'Could not find service' >&2; exit 113; }
-  echo "\\"PID\\" = \${FAKE_PID:-1};"
+  if [ -n "$2" ]; then
+    [ -f "$state" ] || { echo 'Could not find service' >&2; exit 113; }
+    echo "\\"PID\\" = \${FAKE_PID:-1};"
+    exit 0
+  fi
+  printf 'PID\\tStatus\\tLabel\\n-\\t0\\tcom.example.other\\n'
+  [ ! -f "$state" ] || printf '%s\\t0\\tcom.agentclef.dashboard\\n' "\${FAKE_PID:-1}"
   exit 0
 fi
 echo "launchctl $*" >> "$HOME/calls.log"
@@ -217,7 +222,8 @@ describe('install.sh', { concurrency: 4 }, () => {
     await new Promise((resolve) => closed.close(resolve));
     const { code, out } = await box.install({ vars: { AGENTCLEF_AUTOSTART: 'yes', PORT } });
     assert.equal(code, 0, out);
-    assert.match(out, /does not respond at/);
+    assert.match(out, /does not respond at .* It may still be starting/);
+    assert.doesNotMatch(out, /another program/i);
     assert.doesNotMatch(out, /is running/);
     assert.match(box.calls(), /launchctl load/);
     assert.doesNotMatch(box.calls(), /open /);
@@ -255,7 +261,7 @@ describe('install.sh', { concurrency: 4 }, () => {
     const PORT = await dashboard(t);
     const { code, out } = await box.install({ clone: true, vars: { AGENTCLEF_AUTOSTART: 'yes', PORT, FAKE_PID: '1' } });
     assert.equal(code, 0, out);
-    assert.match(out, /Another program may be using port/);
+    assert.match(out, /another program is using port/);
     assert.doesNotMatch(out, /is running/);
   });
 
@@ -312,5 +318,58 @@ describe('install.sh', { concurrency: 4 }, () => {
     const down = await box.npm('autostart:uninstall', box.repo);
     assert.equal(down.code, 0, down.out);
     assert.equal(fs.existsSync(box.plist), false);
+  });
+
+  test('a registration file that cannot be replaced is found out before the server stops', { skip: !mac || process.getuid() === 0 }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    fs.chmodSync(box.plist, 0o444);
+    const before = fs.readFileSync(box.plist);
+    const calls = box.calls();
+    const { code, out } = await box.npm('autostart:install', box.repo, { PORT: '4999' });
+    assert.notEqual(code, 0);
+    assert.match(out, /EACCES/);
+    assert.ok(box.loaded());
+    assert.equal(box.calls(), calls);
+    assert.ok(fs.readFileSync(box.plist).equals(before));
+    assert.equal(fs.readdirSync(path.dirname(box.plist)).length, 1);
+  });
+
+  test('a binary registration file is understood, replaced, and restored byte for byte', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    execFileSync('plutil', ['-convert', 'binary1', box.plist]);
+    const binary = fs.readFileSync(box.plist);
+    assert.equal(readRegistration({ plistPath: box.plist, projectRoot: box.repo, port: '' }).state, 'current');
+
+    const failed = await box.npm('autostart:install', box.repo, { FAIL: 'load' });
+    assert.notEqual(failed.code, 0);
+    assert.ok(fs.readFileSync(box.plist).equals(binary));
+
+    const again = await box.npm('autostart:install', box.repo);
+    assert.equal(again.code, 0, again.out);
+    assert.match(fs.readFileSync(box.plist, 'utf8'), /^<\?xml/);
+    assert.ok(box.loaded());
+  });
+
+  test('a service without its file is explained instead of started twice', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    await box.npm('autostart:install', box.repo);
+    fs.unlinkSync(box.plist);
+    const { code, out } = await box.install({ clone: true, vars: { AGENTCLEF_AUTOSTART: 'yes' } });
+    assert.equal(code, 0, out);
+    assert.match(out, /launchctl remove com\.agentclef\.dashboard/);
+    assert.match(out, /Stop it first/);
+    assert.equal(fs.existsSync(box.plist), false);
+  });
+
+  test('when lsof cannot tell, the installer says so at once', { skip: !mac }, async (t) => {
+    const box = sandbox(t);
+    const PORT = await dashboard(t);
+    fs.writeFileSync(path.join(box.base, 'bin', 'lsof'), '#!/bin/sh\necho broken >&2\nexit 1\n', { mode: 0o755 });
+    const { code, out } = await box.install({ clone: true, vars: { AGENTCLEF_AUTOSTART: 'yes', PORT } });
+    assert.equal(code, 0, out);
+    assert.match(out, /could not be checked/);
+    assert.doesNotMatch(out, /does not respond|another program|is running/);
   });
 });

@@ -2,9 +2,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { replaceFile } from '../src/setup.mjs';
+import { prepareReplace, replaceFile } from '../src/setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -90,6 +90,9 @@ export function readRegistration({ plistPath = PLIST_PATH, projectRoot = PROJECT
     if (err.code === 'ENOENT') return { state: 'none', own: false };
     throw err;
   }
+  if (xml.startsWith('bplist')) { // the same settings, saved by another tool
+    xml = spawnSync('plutil', ['-convert', 'xml1', '-o', '-', plistPath], { encoding: 'utf8' }).stdout || '';
+  }
   const args = xml.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1] || '';
   const [node, server] = [...args.matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => xmlUnescape(m[1]));
   const registeredPort = xml.match(/<key>PORT<\/key>\s*<string>(\d+)<\/string>/)?.[1];
@@ -115,14 +118,13 @@ function launchctl(...args) {
   return { status, stdout, error: error?.message || stderr.trim() };
 }
 
-const NOT_LOADED = 113; // launchctl error 113: "Could not find specified service"
-
-// The running service, or null if launchd does not know it.
+// The running service, or null if launchd does not know it. Looked up in the full list,
+// because how `launchctl list <label>` reports a missing service is not documented.
 function service() {
-  const result = launchctl('list', LABEL);
-  if (result.status === 0) return { pid: result.stdout.match(/"PID" = (\d+);/)?.[1] };
-  if (result.status === NOT_LOADED) return null;
-  throw new Error(`launchctl list: ${result.error}`);
+  const result = launchctl('list');
+  if (result.status !== 0) throw new Error(`launchctl list: ${result.error || `exit code ${result.status}`}`);
+  const row = result.stdout.split('\n').map((line) => line.split('\t')).find((cells) => cells[2] === LABEL);
+  return row ? { pid: /^\d+$/.test(row[0]) ? row[0] : null } : null;
 }
 
 // load and unload can exit with 0 even though they failed, so launchd is asked afterwards.
@@ -144,25 +146,35 @@ function unload(...flags) {
 const orphan = () => new Error(`${PLIST_PATH} is missing, but the service is still loaded. To stop it: launchctl remove ${LABEL}`);
 
 function install() {
-  const prev = fs.existsSync(PLIST_PATH) ? fs.readFileSync(PLIST_PATH, 'utf8') : null;
+  const prev = fs.existsSync(PLIST_PATH) ? fs.readFileSync(PLIST_PATH) : null; // bytes: it may be a binary plist
+  const next = buildLaunchAgentPlist();
   const wasLoaded = Boolean(service());
   if (prev === null && wasLoaded) throw orphan();
   fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-  if (prev !== null) unload();
+  // Throws while the server still runs if the file cannot be replaced.
+  const replacement = prepareReplace(PLIST_PATH, prev, next);
+  if (prev !== null) {
+    try {
+      unload();
+    } catch (err) {
+      replacement.discard();
+      throw err;
+    }
+  }
+  let replaced = false;
   try {
-    replaceFile(PLIST_PATH, prev, buildLaunchAgentPlist());
+    replacement.commit();
+    replaced = true;
     load('-w');
   } catch (err) {
     // Go back to how it was. Otherwise a failed registration would still start at next login.
     try {
-      if (prev === null) fs.rmSync(PLIST_PATH, { force: true });
-      else {
-        fs.writeFileSync(PLIST_PATH, prev, 'utf8');
-        if (wasLoaded) load();
-      }
+      if (replaced && prev === null) fs.rmSync(PLIST_PATH, { force: true });
+      else if (replaced) replaceFile(PLIST_PATH, next, prev);
+      if (wasLoaded) load();
     } catch (undo) {
-      err.message += `\n     The previous registration could not be restored either: ${undo.message}`;
+      err.message += `\n     The previous registration could not be fully restored: ${undo.message}`;
     }
     throw err;
   }
@@ -187,6 +199,7 @@ function uninstall({ ownOnly }) {
     console.log('     To remove it anyway: npm run autostart:uninstall\n');
     return;
   }
+  fs.accessSync(path.dirname(PLIST_PATH), fs.constants.W_OK); // or the file would outlive the server
   unload('-w'); // throws if it still runs, so that the file is not deleted under a running server
   fs.unlinkSync(PLIST_PATH);
   console.log(`\n  🗑️ AgentClef 자동 실행 등록을 해제했습니다 (${PLIST_PATH}).`);
@@ -194,17 +207,16 @@ function uninstall({ ownOnly }) {
   console.log('');
 }
 
-// Whether the process that launchd started is the one listening on the port.
+// Whether the process that launchd started is the one listening on the port. Throws if lsof
+// cannot tell: without a match it exits with 1 and prints nothing.
 function serving(port) {
   const pid = service()?.pid;
   if (!pid) return false;
-  try {
-    execFileSync('lsof', ['-nP', '-a', '-p', pid, `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],
-      { stdio: 'ignore', timeout: 10000, env: { ...process.env, PATH: `${process.env.PATH || ''}:/usr/sbin` } });
-    return true;
-  } catch {
-    return false;
-  }
+  const { status, stderr, error } = spawnSync('lsof', ['-nP', '-a', '-p', pid, `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],
+    { encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL', env: { ...process.env, PATH: `${process.env.PATH || ''}:/usr/sbin` } });
+  if (status === 0) return true;
+  if (status === 1 && !stderr.trim()) return false;
+  throw new Error(`lsof: ${error?.message || stderr.trim() || `exit code ${status}`}`);
 }
 
 function main() {
@@ -215,12 +227,19 @@ function main() {
 
   const action = (process.argv[2] || 'status').toLowerCase();
 
-  // For install.sh: "none", "different", or "current <port>".
+  // For install.sh: "none", "orphan" (no file, but still loaded), "different", or "current <port>".
   if (action === 'check') {
     const { state, port } = readRegistration();
-    console.log(state === 'current' ? `${state} ${port}` : state);
-  } else if (action === 'serving') {
-    process.exitCode = serving(process.argv[3]) ? 0 : 1;
+    if (state === 'none' && service()) console.log('orphan');
+    else console.log(state === 'current' ? `${state} ${port}` : state);
+  } else if (action === 'loaded') {
+    process.exitCode = service() ? 0 : 1;
+  } else if (action === 'serving') { // 0 yes, 1 no, 2 cannot tell
+    try {
+      process.exitCode = serving(process.argv[3]) ? 0 : 1;
+    } catch {
+      process.exitCode = 2;
+    }
   } else if (action === 'preview') {
     preview();
   } else if (action === 'restart') {

@@ -128,7 +128,7 @@ test('removal also covers an agent whose folder is gone', (t) => {
 });
 
 test('removal gives back the exact bytes, whatever the file ended with', (t) => {
-  for (const mine of ['# A', '# A\n', '# A\n\n', '# A\n\n\n', '# A  \n', '# A\n  ', '\n', ' ', '# A\r\n', '# A\r\nb', '# A\r\n\r\n',
+  for (const mine of ['# A', '# A\n', '# A\n\n', '# A\n\n\n', '# A  \n', '# A\n  ', '\n', ' ', '# A\r\n', '# A\r\nb', '# A\r\n\r\n', '# A\r', '\r', '# A\r\nb\r',
     '# A\n\n```sh\nnever closed\n', '```\na\n```\n\n~~~\nb']) {
     for (const lang of ['en', 'ko', 'ja']) {
       const { dir, read } = home(t, { '.codex/AGENTS.md': mine });
@@ -197,4 +197,29 @@ test('a file that already has the rule is skipped even if it is not valid UTF-8'
   assert.deepEqual(applyGlobalRules({ homeDir: dir }).skipped.map((s) => s.agent), ['Claude']);
   assert.deepEqual(removeGlobalRules({ homeDir: dir }).failed.map((f) => f.agent), ['Claude']);
   assert.ok(fs.readFileSync(path.join(dir, '.claude/CLAUDE.md')).equals(bytes));
+});
+
+test('a rule quoted in any kind of code fence stays, fences elsewhere do not matter', () => {
+  const block = RULE_BLOCKS.en;
+  for (const [before, after] of [
+    ['```x``` is inline\n\n```\n', '\n```\n'],
+    ['    ```\n', '\n    ```\n'],
+    ['- item\n\n    ```md\n', '\n    ```\n'],
+    ['- ```md\n', '\n  ```\n'],
+    ['> ~~~\n', '\n> ~~~\n'],
+    ['````\n```\n', '\n```\n````\n'],
+    ['```\nnever closed\n\n', '\nmore text\n'],
+  ]) {
+    const content = before + block + after;
+    const result = stripRuleBlocks(content);
+    assert.equal(result.content, content, JSON.stringify(before));
+    assert.deepEqual(result.kept, [before.split('\n').length], JSON.stringify(before));
+  }
+  for (const [before, after] of [
+    ['```x``` is inline\n\n', ''], ['```\na\n```\n\n', '\n```\nb\n```\n'], ['- a\n\n    ```\n    b\n    ```\n\n', '\n# B\n'],
+  ]) {
+    const result = stripRuleBlocks(before + block + after);
+    assert.equal(result.content, before.slice(0, -1) + after, JSON.stringify(before));
+    assert.deepEqual(result.kept, []);
+  }
 });

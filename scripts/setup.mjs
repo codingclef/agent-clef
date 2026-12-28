@@ -41,7 +41,7 @@ function noAgents() {
 function remove() {
   const { removed, kept, absent, failed } = removeGlobalRules();
   list('✅ Removed:', removed, (item) => (item.empty ? ' (the file is now empty; delete it if you do not need it)' : ''));
-  list('✋ Not removed, because the text was edited, extended, or is inside a code block. Edit it yourself:', kept,
+  list('✋ Not removed, because the text was edited, extended, or may be quoted in a code block. Edit it yourself:', kept,
     (item) => ` (line ${item.lines.join(', ')})`);
   list('ℹ️ No AgentClef rule here:', absent);
   reportFailed(failed);

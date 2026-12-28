@@ -151,14 +151,25 @@ function realFile(file) {
 }
 
 /**
- * Replaces a text file in one step: the old content stays complete until the new one is on
- * disk. `prev` is what the caller read (null: no file). If the file has changed since then,
- * nothing is written. Symbolic links and permissions are kept; extended attributes are not.
+ * Replaces a file in one step: the old content stays complete until the new one is on disk.
+ * `prev` is what the caller read (null: no file). Everything that can be found out beforehand,
+ * such as a read-only file or a full disk, throws here, before `commit` is called. `commit`
+ * writes nothing if the file has changed since `prev`. Symbolic links and permissions are
+ * kept; extended attributes are not.
  */
-export function replaceFile(file, prev, next) {
+export function prepareReplace(file, prev, next) {
   const real = realFile(file);
   const temp = path.join(path.dirname(real), `.${path.basename(real)}.agentclef-${process.pid}-${Date.now()}`);
+  const discard = () => fs.rmSync(temp, { force: true });
+  const expected = prev === null ? null : Buffer.from(prev);
+  const assertUnchanged = () => {
+    const now = fs.existsSync(real) ? fs.readFileSync(real) : null;
+    if (now === null ? expected !== null : !expected?.equals(now)) {
+      throw new Error(`Another program changed it meanwhile, try again: ${file}`);
+    }
+  };
   try {
+    assertUnchanged();
     if (prev !== null) {
       fs.accessSync(real, fs.constants.W_OK); // renaming would get around a read-only file
       fs.copyFileSync(real, temp, fs.constants.COPYFILE_EXCL);
@@ -169,18 +180,30 @@ export function replaceFile(file, prev, next) {
     const fd = fs.openSync(temp, prev === null ? 'wx' : 'r+');
     try {
       fs.ftruncateSync(fd);
-      fs.writeFileSync(fd, next, 'utf8');
+      fs.writeFileSync(fd, next);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    if (readRules(real) !== prev) throw new Error(`Another program changed it meanwhile, try again: ${file}`);
-    fs.renameSync(temp, real);
   } catch (err) {
-    fs.rmSync(temp, { force: true });
+    discard();
     throw err;
   }
+  return {
+    discard,
+    commit() {
+      try {
+        assertUnchanged();
+        fs.renameSync(temp, real);
+      } catch (err) {
+        discard();
+        throw err;
+      }
+    },
+  };
 }
+
+export const replaceFile = (file, prev, next) => prepareReplace(file, prev, next).commit();
 
 /** What applyGlobalRules would do, without changing anything. */
 export function previewGlobalRules({ homeDir = os.homedir() } = {}) {
@@ -242,28 +265,59 @@ export function applyGlobalRules({ homeDir = os.homedir(), lang = 'en' } = {}) {
   return result;
 }
 
+const OUTSIDE = 0;
+const UNCLOSED = 1; // after a code fence that nothing closes
+const QUOTED = 2; // inside a closed code fence
+
+// Where the code fences are. `loose` also accepts what Markdown does not see as a fence at
+// this level but a person may have meant as one: indented, in a list or in a quote.
+function fenceStates(text, loose) {
+  const before = loose ? '[\\s>]*(?:(?:[-*+]|\\d+[.)])\\s+)*' : ' {0,3}';
+  const opener = new RegExp(`^${before}(\`{3,}(?!.*\`)|~{3,})`); // \`\`\`x\`\`\` is inline code
+  const closer = new RegExp(`^${loose ? '[\\s>]*' : ' {0,3}'}(\`{3,}|~{3,})\\s*$`);
+  const states = text.map(() => OUTSIDE);
+  for (let i = 0; i < text.length; i += 1) {
+    const mark = text[i].match(opener)?.[1];
+    if (!mark) continue;
+    const end = text.findIndex((line, n) => n > i && line.match(closer)?.[1].startsWith(mark));
+    if (end < 0) {
+      states.fill(UNCLOSED, i);
+    } else {
+      states.fill(QUOTED, i, end + 1);
+      i = end;
+    }
+  }
+  return states;
+}
+
 /**
  * Cuts out blocks that are exactly what AgentClef wrote. Anything else that looks like the
- * rule (edited, extended, quoted in a code fence) stays, and its 1-based line is in `kept`.
+ * rule (edited, extended, possibly quoted in a code fence) stays, and its 1-based line is in
+ * `kept`.
  */
 export function stripRuleBlocks(content) {
   const lines = content.split('\n'); // a CRLF file keeps its \r at the end of each line
   const text = lines.map((line) => line.replace(/\r$/, ''));
   const blank = (i) => i >= text.length || text[i].trim() === '';
-  const closes = (i, open) => /^ {0,3}(`{3,}|~{3,})\s*$/.test(text[i]) && text[i].trim().startsWith(open);
+  const [strict, loose] = [fenceStates(text, false), fenceStates(text, true)];
+  // After an unclosed fence only the end of the file is safe: that is where setup adds it.
+  const mayBeQuoted = (i, end) => {
+    const state = Math.max(strict[i], loose[i]);
+    return state === QUOTED || (state === UNCLOSED && text.slice(end).some((line) => line.trim() !== ''));
+  };
   const out = [];
   const kept = [];
   let removed = 0;
-  let fence = '';
   let reported = false; // one report per section
 
   for (let i = 0; i < lines.length; i += 1) {
-    const block = !fence && KNOWN_BLOCKS.find((known) => {
+    const block = KNOWN_BLOCKS.find((known) => {
       const end = i + known.length;
       return known.every((line, n) => text[i + n] === line)
-        && (blank(end) || text[end].startsWith('#'));
+        && (blank(end) || text[end].startsWith('#')) && !mayBeQuoted(i, end);
     });
     if (block) {
+      const cr = lines[i].endsWith('\r') ? '\r' : '';
       removed += 1;
       reported = false;
       i += block.length - 1;
@@ -271,25 +325,22 @@ export function stripRuleBlocks(content) {
       // Take back only the one line break that setup put before the block.
       if (out.length === 0) {
         if (blank(i + 1)) i += 1;
-      } else if (/^\r?$/.test(out.at(-1))) {
+      } else if (out.at(-1) === cr) {
         if (blank(i + 1)) out.pop();
         if (i + 1 >= lines.length) out.push(''); // an editor dropped the final newline
       } else if (atEnd) {
-        out.push(out.pop().replace(/\r$/, ''));
+        const last = out.pop();
+        out.push(cr && last.endsWith(cr) ? last.slice(0, -1) : last);
         break;
       }
       continue;
     }
     const marker = RULE_MARKERS.some((m) => text[i].includes(m));
-    const mark = text[i].match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
-    if (!fence && !marker && text[i].startsWith('#')) reported = false;
+    if (strict[i] !== QUOTED && !marker && text[i].startsWith('#')) reported = false;
     if (marker || (!reported && text[i].includes('<!-- clef:status='))) {
       kept.push(i + 1);
       reported = true;
     }
-    if (fence && closes(i, fence)) fence = '';
-    // A fence that is never closed does not count: setup may have added the block after it.
-    else if (!fence && mark && text.some((_, n) => n > i && closes(n, mark))) fence = mark;
     out.push(lines[i]);
   }
   return { content: removed > 0 ? out.join('\n') : content, removed, kept };
