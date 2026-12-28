@@ -576,6 +576,15 @@ function showToast(msg, { undo, bulk = false } = {}) {
     el.appendChild(undoBtn);
   }
 
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close-btn';
+  closeBtn.textContent = '×';
+  closeBtn.title = t('btn_close');
+  closeBtn.setAttribute('aria-label', t('btn_close'));
+  closeBtn.addEventListener('click', dismiss);
+  el.appendChild(closeBtn);
+
   el.addEventListener('mouseenter', () => clearTimeout(timer));
   el.addEventListener('mouseleave', startTimer);
 

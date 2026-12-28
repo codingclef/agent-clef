@@ -75,7 +75,7 @@ test('server messages follow the language, and unknown ones stay as they are', a
   const press = async (answer) => {
     if (answer) page.routes[open] = answer;
     await page.click('#btn-open-resume');
-    return page.text('#toast-container');
+    return page.text('.toast-msg');
   };
   await page.click(`[data-task-id="${id}"]`);
   assert.equal(await press(), 'Resumed the Claude session in Terminal.');
