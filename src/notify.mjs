@@ -17,6 +17,11 @@ export function sendMacNotification({ title = 'AgentClef', subtitle = '', messag
     return Promise.resolve({ sent: false, reason: 'non-darwin' });
   }
 
+  // Test servers simulate failures; those must not reach the developer's notification center.
+  if (process.env.AGENTCLEF_NOTIFY === 'off') {
+    return Promise.resolve({ sent: false, reason: 'disabled' });
+  }
+
   const safeTitle = escapeAppleScript(title);
   const safeSubtitle = escapeAppleScript(subtitle);
   const safeMessage = escapeAppleScript(message);
