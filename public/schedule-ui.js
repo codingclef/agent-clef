@@ -3,8 +3,8 @@ import { state } from './app/state.js';
 import { api, escapeHtml, showToast, t } from './app/common.js';
 import {
   effortLabel, FALLBACK_MODELS, findListedModel, getModelCatalog, getModelEfforts, loadModelCatalog,
-  openDrawer,
-} from './app.js';
+} from './app/controls.js';
+import { openDrawer } from './app.js';
 
 const pane=document.getElementById('schedules');
 const trigger=document.getElementById('btn-schedules');
