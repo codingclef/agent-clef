@@ -506,6 +506,10 @@ export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
   });
 }
 
+let listedRollouts = [];
+/** The rollouts of all sessions and subagents in the database, also of those that are not shown. */
+export const codexRollouts = () => listedRollouts;
+
 export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME } = {}) {
   const failed = ({ reasonCode, reason }) => ({ available: false, state: 'error', reasonCode, reason, tasks: [] });
   let dbPath;
@@ -523,6 +527,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   if (error) {
     return failed(error);
   }
+  listedRollouts = rows.map((row) => row.rollout_path).filter(Boolean);
 
   const now = Date.now();
   const cutoffMs = now - lookbackDays * DAY_MS;

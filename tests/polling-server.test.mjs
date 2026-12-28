@@ -165,6 +165,61 @@ const WITHOUT_CARD = {
   },
 };
 
+/** Backdates files, so that the server finds nothing recent. */
+const backdate = (age, ...files) => {
+  const old = new Date(Date.now() - age);
+  for (const file of files) fs.utimesSync(file, old, old);
+};
+const SUBAGENT = '.claude/projects/p/x/subagents/agent-1.jsonl';
+const codexTurn = (type, message) => ({ type: 'event_msg', payload: { type, message } });
+const codexChild = (age) => ({
+  setup({ dir, append }) {
+    const root = append('.codex/root.jsonl', codexTurn('task_complete'));
+    const child = append('.codex/child.jsonl', codexTurn('task_complete'));
+    backdate(3600_000, root);
+    backdate(age, child);
+    const seconds = (ms) => Math.floor((Date.now() - ms) / 1000);
+    python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title);
+      create table thread_spawn_edges(parent_thread_id,child_thread_id);
+      insert into threads values('root','${root}',${seconds(3600_000)},${seconds(3600_000)},'r'),('child','${child}',${seconds(age)},${seconds(age)},'c');
+      insert into thread_spawn_edges values('root','child')`);
+  },
+  resume(s) {
+    s.append('.codex/child.jsonl', codexTurn('task_started'));
+    s.append('.codex/child.jsonl', codexTurn('user_message', '이어서'));
+  },
+  seen: (page) => page.latest.tasks.find((task) => task.id === 'codex:root')?.workers?.[0]?.status === 'running',
+});
+// Only the record of the subagent changes. That of its parent, and the database, stay as they are.
+const QUIET_SUBAGENTS = {
+  Claude: {
+    setup({ dir, append, finished }) {
+      finished('x', 25 * 3600_000);
+      backdate(3600_000, append(SUBAGENT, { type: 'user', uuid: 'u', cwd: dir, message: { role: 'user', content: '조사해' } }));
+    },
+    resume(s) {
+      s.append(SUBAGENT, { type: 'assistant', uuid: 'u', message: { role: 'assistant', id: 'm',
+        content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command: 'git push' } }] } });
+      s.setStatus('waiting', 'x'); // the CLI reports the request for the parent
+    },
+    seen: (page, s) => page.latest.tasks.some((task) => task.id === 'claude:x' && /승인 대기/.test(task.actionHighlight))
+      && /내 차례/.test(s.notes()),
+  },
+  Codex: codexChild(3600_000),
+  'Codex, older than the period shown': codexChild(20 * DAYS),
+  Antigravity: {
+    setup({ dir, append }) {
+      const record = (id) => append(`.gemini/antigravity/brain/${id}/.system_generated/logs/transcript.jsonl`, { type: 'USER_INPUT', content: '시작' });
+      backdate(3600_000, record('root'), record('child'));
+      python(path.join(dir, '.gemini', 'antigravity', 'conversation_summaries.db'), `
+        create table conversation_summaries(conversation_id,title,parent_conversation_id);
+        insert into conversation_summaries values('root','r',null),('child','c','root')`);
+    },
+    resume: (s) => s.append('.gemini/antigravity/brain/child/.system_generated/logs/transcript.jsonl', { type: 'USER_INPUT', content: '이어서' }),
+    seen: (page) => page.latest.tasks.find((task) => task.id === 'antigravity:root')?.workers?.[0]?.status === 'running',
+  },
+};
+
 // Mostly waiting for the next tick, so they run side by side.
 describe('a server that collects less often while idle', { concurrency: true, skip: process.platform === 'win32' }, () => {
   test('a session without a card is noticed while idle, so its request notifies', { concurrency: true }, async (t) => {
@@ -180,6 +235,17 @@ describe('a server that collects less often while idle', { concurrency: true, sk
       await ask(s);
       // Codex says nothing when it asks, which takes 15 seconds to conclude.
       assert.ok(await until(() => /내 차례/.test(s.notes()), NOTICED + 15_000), 'the request notifies');
+    })));
+  });
+
+  test('a quiet subagent that goes on is noticed while idle', { concurrency: true }, async (t) => {
+    await Promise.all(Object.entries(QUIET_SUBAGENTS).map(([name, { setup, resume, seen }]) => t.test(name, async (t) => {
+      const s = await serve(t, { setup });
+      const page = await watch(t, s);
+      await settle(s);
+      assert.ok(!seen(page, s));
+      resume(s);
+      assert.ok(await until(() => seen(page, s), NOTICED));
     })));
   });
 

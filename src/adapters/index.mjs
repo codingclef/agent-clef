@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
 import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn } from './utils.mjs';
-import { CODEX_HOME, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
+import { CODEX_HOME, codexRollouts, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
 import { CLAUDE_HOME, collectJsonlFiles, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
 
@@ -142,13 +142,19 @@ export function sourceStamp(tasks) {
     return stat ? `${stat.size}:${stat.mtimeMs}` : '-';
   });
   // Codex shows only what its database lists, so other rollouts do not matter.
-  for (const task of tasks) if (task.agent === 'Codex') file(task[Symbol.for('clef.transcript')] || '');
+  codexRollouts().forEach(file);
   add(() => {
     const db = findLatestStateDb(CODEX_HOME);
     return db ? dbStamp(db).key : '-';
   });
   add(() => collectJsonlFiles(path.join(CLAUDE_HOME, 'projects'), [], 0, (code) => parts.push(code))
     .map((f) => f.mtimeMs).join(':'));
+  // A subagent can ask while the record of its parent stays as it is. Only those of cards are shown.
+  for (const task of tasks) {
+    const transcript = task.agent === 'Claude' && task[Symbol.for('clef.transcript')];
+    if (transcript) add(() => collectJsonlFiles(path.join(transcript.replace(/\.jsonl$/, ''), 'subagents'), [], 0, (code) => parts.push(code))
+      .map((f) => f.mtimeMs).join(':'));
+  }
   for (const home of [ANTIGRAVITY_HOME, AGY_HOME]) {
     const brain = path.join(home, 'brain');
     add(() => {
