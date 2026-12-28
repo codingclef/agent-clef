@@ -109,6 +109,14 @@ if (!/--version|--help/.test(process.argv.join())) require('node:readline').crea
   fs.appendFileSync(process.env.HOME + '/calls', method + '\\n');
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   if (method !== 'session/prompt') return send({ id, result: { sessionId: params.sessionId || 'abc', modes: { currentModeId: 'default' } } });
+  if (params.prompt[0].text === 'wait') {
+    const timer = setInterval(() => {
+      if (!fs.existsSync(process.env.HOME + '/go')) return;
+      clearInterval(timer);
+      send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partly' } } } });
+    }, 20);
+    return;
+  }
   if (params.prompt[0].text === 'big') {
     asked = id;
     return send({ id: 'ask', method: 'session/request_permission', params: { sessionId: 'abc',
@@ -197,6 +205,17 @@ test('without agy the answer is a sentence, not a code', { skip }, async (t) => 
   assert.deepEqual([answer.status, answer.error], [409, '서버에서 agy를 찾지 못했습니다.']);
 });
 
+test('a run in progress is never called unconfirmed', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create({ prompt: 'wait' });
+  const find = (state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status === 'running');
+  for (const text of ['Antigravity CLI', 'partly']) {
+    if (text === 'partly') fs.writeFileSync(s.file('go'), '');
+    const task = await s.until((state) => [find(state)].find((x) => x?.summary === text));
+    assert.deepEqual([task.status, task.fullSummary, task.actionHighlight], ['running', text, '']);
+  }
+});
+
 test('a request too large to show is cancelled and the card says so', { skip }, async (t) => {
   const s = await startServer(t);
   await s.create({ prompt: 'big' });
@@ -212,7 +231,7 @@ test('a task can be taken back from the terminal after its folder is gone', { sk
   await s.create({ cwd: folder });
   await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status === 'done'));
   const store = JSON.parse(fs.readFileSync(s.file('data/store.json'), 'utf8'));
-  Object.assign(store.taskMeta['agy:abc'].agy, { handed: true, state: 'running' });
+  Object.assign(store.taskMeta['agy:abc'].agy, { handed: true, handedAt: 1, state: 'running' });
   fs.writeFileSync(s.file('data/store.json'), JSON.stringify(store));
   fs.rmdirSync(folder);
   await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.handed));
@@ -235,8 +254,10 @@ test('a run cut off with the server stays unconfirmed, whatever its transcript s
     const task = merged({ state: 'running', time: now - 60_000 }, record);
     assert.deepEqual([task.status, task.actionType], ['attention', 'blocked']);
     assert.match(task.summary, /결과 미확인/);
-    // Handed to the terminal, the conversation goes on there.
-    assert.equal(merged({ state: 'running', time: now - 60_000, handed: true }, record).summary, 'Let me look first.');
+    // Handed to the terminal, the conversation goes on there, but only once something new is written.
+    const handed = (handedAt) => merged({ state: 'running', time: now - 60_000, handed: true, handedAt }, record);
+    assert.equal(handed(now - 40_000).summary, 'Let me look first.');
+    assert.match(handed(now - 20_000).summary, /결과 미확인/);
   }
 });
 
@@ -247,6 +268,9 @@ test('a finished CLI task follows its transcript and leaves "my turn" after a da
   const recent = Date.now() - HOUR;
   const task = merged({ state: 'done', time: recent }, { status: 'attention', actionType: 'decision', updatedAt: recent });
   assert.deepEqual([task.status, task.actionType], ['attention', 'decision']);
+  // Without the final answer the transcript looks settled; the result still has to be seen.
+  const unseen = merged({ state: 'done', time: recent }, { status: 'done', actionType: null, updatedAt: recent - 1000 });
+  assert.deepEqual([unseen.status, unseen.actionType], ['attention', 'review']);
   assert.deepEqual([merged({ state: 'done', time: recent }).status, merged({ state: 'error', time }).status], ['attention', 'attention']);
 });
 

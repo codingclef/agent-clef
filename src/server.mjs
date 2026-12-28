@@ -242,7 +242,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
       return { ...next, externalActive, isManagedWorktree: isManagedWorktree(next.cwd) };
     }
     if (agy && run.status === 'running') {
-      next = { ...next, summary: run.lastMessage || 'Antigravity CLI', actionHighlight: '', actionType: null };
+      const summary = run.lastMessage || 'Antigravity CLI';
+      next = { ...next, summary, fullSummary: summary, actionHighlight: '', actionType: null };
     } else if (agy && run.status === 'done' && run.lastMessage && next.updatedAt <= run.endedAt) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
@@ -747,7 +748,8 @@ const server = http.createServer(async (req, res) => {
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       if (body.target === 'reclaim') {
         if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
-        reclaimAgy(task);
+        const { tasks } = await refreshState(); // what the terminal wrote last decides the state
+        reclaimAgy(tasks.find((t) => t.id === taskId) || task);
         await refreshState();
         return sendJson(res, 200, {ok:true});
       }
