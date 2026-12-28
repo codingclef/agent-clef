@@ -15,6 +15,18 @@ window.AGENTCLEF_CHANGELOG = [
     ],
   },
   {
+    version: '0.7.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'improve',
+        ko: '하위 세션의 질문 때문에 내 차례에 오른 카드에 이유를 먼저 표시하고, 카드에서 바로 질문을 확인 처리',
+        ja: '子セッションの質問で自分の番になったカードは理由を先に表示し、カード上で質問を確認済みに',
+        en: 'When a subsession’s question puts a card under Your Turn, show that first and let you mark it seen on the card',
+      },
+    ],
+  },
+  {
     version: '0.7.0',
     date: '2026-12-28',
     changes: [

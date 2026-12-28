@@ -289,6 +289,53 @@ test('run now obeys the limits of a scheduled run and leaves no record when refu
   await tick(base+1000);
   assert.equal(calls.length,0);
 });
+test('run now checks again after its slow checks',async t=>{
+  const start=async(input,during)=>{
+    let open,held=true;
+    const gate=new Promise(r=>{open=r;});
+    const x=setup(t,{verifyProject:()=>{if(!held)return {head:'abc'};held=false;return gate;}});
+    const j=await x.s.edit('create',null,input);
+    const result=x.s.edit('run',j.id,{version:j.version}).then(()=>'started',e=>e.message);
+    await flush();await during(x);
+    open({head:'abc'});
+    return {...x,result:await result};
+  };
+  // Its own time came, and then a one-time schedule finished, while the checks were running.
+  const due=await start(job,x=>x.tick(base+60000));
+  assert.deepEqual([due.result,due.calls.length],['occupied',1]);
+  const once=await start({...job,repeat:'once',date:'2027-01-01'},async x=>{
+    await x.tick(base+60000);x.calls[0].cb.onComplete({status:'done'});
+  });
+  assert.deepEqual([once.result,once.calls.length],['conflict',1]);
+  const closing=await start(job,x=>{x.s.close();});
+  assert.deepEqual([closing.result,closing.calls.length],['closing',0]);
+});
+test('run now refuses saved values that are no longer valid',async t=>{
+  const {s,calls}=setup(t);
+  const j=await s.edit('create',null,job);
+  s.db.jobs[0].model='--bad';
+  await assert.rejects(s.edit('run',j.id,{version:j.version}),/invalid/);
+  assert.equal(calls.length,0);
+});
+test('run now at the very moment of a scheduled run does not replace it',async t=>{
+  const {s,tick,set,calls}=setup(t);
+  const j=await s.edit('create',null,job);
+  set(base+60000);
+  await s.edit('run',j.id,{version:j.version});await flush();
+  calls[0].cb.onComplete({status:'done'});
+  await tick(base+60000);
+  assert.equal(calls.length,2);
+});
+test('the latest run stays the latest after the clock was set back',async t=>{
+  const {s,tick,set,calls}=setup(t);
+  const j=await s.edit('create',null,job);
+  await tick(base+3*day);
+  assert.equal(s.db.jobs[0].last.status,'skipped');
+  set(base+30000);
+  await s.edit('run',j.id,{version:s.db.jobs[0].version});await flush();
+  calls[0].cb.onComplete({status:'done'});
+  assert.deepEqual([s.db.jobs[0].last.id,s.db.jobs[0].last.status],[s.db.runs[0].id,'done']);
+});
 test('a failed run now does not pause a repeating edit schedule',async t=>{
   const {s}=setup(t,{worktree(){throw new Error('failed');}});
   const j=await s.edit('create',null,{...job,agent:'Claude',mode:'edit'});

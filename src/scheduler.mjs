@@ -188,7 +188,10 @@ export class Scheduler {
   }
   last(r) {
     const j=this.db.jobs.find(x=>x.id===r.jobId);
-    if (j && (!j.last || r.due>=j.last.due || j.last.due>this.now()+day)) j.last=pick(r,['id','status','due','reason','end']);
+    if (!j) return;
+    // Newest first, so the order holds even when the clock was set back in between.
+    const prior=this.db.runs.findIndex(x=>x.id===j.last?.id);
+    if (prior<0 || this.db.runs.indexOf(r)<=prior) j.last=pick(r,['id','status','due','reason','end']);
   }
   used(now) {return this.db.runs.filter(r=>r.claimed && r.claimed>now-day && r.claimed<=now+day).length;}
   // A small clock rollback must not repeat a run. Times over a day ahead come from a wrong clock.

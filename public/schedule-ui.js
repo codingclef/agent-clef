@@ -124,12 +124,17 @@ function runs(more) {
           btn('task:'+task,tr('Task 열기','Open Task','Task を開く'),remaining?'primary':'ghost'):'')+'</section>';
     }).join('')+hint(tr('응답 완료는 에이전트가 답변을 마쳤다는 뜻입니다. 결과는 Task에서 확인하세요.','Review completed responses in the Task.','応答完了後は Task で結果を確認してください。'));
 }
-async function refresh() {
+// An automatic refresh replaces the content only, so a notice stays and is not read out again.
+async function refresh(auto=false) {
   const n=++epoch;
   const [d,h]=await Promise.all([api(base),view==='history'?api(base+'/history?'+new URLSearchParams({job:jobId,status:filter,offset})):null]);
   if(n!==epoch) return;
   data=d;history=h?.rows||[];
-  display(label(),(data.problem?status(data.problem):'')+(view==='list'?list():runs(h.more)));
+  const body=(data.problem?status(data.problem):'')+(view==='list'?list():runs(h.more));
+  if(!auto) return display(label(),body);
+  const el=pane.querySelector('.modal-body'),scroll=el.scrollTop,key=document.activeElement?.dataset?.action;
+  el.innerHTML=body;el.scrollTop=scroll;
+  if(key) [...pane.querySelectorAll('button')].find(b=>b.dataset.action===key)?.focus({preventScroll:true});
 }
 async function environment() {
   const n=++epoch;
@@ -344,7 +349,13 @@ pane.addEventListener('cancel',e=>{
 });
 document.addEventListener('modelcatalog',()=>{if(info('form'))modelOptions();});
 pane.addEventListener('close',()=>{epoch++;pane.replaceChildren();});
+let offline='';
 setInterval(()=>{
-  if(pane.open && !pane.classList.contains('editor') && !pane.querySelector('.notice')?.textContent &&
-    !busy && document.activeElement?.tagName!=='SELECT')refresh().catch(error);
+  if(!pane.open || pane.classList.contains('editor') || busy || document.activeElement?.tagName==='SELECT')return;
+  const notice=pane.querySelector('.notice');
+  refresh(true).then(()=>{
+    // Only a failed refresh clears by itself. The answer to a click stays.
+    if(offline && notice.textContent===offline)notice.textContent='';
+    offline='';
+  }).catch(e=>{if(!notice.textContent){error(e);offline=notice.textContent;}});
 },5000);

@@ -123,3 +123,29 @@ test('run now is offered on schedules and on their latest missed run only', asyn
   assert.ok(page.$('#schedules [data-action="stop:r4"]'));
   assert.equal(run('job-1').length, 0);
 });
+
+test('the open list keeps refreshing under a notice, and only a refresh error clears itself', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  await page.click('#schedules [data-action="cancel"]');
+  const notice = () => page.text('#schedules .notice');
+  const answer = (extra, change) => { page.routes['GET /api/schedules'] = { problem: null, limit: 24, used: 0, now: 1,
+    capacity: 5, zone: 'UTC', jobs: [{ ...job, ...change }], ...extra }; };
+  page.routes['POST /api/schedules/job-1/run'] = new Error('occupied');
+  await page.click('#schedules [data-action="run:job-1"]');
+  const text = notice();
+  assert.match(text, /실행 중인 예약/);
+  answer({}, { name: 'Renamed' });
+  await page.advance(5000);
+  assert.match(page.text('#schedules'), /Renamed/);
+  assert.equal(notice(), text);
+
+  await page.click('#schedules [data-action="list"]');
+  assert.equal(notice(), '');
+  page.routes['GET /api/schedules'] = new Error('storage');
+  await page.advance(5000);
+  assert.notEqual(notice(), '');
+  answer({ problem: 'storage' });
+  await page.advance(5000);
+  assert.equal(notice(), '');
+  assert.equal(page.$('#schedules [data-action="run:job-1"]').disabled, true);
+});
