@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.6.1',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'improve',
+        ko: '상태별 보기의 진행 중·대기 중 카드를 내 차례처럼 한 줄에 2개씩 넓게 표시',
+        ja: 'ステータス別表示の進行中・待機中のカードも、自分の番と同じく1行2枚の幅で表示',
+        en: 'Show running and waiting cards two per row in the status view, as wide as the cards that need you',
+      },
+    ],
+  },
+  {
     version: '0.6.0',
     date: '2026-12-28',
     changes: [
