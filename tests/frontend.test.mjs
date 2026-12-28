@@ -656,12 +656,14 @@ test('changing language translates the page, keeps drafts and is remembered', as
     await page.choose('#lang-select', lang);
     assert.equal(page.document.documentElement.lang, lang);
     assert.doesNotMatch(page.text('#board-root'), HANGUL, lang);
-    // #btn-send-prompt is rewritten in Korean while details are open: a reported defect, not checked.
-    for (const el of labels().filter((x) => x.id !== 'btn-send-prompt')) {
+    assert.doesNotMatch(page.text('#detail-drawer'), HANGUL, lang);
+    for (const el of labels()) {
       assert.doesNotMatch(el.textContent, HANGUL, `${lang}: ${el.dataset.i18n}`);
       assert.notEqual(el.textContent, el.dataset.i18n, `${lang}: missing text`);
     }
     for (const el of page.$$('[data-i18n-placeholder]')) assert.doesNotMatch(el.placeholder, HANGUL, lang);
+    for (const el of page.$$('[title]')) assert.doesNotMatch(el.title, HANGUL, lang);
+    for (const el of page.$$('[aria-label]')) assert.doesNotMatch(el.getAttribute('aria-label'), HANGUL, lang);
   }
   assert.equal(page.$('#drawer-prompt-input').value, 'draft');
   assert.equal(page.$('#drawer-effort').value, effort);
@@ -1072,4 +1074,121 @@ test('the epic view lists a child under its own epic without changing the counts
   assert.ok(page.$$('.section-group')[0].querySelector(card(child.id)));
   assert.match(page.$$('.family-toggle')[0].textContent, /1/);
   assert.match(page.$$('.family-toggle')[1].textContent, /2/);
+});
+
+const toast = (page) => page.text('#toast-container');
+const offline = () => Promise.reject(new TypeError('Failed to fetch'));
+
+test('a card says so when a change is not saved, and its button works again', async (t) => {
+  const id = 'claude:a';
+  const page = await openPage(t, {
+    snapshot: snap([task(id, { status: 'attention', actionType: 'review' })]),
+    routes: { [`PATCH ${url(id)}`]: offline },
+  });
+  for (const button of ['.btn-ack', '.btn-wait']) {
+    await page.click(`${card(id)} ${button}`);
+    assert.match(toast(page), /저장하지 못했습니다/);
+    assert.equal(page.$$('#toast-container button').length, 0, 'nothing to undo');
+    assert.equal(page.$(`${card(id)} ${button}`).disabled, false);
+  }
+  page.routes[`PATCH ${url(id)}`] = {};
+  await page.click(`${card(id)} .btn-ack`);
+  assert.doesNotMatch(toast(page), /저장하지 못했습니다/);
+  assert.equal(page.sent('PATCH', url(id)).length, 3);
+});
+
+test('details that are not saved say so, keep what was typed and leave the drawer open', async (t) => {
+  const id = 'claude:a';
+  const page = await openPage(t, {
+    snapshot: snap([task(id, { status: 'attention', actionType: 'review', epicId: 'e1' }), task('claude:b')],
+      { epics: [{ id: 'e1', name: 'One' }, { id: 'e2', name: 'Two' }] }),
+    routes: { [`PATCH ${url(id)}`]: offline },
+  });
+  const failed = async (act) => {
+    await act();
+    assert.match(toast(page), /저장하지 못했습니다/);
+    assert.equal(page.isVisible('#detail-drawer'), true);
+    await page.advance(4000);
+    assert.equal(toast(page), '');
+  };
+  await page.click(card(id));
+  await failed(() => page.choose('#drawer-epic-select', 'e2'));
+  assert.equal(page.$('#drawer-epic-select').value, 'e1');
+  await failed(() => page.choose('#drawer-status-select', 'waiting'));
+  assert.equal(page.$('#drawer-status-select').value, '');
+  await failed(() => page.click('#btn-drawer-done'));
+  await failed(() => page.click('#btn-drawer-archive'));
+  await page.click('#btn-edit-title');
+  await page.type('#drawer-title-input', 'New name');
+  await failed(() => page.click('#drawer-title-form [type="submit"]'));
+  assert.equal(page.isVisible('#drawer-title-form'), true);
+  assert.equal(page.$('#drawer-title-input').value, 'New name');
+  await page.type('#drawer-note', 'keep me');
+  await failed(() => page.advance(500));
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  await page.click('#btn-close-drawer');
+  await page.click(card(id));
+  assert.equal(page.$('#drawer-note').value, 'keep me');
+});
+
+test('settings and epics that are not saved say so', async (t) => {
+  const page = await openPage(t, {
+    snapshot: snap([task('claude:a')], { epics: [{ id: 'e1', name: 'One' }] }),
+    routes: { 'PATCH /api/settings': offline, 'POST /api/epics': offline, 'DELETE /api/epics/e1': offline, 'POST /api/notify/test': offline },
+  });
+  const failed = async (act, text = /저장하지 못했습니다/) => {
+    await act();
+    assert.match(toast(page), text);
+    await page.advance(4000);
+  };
+  await failed(() => page.click('#btn-toggle-notify'));
+  await failed(() => page.choose('#lookback-select', '30'));
+  assert.equal(page.$('#lookback-select').value, '14');
+  await failed(() => page.click('#btn-test-notify'), /알림 발송 실패/);
+  await page.click('#btn-new-epic');
+  await page.type('#epic-name', 'Billing');
+  await failed(() => page.click('#epic-form [type="submit"]'));
+  assert.equal(page.isVisible('#epic-modal'), true);
+  assert.equal(page.$('#epic-name').value, 'Billing');
+  await page.click('#btn-close-epic-modal');
+  await page.click('[data-view="epic"]');
+  page.confirmAnswer = true;
+  await failed(() => page.click('.btn-delete-epic'));
+});
+
+test('a started task is never reported as failed when only the refresh fails', async (t) => {
+  const page = await openPage(t, { snapshot: snap([]), routes: { 'POST /api/tasks/new': { run: { taskId: 'claude:new-1' } } } });
+  page.routes['GET /api/state'] = offline;
+  await page.click('#btn-new-task');
+  await page.click('[data-new-agent="Claude"]');
+  await page.type('#new-task-prompt', 'do it');
+  await page.click('#btn-submit-new-task');
+  assert.match(toast(page), /Claude 새 Task를 시작했습니다\. 목록은 연결되면 갱신됩니다\./);
+  assert.doesNotMatch(toast(page), /실패/);
+  assert.equal(page.isVisible('#new-task-modal'), false);
+  assert.equal(page.$('#btn-submit-new-task').disabled, false);
+});
+
+test('the archive does not show the status filter it ignores', async (t) => {
+  const page = await openPage(t, { snapshot: mixed() });
+  const active = () => page.$$('.kpi-card.active').map((el) => el.dataset.status);
+  await page.click('.kpi-card[data-status="running"]');
+  await page.click('[data-view="archive"]');
+  assert.deepEqual(board(page), ['claude:archived']);
+  assert.deepEqual(active(), []);
+  assert.equal(page.isVisible('#filter-banner'), false);
+  await page.click('.chip[data-agent="Claude"]');
+  assert.equal(page.text('#filter-banner-text'), 'Claude');
+  await page.click('[data-view="status"]');
+  assert.deepEqual(active(), ['running']);
+  assert.match(page.text('#filter-banner-text'), /진행 중/);
+});
+
+test('a schedule that was cut off says why on its card', async (t) => {
+  const cut = (id, scheduleReason) => task(id, { status: 'attention', actionType: 'blocked', scheduleRunId: 'r', scheduleReason, actionHighlight: '' });
+  const page = await openPage(t, { snapshot: snap([cut('claude:t', 'timeout'), cut('claude:e', 'expired'), cut('claude:f', null)]) });
+  assert.match(page.text(card('claude:t')), /30분 안에 끝나지 않아 중지했습니다/);
+  assert.match(page.text(card('claude:e')), /승인 대기 시간이 지나 중지했습니다/);
+  assert.doesNotMatch(page.text(card('claude:f')), /중지했습니다/);
 });

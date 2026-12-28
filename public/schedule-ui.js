@@ -273,7 +273,7 @@ function details(r) {
   const check=r.status==='unknown'&&!r.checked;
   display(word('detail'),box(row(bold(esc(r.name)),status(r.checked?'checked':r.status)),
     hint(esc(r.agent+' '+(r.cli||'')+' · '+(r.model||t('opt_cli_default'))+' · '+(r.reasoningEffort||'—'))),
-    esc(r.cwd)+' · '+esc(r.workBranch||r.branch),hint(word(r.mode==='edit'?'editMode':'readonly')),
+    esc(r.cwd)+' · '+esc(r.workBranch||r.branch),hint(word(r.mode==='edit'?'editMode':'readonly')+(r.manual?' · '+word('manual'):'')),
     hint(esc(r.zone)+' · '+fmt(r.due)),fmt(r.sent)+' → '+fmt(r.end),
     hint('Run ID　'+esc(r.id)),hint('Task　'+esc(r.taskId||r.tempId||'—')),r.reason?hint(esc(word(r.reason))):'',
     unavailable?hint(tr('조회 기간 밖이거나 CLI 기록을 찾지 못했습니다. 위 실행 정보는 보존됩니다.',
