@@ -3,6 +3,36 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.6.0',
+    date: '2026-12-28',
+    changes: [
+      {
+        type: 'add',
+        ko: '하위 세션과 에이전트를 부모 카드 아래에 묶어 상태, 진행 단계와 필요한 결정을 표시',
+        ja: '子セッションとエージェントを親カードの下にまとめ、状態・進行ステップ・必要な判断を表示',
+        en: 'Group subsessions and agents under their parent card with their status, progress and needed decisions',
+      },
+      {
+        type: 'add',
+        ko: '묶음에 있는 결과를 한 번에 확인 처리하고 실행 취소',
+        ja: 'まとめられた結果を一括で確認済みにし、元に戻すことも可能',
+        en: 'Acknowledge all results in a group at once, with undo',
+      },
+      {
+        type: 'improve',
+        ko: '상태별 목록과 상단 집계를 묶음 단위로 표시',
+        ja: '状態別リストと上部の集計をグループ単位で表示',
+        en: 'Count groups instead of single sessions in the status list and the totals',
+      },
+      {
+        type: 'improve',
+        ko: '세션에 저장된 제목을 우선 사용하고, 최근 지시에서 시스템 알림 제외',
+        ja: 'セッションに保存されたタイトルを優先し、最近の指示からシステム通知を除外',
+        en: 'Prefer the title saved in the session and leave system notifications out of the latest prompt',
+      },
+    ],
+  },
+  {
     version: '0.5.1',
     date: '2026-12-28',
     changes: [
