@@ -525,6 +525,20 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   const extra=await until(async()=>(await history()).find(r=>r.id===body.id && r.status==='approval'));
   assert.ok(extra.manual && extra.cwd!==done.cwd);
   assert.ok(!fs.existsSync(path.join(extra.cwd,'new.txt')));
+  // No other Task starts in a folder a scheduled run works in, however its path is written.
+  const link=path.join(home,'link');fs.symlinkSync(extra.cwd,link);
+  for (const cwd of [extra.cwd,extra.cwd+'/',` ${extra.cwd} `,'~/'+path.relative(home,extra.cwd),link]) {
+    const refused=await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd});
+    assert.deepEqual([refused.status,refused.body.error],[409,'예약 실행 중'],cwd);
+  }
+  // The same folder in other letters, where the disk treats them alike.
+  const other=path.join(path.dirname(extra.cwd),path.basename(extra.cwd).toUpperCase());
+  assert.notEqual(other,extra.cwd);
+  if (fs.existsSync(other)) assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:other})).status,409);
+  assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:path.join(home,'none')})).status,400);
+  assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:{toString:1}})).status,400);
+  // A chosen folder that is gone is missing, not taken for the one without the space.
+  assert.equal((await call('POST','/api/tasks/new',{agent:'Claude',prompt:'x',cwd:extra.cwd+' ',exactCwd:true})).status,400);
   assert.equal((await call('POST','/api/schedules/runs/'+extra.id+'/stop',{})).status,200);
   assert.equal((await until(async()=>(await history()).find(r=>r.id===body.id && r.end))).status,'stopped');
   const after=(await call('GET','/api/schedules')).body.jobs[0];

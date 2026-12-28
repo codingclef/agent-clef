@@ -21,17 +21,20 @@ import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
+  resolveFolder,
   getRunState,
   startFollowUp,
   startNewTask,
   stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
+  closePicker,
   getSystemMetrics,
   getTaskGitFileDiff,
   getTaskGitSummary,
   isAllowedLocalRequest,
   isManagedWorktree,
+  pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
 import { modelCatalog } from './models.mjs';
@@ -647,6 +650,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await modelCatalog.get(url.searchParams.get('agent'), { refresh: req.method === 'POST' }));
     }
 
+    if (req.method === 'POST' && pathname === '/api/pick-folder') {
+      return sendJson(res, 200, { path: await pickFolder() });
+    }
+
     if (req.method === 'POST' && pathname === '/api/uploads') {
       const body = await readJsonBody(req, 25 * 1024 * 1024);
       const saved = saveUploadedImage(body);
@@ -656,8 +663,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
       const agy = body.agent === 'Antigravity' ? await requireAgy() : undefined; // may wait, so before the check
-      if (typeof body.cwd==='string' && fs.existsSync(body.cwd) &&
-          scheduler.protectedTask({id:'',cwd:fs.realpathSync(body.cwd)})) return sendJson(res,409,{error:'예약 실행 중'});
+      const folder = resolveFolder(body.cwd, { exact: body.exactCwd === true }); // the one the task would run in
+      if (folder && scheduler.protectedTask({id:'',cwd:folder})) return sendJson(res,409,{error:'예약 실행 중'});
       const run = await startNewTask(body, {
         agy,
         onSessionBound: (realTaskId, record) => {
@@ -889,6 +896,7 @@ function closeServer() {
   }
   for (const socket of sockets) if (!answering.has(socket)) socket.destroy();
   modelCatalog.shutdown();
+  closePicker();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
 process.once('SIGTERM', closeServer);
