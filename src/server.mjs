@@ -14,7 +14,7 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, sourceStamp } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
 import { DAY_MS } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
@@ -276,7 +276,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       }
     }
     return {
-      ...next,
+      ...settleSuspect(next, run),
       externalActive,
       isManagedWorktree: isManagedWorktree(next.cwd),
       ...(liveRun && { liveRun }),

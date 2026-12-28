@@ -464,13 +464,18 @@ function codexMessages(obj) {
   return text ? [{ role: 'user', text }] : [];
 }
 
+// Calls whose results have a name we know. How other kinds report theirs, or whether they do, is not known.
+const CALLS_WITH_OUTPUT = new Set(['function_call', 'custom_tool_call']);
+
 /**
  * Records can keep a shape we know while the part that decides the state was renamed. Unknown kinds
  * are routine, so look only for what cannot happen as long as the current turn is understood.
  */
 function looksChanged(records) {
   let open = false; // a turn started and has not ended
-  let unfinished = 0; // turns in a row that were followed by another one without having ended
+  let unfinished = 0; // turns in a row that were answered and followed by another one without having ended
+  let replied = false; // the model wrote something and called nothing after it
+  let answered = false; // and that response was complete, so the turn has to end
   let startSeen = false;
   let any = false;
   let said = false;
@@ -484,7 +489,9 @@ function looksChanged(records) {
     if (!p) continue;
     if (isTurnBoundary(obj)) {
       const starts = p.type === 'task_started';
-      unfinished = starts && open ? unfinished + 1 : 0;
+      // A turn that was cut off before its answer is a crash, not a change.
+      unfinished = starts && open && answered ? unfinished + 1 : 0;
+      replied = answered = false;
       open = starts;
       startSeen ||= starts;
       // The end repeats the answer, so the answer itself must have been found before it.
@@ -497,19 +504,24 @@ function looksChanged(records) {
       oddEnd = true; // the end of a turn under another name
     } else if (p.type === 'token_count') {
       newRound = true; // a response of the model is complete; the next one needs the results of its calls
+      answered = replied;
     } else if (obj.type === 'response_item' && isCallOutput(p)) {
       if (calls.has(p.call_id)) rounds = 0;
       else if (p.call_id && startSeen) orphans++;
+      replied = answered = false;
     } else if (obj.type === 'response_item' && isCall(p) && p.call_id) {
       calls.add(p.call_id);
-      if (newRound) rounds++;
-      newRound = false;
+      replied = answered = false;
+      if (CALLS_WITH_OUTPUT.has(p.type)) {
+        if (newRound) rounds++;
+        newRound = false;
+      }
     } else if (codexMessages(obj).some((message) => message.role === 'assistant')) {
-      said = true;
+      said = replied = true;
     }
     any ||= isCodexTurn(obj);
   }
-  // Once can be a crash in the middle of a turn. Twice in a row is a pattern.
+  // Once can be a crash at an odd moment. Twice in a row is a pattern.
   return oddEnd || unfinished >= 2 || rounds >= 2 || orphans >= 2;
 }
 
@@ -633,7 +645,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const tasks = [];
   const workers = [];
   let unreadable = 0;
-  let suspect = 0;
   let newest = { createdAt: -1, version: '' }; // a session keeps the version it was created with
   const readErrors = [];
 
@@ -701,10 +712,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       continue;
     }
     const isSuspect = rollout.suspect && !rollout.failed && !sourceArchived && ageMs < DAY_MS;
-    if (isSuspect) {
-      suspect++;
-      if (createdAt > newest.createdAt) newest = { createdAt, version: rollout.version };
-    }
+    if (isSuspect && createdAt > newest.createdAt) newest = { createdAt, version: rollout.version };
     const gitInfo = getGitInfo(row.cwd);
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     tasks.push({
@@ -758,7 +766,6 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   }
 
   attachWorkers(tasks, workers);
-  return { available: true, state: unreadable || suspect || readErrors.length ? 'partial' : 'ok', unreadable,
-    suspect, version: newest.version,
+  return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable, version: newest.version,
     readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }

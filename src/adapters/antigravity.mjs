@@ -201,8 +201,8 @@ function looksChanged(records) {
         rounds = 0;
         odd = false;
       }
-    } else if (obj.type === 'GENERIC') {
-      rounds = 0;
+    } else if (obj.type === 'GENERIC' || obj.error || obj.status === 'ERROR' || /error/i.test(obj.type)) {
+      rounds = 0; // a result, or the error that came instead of one
       odd = false;
     } else if (obj.type === 'PLANNER_RESPONSE') {
       const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
@@ -333,7 +333,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   const tasks = [];
   const budget = tokenBudget();
   let unreadable = 0;
-  let suspect = 0;
   const readErrors = [];
 
   for (const item of entries) {
@@ -590,7 +589,6 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       continue;
     }
     const isSuspect = tail.suspect && !tail.failed && ageMs < DAY_MS;
-    if (isSuspect) suspect++;
     const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
@@ -643,7 +641,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   }
   attachWorkers(tasks, [...workers.values()]);
   return {
-    available: true, state: unreadable || suspect || readErrors.length || summariesError ? 'partial' : 'ok', unreadable, suspect,
+    available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
     readFailed: readErrors.length, readError: readErrors[0],
     reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
     source: 'brain/*/transcript.jsonl', tasks,

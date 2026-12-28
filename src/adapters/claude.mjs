@@ -91,9 +91,10 @@ function looksChanged(records) {
     } else if (obj.type === 'user') {
       if (blocks.some((block) => block?.type === 'tool_result')) waiting = new Set();
       else if (waiting.size && blocks.length && !blocks.some(isKnownBlock)) resultLost = true;
+      // A command or a resumed session: the calls before it were cut off and get no result.
+      else waiting = new Set();
       if (isUserPrompt(obj) || startsTurn(obj, content) || promptText(content).trim().startsWith('[Request interrupted')) {
         message = {};
-        waiting = new Set();
         resultLost = false;
       }
     }
@@ -529,7 +530,6 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   const workers = [];
   const budget = tokenBudget();
   let unreadable = 0;
-  let suspect = 0;
   let version = '';
   // Another home (tests, other accounts) is unknown to the default CLI, and old files need no lookup.
   if (agents === undefined) {
@@ -559,10 +559,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     }
     // While the CLI itself says what the session does, the state does not come from the transcript.
     const isSuspect = s.suspect && !s.failed && ageMs < DAY_MS && cli?.status !== 'busy' && cli?.status !== 'waiting';
-    if (isSuspect) {
-      suspect++;
-      version ||= s.version;
-    }
+    if (isSuspect) version ||= s.version;
 
     const gitInfo = getGitInfo(cwd);
     const analysis = analyzeAssistantMessage(s.rawLastAssistant, {
@@ -658,7 +655,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   }
 
   attachWorkers(tasks, workers);
-  return { available: true, state: unreadable || suspect || folderError || readErrors.length ? 'partial' : 'ok', unreadable, suspect, version,
+  return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
     readFailed: readErrors.length, readError: readErrors[0],
     ...(folderError && { reasonCode: 'permission', reason: folderError }), source: 'projects/*.jsonl', tasks };
 }

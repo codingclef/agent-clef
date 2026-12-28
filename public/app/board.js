@@ -57,7 +57,13 @@ function familyMarkup(task) {
   </section>`;
 }
 
-function describeSourceIssues() {
+// The state stays as it was judged; the badge only says that it may be wrong.
+const isSuspect = (task) => task.statusBasis === 'suspect' && !(task.status === 'attention' && task.actionType === 'unreadable');
+
+// Count the cards that carry the badge, so that every one that is announced can be found.
+const suspectCount = (active, agent) => active.filter((task) => task.agent === agent && isSuspect(task)).length;
+
+function describeSourceIssues(active) {
   const lines = [];
   for (const [name, info] of Object.entries(state.adapters || {})) {
     if (info.state === 'error') {
@@ -75,10 +81,11 @@ function describeSourceIssues() {
         const version = info.version ? ` (CLI ${info.version})` : '';
         lines.push(t('source_unreadable', { name, n: info.unreadable, version }));
       }
-      if (info.suspect) {
-        const version = info.version ? ` (CLI ${info.version})` : '';
-        lines.push(t('source_suspect', { name, n: info.suspect, version }));
-      }
+    }
+    const suspects = suspectCount(active, name);
+    if (suspects) {
+      const version = info.version ? ` (CLI ${info.version})` : '';
+      lines.push(t('source_suspect', { name, n: suspects, version }));
     }
   }
   return lines;
@@ -107,7 +114,7 @@ function updateHeaderAndKpis(active, archived) {
   pillsEl.innerHTML = Object.entries(state.adapters || {})
     .map(([name, info]) => {
       const failed = info.state === 'error';
-      const partial = info.state === 'partial';
+      const partial = info.state === 'partial' || suspectCount(active, name) > 0;
       const cls = failed ? 'adapter-pill is-error' : partial ? 'adapter-pill is-partial'
         : info.available ? 'adapter-pill' : 'adapter-pill off';
       const label = failed ? `⚠ ${t('adapter_error', { name })}` : partial ? `⚠ ${name} ${info.count}`
@@ -166,7 +173,7 @@ function updateHeaderAndKpis(active, archived) {
   });
 
   // Sources that could not be read, or only partly understood
-  const issues = describeSourceIssues();
+  const issues = describeSourceIssues(active);
   const sourceBanner = document.getElementById('source-banner');
   sourceBanner.classList.toggle('hidden', issues.length === 0);
   const issueHtml = issues.map((line) => `<div>⚠️ ${escapeHtml(line)}</div>`).join('');
@@ -206,8 +213,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   // Action sub-badge for attention tasks
   const isUnreadable = task.status === 'attention' && task.actionType === 'unreadable';
   const isEstimate = task.status === 'running' && task.statusBasis === 'estimate';
-  // The state stays as it was judged; the badge only says that it may be wrong.
-  const isSuspect = task.statusBasis === 'suspect' && !isUnreadable;
+  const unsure = isSuspect(task);
   let actionBadgeHtml = '';
   if (isEstimate) {
     actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_estimate')}</span>`;
@@ -222,7 +228,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
       actionBadgeHtml = `<span class="badge badge-review">${t('badge_review')}</span>`;
     }
   }
-  if (isSuspect) actionBadgeHtml += `<span class="badge badge-unsure">${t('badge_suspect')}</span>`;
+  if (unsure) actionBadgeHtml += `<span class="badge badge-unsure">${t('badge_suspect')}</span>`;
 
   // Status-specific at-a-glance callout
   let calloutLabel = t('callout_done');
@@ -283,7 +289,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
   const quietSec = Math.max(0, Math.floor((Date.now() - task.updatedAt) / 1000));
-  const unsureNote = isSuspect
+  const unsureNote = unsure
     ? `<p class="callout-note">${t('suspect_note')}</p>`
     : isEstimate
     ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`

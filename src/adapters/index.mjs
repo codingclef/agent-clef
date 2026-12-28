@@ -34,7 +34,8 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       (a.state !== 'running' || (a.handed && record.updatedAt > (a.handedAt ?? a.time)));
     // An answer missing from the transcript makes it look settled, but nobody has seen the result yet.
     const recent = now - updatedAt <= DAY_MS;
-    const finished = a.state === 'done' && record && !(recent && record.status === 'done');
+    // The same goes for a transcript that may be misread, while the run itself is known to be done.
+    const finished = a.state === 'done' && record && !(recent && (record.status === 'done' || record.statusBasis === 'suspect'));
     const failed = a.state === 'running' || a.state === 'error';
     const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
       a.state === 'error' ? 'Antigravity CLI 실행 오류' :
@@ -81,7 +82,7 @@ function describeAdapter(a) {
   return {
     available: a.available, count: a.tasks.length, source: a.source || a.reason,
     state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
-    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0, suspect: a.suspect || 0,
+    lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
     readFailed: a.readFailed || 0, readError: a.readError || '', version: a.version || '',
   };
 }
@@ -98,7 +99,7 @@ function describeGemini(app, cli, agy) {
     available: app.available || cli.available || !!agy.file,
     count: app.tasks.length + cli.tasks.length,
     source: app.source || cli.source || (agy.file ? 'Antigravity CLI' : info.source),
-    unreadable: sum('unreadable'), suspect: sum('suspect'), readFailed: sum('readFailed'), readError: app.readError || cli.readError || '',
+    unreadable: sum('unreadable'), readFailed: sum('readFailed'), readError: app.readError || cli.readError || '',
   };
 }
 
@@ -182,6 +183,18 @@ export function readConversation(task) {
   const run = task.liveRun;
   const turns = run ? [fullTurn('user', run.prompt, run.startedAt), fullTurn('assistant', run.lastMessage, run.endedAt)] : [];
   return { turns: turns.filter(Boolean), failed: null };
+}
+
+/** A finished run from here is known without the transcript, so a doubt about the format does not matter. */
+export function settleSuspect(task, run) {
+  if (task.statusBasis !== 'suspect' || !run.endedAt || run.status === 'unknown') return task;
+  // Someone went on elsewhere. The CLI writes the last records shortly after the end.
+  const newer = task.source === 'agy' ? newerAgyTranscript(task.updatedAt, run.endedAt) : task.updatedAt > run.endedAt + 1000;
+  if (newer) return task;
+  // An answer that could not be found makes the session look settled, but nobody has seen the result yet.
+  const unseen = run.status === 'done' && task.status === 'done';
+  return { ...task, statusBasis: null,
+    ...(unseen && { status: 'attention', actionType: 'review', actionHighlight: run.lastMessage || task.actionHighlight }) };
 }
 
 export function applyTaskMeta(task, store) {
