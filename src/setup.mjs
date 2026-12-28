@@ -153,7 +153,7 @@ function realFile(file) {
 /**
  * Replaces a text file in one step: the old content stays complete until the new one is on
  * disk. `prev` is what the caller read (null: no file). If the file has changed since then,
- * nothing is written. Links stay links; permissions and extended attributes are kept.
+ * nothing is written. Symbolic links and permissions are kept; extended attributes are not.
  */
 export function replaceFile(file, prev, next) {
   const real = realFile(file);
