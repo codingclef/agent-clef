@@ -495,6 +495,21 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   assert.equal(done.status,'done');
   assert.ok(fs.existsSync(path.join(done.cwd,'new.txt')));
   assert.ok(!fs.existsSync(path.join(repo,'new.txt')));
+
+  // Run now goes through the same guards, checkout and write approval.
+  const saved=(await call('GET','/api/schedules')).body.jobs[0], now='/api/schedules/'+saved.id+'/run';
+  assert.equal((await call('POST',now,{version:saved.version},{origin:'http://evil.example'})).status,403);
+  assert.equal((await call('POST',now,{version:saved.version+1})).status,409);
+  const {status,body}=await call('POST',now,{version:saved.version});
+  assert.equal(status,200);
+  assert.equal((await call('POST',now,{version:saved.version})).body.error,'occupied');
+  const extra=await until(async()=>(await history()).find(r=>r.id===body.id && r.status==='approval'));
+  assert.ok(extra.manual && extra.cwd!==done.cwd);
+  assert.ok(!fs.existsSync(path.join(extra.cwd,'new.txt')));
+  assert.equal((await call('POST','/api/schedules/runs/'+extra.id+'/stop',{})).status,200);
+  assert.equal((await until(async()=>(await history()).find(r=>r.id===body.id && r.end))).status,'stopped');
+  const after=(await call('GET','/api/schedules')).body.jobs[0];
+  assert.deepEqual([after.enabled,after.nextAt],[saved.enabled,saved.nextAt]);
 });
 
 test('a waiting server never revives schedules from a file that disappeared',async t=>{

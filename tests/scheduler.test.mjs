@@ -223,6 +223,79 @@ test('failed edit preparation pauses the original schedule before a second check
   assert.equal(s.db.jobs[0].enabled,false);
 });
 
+test('run now makes up for missed runs once and leaves the schedule as it was',async t=>{
+  const {s,tick,calls,make}=setup(t);
+  const j=await s.edit('create',null,job);
+  await tick(base+3*day);
+  const {version,nextAt,lastDue}=s.db.jobs[0];
+  assert.equal(s.db.runs[0].count,3);
+  const again=()=>s.edit('run',j.id,{version});
+  const [first,second]=await Promise.allSettled([again(),again()]);
+  await flush();
+  assert.equal(first.status,'fulfilled');
+  assert.match(second.reason.message,/occupied/);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].params.prompt,'PRIVATE');
+  assert.equal(calls[0].params.permissionMode,'readonly');
+  const r=s.db.runs[0];
+  assert.deepEqual([r.id,r.manual,r.status,r.due],[first.value.id,true,'running',base+3*day]);
+  assert.deepEqual([s.db.jobs[0].version,s.db.jobs[0].nextAt,s.db.jobs[0].lastDue],[version,nextAt,lastDue]);
+  assert.equal(s.db.jobs[0].last.id,r.id);
+  assert.equal(s.used(base+3*day),1);
+  calls[0].cb.onComplete({status:'done'});
+  await tick(nextAt);
+  assert.equal(calls.length,2,'the next time still runs');
+  calls[1].cb.onComplete({status:'done'});
+  s.store.close();
+  const reopened=make();reopened.open();
+  assert.equal(reopened.problem,null);
+  assert.equal(reopened.db.runs.filter(x=>x.manual).length,1);
+  await reopened.close();
+});
+test('run now works for paused and finished one-time schedules with their latest content',async t=>{
+  const {s,tick,calls}=setup(t);
+  const once=await s.edit('create',null,{...job,repeat:'once',date:'2027-01-01'});
+  await tick(base+day);
+  assert.equal(s.db.jobs[0].enabled,false);
+  await assert.rejects(s.edit('run',once.id,{version:once.version}),/conflict/);
+  const edited=await s.edit('update',once.id,{...job,repeat:'once',date:'2027-01-01',enabled:false,prompt:'NEW',version:s.db.jobs[0].version});
+  await s.edit('run',once.id,{version:edited.version});await flush();
+  assert.equal(calls[0].params.prompt,'NEW');
+  assert.equal(s.db.jobs[0].enabled,false);
+  assert.equal(s.db.jobs[0].nextAt,null);
+});
+test('run now obeys the limits of a scheduled run and leaves no record when refused',async t=>{
+  let slots=5, verify=()=>({head:'abc'}), cap={available:true,edit:true}, filter=false;
+  const {s,tick,calls}=setup(t,{slots:()=>slots,verifyProject:()=>verify(),capability:async()=>cap,
+    editable:async()=>{if(filter)throw Object.assign(new Error('filter'),{statusCode:409});}});
+  const j=await s.edit('create',null,{...job,agent:'Claude',mode:'edit',enabled:false});
+  const refused=async reason=>{
+    await assert.rejects(s.edit('run',j.id,{version:j.version}),new RegExp(reason));
+    assert.equal(s.db.runs.length,0);
+  };
+  await assert.rejects(s.edit('run',j.id,{version:j.version,prompt:'x'}),/invalid/);
+  slots=0;await refused('capacity');slots=5;
+  s.limit=0;await refused('limit');s.limit=24;
+  s.hold(true);await refused('storage');s.hold(false);
+  cap={available:true,edit:false};await refused('unsupported');cap={available:true,edit:true};
+  verify=()=>{throw Object.assign(new Error('changed'),{statusCode:409});};await refused('changed');
+  verify=()=>({head:'abc'});
+  filter=true;await refused('filter');filter=false;
+  const {install}=s.db.jobs[0];
+  s.db.jobs[0].install='other';await refused('moved');s.db.jobs[0].install=install;
+  s.db.runs.push({id:'u',jobId:'x',due:base,status:'unknown',root:'/project'});
+  await assert.rejects(s.edit('run',j.id,{version:j.version}),/unresolved/);
+  assert.equal(calls.length,0);
+  await tick(base+1000);
+  assert.equal(calls.length,0);
+});
+test('a failed run now does not pause a repeating edit schedule',async t=>{
+  const {s}=setup(t,{worktree(){throw new Error('failed');}});
+  const j=await s.edit('create',null,{...job,agent:'Claude',mode:'edit'});
+  await s.edit('run',j.id,{version:j.version});await flush();
+  assert.deepEqual([s.db.runs[0].status,s.db.jobs[0].enabled,s.db.jobs[0].nextAt],['failed',true,j.nextAt]);
+});
+
 test('Claude checks effective permissions and MCP before sending any prompt',async()=>{
   const {claudeTransport}=await import('../src/transports.mjs');
   for (const deny of ['allow','mcp','none']) {

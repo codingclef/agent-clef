@@ -123,6 +123,10 @@ export class Scheduler {
       else Object.assign(j,{enabled:false,nextAt:null,version:j.version+1});
       this.save(); return {ok:true};
     }
+    if (action==='run') {
+      fields(body,['version']);
+      return this.runNow(j);
+    }
     if (action==='resume') {
       fields(body,['version']);
       if (j.install!==this.store.install) reject('moved');
@@ -157,6 +161,31 @@ export class Scheduler {
     this.save();
     return jobView(job);
   }
+  /** One extra run of a saved schedule, whose own times stay as they are. */
+  async runNow(j) {
+    const version=j.version;
+    const check=()=>{
+      this.writable();
+      if (this.held) reject('storage');
+      if (j.version!==version) reject('conflict');
+      if (j.install!==this.store.install) reject('moved');
+      const reason=this.obstacle(j,this.now());
+      if (reason) reject(reason!=='busy'?reason:this.live.size?'occupied':'capacity');
+    };
+    check();
+    validate(j);
+    // A paused schedule may never have passed the checks made on activation.
+    const cap=await this.ops.capability(j.agent);
+    if (!cap.available || (j.mode==='edit' && !cap.edit)) reject(cap.reason || 'unsupported');
+    const {head}=await this.ops.verifyProject(j);
+    if (j.mode==='edit') await this.ops.editable(j.cwd,head);
+    check();
+    const now=this.now();
+    const r=this.record(j,now);
+    r.manual=true;
+    this.launch(r,j,now);
+    return {id:r.id};
+  }
   last(r) {
     const j=this.db.jobs.find(x=>x.id===r.jobId);
     if (j && (!j.last || r.due>=j.last.due || j.last.due>this.now()+day)) j.last=pick(r,['id','status','due','reason','end']);
@@ -165,7 +194,7 @@ export class Scheduler {
   // A small clock rollback must not repeat a run. Times over a day ahead come from a wrong clock.
   floor(now,j) {return Math.max(now,...[this.db.high,j?.lastDue||0].filter(t=>t<=now+day));}
   // After a wrong clock is corrected, a later date may already have run.
-  ran(j,due) {return this.db.runs.some(r=>r.claimed && r.jobId===j.id && r.due===due);}
+  ran(j,due) {return this.db.runs.some(r=>r.claimed && !r.manual && r.jobId===j.id && r.due===due);}
   next(j,after) {
     let due=after;
     do due=nextTimes(j,due,1)[0]; while (due && this.ran(j,due));
@@ -181,6 +210,15 @@ export class Scheduler {
       this.store.fail();
       for (const c of this.live.values()) this.cancel(c,'storage');
     }
+  }
+  /** Why this schedule cannot start at the moment. Only 'busy' is worth waiting for. */
+  obstacle(j,now) {
+    if (this.db.runs.some(r=>r.status==='unknown' && !r.checked && r.root===j.root)) return 'unresolved';
+    if (this.used(now)>=this.limit) return 'limit';
+    if (!this.ops.limit()) return 'capacity';
+    if (this.live.size>=2 || this.live.size>=this.ops.limit() || !this.ops.slots() ||
+        [...this.live.values()].some(c=>c.run.jobId===j.id || c.run.root===j.root)) return 'busy';
+    return null;
   }
   check(now) {
     for (const c of this.live.values()) {
@@ -221,14 +259,8 @@ export class Scheduler {
         if (!j.nextAt) {j.enabled=false;j.version++;}
         this.save(); continue;
       }
-      let reason=null;
-      if (this.db.runs.some(r=>r.status==='unknown' && !r.checked && r.root===j.root)) reason='unresolved';
-      else if (this.used(now)>=this.limit) reason='limit';
-      else if (!this.ops.limit()) reason='capacity';
-      else if (this.live.size>=2 || this.live.size>=this.ops.limit() || !this.ops.slots() ||
-          [...this.live.values()].some(c=>c.run.jobId===j.id || c.run.root===j.root)) {
-        j.wait='busy'; continue;
-      }
+      const reason=this.obstacle(j,now);
+      if (reason==='busy') {j.wait='busy'; continue;}
       const r=this.record(j,latest);
       j.wait=null; j.lastDue=latest; this.db.high=Math.max(this.db.high,latest);
       j.nextAt=this.next(j,latest);
@@ -237,13 +269,16 @@ export class Scheduler {
         Object.assign(r,{status:'skipped',reason,end:now});
         this.last(r); this.save(); this.notice('skipped'); continue;
       }
-      Object.assign(r,{status:'preparing',claimed:now,tempId:'new:'+r.id});
-      this.last(r); this.save();
-      const ctx={run:r,job:{...j},deadline:now+30*minute};
-      this.live.set(r.id,ctx);
-      ctx.timer=setTimeout(()=>this.cancel(ctx,'timeout'),30*minute);
-      this.prepare(ctx).catch(e=>this.finish(ctx,null,e.statusCode===409?e.code || 'changed':'failed'));
+      this.launch(r,j,now);
     }
+  }
+  launch(r,j,now) {
+    Object.assign(r,{status:'preparing',claimed:now,tempId:'new:'+r.id});
+    this.last(r); this.save();
+    const ctx={run:r,job:{...j},deadline:now+30*minute};
+    this.live.set(r.id,ctx);
+    ctx.timer=setTimeout(()=>this.cancel(ctx,'timeout'),30*minute);
+    this.prepare(ctx).catch(e=>this.finish(ctx,null,e.statusCode===409?e.code || 'changed':'failed'));
   }
   record(j,due) {
     const r={...pick(j,['name','version','agent','model','reasoningEffort','mode','cwd','root','branch','zone','epicId']),
@@ -329,7 +364,7 @@ export class Scheduler {
     // Do not accumulate worktrees if a CLI rejects its policy during initialization.
     if (r.workBranch && r.reason==='late' && !ctx.tree) {
       r.cwd=ctx.job.cwd; delete r.workBranch;
-    } else if (r.workBranch && !r.sent && r.status==='failed') {
+    } else if (r.workBranch && !r.sent && r.status==='failed' && !r.manual) {
       const job=this.db.jobs.find(j=>j.id===r.jobId && j.version===r.version);
       if (job) Object.assign(job,{enabled:false,nextAt:null,version:job.version+1});
     }
@@ -484,7 +519,7 @@ export async function scheduleApi(s,method,url,body) {
   const run=path.match(/^\/runs\/([0-9a-f-]+)\/(stop|approval|check)$/);
   if (method==='POST' && run) return s.control(run[1],run[2],body);
   if (method==='POST' && !path) return s.edit('create',null,body);
-  const job=path.match(/^\/([0-9a-f-]+)(?:\/(pause|resume))?$/);
+  const job=path.match(/^\/([0-9a-f-]+)(?:\/(pause|resume|run))?$/);
   if (job) {
     if (method==='POST' && job[2]) return s.edit(job[2],job[1],body);
     if (!job[2] && method==='GET') {
