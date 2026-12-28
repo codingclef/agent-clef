@@ -326,6 +326,8 @@ function makeStorage(data) {
     getItem: (key) => (key in data ? data[key] : null),
     setItem: (key, value) => { data[key] = String(value); },
     removeItem: (key) => { delete data[key]; },
+    key: (i) => Object.keys(data)[i] ?? null,
+    get length() { return Object.keys(data).length; },
   };
 }
 

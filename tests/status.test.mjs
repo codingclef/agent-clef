@@ -393,10 +393,9 @@ test('failed reads keep the last cards and other agents', async (t) => {
     import fs from 'node:fs';
     import { collectAllTasks } from './src/adapters/index.mjs';
     const show = (r) => console.log(JSON.stringify([r.tasks.map((t) => t.id).sort(), r.adapters.Codex.state, r.adapters.Codex.lastReadAt > 0, r.adapters.Gemini.state]));
-    const store = { settings: {}, taskMeta: {} };
-    show(await collectAllTasks(store));
+    show(await collectAllTasks());
     fs.writeFileSync(${JSON.stringify(path.join(home, 'state_5.sqlite'))}, 'damaged'.repeat(500));
-    show(await collectAllTasks(store));`;
+    show(await collectAllTasks());`;
   const out = execFileSync(process.execPath, ['--input-type=module', '-e', script],
     { cwd: dir, env: { HOME: dir, CODEX_HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
   const [before, after] = out.trim().split('\n').map((l) => JSON.parse(l));

@@ -110,6 +110,14 @@ function extractTextContent(content) {
   return '';
 }
 
+// A plan is written as a tool call, but to the user it is Claude's answer.
+function withPlanText(content) {
+  if (!Array.isArray(content)) return content;
+  return content.flatMap((block) => (block?.type === 'tool_use' && block.name === 'ExitPlanMode' &&
+    typeof block.input?.plan === 'string' && block.input.plan.trim()
+    ? [block, { type: 'text', text: block.input.plan, isPlan: true }] : [block]));
+}
+
 function parseClaudeTranscript(filePath) {
   const headLines = readHeadLines(filePath, 24576, 15);
   // Older versions wrote subagent turns into the parent transcript; look past them.
@@ -200,7 +208,7 @@ function parseClaudeTranscript(filePath) {
         const messageId = obj.message?.id;
         if (!messageId || messageId !== openMessageId) openTools.clear();
         openMessageId = messageId;
-        const content = obj.message?.content ?? obj.content;
+        const content = withPlanText(obj.message?.content ?? obj.content);
         const stop = obj.message?.stop_reason;
         turnEnded = stop
           ? stop !== 'tool_use' && stop !== 'pause_turn'
@@ -240,7 +248,7 @@ function parseClaudeTranscript(filePath) {
                 logs.push(`${timeTag} ${msg}`.trim());
                 summary = msg;
                 currentTurnSummary = msg;
-                fullSummary = truncatePreserveLines(block.text, 2000);
+                fullSummary = truncatePreserveLines(block.text, block.isPlan ? 65536 : 2000);
                 recentTurns.push({
                   role: 'assistant',
                   text: truncate(plainModel, 280),

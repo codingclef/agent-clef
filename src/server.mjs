@@ -21,7 +21,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, answerApproval, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
+  stopFollowUp, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
   getSystemMetrics,
@@ -166,15 +166,17 @@ let refreshNumber = 0;
 let lastApplied = 0;
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
-  const store = loadStore();
   const [{ tasks: collectedTasks, adapters }, system] = await Promise.all([
-    collectAllTasks(store),
+    collectAllTasks({ lookbackDays: loadStore().settings.lookbackDays || undefined }),
     getSystemMetrics(),
   ]);
 
   if (generation < lastApplied) return latestSnapshot;
   lastApplied = generation;
-  const mergedCollected = collectedTasks.map((task) => {
+  // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
+  const store = loadStore();
+  const mergedCollected = collectedTasks.map((collected) => {
+    const task = applyTaskMeta(collected, store);
     observeTranscript(task);
     const liveRun = getRunState(task.id);
     const hook = hookSignals.get(task.id);
@@ -232,6 +234,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
     return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
   });
   const tasks = [...pendingNew, ...mergedCollected];
+  // Only sessions started here keep a process that can relay questions and plans.
+  for (const task of tasks) {
+    const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
+    task.interactive = own && residentAvailable(task.agent);
+  }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
   // An unreadable transcript is shown on its card, but it is not a known request to the user.
@@ -618,8 +625,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/approval')) {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/approval'.length));
-      const { token, allow } = await readJsonBody(req);
-      answerApproval(taskId, token, allow);
+      const { token, allow, answer } = (await readJsonBody(req, 64 * 1024)) || {};
+      answerApproval(taskId, token, answer ?? allow);
       return sendJson(res, 200, { ok: true });
     }
 

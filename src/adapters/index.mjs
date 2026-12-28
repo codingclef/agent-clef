@@ -29,24 +29,16 @@ function describeAdapter(a) {
   };
 }
 
-export async function collectAllTasks(store) {
-  const lookbackDays = store.settings?.lookbackDays || 14;
-
+/** Tasks as their sources report them. Add the user's own data with applyTaskMeta. */
+export async function collectAllTasks({ lookbackDays = 14 } = {}) {
   const [codex, claude, antigravity] = await Promise.all([
     collect('Codex', fetchCodexTasks, { lookbackDays }),
     collect('Claude', fetchClaudeTasks, { lookbackDays }),
     collect('Gemini', fetchAntigravityTasks, { lookbackDays }),
   ]);
 
-  const rawTasks = [...codex.tasks, ...claude.tasks, ...antigravity.tasks];
-
-  const merged = rawTasks.map(task => applyTaskMeta(task, store));
-
-  // Sort by most recently updated first
-  merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
   return {
-    tasks: merged,
+    tasks: [...codex.tasks, ...claude.tasks, ...antigravity.tasks],
     adapters: {
       Codex: describeAdapter(codex),
       Claude: describeAdapter(claude),

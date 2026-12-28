@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { interactionView, resolveInteraction } from './interaction.mjs';
 
 // A transport belongs to exactly one process. Only the manager may replace it.
 export function codexTransport(io) {
@@ -99,7 +100,9 @@ export function codexTransport(io) {
 export function claudeTransport(io) {
   const initId = randomUUID();
   let pending;
+  let endedByUser = false;
   function start(spec) {
+    endedByUser = false;
     io.write({ type: 'user', session_id: spec.rawId || '', parent_tool_use_id: null,
       message: { role: 'user', content: spec.text } });
   }
@@ -126,23 +129,38 @@ export function claudeTransport(io) {
       if (msg.type === 'control_cancel_request') return io.clear(msg.request_id);
       if (msg.type === 'control_request') {
         const r = msg.request;
-        if (r.subtype !== 'can_use_tool' || !r.tool_name || !r.input ||
-            ['AskUserQuestion','ExitPlanMode'].includes(r.tool_name)) {
+        if (r.subtype !== 'can_use_tool' || !r.tool_name || !r.input) {
           throw new Error('터미널에서 요청을 확인해 주세요.');
+        }
+        const respond = response => io.write({ type: 'control_response', response: {
+          subtype: 'success', request_id: msg.request_id, response } });
+        if (['AskUserQuestion','ExitPlanMode'].includes(r.tool_name)) {
+          const view = interactionView(r.tool_name, r.input, io.permissionMode());
+          if (!view) return respond({ behavior: 'deny',
+            message: 'These questions could not be displayed. Ask them in plain text instead.' });
+          io.interact(msg.request_id, view, answer => resolveInteraction(view, r.input, answer), outcome => {
+            if (outcome.keep) {
+              endedByUser = true;
+              io.keepPlan();
+            }
+            respond(outcome.response);
+          });
+          return;
         }
         const detail = r.tool_name + '\n' + JSON.stringify(r.input, null, 2);
         io.ask(msg.request_id, r.description || r.tool_name, detail, io.cwd, allow =>
-          io.write({ type: 'control_response', response: {
-            subtype: 'success', request_id: msg.request_id,
-            response: allow ? { behavior: 'allow', updatedInput: r.input } :
-              { behavior: 'deny', message: 'User declined' },
-          } }));
+          respond(allow ? { behavior: 'allow', updatedInput: r.input } :
+            { behavior: 'deny', message: 'User declined' }));
         return;
       }
       if (msg.session_id && !msg.parent_tool_use_id && ['system','assistant','result'].includes(msg.type)) {
         io.bind(msg.session_id);
         io.started();
       }
+      // Keeping the plan interrupts the turn, which the CLI reports as an aborted, failed result.
+      // Any other result is a real outcome and must stay visible.
+      if (msg.type === 'result' && endedByUser && msg.subtype === 'error_during_execution' &&
+          /^(aborted|$)/.test(msg.terminal_reason || '')) return io.finish(null);
       io.claude(msg);
       if (msg.type === 'result') io.finish(msg.is_error ? msg.result || msg.subtype : null);
     },
