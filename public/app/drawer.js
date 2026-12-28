@@ -497,17 +497,27 @@ async function triggerQuickOpen(target) {
   }
 }
 
-// Why the last send was held back: { taskId, code }. The notice takes the place of the send button.
+// Why the last send was held back: { taskId, code, checkedAt }. The notice takes the place of the
+// send button. checkedAt is set when a retry met the same lock, which would otherwise look like nothing happened.
 function setSendBlock(block) {
   state.sendBlock = block;
   renderSendBlock();
 }
 
 function renderSendBlock() {
-  const code = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock?.code : null;
+  const { code = null, checkedAt } = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
+  const checking = sendingPrompts.has(state.selectedTaskId);
   document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
   document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked');
   document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
+  const retry = document.getElementById('btn-locked-retry');
+  retry.disabled = checking;
+  // Written only when it changes: the notice is an alert, and live updates would have it read out again.
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  setText(retry, t(checking ? 'btn_checking' : 'btn_try_again'));
+  const note = document.getElementById('drawer-locked-checked');
+  note.classList.toggle('hidden', !checkedAt || checking);
+  setText(note, checkedAt ? t('locked_still', { time: new Date(checkedAt).toTimeString().slice(0, 8) }) : '');
 }
 
 const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
@@ -529,9 +539,12 @@ async function submitFollowUpPrompt({ force = false } = {}) {
   }
 
   const sendBtn = document.getElementById('btn-send-prompt');
+  const retry = document.getElementById('btn-locked-retry');
+  const retryFocused = document.activeElement === retry;
   sendingPrompts.add(taskId);
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
+  renderSendBlock();
 
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
@@ -547,7 +560,7 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     });
     if (state.selectedTaskId === taskId) {
       setSendBlock(null);
-      input.value = '';
+      if (input.value.trim() === prompt) input.value = ''; // keep what was typed while it was being sent
       state.drawerImages = [];
       renderImageChips('drawerImages', 'drawer-image-list');
     }
@@ -558,12 +571,17 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     const held = selected && ['external_active', 'codex_locked'].includes(err.code);
     if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
     if (selected) {
-      setSendBlock(held ? { taskId, code: err.code } : null); // an earlier reason no longer applies
+      const again = err.code === 'codex_locked' && state.sendBlock?.code === err.code;
+      // An earlier reason no longer applies.
+      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null } : null);
       sendBtn.disabled = false;
       sendBtn.textContent = t('btn_send');
     }
   } finally {
     sendingPrompts.delete(taskId);
+    renderSendBlock();
+    // Disabling the button dropped the keyboard focus; hidden elements ignore this.
+    if (retryFocused && state.selectedTaskId === taskId && document.activeElement === document.body) retry.focus();
   }
 }
 
