@@ -123,6 +123,17 @@ if (!/--version|--help/.test(process.argv.join())) require('node:readline').crea
       options: [{ kind: 'allow_once', optionId: '1' }, { kind: 'reject_once', optionId: '2' }],
       toolCall: { title: 'Write', rawInput: { text: 'x'.repeat(70000) } } } });
   }
+  if (params.prompt[0].text === 'tag') {
+    const say = text => send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    say('answer\\n<!-- clef:status=rev');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(process.env.HOME + '/go')) return;
+      clearInterval(timer);
+      say('iew | summary=short -->');
+      send({ id, result: { stopReason: 'end_turn' } });
+    }, 20);
+    return;
+  }
   const text = params.prompt[0].text === 'quota' ? '⚠ Individual quota reached.' : 'hello';
   send({ method: 'session/update', params: { sessionId: 'abc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
   send({ id, result: { stopReason: 'end_turn' } });
@@ -213,6 +224,17 @@ test('a run in progress is never called unconfirmed', { skip }, async (t) => {
     if (text === 'partly') fs.writeFileSync(s.file('go'), '');
     const task = await s.until((state) => [find(state)].find((x) => x?.summary === text));
     assert.deepEqual([task.status, task.fullSummary, task.actionHighlight], ['running', text, '']);
+  }
+});
+
+test('the status tag at the end of an answer is never shown', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create({ prompt: 'tag' });
+  for (const status of ['running', 'done']) {
+    if (status === 'done') fs.writeFileSync(s.file('go'), '');
+    const task = await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.status === status && x.liveRun.lastMessage));
+    assert.deepEqual([task.summary, task.fullSummary, task.liveRun.lastMessage], ['answer', 'answer', 'answer']);
+    assert.doesNotMatch(JSON.stringify(task), /clef:/);
   }
 });
 

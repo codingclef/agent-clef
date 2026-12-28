@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { isSafeModelId, modelCatalog } from './models.mjs';
-import { formatLogTime, getGitInfo, stripMarkdown, truncate } from './adapters/utils.mjs';
+import { formatLogTime, getGitInfo, stripClefTags, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
 export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
@@ -344,7 +344,7 @@ async function createIsolatedWorktree(repoCwd, branchName) {
 }
 
 function pushLog(record, text) {
-  const clean = String(text ?? '').replace(/\r/g, '').trim();
+  const clean = stripClefTags(text).replace(/\r/g, '');
   if (!clean) return;
   const line = `[${formatLogTime(Date.now())}] ${truncate(clean, 240)}`;
   record.logs.push(line);
@@ -465,6 +465,12 @@ function parseClaudeJsonLine(record, line, onSessionBound) {
   }
 }
 
+// The status tag is for the dashboard, not for the reader. While an answer arrives, its end may be half a tag.
+function shownAnswer(record) {
+  const text = stripClefTags(record.lastMessage);
+  return record.status === 'running' ? text.replace(/\s*<!(?:-|--(?:(?!-->)[\s\S])*)?$/, '') : text;
+}
+
 export function serializeRun(record) {
   if (!record) return null;
   return {
@@ -483,7 +489,7 @@ export function serializeRun(record) {
     endedAt: record.endedAt,
     exitCode: record.exitCode,
     logs: record.logs,
-    lastMessage: record.lastMessage,
+    lastMessage: shownAnswer(record),
     error: record.error,
   };
 }
@@ -515,8 +521,9 @@ export function getPendingNewTasks(existingTaskIds) {
           ? 'attention'
           : 'done';
 
-    const summary = record.lastMessage
-      ? truncate(stripMarkdown(record.lastMessage), 160)
+    const answer = shownAnswer(record);
+    const summary = answer
+      ? truncate(stripMarkdown(answer), 160)
       : record.error || '새 세션을 시작하고 있습니다...';
 
     out.push({
@@ -528,7 +535,7 @@ export function getPendingNewTasks(existingTaskIds) {
       originalTitle: record.title,
       customTitle: null,
       summary,
-      fullSummary: record.lastMessage || summary,
+      fullSummary: answer || summary,
       actionType: record.approval ? 'decision' : record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
       actionHighlight: record.approval ? '실행 승인 대기 중: ' + record.approval.detail.slice(0, 120) :
         status === 'running'
