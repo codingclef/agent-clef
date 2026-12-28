@@ -1646,9 +1646,7 @@ function renderDrawerDynamic(task, detailed = false) {
   renderPromptHint();
 
 
-  const confirming = state.externalConfirmId === task.id;
-  document.getElementById('drawer-external').classList.toggle('hidden', !confirming);
-  sendBtn.classList.toggle('hidden', confirming);
+  renderSendBlock();
 
   const sending = sendingPrompts.has(task.id);
   const run = task.liveRun;
@@ -1828,7 +1826,7 @@ async function openDrawer(taskId) {
   loadDrawerGitSummary(taskId);
 
   if (isDifferentTask) {
-    setExternalConfirm(null);
+    setSendBlock(null);
     state.drawerUsed = usedSettings(task);
     renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
@@ -2363,10 +2361,17 @@ document.getElementById('btn-copy-cwd').addEventListener('click', async () => {
   }
 });
 
-function setExternalConfirm(taskId) {
-  state.externalConfirmId = taskId;
-  document.getElementById('drawer-external').classList.toggle('hidden', !taskId);
-  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(taskId));
+// Why the last send was held back: { taskId, code }. The notice takes the place of the send button.
+function setSendBlock(block) {
+  state.sendBlock = block;
+  renderSendBlock();
+}
+
+function renderSendBlock() {
+  const code = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock?.code : null;
+  document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
+  document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked');
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
 }
 
 const sendingPrompts = new Set(); // task IDs, so a live update does not enable the button again
@@ -2403,7 +2408,7 @@ async function submitFollowUpPrompt({ force = false } = {}) {
       }),
     });
     if (state.selectedTaskId === taskId) {
-      setExternalConfirm(null);
+      setSendBlock(null);
       input.value = '';
       state.drawerImages = [];
       renderImageChips('drawerImages', 'drawer-image-list');
@@ -2411,7 +2416,9 @@ async function submitFollowUpPrompt({ force = false } = {}) {
     showToast(t('toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
-    if (err.code === 'external_active' && state.selectedTaskId === taskId) setExternalConfirm(taskId);
+    if (['external_active', 'codex_locked'].includes(err.code) && state.selectedTaskId === taskId) {
+      setSendBlock({ taskId, code: err.code });
+    }
     else showToast(t('toast_prompt_failed', { reason: err.message }));
     if (state.selectedTaskId === taskId) {
       sendBtn.disabled = false;
@@ -2431,7 +2438,9 @@ document.getElementById('drawer-permission-mode').addEventListener('change', () 
   renderPromptHint();
   renderPermissionNote();
 });
-document.getElementById('btn-external-cancel').addEventListener('click', () => setExternalConfirm(null));
+document.getElementById('btn-external-cancel').addEventListener('click', () => setSendBlock(null));
+document.getElementById('btn-locked-close').addEventListener('click', () => setSendBlock(null));
+document.getElementById('btn-locked-retry').addEventListener('click', () => submitFollowUpPrompt());
 document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true }));
 
 document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {

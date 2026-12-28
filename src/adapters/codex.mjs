@@ -486,6 +486,23 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   return { ...open, turnActive: ageMs < 30 * 60 * 1000 };
 }
 
+/**
+ * PIDs of the processes that keep this thread open. Codex lets one process at a time write to a
+ * thread and holds a lock file open for as long as it is loaded, even between turns, so resuming
+ * it from another process fails. Returns [] when nobody holds it or when that cannot be told.
+ */
+export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
+  const file = path.join(homeDir, 'thread-writer-locks', `${rawId}.lock`);
+  if (!/^[a-zA-Z0-9_-]+$/.test(String(rawId || '')) || !fs.existsSync(file)) return Promise.resolve([]);
+  // A login service may start without /usr/sbin, where macOS keeps lsof.
+  const env = { ...process.env, PATH: `${process.env.PATH || ''}${path.delimiter}/usr/sbin` };
+  return new Promise((resolve) => {
+    execFile('lsof', ['-t', '--', file], { env, timeout: 3000 }, (_err, stdout) => {
+      resolve(String(stdout || '').split('\n').map(Number).filter((pid) => pid > 0));
+    });
+  });
+}
+
 export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME } = {}) {
   const failed = ({ reasonCode, reason }) => ({ available: false, state: 'error', reasonCode, reason, tasks: [] });
   let dbPath;
