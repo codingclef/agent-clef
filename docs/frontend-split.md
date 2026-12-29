@@ -64,6 +64,7 @@
 | `public/i18n.js`, `public/changelog.js` | 번역 문구, 변경 내역. 일반 script로 유지 | 없음 | 그대로 |
 | `public/app/state.js` | `state`, `applySnapshot`, 하위 세션 묶기, 활성·보관 목록, 필터 | 없음 | 118줄 |
 | `public/app/common.js` | `t`, 서버 문구 번역, 상태 이름, 이스케이프, 시간 표시, `api`, `trySave`, `showToast` | state | 197줄 |
+| `public/app/markdown.js` | 에이전트 답장의 Markdown을 HTML로 변환. 상세 창과 대화 창이 함께 쓴다 | common | 나눈 뒤 추가 |
 | `public/app/controls.js` | 모델·추론 선택과 모델 목록 조회, 이미지 첨부. 상세 창과 새 작업 창이 함께 쓴다 | state, common | 356줄 |
 | `public/app/request.js` | Claude 질문·계획 응답 | state, common | 265줄 |
 | `public/app/drawer.js` | 상세 창, 승인, Git, 권한 선택, 후속 지시, 상세 창 이벤트 | state, common, controls, request | 885줄 |

@@ -103,8 +103,7 @@
   padding: 10px;
   font-size: 13px;
   line-height: 1.55;
-  white-space: pre-wrap;
-  max-height: 260px;
+  max-height: 420px;
   overflow-y: auto;
   overflow-wrap: anywhere;
   word-break: break-word;

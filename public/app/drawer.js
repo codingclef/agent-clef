@@ -7,6 +7,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   renderImageChips, renderModelNote,
 } from './controls.js';
+import { markdownHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
@@ -129,6 +130,14 @@ function applySuggestion() {
   input.focus();
 }
 
+// Every update comes by here. The same text is left alone, so what is selected or being read stays.
+let shownSummary = null;
+function renderSummary(text) {
+  if (shownSummary === text) return;
+  shownSummary = text;
+  document.getElementById('drawer-summary').innerHTML = markdownHtml(text);
+}
+
 // The last few turns, shortened. Without any, the full record may still hold a conversation: tool
 // output can fill the part the preview is made from, and a new task has no record yet.
 function renderTimeline(task) {
@@ -146,6 +155,7 @@ function renderTimeline(task) {
             <span class="mono">${escapeHtml(turn.time || '')}</span>
           </div>
           <div>${escapeHtml(turn.text)}</div>
+          ${turn.tables ? `<div class="turn-chips"><span class="turn-chip">▦ ${t('turn_tables', { n: Number(turn.tables) })}</span></div>` : ''}
         </div>
       `
       )
@@ -179,7 +189,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
       ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
     : '-';
-  document.getElementById('drawer-summary').textContent = agyText(task, task.fullSummary || task.summary || '-');
+  renderSummary(agyText(task, task.fullSummary || task.summary || '-'));
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');

@@ -531,6 +531,25 @@ export function stripMarkdown(str) {
     .trim();
 }
 
+/**
+ * A message of the short list on the task: { text, tables }. There is no room for a table, whose cells
+ * would take the place of the words around it, so tables are only counted.
+ */
+export function previewTurn(raw, maxLen) {
+  const lines = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?```/g, ' ').split('\n');
+  const kept = [];
+  let tables = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const rule = (lines[i + 1] || '').trim();
+    if (lines[i].includes('|') && /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(rule) && rule.includes('|')) {
+      tables++;
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++);
+      i--;
+    } else kept.push(lines[i]);
+  }
+  return { text: truncate(stripMarkdown(kept.join('\n')), maxLen), ...(tables && { tables }) };
+}
+
 export function extractPrLinks(text) {
   if (!text || typeof text !== 'string') return [];
   const matches = text.match(/https?:\/\/github\.com\/[^\s)\]>'"]+\/pull\/\d+/g);

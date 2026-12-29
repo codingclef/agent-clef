@@ -20,6 +20,7 @@ import {
   readFullTurns,
   truncate,
   truncatePreserveLines,
+  previewTurn,
   stripMarkdown,
   analyzeAssistantMessage,
   askedQuestions,
@@ -368,14 +369,14 @@ function parseRecords(result, ends) {
       return;
     }
     const msg = truncate(plain, 160);
-    const turnText = truncate(plain, 280);
+    const turn = previewTurn(text, 280);
     result.rawLastAssistant = text;
     result.summary = msg;
     result.currentTurnSummary = msg;
     result.fullSummary = truncatePreserveLines(text, 2000);
     const last = result.recentTurns.at(-1);
-    if (last?.role === 'assistant' && last.text === turnText) return;
-    result.recentTurns.push({ role, text: turnText, time: ts ? formatLogTime(ts) : '' });
+    if (last?.role === 'assistant' && last.text === turn.text && last.tables === turn.tables) return;
+    result.recentTurns.push({ role, ...turn, time: ts ? formatLogTime(ts) : '' });
     parsedLogs.push(`${timeTag} ${msg}`.trim());
   }
 
