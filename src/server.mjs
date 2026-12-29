@@ -14,7 +14,7 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, sourceStamp } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
 import { DAY_MS } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
@@ -218,11 +218,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const store = dashboardStore();
   const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
   const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
-    const task = applyTaskMeta(collected, store);
-    observeTranscript(task);
-    const liveRun = getRunState(task.id);
+    const liveRun = getRunState(collected.id);
     // A finished schedule gives up its run details; how it ended still decides what the card says.
-    const run = liveRun || scheduler.ended(task.id);
+    const run = liveRun || scheduler.ended(collected.id);
+    const task = applyTaskMeta(run ? settleSuspect(collected, run) : collected, store);
+    observeTranscript(task);
     const hook = hookSignals.get(task.id);
     let next = task;
     const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
@@ -258,7 +258,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
     if (run.approval) {
-      next = { ...next, status: 'attention', actionType: 'decision',
+      next = { ...next, status: 'attention', statusBasis: null, actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + run.approval.detail.slice(0, 120) };
     } else if (run.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };

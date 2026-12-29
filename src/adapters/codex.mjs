@@ -10,7 +10,9 @@ import {
   cachedByDb,
   DAY_MS,
   describeQueryError,
+  isFormatSuspect,
   openTurnStatus,
+  readHeadLines,
   readTailRecords,
   readFullTurns,
   truncate,
@@ -246,6 +248,8 @@ function parseCodexRollout(rolloutPath) {
     commands: commandLedger(),
     asksUser: false,
     unreadable: false,
+    suspect: false,
+    version: '',
     cachedShare: 0,
     lastSettings: { model: '', reasoningEffort: '', permissionMode: '' },
   };
@@ -436,6 +440,8 @@ function parseCodexRollout(rolloutPath) {
   result.pendingToolLabel = (result.openTools.find((tool) => tool.approval === 'user') || approvable)?.label || '';
   // New event kinds are routine; a transcript in which no turn can be found at all is not.
   result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
+  result.suspect = !result.unreadable && isFormatSuspect(looksChanged, tail.records);
+  if (result.suspect) result.version = readVersion(rolloutPath);
   result.logs = parsedLogs.slice(-8);
   result.recentTurns = result.recentTurns.slice(-6);
   return result;
@@ -456,6 +462,82 @@ function codexMessages(obj) {
   if (p.type !== 'user_message' && item?.type !== 'UserMessage') return [];
   const text = instruction(raw);
   return text ? [{ role: 'user', text }] : [];
+}
+
+// Calls whose results have a name we know. How other kinds report theirs, or whether they do, is not known.
+const CALLS_WITH_OUTPUT = new Set(['function_call', 'custom_tool_call']);
+
+/**
+ * Records can keep a shape we know while the part that decides the state was renamed. Unknown kinds
+ * are routine, so look only for what cannot happen as long as the current turn is understood.
+ */
+function looksChanged(records) {
+  let open = false; // a turn started and has not ended
+  let unfinished = 0; // turns in a row that were answered and followed by another one without having ended
+  let replied = false; // the model wrote something and called nothing after it
+  let answered = false; // and that response was complete, so the turn has to end
+  let startSeen = false;
+  let any = false;
+  let said = false;
+  let oddEnd = false;
+  let calls = new Set();
+  let newRound = true;
+  let rounds = 0; // times the model went on although none of its calls had a result
+  let orphans = 0;
+  for (const obj of records) {
+    const p = obj.payload;
+    if (!p) continue;
+    if (isTurnBoundary(obj)) {
+      const starts = p.type === 'task_started';
+      // A turn that was cut off before its answer is a crash, not a change.
+      unfinished = starts && open && answered ? unfinished + 1 : 0;
+      replied = answered = false;
+      open = starts;
+      startSeen ||= starts;
+      // The end repeats the answer, so the answer itself must have been found before it.
+      oddEnd = p.type === 'task_complete' && any && !said && hasText(p.last_agent_message);
+      said = false;
+      calls = new Set();
+      newRound = true;
+      rounds = orphans = 0;
+    } else if (obj.type === 'event_msg' && !TURN_EVENTS.has(p.type) && hasText(p.last_agent_message)) {
+      oddEnd = true; // the end of a turn under another name
+    } else if (p.type === 'token_count') {
+      newRound = true; // a response of the model is complete; the next one needs the results of its calls
+      answered = replied;
+    } else if (obj.type === 'response_item' && isCallOutput(p)) {
+      if (calls.has(p.call_id)) rounds = 0;
+      else if (p.call_id && startSeen) orphans++;
+      replied = answered = false;
+    } else if (obj.type === 'response_item' && isCall(p) && p.call_id) {
+      calls.add(p.call_id);
+      replied = answered = false;
+      if (CALLS_WITH_OUTPUT.has(p.type)) {
+        if (newRound) rounds++;
+        newRound = false;
+      }
+    } else if (codexMessages(obj).some((message) => message.role === 'assistant')) {
+      said = replied = true;
+    }
+    any ||= isCodexTurn(obj);
+  }
+  // Once can be a crash at an odd moment. Twice in a row is a pattern.
+  return oddEnd || unfinished >= 2 || rounds >= 2 || orphans >= 2;
+}
+
+const hasText = (value) => typeof value === 'string' && Boolean(value.trim());
+
+function readVersion(rolloutPath) {
+  // The first line also holds the instructions, which can be long.
+  for (const line of readHeadLines(rolloutPath, 512 * 1024, 1)) {
+    try {
+      const version = JSON.parse(line).payload?.cli_version;
+      if (typeof version === 'string') return version;
+    } catch {
+      // cut off or not JSON
+    }
+  }
+  return '';
 }
 
 export function readCodexConversation(rolloutPath) {
@@ -628,6 +710,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       });
       continue;
     }
+    const isSuspect = rollout.suspect && !rollout.failed && !sourceArchived && ageMs < DAY_MS;
     const gitInfo = getGitInfo(row.cwd);
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     tasks.push({
@@ -665,7 +748,8 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       recentTurns: rollout.recentTurns,
       lastSettings: rollout.lastSettings,
       status,
-      statusBasis: state.statusBasis || null,
+      statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,
+      ...(isSuspect && { cliVersion: rollout.version }), // the one it was created with
       turnActive: Boolean(state.turnActive),
       readFailed: Boolean(state.unreadable && rollout.failed),
       repo: gitInfo.repo,

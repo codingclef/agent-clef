@@ -156,6 +156,14 @@ export function readTailRecords(filePath, { relevant, isPrompt = () => true, isB
   }
 }
 
+/**
+ * Does `check(records)` find that records no longer say what the state is judged by? It reads
+ * fields that may have changed, and failing on one must not take the other sessions down.
+ */
+export function isFormatSuspect(check, records) {
+  try { return check(records); } catch { return true; }
+}
+
 const CONVERSATION_TURNS = 50;
 const TURN_CHARS = 20000;
 
