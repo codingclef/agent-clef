@@ -151,12 +151,17 @@ export function sourceStamp(tasks) {
     const db = findLatestStateDb(CODEX_HOME);
     return db ? dbStamp(db).key : '-';
   });
-  add(() => collectJsonlFiles(path.join(CLAUDE_HOME, 'projects'), [], 0, (code) => parts.push(code))
-    .map((f) => f.mtimeMs).join(':'));
-  // A subagent can ask while the record of its parent stays as it is. Only those of cards are shown.
-  for (const task of tasks) {
-    const transcript = task.agent === 'Claude' && task[Symbol.for('clef.transcript')];
-    if (transcript) add(() => collectJsonlFiles(path.join(transcript.replace(/\.jsonl$/, ''), 'subagents'), [], 0, (code) => parts.push(code))
+  let records = [];
+  add(() => {
+    records = collectJsonlFiles(path.join(CLAUDE_HOME, 'projects'), [], 0, (code) => parts.push(code));
+    return records.map((f) => f.mtimeMs).join(':');
+  });
+  // A subagent can ask while the record of its parent stays as it is. Only those of cards are shown,
+  // also from a folder that the session has left.
+  const cards = new Set(tasks.filter((task) => task.agent === 'Claude').map((task) => task.rawId));
+  for (const { path: record } of records) {
+    if (!cards.has(path.basename(record, '.jsonl'))) continue;
+    add(() => collectJsonlFiles(path.join(record.replace(/\.jsonl$/, ''), 'subagents'), [], 0, (code) => parts.push(code))
       .map((f) => f.mtimeMs).join(':'));
   }
   for (const home of [ANTIGRAVITY_HOME, AGY_HOME]) {

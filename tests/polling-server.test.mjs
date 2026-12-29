@@ -190,21 +190,26 @@ const codexChild = (age) => ({
   },
   seen: (page) => page.latest.tasks.find((task) => task.id === 'codex:root')?.workers?.[0]?.status === 'running',
 });
+const claudeChild = ({ moved = false } = {}) => ({
+  setup({ dir, append, finished }) {
+    finished('x', 25 * 3600_000);
+    if (moved) {
+      backdate(24.5 * 3600_000, append('.claude/projects/new/x.jsonl', { type: 'user', uuid: 'u', cwd: dir, message: { role: 'user', content: '이어서' } }));
+    }
+    backdate(3600_000, append(SUBAGENT, { type: 'user', uuid: 'u', cwd: dir, message: { role: 'user', content: '조사해' } }));
+  },
+  resume(s) {
+    s.append(SUBAGENT, { type: 'assistant', uuid: 'u', message: { role: 'assistant', id: 'm',
+      content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command: 'git push' } }] } });
+    s.setStatus('waiting', 'x'); // the CLI reports the request for the parent
+  },
+  seen: (page, s) => page.latest.tasks.some((task) => task.id === 'claude:x' && /승인 대기/.test(task.actionHighlight))
+    && /내 차례/.test(s.notes()),
+});
 // Only the record of the subagent changes. That of its parent, and the database, stay as they are.
 const QUIET_SUBAGENTS = {
-  Claude: {
-    setup({ dir, append, finished }) {
-      finished('x', 25 * 3600_000);
-      backdate(3600_000, append(SUBAGENT, { type: 'user', uuid: 'u', cwd: dir, message: { role: 'user', content: '조사해' } }));
-    },
-    resume(s) {
-      s.append(SUBAGENT, { type: 'assistant', uuid: 'u', message: { role: 'assistant', id: 'm',
-        content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command: 'git push' } }] } });
-      s.setStatus('waiting', 'x'); // the CLI reports the request for the parent
-    },
-    seen: (page, s) => page.latest.tasks.some((task) => task.id === 'claude:x' && /승인 대기/.test(task.actionHighlight))
-      && /내 차례/.test(s.notes()),
-  },
+  Claude: claudeChild(),
+  'Claude, in the folder that the session has left': claudeChild({ moved: true }),
   Codex: codexChild(3600_000),
   'Codex, older than the period shown': codexChild(20 * DAYS),
   Antigravity: {
@@ -315,5 +320,28 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     const before = s.calls();
     await sleep(11_000);
     assert.ok(s.calls() >= before + 2, String(s.calls() - before));
+  });
+
+  test('a session with an old record in another folder notifies once for each request', async (t) => {
+    const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '200' }, setup({ dir, append }) {
+      const timestamp = new Date(Date.now() - 25 * 3600_000).toISOString();
+      const old = (type, content) => append('.claude/projects/moved/s.jsonl', { type, uuid: 'u', timestamp, cwd: dir, message: { role: type, content } });
+      old('user', '시작');
+      backdate(25 * 3600_000, old('assistant', [{ type: 'text', text: '끝' }])); // settled, unlike the latest one
+    } });
+    const page = await watch(t, s);
+    const cards = () => page.latest.tasks.filter((task) => task.id === 'claude:s').map((task) => task.status);
+    const notes = () => s.notes().split('\n').filter(Boolean).length;
+    assert.ok(await until(() => cards().length, 5000));
+    await sleep(2000);
+    assert.deepEqual(cards(), ['attention']);
+    assert.equal(notes(), 0, 'nothing has changed');
+
+    s.setStatus('busy');
+    assert.ok(await until(() => cards()[0] === 'running', NOTICED));
+    s.setStatus('idle');
+    assert.ok(await until(() => notes() > 0, NOTICED), 'its result notifies');
+    await sleep(2000);
+    assert.equal(notes(), 1);
   });
 });

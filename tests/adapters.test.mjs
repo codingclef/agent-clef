@@ -1233,3 +1233,103 @@ test('the folder picker returns the exact path, opens once at a time and tells c
   }
   await assert.rejects(pickFolder({ platform: 'linux', run: () => assert.fail('no dialog') }), /macOS/);
 });
+
+test('Claude shows a session recorded in two folders once, from its latest record', async t => {
+  const homeDir = makeTempDir('clef-moved-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const record = (folder, id, text, hoursAgo) => {
+    const file = path.join(homeDir, 'projects', folder, id + '.jsonl');
+    writeJsonl(file, text ? [
+      { type: 'user', message: { content: '질문' } },
+      { type: 'assistant', message: { content: [{ type: 'text', text }] } },
+    ] : [{ type: 'relocated', sessionId: id }, { type: 'custom-title', customTitle: '제목' }]);
+    const time = new Date(Date.now() - hoursAgo * 3600_000);
+    fs.utimesSync(file, time, time);
+    return file;
+  };
+  // The latest record comes last in one pair and first in the other: the folder name must not matter.
+  const files = [record('a', 'one', '옛 답변', 25), record('b', 'one', '새 답변', 1),
+    record('a', 'two', '새 답변', 1), record('b', 'two', '옛 답변', 25),
+    // A record that holds only a title does not hide the one with the conversation.
+    record('a', 'three', '', 1), record('b', 'three', '새 답변', 2)];
+  const before = files.map(file => fs.readFileSync(file, 'utf8'));
+
+  const { tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+  assert.deepEqual(tasks.map(task => [task.id, task.summary, task.status]).sort(), [
+    ['claude:one', '새 답변', 'attention'], ['claude:three', '새 답변', 'attention'], ['claude:two', '새 답변', 'attention']]);
+  assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), before);
+});
+
+test('Claude keeps showing a subagent that writes to the folder its session has left', async t => {
+  const homeDir = makeTempDir('clef-moved-worker-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const write = (file, text, minutesAgo) => {
+    const full = path.join(homeDir, 'projects', file);
+    writeJsonl(full, [{ type: 'user', message: { content: text } }]);
+    const time = new Date(Date.now() - minutesAgo * 60_000);
+    fs.utimesSync(full, time, time);
+  };
+  write('old/s.jsonl', '질문', 60);
+  write('new/s.jsonl', '질문', 1);
+  write('old/s/subagents/agent-1.jsonl', '옛 폴더에서 진행', 0);
+  write('old/s/subagents/agent-2.jsonl', '옛 사본', 50);
+  write('new/s/subagents/agent-2.jsonl', '새 사본', 0);
+
+  const { tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+  assert.equal(tasks.length, 1);
+  assert.deepEqual(tasks[0].workers.map(worker => [worker.title, worker.status]).sort(),
+    [['새 사본', 'running'], ['옛 폴더에서 진행', 'running']]);
+});
+
+test('bookkeeping added to the old record of a moved Claude session does not bring its old state back', async t => {
+  const homeDir = makeTempDir('clef-moved-late-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const at = minutesAgo => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const old = path.join(homeDir, 'projects', 'old', 's.jsonl');
+  const moved = path.join(homeDir, 'projects', 'new', 's.jsonl');
+  const question = { type: 'user', timestamp: at(60), message: { content: '질문' } };
+  writeJsonl(old, [question]); // an unfinished turn, which would show as running
+  writeJsonl(moved, [question, { type: 'assistant', timestamp: at(30), message: { content: [{ type: 'text', text: '새 답변' }] } }]);
+
+  // Written in turns, as happened when each change of state notified again.
+  for (let i = 1; i <= 6; i++) {
+    const file = i % 2 ? old : moved;
+    fs.appendFileSync(file, JSON.stringify({ type: 'custom-title', customTitle: '제목' }) + '\n');
+    const time = new Date(Date.now() - 60_000 + i * 1000);
+    fs.utimesSync(file, time, time);
+    const { tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+    assert.deepEqual(tasks.map(task => [task.summary, task.status]), [['새 답변', 'attention']]);
+  }
+
+  // Neither does a turn dated later than its file, by a clock that was ahead.
+  const ahead = fs.readFileSync(old, 'utf8');
+  writeJsonl(old, [{ ...question, timestamp: at(-600) }]);
+  const before = new Date(Date.now() - 40 * 60_000);
+  fs.utimesSync(old, before, before);
+  const { tasks: shown } = await fetchClaudeTasks({ homeDir, agents: null });
+  assert.deepEqual(shown.map(task => [task.summary, task.status]), [['새 답변', 'attention']]);
+  fs.writeFileSync(old, ahead);
+
+  // A turn that really goes on there counts.
+  fs.appendFileSync(old, JSON.stringify({ type: 'user', timestamp: at(0), message: { content: '이어서' } }) + '\n');
+  const { tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+  assert.deepEqual(tasks.map(task => [task.lastUserPrompt, task.status]), [['이어서', 'running']]);
+});
+
+test('old records of moved Claude sessions do not use up the 40 cards', async t => {
+  const homeDir = makeTempDir('clef-moved-limit-');
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const write = (folder, id, minutesAgo) => {
+    const file = path.join(homeDir, 'projects', folder, id + '.jsonl');
+    writeJsonl(file, [{ type: 'user', message: { content: folder } }]);
+    const time = new Date(Date.now() - minutesAgo * 60_000);
+    fs.utimesSync(file, time, time);
+  };
+  for (let i = 0; i < 45; i++) {
+    write('new', 's' + i, 10 + i);
+    if (i < 20) write('old', 's' + i, 10 + i + 0.5);
+  }
+  const { tasks } = await fetchClaudeTasks({ homeDir, agents: null });
+  assert.deepEqual(tasks.map(task => task.id), Array.from({ length: 40 }, (_, i) => 'claude:s' + i));
+  assert.ok(tasks.every(task => task.lastUserPrompt === 'new'));
+});
