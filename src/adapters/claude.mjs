@@ -354,7 +354,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
               } else if (typeof descArg === 'string' && descArg.trim()) {
                 lastToolDetail = truncate(descArg, 60);
               }
-              const questions = block.name === 'AskUserQuestion' ? askedQuestions(block.input?.questions) : [];
+              const questions = block.name === 'AskUserQuestion' ? askedQuestions(block.input?.questions).map((q) => ({ ...q, askedAt: ts })) : [];
               openTools.set(block.id || `${openTools.size}`, {
                 name: block.name,
                 questions,

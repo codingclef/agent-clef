@@ -423,7 +423,7 @@ test('sessions are not offered as interactive when resident processes are off', 
   const { until, create } = await startApp(t, { AGENTCLEF_RESIDENT_MAX: '0' });
   await create();
   const task = await until(x => x?.liveRun);
-  assert.equal(task.interactive, false);
+  assert.deepEqual([task.interactive, task.startedHere], [false, true]);
 });
 
 test('a waiting plan outranks hooks, and a kept plan stays in view after a restart', async t => {

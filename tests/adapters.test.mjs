@@ -119,14 +119,37 @@ test('parseClefTag and analyzeAssistantMessage prioritize explicit inline clef t
 test('the suggested next message is read whole, or not at all', () => {
   const next = (fields) => suggestedMessage(`done\n<!-- clef:status=decision | ${fields} -->`);
   assert.equal(next('action=A | next=Run a | b, then go on.'), 'Run a | b, then go on.');
-  assert.equal(next('next=Go on | action=A'), 'Go on');
+  assert.equal(next('action=A | next=Filter by a | status=open, then b'), '', 'a message that mentions a field is not cut there');
+  assert.equal(next('next=Go on | action=A'), '', 'nor shown together with a field that follows it');
   assert.equal(next('action=A'), '');
   assert.equal(next('action=A | next='), '');
   assert.equal(next(`action=A | next=${'x'.repeat(2001)}`), '', 'half a message must not be sent');
   assert.equal(suggestedMessage('<!-- clef:status=review | next=old --> <!-- clef:status=review | summary=x -->'), '', 'only the last tag counts');
   assert.equal(next('action=A | next=Change A --> B and push'), '', 'an arrow ends the tag early');
+  assert.equal(suggestedMessage('<!-- clef:status=review | next=Change A --> B and pu'), '', 'also when the answer stopped before the end of the tag');
+  assert.equal(suggestedMessage('<!-- clef:status=review | next=Go on -->\n```'), 'Go on');
+  assert.equal(suggestedMessage('<!-- clef:next=Go | next=Q -->'), 'Go | next=Q', 'whole, also without any other field');
   assert.equal(suggestedMessage(undefined), '');
   assert.equal(parseClefTag('<!-- clef:status=decision | action=A | next=B -->').actionHighlight, 'A');
+});
+
+test('a suggested message that mentions a tag field does not change what the card says', () => {
+  const read = (tag) => {
+    const { actionType, actionHighlight } = analyzeAssistantMessage(`Plain answer.\n<!-- clef:${tag} -->`);
+    return [actionType, actionHighlight];
+  };
+  const mentioned = ['status=done', 'STATUS = blocked', 'action=B', 'question=B', 'reason=B', 'summary=B', 'next=B | status=done'];
+  for (const text of mentioned) {
+    for (const [fields, type, highlight] of [['status=decision | action=A', 'decision', 'A'], ['status=waiting | reason=A', 'waiting', 'A'],
+      ['status=review | summary=A', 'review', 'A'], ['status=decision | question=A', 'decision', 'A'], ['status=decision', 'decision', 'Plain answer.']]) {
+      assert.deepEqual(read(`${fields} | next=Filter by | ${text}, then go on`), [type, highlight], `${fields} / ${text}`);
+    }
+  }
+  assert.equal(parseClefTag('<!-- clef:next=Filter | status=blocked -->'), null, 'nothing but a message says nothing about the state');
+  // Without a suggestion the fields are read as before, in any order, and the last one of a kind counts.
+  assert.deepEqual(read('action=A | status=blocked'), ['blocked', 'A']);
+  assert.deepEqual(read('status=review | summary=A | status=waiting | summary=B'), ['waiting', 'B']);
+  assert.deepEqual(read('status=decision | action=What is next=x?'), ['decision', 'What is next=x?']);
 });
 
 test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {

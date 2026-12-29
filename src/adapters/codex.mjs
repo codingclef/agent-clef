@@ -11,6 +11,7 @@ import {
   cachedByDb,
   CONVERSATION_BYTES,
   CONVERSATION_HEAD_BYTES,
+  MAX_TAIL_BYTES,
   DAY_MS,
   describeQueryError,
   fileEnds,
@@ -340,7 +341,9 @@ function parseCodexRollout(rolloutPath) {
 function parseRecords(result, ends) {
   const tail = ends.tail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, want: 30,
     // Up to the start of the turn, also when it has ended: it may have asked something early on.
-    isBoundary: (obj) => isTurnBoundary(obj) && obj.payload.type === 'task_started' });
+    isBoundary: (obj) => isTurnBoundary(obj) && obj.payload.type === 'task_started',
+    // A turn that began with an answer needs the one before it, however much was written since.
+    promptBytes: MAX_TAIL_BYTES });
   if (tail.failed) return unreadRollout(result, tail.failed);
   // Without a boundary in a partly read file, the current turn is longer than what was read.
   const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
@@ -488,7 +491,7 @@ function parseRecords(result, ends) {
             // The position in the call is what an answer refers to.
             const list = Array.isArray(args?.questions) ? args.questions : [];
             result.asked.push(...list.flatMap((q, index) =>
-              askedQuestions([q]).map((question) => ({ ...question, callId: p.call_id, index, blocking }))));
+              askedQuestions([q]).map((question) => ({ ...question, askedAt: ts, callId: p.call_id, index, blocking }))));
           }
           if (name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
             const doneCount = args.plan.filter((s) => s.status === 'completed').length;

@@ -145,10 +145,12 @@ function renderTimeline(task) {
 }
 
 let detailRequest = 0;
+// Without its settings file the server gives no content out, so the list entry is all there is, as for any other task.
+const hasDetail = (task) => Boolean(task?.scheduleRunId) && !state.settings.readOnly;
 
 export function renderDrawerDynamic(task, detailed = false) {
-  if (task.scheduleRunId && !detailed) {
-    const generation=++detailRequest;
+  const generation = ++detailRequest; // an answer that is still on the way is older than this
+  if (hasDetail(task) && !detailed) {
     api('/api/tasks/'+encodeURIComponent(task.id)+'/detail').then(full=>{
       if (generation===detailRequest && state.selectedTaskId===task.id) renderDrawerDynamic(full,true);
     }).catch(()=>{});
@@ -442,10 +444,12 @@ let openingTask=0;
 export async function openDrawer(taskId) {
   const sequence=++openingTask;
   let task = state.tasks.find((t) => t.id === taskId);
-  if (task?.scheduleRunId) {
+  if (hasDetail(task)) {
     try {
       task=await api('/api/tasks/'+encodeURIComponent(taskId)+'/detail');
       if (sequence!==openingTask) return;
+      // The settings may have become unreadable while this was on the way.
+      if (!hasDetail(task)) task=state.tasks.find((t) => t.id === taskId);
     } catch (e) {showToast(e.message);return;}
   }
   if (!task) return;

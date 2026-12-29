@@ -108,7 +108,9 @@ test('Claude questions and plans need the user at once, interrupted turns are no
 test('Claude questions carry their choices until they are answered', async (t) => {
   const questions = [{ question: '언제 저장할까요?', header: '저장', multiSelect: true, options: [{ label: '즉시', description: '바로' }, { label: '나중' }] }];
   const ask = [user('시작'), call('q', 'AskUserQuestion', { questions })];
-  assert.deepEqual((await claude(t, ask)).task.questions, [{ question: '언제 저장할까요?', header: '저장', multiSelect: true,
+  const at = new Date(Date.now() - 5000);
+  assert.equal((await claude(t, [ask[0], { ...ask[1], timestamp: at.toISOString() }, { type: 'mode' }])).task.questions[0].askedAt, at.getTime());
+  assert.deepEqual((await claude(t, ask)).task.questions, [{ askedAt: 0, question: '언제 저장할까요?', header: '저장', multiSelect: true,
     options: [{ label: '즉시', description: '바로' }, { label: '나중', description: '' }] }]);
   assert.deepEqual((await claude(t, [...ask, result('q')])).task.questions, []);
   const odd = [{ question: '' }, { question: '정상?', options: [{ label: 'A', description: '&#99999999;' }] }];
@@ -416,7 +418,9 @@ test('Codex questions stay open past their call and turn until the user answers 
   const done = await read(ended);
   assert.deepEqual([done.status, done.actionType, done.actionHighlight], ['attention', 'decision', '답변 대기 중: 어디에?']);
   assert.deepEqual(open(done), both);
-  assert.deepEqual(Object.keys(done.questions[0]).sort(), ['header', 'multiSelect', 'options', 'question']);
+  const at = new Date(Date.now() - 5000);
+  assert.equal((await read(ask.map((r) => ({ ...r, timestamp: at.toISOString() })))).questions[1].askedAt, at.getTime());
+  assert.deepEqual(Object.keys(done.questions[0]).sort(), ['askedAt', 'header', 'multiSelect', 'options', 'question']);
 
   assert.deepEqual(open(await read([...ended, answerTo(['q', 0])])), [both[1]], 'only the answered one goes');
   assert.deepEqual(open(await read([...ended, answerTo(['q', 0], ['q', 1])])), []);
@@ -432,6 +436,8 @@ test('Codex questions stay open past their call and turn until the user answers 
   const partly = [...ask, ...noisy.slice(0, 24), ...Array(30).fill(item('AgentMessage', '진행 중')), item('AgentMessage', '끝'), event('task_complete'), event('task_started'), answerTo(['q', 0]),
     ...noisy.slice(0, 6), event('task_complete')];
   assert.deepEqual(open(await read(partly)), [both[1]], 'an answer to one does not lose the other');
+  assert.deepEqual(open(await read([...ask, ...noisy, item('AgentMessage', '끝'), event('task_complete'), event('task_started'), answerTo(['q', 0]),
+    ...noisy.slice(0, 40), event('task_complete')])), [both[1]], 'also when it asked more than 2 MB ago');
 
   const refused = { type: 'response_item', payload: { type: 'function_call_output', call_id: 'q', output: 'unavailable in this mode' } };
   const failed = await read([...ask.slice(0, 3), refused, item('AgentMessage', '질문 없이 끝냈습니다'), event('task_complete')]);
