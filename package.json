@@ -8,9 +8,13 @@
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "setup": "node scripts/setup.mjs",
+    "setup:preview": "node scripts/setup.mjs --preview",
+    "setup:remove": "node scripts/setup.mjs --remove",
+    "autostart:preview": "node scripts/autostart.mjs preview",
     "autostart:install": "node scripts/autostart.mjs install",
     "autostart:uninstall": "node scripts/autostart.mjs uninstall",
     "autostart:status": "node scripts/autostart.mjs status",
+    "teardown": "node scripts/teardown.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "engines": {
