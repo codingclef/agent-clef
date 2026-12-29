@@ -132,6 +132,25 @@ test('the suggested next message is read whole, or not at all', () => {
   assert.equal(parseClefTag('<!-- clef:status=decision | action=A | next=B -->').actionHighlight, 'A');
 });
 
+test('a suggested message that mentions a tag field does not change what the card says', () => {
+  const read = (tag) => {
+    const { actionType, actionHighlight } = analyzeAssistantMessage(`Plain answer.\n<!-- clef:${tag} -->`);
+    return [actionType, actionHighlight];
+  };
+  const mentioned = ['status=done', 'STATUS = blocked', 'action=B', 'question=B', 'reason=B', 'summary=B', 'next=B | status=done'];
+  for (const text of mentioned) {
+    for (const [fields, type, highlight] of [['status=decision | action=A', 'decision', 'A'], ['status=waiting | reason=A', 'waiting', 'A'],
+      ['status=review | summary=A', 'review', 'A'], ['status=decision | question=A', 'decision', 'A'], ['status=decision', 'decision', 'Plain answer.']]) {
+      assert.deepEqual(read(`${fields} | next=Filter by | ${text}, then go on`), [type, highlight], `${fields} / ${text}`);
+    }
+  }
+  assert.equal(parseClefTag('<!-- clef:next=Filter | status=blocked -->'), null, 'nothing but a message says nothing about the state');
+  // Without a suggestion the fields are read as before, in any order, and the last one of a kind counts.
+  assert.deepEqual(read('action=A | status=blocked'), ['blocked', 'A']);
+  assert.deepEqual(read('status=review | summary=A | status=waiting | summary=B'), ['waiting', 'B']);
+  assert.deepEqual(read('status=decision | action=What is next=x?'), ['decision', 'What is next=x?']);
+});
+
 test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {
   assert.equal(formatToolActivity('run_command'), '터미널 명령 실행 중');
   assert.equal(formatToolActivity('edit_file'), '파일 수정 중');

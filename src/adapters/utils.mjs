@@ -402,6 +402,8 @@ export function truncate(str, maxLen = 140) {
 }
 
 const CLEF_TAG_RE = /<!--\s*clef:([\s\S]*?)-->/gi;
+// The suggestion is a whole message, so unlike the other fields it may contain "|". It is the last field.
+const NEXT_RE = /(?:^|\|)\s*next\s*=([\s\S]*)$/i;
 
 export function parseClefTag(rawText) {
   if (!rawText || typeof rawText !== 'string') return null;
@@ -414,7 +416,8 @@ export function parseClefTag(rawText) {
   if (!lastBody) return null;
 
   const fields = {};
-  for (const part of lastBody.split('|')) {
+  // What the suggested message mentions is not a field.
+  for (const part of lastBody.replace(NEXT_RE, '').split('|')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim().toLowerCase();
@@ -444,8 +447,6 @@ export function parseClefTag(rawText) {
   };
 }
 
-// The suggestion is a whole message, so unlike the other fields it may contain "|". It is the last field.
-const NEXT_RE = /\|\s*next\s*=([\s\S]*)$/i;
 const FIELD_RE = /\|\s*(?:status|action|question|reason|summary)\s*=/i;
 const MAX_NEXT = 2000;
 
