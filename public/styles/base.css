@@ -242,7 +242,7 @@ body {
 .md li + li { margin-top:3px; }
 .md li > p { margin:0 0 6px; }
 .md li > :is(pre, blockquote, .md-table) { margin:6px 0; }
-.md .md-task { margin-left:-18px; list-style:none; }
+.md ul > .md-task { margin-left:-18px; list-style:none; }
 .md code { padding:1px 6px; border-radius:5px; background:var(--surface-2); font:.9em ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .md pre { padding:10px 12px; overflow-x:auto; border:1px solid var(--border); border-radius:8px; background:var(--surface-2); line-height:1.5; }
 .md pre code { padding:0; background:none; white-space:pre; overflow-wrap:normal; word-break:normal; }

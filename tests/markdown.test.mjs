@@ -56,6 +56,12 @@ test('emphasis does not end inside code, links or escaped marks', () => {
   assert.equal(md('**a \\*\\* b**'), '<p><strong>a ** b</strong></p>');
 });
 
+test('emphasis may end in a slash, and a pattern does not end it', () => {
+  assert.equal(md('**src/** 폴더, **lib/**와 **a/**.'), '<p><strong>src/</strong> 폴더, <strong>lib/</strong>와 <strong>a/</strong>.</p>');
+  assert.equal(md('- **public/app/**: 화면'), '<ul><li><strong>public/app/</strong>: 화면</li></ul>');
+  assert.equal(md('src/**/*.js 와 test/**/*.js'), '<p>src/**/*.js 와 test/**/*.js</p>');
+});
+
 test('an asterisk that marks a footnote or a pattern stays', () => {
   for (const text of ['가격*, 수량*', '(*필수) 이름 (*선택)', '*.js/*.ts']) assert.equal(md(text), `<p>${text}</p>`);
   assert.equal(md('값은*중요*합니다'), '<p>값은<em>중요</em>합니다</p>');
@@ -66,11 +72,13 @@ test('code in a list keeps its indentation and its tabs', () => {
   assert.equal(md('10. a\n   ```\n   x:\n     y\n   ```'), '<ol start="10"><li>a<pre><code>x:\n  y</code></pre></li></ol>');
   assert.equal(md('1. a\n  - b\n    - c\n    - d\n  - e'), '<ol><li>a<ul><li>b<ul><li>c</li><li>d</li></ul></li><li>e</li></ul></li></ol>');
   assert.equal(md('```\nall:\n\tcc x\n```\n- a\n\t- b'), '<pre><code>all:\n\tcc x</code></pre><ul><li>a<ul><li>b</li></ul></li></ul>');
+  assert.match(md('```x``` 는 코드\n\n\t- a\n\t- b'), /<ul><li>a<\/li><li>b/);
   assert.equal(md('- a\n  ```\n  \tcc\n  ```'), '<ul><li>a<pre><code>\tcc</code></pre></li></ul>');
 });
 
 test('numbers that were left out stay left out', () => {
   assert.equal(md('1. a\n3. b\n4. c'), '<ol><li>a</li><li value="3">b</li><li>c</li></ol>');
+  assert.equal(md('3. c\n2. b\n1. a'), '<ol start="3"><li>c</li><li value="2">b</li><li value="1">a</li></ol>');
   assert.equal(md('1. a\n1. b\n1. c'), '<ol><li>a</li><li>b</li><li>c</li></ol>');
 });
 
@@ -79,8 +87,8 @@ test('nothing in a table row or in brackets is lost', () => {
   assert.equal(body('| a | b |\n|---|---|\n| `x || y` | 참 |'), '<tr><td><code>x || y</code></td><td>참</td></tr>');
   assert.equal(body('| a | b |\n|---|---|\n| 1 | 2 | 3 |'), '<tr><td>1</td><td>2 | 3</td></tr>');
   assert.equal(body('| a | b |\n|---|---|\n| ` | ` |'), '<tr><td>`</td><td>`</td></tr>');
-  for (const text of ['[주의](이 작업은 되돌릴 수 없음)', '[선택](기본값)', 'arr[0](x, y)']) assert.equal(md(text), `<p>${text}</p>`);
-  for (const target of ['src/a.js', './a', 'README.md', 'a b.md', 'a.js:12', 'a.md#L3', '#제목', '~/x']) assert.match(md(`[a](${target})`), /md-file/, target);
+  for (const text of ['[주의](이 작업은 되돌릴 수 없음)', '[선택](기본값)', 'arr[0](x, y)', '[권한](읽기/쓰기)', '[단위](km/h)', '[비용](약 3.5)', '[참고](a.b, c.d)']) assert.equal(md(text), `<p>${text}</p>`);
+  for (const target of ['src/a.js', './a', 'README.md', 'a b.md', 'a.js:12', 'a.md#L3', '#제목', '~/x', 'src/', 'src/app/x', 'a.mp4', 'a.7z']) assert.match(md(`[a](${target})`), /md-file/, target);
 });
 
 test('headings, quotes, rules and line breaks', () => {
