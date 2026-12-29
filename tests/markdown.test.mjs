@@ -4,6 +4,7 @@ import { previewTurn } from '../src/adapters/utils.mjs';
 
 globalThis.window ??= {};
 globalThis.localStorage ??= { getItem: () => null, setItem() {} };
+globalThis.sessionStorage ??= { getItem: () => null, setItem() {} };
 globalThis.document ??= { addEventListener() {} };
 const { markdownHtml: md } = await import('../public/app/markdown.js');
 
