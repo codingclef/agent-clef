@@ -251,9 +251,9 @@ test('a model choice that is no longer valid fails before a checkout and keeps t
 });
 
 test('the shared snapshot keeps status details but not the content of a scheduled Task',()=>{
-  const shown=publicTask({id:'claude:1',scheduleRunId:'r',title:'Name',interactive:true,externalActive:false,statusBasis:'estimate',cliVersion:'2.0.0',
+  const shown=publicTask({id:'claude:1',scheduleRunId:'r',title:'Name',startedHere:true,interactive:true,externalActive:false,statusBasis:'estimate',cliVersion:'2.0.0',
     fullSummary:'PRIVATE',lastUserPrompt:'PRIVATE',logs:['PRIVATE'],liveRun:{status:'running',prompt:'PRIVATE',answered:['PRIVATE']}});
-  assert.deepEqual([shown.interactive,shown.externalActive,shown.statusBasis,shown.cliVersion],[true,false,'estimate','2.0.0']);
+  assert.deepEqual([shown.startedHere,shown.interactive,shown.externalActive,shown.statusBasis,shown.cliVersion],[true,true,false,'estimate','2.0.0']);
   assert.doesNotMatch(JSON.stringify(shown),/PRIVATE/);
 });
 

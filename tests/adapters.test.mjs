@@ -126,6 +126,8 @@ test('the suggested next message is read whole, or not at all', () => {
   assert.equal(next(`action=A | next=${'x'.repeat(2001)}`), '', 'half a message must not be sent');
   assert.equal(suggestedMessage('<!-- clef:status=review | next=old --> <!-- clef:status=review | summary=x -->'), '', 'only the last tag counts');
   assert.equal(next('action=A | next=Change A --> B and push'), '', 'an arrow ends the tag early');
+  assert.equal(suggestedMessage('<!-- clef:status=review | next=Change A --> B and pu'), '', 'also when the answer stopped before the end of the tag');
+  assert.equal(suggestedMessage('<!-- clef:status=review | next=Go on -->\n```'), 'Go on');
   assert.equal(suggestedMessage(undefined), '');
   assert.equal(parseClefTag('<!-- clef:status=decision | action=A | next=B -->').actionHighlight, 'A');
 });

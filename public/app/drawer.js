@@ -440,6 +440,8 @@ export async function openDrawer(taskId) {
     try {
       task=await api('/api/tasks/'+encodeURIComponent(taskId)+'/detail');
       if (sequence!==openingTask) return;
+      // The settings may have become unreadable while this was on the way.
+      if (!hasDetail(task)) task=state.tasks.find((t) => t.id === taskId);
     } catch (e) {showToast(e.message);return;}
   }
   if (!task) return;

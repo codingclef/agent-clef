@@ -113,10 +113,10 @@ export function renderQuestions(task) {
   const questions = busy ? [] : openQuestions(task);
   panel.classList.toggle('hidden', questions.length === 0);
   // Rebuilt only when it changes, so a live update does not undo a text selection.
-  const key = questions.length ? JSON.stringify([state.lang, task.agent, task.interactive, questions]) : '';
+  const key = questions.length ? JSON.stringify([state.lang, task.agent, task.startedHere, questions]) : '';
   if (panel.dataset.key === key) return;
   panel.dataset.key = key;
-  panel.innerHTML = !key ? '' : `<div><h3 id="question-title">${t('question_title', { agent: escapeHtml(task.agent) })}</h3><p>${t(task.interactive ? 'question_desc_own' : 'question_desc')}</p></div>
+  panel.innerHTML = !key ? '' : `<div><h3 id="question-title">${t('question_title', { agent: escapeHtml(task.agent) })}</h3><p>${t(task.startedHere ? 'question_desc_own' : 'question_desc')}</p></div>
     ${questions.map((q) => {
       const kind = [q.header, q.multiSelect ? t('rq_multi') : ''].filter(Boolean).join(' · ');
       return `<div class="question-item"><div>${kind ? `<span class="request-kind">${escapeHtml(kind)}</span>` : ''}<strong>${escapeHtml(q.question)}</strong></div>

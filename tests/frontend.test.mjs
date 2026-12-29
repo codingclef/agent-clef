@@ -1497,6 +1497,14 @@ test('a scheduled task never claims to have no preview while its details are on 
   await page.click('#btn-close-drawer');
   await page.click(card(id));
   assert.equal(page.isVisible('#detail-drawer'), true, 'opens like any other task in this mode');
+
+  await page.click('#btn-close-drawer');
+  await page.push(listed());
+  await page.click(card(id));
+  await page.push({ ...listed(), settings: { readOnly: true } });
+  answer(full('fourth'));
+  await page.settle();
+  assert.doesNotMatch(page.text('#drawer-timeline'), /fourth/, 'the settings became unreadable while it opened');
 });
 
 const asked = [{ question: 'Where <b>to</b>?', header: 'Scope', multiSelect: false,
@@ -1518,7 +1526,7 @@ test('questions from an app are shown on the card and in the details, without an
 
   for (const [lang, own, elsewhere] of [['ko', /AgentClef에서 시작.*아래 입력창/, /시작한 앱이나 터미널/],
     ['ja', /AgentClef で開始.*下の入力欄/, /開始したアプリまたはターミナル/], ['en', /started in AgentClef.*box below/, /app or terminal where this task was started/]]) {
-    await page.push(open({ interactive: true }));
+    await page.push(open({ startedHere: true }));
     await page.choose('#lang-select', lang);
     assert.match(page.text('#question-panel'), own);
     await page.push(open());
@@ -1539,7 +1547,7 @@ test('questions from an app are shown on the card and in the details, without an
   }
   // The run failed without answering, so the task is as new as its end, but the first question is not from it.
   const run = { status: 'error', startedAt: T0 - 5000, endedAt: T0, logs: [] };
-  await page.push(open({ liveRun: run, questions: [{ ...asked[0], askedAt: T0 - 60_000 }, { ...asked[1], askedAt: T0 - 2000 }] }));
+  await page.push(open({ actionType: 'blocked', actionHighlight: 'exit 1', liveRun: run, questions: [{ ...asked[0], askedAt: T0 - 60_000 }, { ...asked[1], askedAt: T0 - 2000 }] }));
   assert.equal(page.$$('#question-panel .question-item').length, 1, 'only what the run did not ask itself');
   assert.match(page.text('#question-panel'), /Where/);
   await page.push(open({ liveRun: run, questions: [{ ...asked[1], askedAt: T0 + 60_000 }] }));

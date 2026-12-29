@@ -310,6 +310,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
+    task.startedHere = own;
     task.interactive = own && residentAvailable(task.agent);
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));

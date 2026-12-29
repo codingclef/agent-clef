@@ -454,8 +454,9 @@ export function suggestedMessage(rawText) {
   const raw = String(rawText ?? '');
   const tag = [...raw.matchAll(CLEF_TAG_RE)].at(-1);
   const text = tag?.[1].match(NEXT_RE)?.[1].trim() || '';
-  // A second "-->" means that the message itself contained one and ended the tag early.
-  const cut = text && raw.slice(tag.index + tag[0].length).includes('-->');
+  // The message itself contained "-->" and ended the tag early, when it goes on behind it or a second one follows.
+  const rest = tag ? raw.slice(tag.index + tag[0].length) : '';
+  const cut = /^[^\S\n]*\S/.test(rest) || rest.includes('-->');
   // Nothing tells whether another field follows or the message mentions one, so where it ends is unknown.
   return cut || FIELD_RE.test(text) || text.length > MAX_NEXT ? '' : text;
 }
