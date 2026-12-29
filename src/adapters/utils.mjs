@@ -36,6 +36,7 @@ export function readHeadLines(filePath, maxBytes = 24576, maxLines = 20) {
   }
 }
 
+const loading = new Map(); // path -> { key, value }, value is the promise that a `compute` returned
 const fileCache = new Map(); // path -> { key, value, usedAt }, least recently used first
 const CACHE_SIZE = 400;
 const CACHE_KEEP_MS = 5 * 60 * 1000;
@@ -44,18 +45,32 @@ const CACHE_KEEP_MS = 5 * 60 * 1000;
  * Reuse `compute(filePath)` until the file changes. Only small summaries belong here.
  * A result with `failed` set (the file could not be read) is never kept: reading may work again
  * without the file changing. It is returned over the last good summary, if there is one.
+ * With `lasting` set as well, only a changed file can help, so it is kept like any other result.
+ * `compute` may return a promise. Then this does too, unless the result is already known.
  */
 export function cachedByFile(filePath, compute) {
   let key;
   try {
-    const { ino, size, mtimeMs } = fs.statSync(filePath);
-    key = [ino, size, mtimeMs].join(':');
-  } catch {
-    return compute(filePath);
-  }
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    key = stat && [stat.ino, stat.size, stat.mtimeMs].join(':');
+  } catch { /* compute finds out why */ }
+  if (!key) return compute(filePath);
   const hit = fileCache.get(filePath);
-  const value = hit?.key === key ? hit.value : compute(filePath);
-  if (value.failed) return hit ? { ...hit.value, failed: value.failed } : value;
+  if (hit?.key === key) return remember(filePath, key, hit.value);
+  const running = loading.get(filePath);
+  if (running?.key === key) return running.value;
+  const value = compute(filePath);
+  if (!(value instanceof Promise)) return remember(filePath, key, value);
+  const entry = { key, value: value.then((result) => remember(filePath, key, result)).finally(() => {
+    if (loading.get(filePath) === entry) loading.delete(filePath);
+  }) };
+  loading.set(filePath, entry);
+  return entry.value;
+}
+
+function remember(filePath, key, value) {
+  const hit = fileCache.get(filePath);
+  if (value.failed && !value.lasting) return hit ? { ...hit.value, failed: value.failed } : value;
   fileCache.delete(filePath);
   const now = Date.now();
   fileCache.set(filePath, { key, value, usedAt: now });
@@ -113,47 +128,56 @@ export async function cachedByDb(dbPath, args, query) {
  * `capped` means the byte limit was reached before any relevant record appeared, and `failed`
  * holds the error code when the file could not be read.
  */
-export function readTailRecords(filePath, { relevant, isPrompt = () => true, isBoundary, want = 30,
-  promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
-  const empty = { records: [], lines: 0, found: 0, complete: true, capped: false, failed: null };
+export function readTailRecords(filePath, options) {
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
     const { size } = fs.fstatSync(fd);
-    let result = empty;
-    for (let bytes = 65536; size > 0; bytes *= 2) {
-      const length = Math.min(size, bytes);
+    return tailRecords(size, (length) => {
       const buf = Buffer.alloc(length);
       fs.readSync(fd, buf, 0, length, size - length);
-      const complete = length === size;
-      // Started mid-file: everything before the first newline is a truncated line.
-      const start = complete ? 0 : buf.indexOf(10) + 1;
-      const lines = !complete && start === 0 ? [] :
-        buf.toString('utf8', start).split(/\r?\n/).filter((l) => l.trim());
-      const records = [];
-      for (const line of lines) {
-        try {
-          const obj = JSON.parse(line);
-          if (obj && typeof obj === 'object') records.push(obj);
-        } catch {
-          // The last line may still be being written.
-        }
-      }
-      const hits = records.filter(relevant);
-      // A few huge lines are ordinary tool output, so look further before calling the format unknown.
-      const limit = hits.length === 0 && records.length < 20 ? hardMaxBytes : maxBytes;
-      const capped = !complete && length >= limit;
-      result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
-      if (complete || capped) break;
-      if (isBoundary && !hits.some(isBoundary)) continue;
-      if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
-    }
-    return result;
+      return buf;
+    }, options);
   } catch (err) {
-    return { ...empty, failed: err.code || 'EIO' };
+    return { ...NO_RECORDS, failed: err.code || 'EIO' };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+const NO_RECORDS = { records: [], lines: 0, found: 0, complete: true, capped: false, failed: null };
+
+/** The same for a transcript of `size` bytes whose last `length` bytes `readEnd(length)` returns. */
+export function tailRecords(size, readEnd, { relevant, isPrompt = () => true, isBoundary, want = 30,
+  promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
+  let result = NO_RECORDS;
+  for (let bytes = 65536; size > 0; bytes *= 2) {
+    const length = Math.min(size, bytes);
+    const buf = readEnd(length);
+    const complete = length === size;
+    // Started mid-file: everything before the first newline is a truncated line.
+    const start = complete ? 0 : buf.indexOf(10) + 1;
+    const lines = !complete && start === 0 ? [] :
+      buf.toString('utf8', start).split(/\r?\n/).filter((l) => l.trim());
+    const records = [];
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object') records.push(obj);
+      } catch {
+        // The last line may still be being written.
+      }
+    }
+    const hits = records.filter(relevant);
+    // A few huge lines are ordinary tool output, so look further before calling the format unknown.
+    const limit = hits.length === 0 && records.length < 20 ? hardMaxBytes : maxBytes;
+    const capped = !complete && length >= limit;
+    result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
+    if (complete || capped) break;
+    if (isBoundary && !hits.some(isBoundary)) continue;
+    if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
+  }
+  return result;
 }
 
 /**
@@ -164,6 +188,7 @@ export function isFormatSuspect(check, records) {
   try { return check(records); } catch { return true; }
 }
 
+export const CONVERSATION_BYTES = 64 * 1024 * 1024;
 const CONVERSATION_TURNS = 50;
 const TURN_CHARS = 20000;
 
@@ -184,12 +209,14 @@ export function fullTurn(role, raw, ts) {
  * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
  * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
  * `partial` means that a message among the returned ones was recorded in such a format.
+ * `read` is for a transcript that is not a plain file.
  */
-export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, copies = 1 }) {
+export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, copies = 1,
+  read = (options) => readTailRecords(filePath, options) }) {
   const safely = (obj) => { try { return messages(obj); } catch { return []; } };
-  const tail = readTailRecords(filePath, {
+  const tail = read({
     relevant: (obj) => safely(obj).length > 0, want: CONVERSATION_TURNS * copies,
-    maxBytes: 32 * 1024 * 1024, hardMaxBytes: 64 * 1024 * 1024,
+    maxBytes: 32 * 1024 * 1024, hardMaxBytes: CONVERSATION_BYTES,
   });
   if (tail.failed) return { turns: [], failed: tail.failed };
   const turns = [];

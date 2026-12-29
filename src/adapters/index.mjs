@@ -84,7 +84,7 @@ function describeAdapter(a) {
     available: a.available, count: a.tasks.length, source: a.source || a.reason,
     state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
     lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
-    readFailed: a.readFailed || 0, readError: a.readError || '', version: a.version || '',
+    readFailed: a.readFailed || 0, lasting: a.lasting || 0, readError: a.readError || '', version: a.version || '',
   };
 }
 
@@ -145,7 +145,8 @@ export function sourceStamp(tasks) {
     const stat = fs.statSync(name, { throwIfNoEntry: false });
     return stat ? `${stat.size}:${stat.mtimeMs}` : '-';
   });
-  // Codex shows only what its database lists, so other rollouts do not matter.
+  // Codex shows only what its database lists, so other rollouts do not matter. A compressed one is
+  // not written to: before the session goes on, the plain file comes back.
   codexRollouts().forEach(file);
   add(() => {
     const db = findLatestStateDb(CODEX_HOME);
@@ -176,9 +177,9 @@ export function sourceStamp(tasks) {
 const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };
 
 /** Recent messages of a collected task in full: { turns, failed, partial }. */
-export function readConversation(task) {
+export async function readConversation(task) {
   const file = task[Symbol.for('clef.transcript')];
-  const read = file ? readers[task.agent](file) : { turns: [], failed: null };
+  const read = file ? await readers[task.agent](file) : { turns: [], failed: null };
   if (read.failed || read.turns.length) return read;
   // A session that has just started, or a scheduled one no longer listed, is known only by its run.
   const run = task.liveRun;

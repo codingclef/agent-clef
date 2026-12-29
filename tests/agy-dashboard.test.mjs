@@ -59,7 +59,7 @@ test('CLI conversations keep their child tasks, and each history keeps its own t
   for (const taskMeta of [{}, { 'agy:parent': { origin: 'agent-clef', agy: { cwd: dir, time: 1, state: 'done' } } }]) {
     const [task] = mergeAgyTasks({ taskMeta }, c.tasks, 14);
     assert.equal(task.id, 'agy:parent');
-    assert.deepEqual(readConversation(task).turns.map((turn) => turn.text), ['please', 'answer']);
+    assert.deepEqual((await readConversation(task)).turns.map((turn) => turn.text), ['please', 'answer']);
     assert.deepEqual(task.workers.map((w) => [w.id, w.parentId, w.title]), [['agy:child', 'agy:parent', 'CLI child']]);
   }
   // Titles that cannot be read any more stay, whichever history was read last.

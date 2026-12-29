@@ -560,7 +560,7 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       // The dashboard hides session content in this mode, so it is not handed out here either.
       if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
-      const { turns, failed, partial } = readConversation(task);
+      const { turns, failed, partial } = await readConversation(task);
       if (failed) return sendJson(res, 500, { error: '대화 기록을 읽지 못했습니다.', code: 'unreadable' });
       return sendJson(res, 200, { turns, partial: Boolean(partial) });
     }

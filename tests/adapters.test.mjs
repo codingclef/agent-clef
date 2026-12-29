@@ -1060,13 +1060,13 @@ const SOURCES = {
 };
 
 for (const [name, { read, user, reply }] of Object.entries(SOURCES)) {
-  test(`${name} conversation keeps full text and line breaks, the latest 50 messages and the length limit`, (t) => {
+  test(`${name} conversation keeps full text and line breaks, the latest 50 messages and the length limit`, async (t) => {
     const dir = makeTempDir('clef-conversation-');
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const file = path.join(dir, 'log.jsonl');
     const long = '제목\n\n- 하나\n    들여쓴 줄\n```js\nconst a = "<b>";\n```\n' + '끝 '.repeat(300) + '.';
     writeJsonl(file, [user('첫째\n둘째'), reply(long + '\n<!-- clef:status=review | summary=x -->'), reply('```\nonly code\n```')]);
-    let { turns, failed } = read(file);
+    let { turns, failed } = await read(file);
     assert.equal(failed, null);
     assert.deepEqual(turns.map((x) => [x.role, x.text]),
       [['user', '첫째\n둘째'], ['assistant', long], ['assistant', '```\nonly code\n```']]);
@@ -1074,55 +1074,55 @@ for (const [name, { read, user, reply }] of Object.entries(SOURCES)) {
 
     // The limit falls inside an emoji, which must not be cut in half.
     writeJsonl(file, [reply('a'.repeat(20000)), reply('a'.repeat(19999) + '😀 tail')]);
-    ({ turns } = read(file));
+    ({ turns } = await read(file));
     assert.deepEqual(turns.map((x) => [x.text.length, Boolean(x.truncated)]), [[20000, false], [19999, true]]);
 
     writeJsonl(file, Array.from({ length: 70 }, (_, i) => (i % 2 ? reply : user)(`m${i} ` + 'x'.repeat(3000))));
-    ({ turns } = read(file));
+    ({ turns } = await read(file));
     assert.equal(turns.length, 50);
     assert.deepEqual([turns[0], turns[49]].map((x) => x.text.split(' ')[0]), ['m20', 'm69']);
 
-    assert.equal(read(path.join(dir, 'gone.jsonl')).failed, 'ENOENT');
+    assert.equal((await read(path.join(dir, 'gone.jsonl'))).failed, 'ENOENT');
     fs.writeFileSync(file, '');
-    assert.deepEqual(read(file), { turns: [], failed: null, partial: false });
+    assert.deepEqual(await read(file), { turns: [], failed: null, partial: false });
     writeJsonl(file, Array.from({ length: 12 }, () => ({ kind: 'new-format' })));
-    assert.equal(read(file).failed, 'format', 'an unknown format is not an empty conversation');
+    assert.equal((await read(file)).failed, 'format', 'an unknown format is not an empty conversation');
   });
 }
 
-test('conversations follow the same rules as the card: no machine prompts, subagents, tools or copies', (t) => {
+test('conversations follow the same rules as the card: no machine prompts, subagents, tools or copies', async (t) => {
   const dir = makeTempDir('clef-conversation-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'log.jsonl');
-  const texts = (name, records) => {
+  const texts = async (name, records) => {
     writeJsonl(file, records);
-    return SOURCES[name].read(file).turns.map((x) => x.text);
+    return (await SOURCES[name].read(file)).turns.map((x) => x.text);
   };
   const { Claude, Codex, Antigravity } = SOURCES;
 
   const sidechain = { ...Claude.reply('subagent'), isSidechain: true };
   const plan = { type: 'assistant', message: { id: 'm', content: [{ type: 'tool_use', id: 't', name: 'ExitPlanMode', input: { plan: '# Plan\n1. a' } }] } };
-  assert.deepEqual(texts('Claude', [Claude.user('ask'), { ...Claude.user('reminder'), isMeta: true }, sidechain,
+  assert.deepEqual(await texts('Claude', [Claude.user('ask'), { ...Claude.user('reminder'), isMeta: true }, sidechain,
     Claude.user('<task-notification>done</task-notification>'), Claude.user('[Request interrupted by user]'),
     { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't', content: 'output' }] } }, plan]), ['ask', '# Plan\n1. a']);
-  assert.deepEqual(texts('Claude', [sidechain]), ['subagent'], 'a file of its own shows its turns');
+  assert.deepEqual(await texts('Claude', [sidechain]), ['subagent'], 'a file of its own shows its turns');
   writeJsonl(file, [{ type: 'assistant', message: { content: 42 } }]);
   assert.equal(Claude.read(file).failed, 'format');
 
   const copies = [Codex.reply('same\ntext'),
     { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', content: [{ text: 'same\ntext' }] } } },
     { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'same\ntext' }] } }];
-  assert.deepEqual(texts('Codex', [Codex.user('ask'), Codex.user('<environment_context>x</environment_context>'),
+  assert.deepEqual(await texts('Codex', [Codex.user('ask'), Codex.user('<environment_context>x</environment_context>'),
     { type: 'response_item', payload: { type: 'function_call_output', output: 'output' } }, ...copies]), ['ask', 'same\ntext']);
 
-  assert.deepEqual(texts('Antigravity', [Antigravity.user('ask'),
+  assert.deepEqual(await texts('Antigravity', [Antigravity.user('ask'),
     { type: 'GENERIC', source: 'MODEL', content: 'tool output' }, Antigravity.reply('answer')]), ['ask', 'answer']);
 });
 
-test('a task that has no transcript yet shows what its run knows', () => {
+test('a task that has no transcript yet shows what its run knows', async () => {
   const run = { prompt: 'do\nthis', startedAt: Date.now(), lastMessage: '' };
-  assert.deepEqual(readConversation({ agent: 'Claude', liveRun: run }).turns.map((x) => [x.role, x.text]), [['user', 'do\nthis']]);
-  assert.deepEqual(readConversation({ agent: 'Codex' }), { turns: [], failed: null });
+  assert.deepEqual((await readConversation({ agent: 'Claude', liveRun: run })).turns.map((x) => [x.role, x.text]), [['user', 'do\nthis']]);
+  assert.deepEqual(await readConversation({ agent: 'Codex' }), { turns: [], failed: null });
 });
 
 test('a message in an unknown format is reported next to the ones that can be read', (t) => {
@@ -1155,7 +1155,7 @@ test('reading stops at its limit and says so, and a large subagent-only record i
   assert.ok(read(file).turns.length > 20);
 });
 
-test('copies in a Codex record neither use up the 50 messages nor differ by a status tag', (t) => {
+test('copies in a Codex record neither use up the 50 messages nor differ by a status tag', async (t) => {
   const dir = makeTempDir('clef-conversation-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'log.jsonl');
@@ -1166,7 +1166,7 @@ test('copies in a Codex record neither use up the 50 messages nor differ by a st
       { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', content: [{ text }] } } },
       { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } }];
   }).flat());
-  const { turns } = read(file);
+  const { turns } = await read(file);
   assert.deepEqual([turns.length, turns[0].text.split(' ')[0], turns[49].text.split(' ')[0]], [50, 'm10', 'm59']);
 });
 
@@ -1197,13 +1197,13 @@ db.execute("insert into threads values ('a','T',?,null,?)", (time.time(), sys.ar
 db.commit()`, path.join(homeDir, 'state_5.sqlite'), rollout]);
   for (const collect of [fetchClaudeTasks, fetchCodexTasks, fetchAntigravityTasks]) {
     const { tasks: [task] } = await collect({ homeDir });
-    assert.deepEqual(readConversation(task).turns.map((x) => x.text), ['ask', long], task.agent);
+    assert.deepEqual((await readConversation(task)).turns.map((x) => x.text), ['ask', long], task.agent);
     assert.ok(task.recentTurns.every((x) => x.text.length <= 280), 'the list stays short');
   }
   // The record exists before the first prompt is written to it.
   writeJsonl(path.join(homeDir, 'projects', 'demo', 'a.jsonl'), [{ type: 'custom-title', customTitle: 'T' }]);
   const { tasks: [task] } = await fetchClaudeTasks({ homeDir });
-  assert.deepEqual(readConversation({ ...task, liveRun: { prompt: 'just sent' } }).turns.map((x) => x.text), ['just sent']);
+  assert.deepEqual((await readConversation({ ...task, liveRun: { prompt: 'just sent' } })).turns.map((x) => x.text), ['just sent']);
 });
 
 test('the folder picker returns the exact path, opens once at a time and tells cancel from failure', async () => {

@@ -1,0 +1,196 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
+import { fetchCodexTasks, readCodexConversation } from '../src/adapters/codex.mjs';
+import { isBusy } from '../src/poll-pace.mjs';
+
+const DAY = 24 * 3600;
+const skip = !zlib.zstdCompressSync && 'this Node.js has no zstd';
+const event = (type, extra = {}) => ({ type: 'event_msg', payload: { type, ...extra } });
+const START = [event('task_started'),
+  { type: 'turn_context', payload: { model: 'gpt-6', effort: 'high', approval_policy: 'on-request', approvals_reviewer: 'user', sandbox_policy: { type: 'read-only' } } },
+  event('user_message', { message: 'the question' })];
+const ANSWERED = [...START, event('agent_message', { message: 'Done: https://github.com/a/b/pull/1' }),
+  event('token_count', { info: { total_token_usage: { total_tokens: 1000, cached_input_tokens: 900 } } }), event('task_complete')];
+const FAILED = [...START, event('error', { message: 'usage limit' })];
+
+/** `threads`: id -> { records, days, parent, archived, unread, indexed: days ago according to the database } */
+function codexHome(t, threads) {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef 압축-'));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const now = Math.floor(Date.now() / 1000);
+  const files = {};
+  const rows = [];
+  for (const [id, { records, days = 8, parent = null, archived = 0, unread = 0, indexed = days }] of Object.entries(threads)) {
+    const at = now - days * DAY;
+    files[id] = path.join(homeDir, `${id}.jsonl`);
+    fs.writeFileSync(files[id], records.map((r) => JSON.stringify({ timestamp: new Date(at * 1000).toISOString(), ...r })).join('\n') + '\n');
+    fs.utimesSync(files[id], at, at);
+    rows.push([id, files[id], now - indexed * DAY, archived, parent, unread]);
+  }
+  execFileSync('python3', ['-c', `import sqlite3,sys,json
+c=sqlite3.connect(sys.argv[1])
+c.execute('create table threads(id,rollout_path,created_at,updated_at,cwd,tokens_used,archived)')
+c.execute('create table thread_spawn_edges(parent_thread_id,child_thread_id)')
+c.execute('create table thread_read_receipts(thread_id,first_unread_turn,last_published_turn)')
+for id,file,at,archived,parent,unread in json.loads(sys.argv[2]):
+    c.execute('insert into threads values(?,?,?,?,?,?,?)',(id,file,at,at,'/tmp',1000,archived))
+    if parent: c.execute('insert into thread_spawn_edges values(?,?)',(parent,id))
+    if unread: c.execute('insert into thread_read_receipts values(?,1,1)',(id,))
+c.commit()`, path.join(homeDir, 'state_5.sqlite'), JSON.stringify(rows)]);
+  return { files, collect: () => fetchCodexTasks({ homeDir }) };
+}
+
+/** As Codex does it: the new file is complete and has the old time before the old one goes. */
+function convert(from, to, change, keep = false) {
+  const { mtime } = fs.statSync(from);
+  fs.writeFileSync(`${to}.tmp`, change(fs.readFileSync(from)));
+  fs.utimesSync(`${to}.tmp`, mtime, mtime);
+  fs.renameSync(`${to}.tmp`, to);
+  if (!keep) fs.rmSync(from);
+}
+const pack = (file, keep) => convert(file, `${file}.zst`, (data) => zlib.zstdCompressSync(data), keep);
+const unpack = (file, keep) => convert(`${file}.zst`, file, (data) => zlib.zstdDecompressSync(data), keep);
+
+const { createZstdDecompress } = zlib;
+function setUnpacker(t, value) {
+  const set = (value) => Object.defineProperty(zlib, 'createZstdDecompress', { value, configurable: true, enumerable: true });
+  set(value);
+  t.after(() => set(createZstdDecompress));
+}
+
+function countUnpacking(t) {
+  const count = { n: 0 };
+  setUnpacker(t, (...args) => { count.n++; return createZstdDecompress(...args); });
+  return count;
+}
+
+test('compressing a Codex rollout changes neither its card nor its conversation', { skip }, async (t) => {
+  const { files, collect } = codexHome(t, {
+    answered: { records: ANSWERED }, failed: { records: FAILED }, unread: { records: ANSWERED, unread: 1 },
+    archived: { records: ANSWERED, days: 100, archived: 1 },
+    child: { records: ANSWERED, parent: 'answered' },
+    // The database is behind: only the file says that this one is recent enough to show.
+    stale: { records: START, parent: 'answered', indexed: 20 },
+  });
+  const look = async () => ({ ...await collect(),
+    talks: await Promise.all(Object.values(files).map((file) => readCodexConversation(file))) });
+  const plain = await look();
+  const card = plain.tasks.find((task) => task.rawId === 'answered');
+  assert.deepEqual([card.title, card.recentTurns.length, card.tokensCached, card.lastSettings.permissionMode, card.workers.length],
+    ['the question', 2, 900, 'readonly', 2]);
+  assert.deepEqual(plain.tasks.map((task) => [task.rawId, task.status]).sort(),
+    [['answered', 'done'], ['archived', 'done'], ['failed', 'attention'], ['unread', 'attention']]);
+
+  Object.values(files).forEach((file) => pack(file));
+  assert.deepEqual(await look(), plain, 'compressed');
+  Object.values(files).forEach((file) => unpack(file));
+  assert.deepEqual(await look(), plain, 'unpacked again');
+});
+
+test('a compressed rollout is unpacked once, also by collections that overlap', { skip }, async (t) => {
+  const { files, collect } = codexHome(t, { a: { records: ANSWERED }, b: { records: FAILED } });
+  Object.values(files).forEach((file) => pack(file));
+  const count = countUnpacking(t);
+  await Promise.all([collect(), collect()]);
+  await collect();
+  assert.equal(count.n, 2);
+});
+
+test('the plain rollout counts as long as it is there, also when it comes back while looking', { skip }, async (t) => {
+  const { files: { a }, collect } = codexHome(t, { a: { records: ANSWERED } });
+  const summary = async () => (await collect()).tasks[0].summary;
+  pack(a, true);
+  fs.appendFileSync(a, JSON.stringify(event('agent_message', { message: 'newer' })) + '\n');
+  assert.equal(await summary(), 'newer', 'both forms');
+
+  fs.rmSync(a);
+  assert.match(await summary(), /^Done/);
+  // Codex unpacks it right after the plain one was looked for.
+  const { statSync, openSync } = fs;
+  t.after(() => Object.assign(fs, { statSync, openSync }));
+  const during = (name) => {
+    pack(a);
+    fs[name] = (file, ...args) => {
+      if (file === a && !fs.existsSync(a)) {
+        Object.assign(fs, { statSync, openSync });
+        try { return fs[name](file, ...args); } finally { unpack(a); }
+      }
+      return { statSync, openSync }[name](file, ...args);
+    };
+  };
+  unpack(a);
+  during('statSync');
+  assert.match(await summary(), /^Done/);
+  during('openSync');
+  assert.equal((await readCodexConversation(a)).turns.length, 2);
+});
+
+test('a compressed rollout that cannot be read is reported, and the others stay', { skip }, async (t) => {
+  const cut = (file) => fs.truncateSync(`${file}.zst`, fs.statSync(`${file}.zst`).size - 5);
+  for (const [label, damage, reason] of [
+    ['cut off', cut, /^Z_BUF_ERROR$/],
+    ['empty', (file) => fs.truncateSync(`${file}.zst`), /^Z_BUF_ERROR$/],
+    ['not zstd', (file) => fs.writeFileSync(`${file}.zst`, 'something else'), /^ZSTD_error/],
+    ['Node.js without zstd', () => setUnpacker(t, undefined), /^zstd: Node\.js 22\.15\+$/],
+  ]) {
+    const { files, collect } = codexHome(t, { bad: { records: FAILED }, unread: { records: FAILED, unread: 1 }, good: { records: ANSWERED, days: 1 } });
+    for (const file of [files.bad, files.unread]) {
+      pack(file);
+      const { mtime } = fs.statSync(`${file}.zst`);
+      damage(file);
+      fs.utimesSync(`${file}.zst`, mtime, mtime);
+    }
+    const result = await collect();
+    const tasks = Object.fromEntries(result.tasks.map((task) => [task.rawId, task]));
+    assert.deepEqual([result.state, result.readFailed, result.lasting], ['partial', 2, 2], label);
+    assert.match(result.readError, reason, label);
+    assert.match(tasks.good.summary, /^Done/, label);
+    // What the database knows still counts.
+    assert.deepEqual([tasks.bad.status, tasks.unread.status], ['done', 'attention'], label);
+    assert.match((await readCodexConversation(files.bad)).failed, reason, label);
+    const count = countUnpacking(t);
+    assert.deepEqual([(await collect()).lasting, count.n], [2, 0], `${label}: trying again cannot help`);
+    assert.equal(isBusy({ tasks: [], adapters: { Codex: result } }), false, label);
+    setUnpacker(t, createZstdDecompress);
+  }
+
+  // Missing rights can come back without the file changing.
+  if (process.platform === 'win32' || process.getuid() === 0) return;
+  const { files: { a }, collect } = codexHome(t, { a: { records: ANSWERED } });
+  pack(a);
+  fs.chmodSync(`${a}.zst`, 0);
+  const denied = await collect();
+  assert.deepEqual([denied.readFailed, denied.lasting, denied.readError], [1, 0, 'EACCES']);
+  assert.equal(isBusy({ tasks: [], adapters: { Codex: denied } }), true);
+  fs.chmodSync(`${a}.zst`, 0o600);
+  assert.match((await collect()).tasks[0].summary, /^Done/);
+});
+
+test('a huge rollout is read from its end within limits, while the server goes on', { skip }, async (t) => {
+  const { unpackTail } = await import('../src/adapters/zstd.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-zst-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'r.jsonl.zst');
+  const line = JSON.stringify({ type: 'x', text: 'y'.repeat(1000) }) + '\n';
+  fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from(line.repeat(200_000) + '{"type":"last"}\n')));
+
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 1);
+  t.after(() => clearInterval(timer));
+  const read = await unpackTail(file, 1024 * 1024);
+  clearInterval(timer);
+  assert.ok(ticks > 0, 'the main thread was free in between');
+  const tail = read({ relevant: () => true, want: 1 });
+  assert.deepEqual([tail.records.at(-1).type, tail.complete, tail.records.length < 100], ['last', false, true]);
+  // Only the end stays in memory. Reading further back stops at the limit.
+  const all = read({ relevant: () => false, maxBytes: 1024 * 1024, hardMaxBytes: 1024 * 1024 });
+  assert.deepEqual([all.complete, all.capped], [false, true]);
+  const before = read({ relevant: () => false, maxBytes: 8 * 1024 * 1024, hardMaxBytes: 8 * 1024 * 1024 });
+  assert.ok(before.lines < 2000, 'what comes before is not kept');
+  await assert.rejects(unpackTail(file, 1024, 10 * 1024 * 1024), { code: 'EFBIG' });
+});
