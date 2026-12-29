@@ -359,6 +359,7 @@
 .external-box { display:grid; gap:6px; padding:10px 12px; border-radius:10px; font-size:12px; background: color-mix(in srgb, var(--attention) 12%, var(--bg)); border:1px solid color-mix(in srgb, var(--attention) 50%, var(--border)); }
 .external-actions { display:flex; justify-content:flex-end; align-items:center; gap:6px; }
 .external-note { margin-right:auto; }
+.missing-path { margin-top:2px; overflow-wrap:anywhere; }
 .handoff-notes { display:grid; gap:6px; margin-bottom:2px; }
 .handoff-note { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 12px; border:1px solid var(--border); border-radius:10px; background:var(--bg); font-size:12px; line-height:1.5; }
 .handoff-link { padding:0; border:0; background:none; font:inherit; font-weight:600; color:var(--primary); text-decoration:underline; white-space:nowrap; cursor:pointer; }

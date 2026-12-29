@@ -140,13 +140,15 @@ export function renderAgyAvailability() {
   agyBtn.parentElement.style.gridTemplateColumns = cli ? '' : 'repeat(2, minmax(0, 1fr))';
 }
 
-function openNewTaskModal() {
+/** `from` is a session that cannot go on: { agent, prompt, images }. The user then picks the folder, none is assumed. */
+function openNewTaskModal(from = null) {
   const repoSelect = document.getElementById('new-task-repo-select');
   const customInput = document.getElementById('new-task-cwd-custom');
   const customRow = document.getElementById('new-task-cwd-row');
   const repos = state.knownRepos || [];
 
   repoSelect.innerHTML = [
+    ...(from && repos.length ? [`<option value="">${t('opt_choose_cwd')}</option>`] : []),
     ...repos.map(
       (r) => `<option value="${escapeHtml(r.cwd)}">${escapeHtml(r.repo)} (${escapeHtml(r.branch)}) — ${escapeHtml(r.cwd)}</option>`
     ),
@@ -157,7 +159,7 @@ function openNewTaskModal() {
     repoSelect.value = '__custom__';
     customRow.classList.remove('hidden');
   } else {
-    repoSelect.value = repos[0].cwd;
+    repoSelect.value = from ? '' : repos[0].cwd;
     customRow.classList.add('hidden');
   }
   customInput.value = '';
@@ -172,8 +174,9 @@ function openNewTaskModal() {
   document.getElementById('new-task-branch-row').classList.add('hidden');
   document.getElementById('new-task-branch').value = '';
   document.getElementById('new-task-title').value = '';
-  document.getElementById('new-task-prompt').value = '';
-  state.newTaskImages = [];
+  document.getElementById('new-task-prompt').value = from?.prompt || '';
+  state.newTaskImages = [...(from?.images || [])];
+  if (from) state.newTaskAgent = from.agent;
   renderImageChips('newTaskImages', 'new-task-image-list');
 
   document.querySelectorAll('[data-new-agent]').forEach((btn) => {
@@ -295,7 +298,17 @@ export async function openStartedTask(run, agent, { show = true } = {}) {
 
 // Connects the controls of the windows. app.js calls it once.
 export function initDialogs() {
-  document.getElementById('btn-new-task').addEventListener('click', openNewTaskModal);
+  document.getElementById('btn-new-task').addEventListener('click', () => openNewTaskModal());
+  // The text stays in the details as well, so cancelling loses nothing.
+  document.getElementById('btn-missing-new-task').addEventListener('click', () => {
+    const task = state.tasks.find((item) => item.id === state.selectedTaskId);
+    if (!task) return;
+    openNewTaskModal({
+      agent: task.source === 'agy' ? 'Antigravity' : task.agent,
+      prompt: document.getElementById('drawer-prompt-input').value,
+      images: state.drawerImages,
+    });
+  });
   document.getElementById('btn-close-new-task').addEventListener('click', closeNewTaskModal);
   document.getElementById('btn-cancel-new-task').addEventListener('click', closeNewTaskModal);
   document.getElementById('new-task-backdrop').addEventListener('click', closeNewTaskModal);

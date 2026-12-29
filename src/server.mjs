@@ -34,6 +34,7 @@ import {
   getTaskGitSummary,
   isAllowedLocalRequest,
   isManagedWorktree,
+  missingFolder,
   pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
@@ -311,6 +312,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   for (const task of tasks) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
     task.interactive = own && residentAvailable(task.agent);
+    task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 

@@ -39,11 +39,18 @@ function renderPermissionNote() {
   note.classList.toggle('hidden', !show);
 }
 
+// Without its folder a session cannot go on. A run that is still going is left to finish.
+function missingFolderOf(taskId) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  return task?.liveRun?.status === 'running' ? '' : task?.missingCwd || '';
+}
+
 function renderPromptHint() {
   const task = state.tasks.find((item) => item.id === state.selectedTaskId);
   const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
   document.getElementById('drawer-prompt-hint').textContent =
-    task?.source === 'agy' ? t('agy_hint')
+    missingFolderOf(state.selectedTaskId) ? t('missing_hint')
+      : task?.source === 'agy' ? t('agy_hint')
       : task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : t('prompt_hint');
 }
 
@@ -583,14 +590,18 @@ function setSendBlock(block) {
 }
 
 function renderSendBlock() {
-  const { code = null, checkedAt } = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
+  const missing = missingFolderOf(state.selectedTaskId);
+  document.getElementById('drawer-missing').classList.toggle('hidden', !missing);
+  document.getElementById('drawer-missing-path').textContent = missing;
+  // The other reasons no longer matter once the folder is gone.
+  const { code = null, checkedAt } = !missing && state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
   const sending = sendingPrompts.get(state.selectedTaskId);
   const checking = Boolean(sending) && !sending.skipLockCheck;
   const unchecked = code === 'codex_unchecked';
   document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
   renderPeerHold('drawer-send-hold', 'handoff_busy_send', code === 'handoff_active' ? state.sendBlock.peer : null);
   document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked' && !unchecked);
-  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code || missing));
   const retry = document.getElementById('btn-locked-retry');
   const sendAnyway = document.getElementById('btn-unchecked-send');
   retry.disabled = sendAnyway.disabled = Boolean(sending);
@@ -619,7 +630,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
-  if (!prompt || sendingPrompts.has(taskId)) return;
+  if (!prompt || sendingPrompts.has(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
 
   const model = readModelControlValue('drawer-model', 'drawer-model-custom');
   const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
