@@ -408,13 +408,13 @@ async function handOver(id, { body, lang }) {
     return refuse(409, '예약 실행 중');
   }
   const git = body ? null : await getTaskGitSummary(task.cwd);
-  const { turns, failed, gap, partial } = readConversation(task, { all: true });
+  const { turns, failed, gap, missed } = readConversation(task, { all: true });
   if (failed) return refuse(500, '대화 기록을 읽지 못했습니다.', 'unreadable');
   if (!turns.length) return refuse(409, '넘길 대화가 없습니다.');
-  if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap: gap || partial, received: Boolean(task.handoff?.from) }) };
+  if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap, missed, received: Boolean(task.handoff?.from) }) };
 
   // The user approved the text on the screen, so an outdated one is not replaced silently.
-  if (body.digest !== conversationDigest(turns)) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
+  if (body.digest !== conversationDigest(turns, { gap, missed })) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
   if (String(body.prompt || '').length > HANDOFF_PROMPT_CHARS) return refuse(413, '보낼 내용이 너무 깁니다. 추가 지시를 줄여 주세요.');
   const run = await launchNewTask({
     agent: body.agent, prompt: body.prompt, permissionMode: body.permissionMode, model: body.model,

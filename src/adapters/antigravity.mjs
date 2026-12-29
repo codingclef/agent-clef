@@ -227,8 +227,28 @@ function antigravityMessages(obj) {
   return isReply && raw.trim() ? [{ role: 'assistant', text: raw }] : [];
 }
 
+const isAttachment = (part) => Boolean(part && (part.inlineData || part.inline_data || part.fileData || part.file_data || part.media ||
+  /image|file|audio|video/i.test(part.type || '')));
+
+/** Was something said here whose text cannot be found, or not in full? */
+function isMissed(obj) {
+  const isUser = isUserEntry(obj);
+  if (!isUser && obj.type !== 'PLANNER_RESPONSE') return false;
+  if ([].concat(obj.truncated_fields || []).some((field) => ['content', 'text', 'message', 'parts'].includes(field))) return true;
+  if (extractTextFromEntry(obj)) return false;
+  // The model may say nothing, with or without a call. Text under an unknown name is something else.
+  if (!isUser) {
+    return obj.status === 'DONE' && !obj.tool_calls?.length && !obj.error &&
+      Object.keys(obj).some((key) => !PLANNER_FIELDS.has(key));
+  }
+  if ([obj.content, obj.text, obj.message].some((value) => typeof value === 'string') || obj.media) return false;
+  const parts = [obj.parts, obj.content].filter(Array.isArray).flat();
+  return !parts.length || parts.some((part) => typeof part !== 'string' && typeof part?.text !== 'string' && !isAttachment(part));
+}
+
 export function readAntigravityConversation(filePath, { all } = {}) {
-  const read = (file) => readFullTurns(file, { all, messages: antigravityMessages, isKnown: isKnownStep });
+  const read = (file) => readFullTurns(file, { all, messages: antigravityMessages, isKnown: isKnownStep,
+    missed: (records) => records.filter(isMissed).length });
   if (!all) return read(filePath);
   // The CLI cuts long messages in transcript.jsonl and keeps them whole in a file next to it.
   const whole = read(path.join(path.dirname(filePath), 'transcript_full.jsonl'));

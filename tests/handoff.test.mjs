@@ -8,9 +8,10 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { attachHandoffs, buildHandoff, HANDOFF_CHARS } from '../src/handoff.mjs';
+import { attachHandoffs, buildHandoff, conversationDigest, HANDOFF_CHARS } from '../src/handoff.mjs';
 import { readAntigravityConversation } from '../src/adapters/antigravity.mjs';
 import { readClaudeConversation } from '../src/adapters/claude.mjs';
+import { readCodexConversation } from '../src/adapters/codex.mjs';
 import { instruction } from '../src/adapters/family.mjs';
 import { stripClefTags } from '../src/adapters/utils.mjs';
 import { openPage } from './helpers/page.mjs';
@@ -178,6 +179,94 @@ test('long Antigravity messages are read from the file that keeps them whole', (
   assert.deepEqual(said(), ['GOAL <truncated 9 bytes>']);
 });
 
+const codexEvent = (type, over) => ({ type: 'event_msg', payload: { type, ...over } });
+const codexItem = (type, content) => codexEvent('item_completed', { item: { type, content } });
+const codexAnswer = (content) => ({ type: 'response_item', payload: { type: 'message', role: 'assistant', content } });
+const claudeUser = (content, over) => ({ type: 'user', uuid: 'u', message: { role: 'user', content }, ...over });
+const claudeAnswer = (content, over) => ({ type: 'assistant', uuid: 'a', message: { id: 'm9', role: 'assistant', stop_reason: 'end_turn', content, ...over } });
+const agyUser = (over) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', ...over });
+const agyAnswer = (over) => ({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', ...over });
+const image = { type: 'image', source: {} };
+
+// What stands between ordinary messages: `lost` holds one message that cannot be read, `fine` none.
+const RECORDS = {
+  Codex: { read: readCodexConversation,
+    ask: codexEvent('user_message', { message: 'GOAL' }), reply: codexEvent('agent_message', { message: 'ok' }),
+    lost: {
+      'a prompt under another name': [codexEvent('user_message', { content: 'DEC' })],
+      'a prompt with unknown parts': [codexItem('UserMessage', [{ type: 'rich', body: 'DEC' }])],
+      'an answer with no readable copy': [codexEvent('agent_message', { body: 'DEC' }), codexAnswer([{ type: 'rich', body: 'DEC' }])],
+      'an answer before another one that has copies': [codexEvent('agent_message', { body: 'DEC' }),
+        codexEvent('agent_message', { message: 'next' }), codexAnswer([{ type: 'output_text', text: 'next' }])],
+    },
+    fine: {
+      'copies of a prompt and an answer': [codexEvent('task_started'), codexEvent('user_message', { message: 'x' }), codexItem('UserMessage', [{ type: 'text', text: 'x' }]),
+        codexEvent('agent_message', { message: 'y' }), codexItem('AgentMessage', [{ type: 'Text', text: 'y' }]), codexAnswer([{ type: 'output_text', text: 'y' }]), codexEvent('task_complete', { last_agent_message: 'y' })],
+      'one copy of several unreadable': [codexEvent('agent_message', { body: 'y' }), codexAnswer([{ type: 'output_text', text: 'y' }])],
+      'only an image': [codexEvent('user_message', { message: '', images: ['data:'] }), codexItem('UserMessage', [{ type: 'local_image', path: '/a.png' }])],
+      'machine text, calls and unknown events': [codexEvent('user_message', { message: '<environment_context>x</environment_context>' }), codexEvent('new_kind', { content: 'x' }),
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'rules' }] } }, { type: 'response_item', payload: { type: 'reasoning', summary: [] } },
+        { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'c', arguments: '{}' } }, { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c', output: 'x' } }, codexEvent('token_count', {}), { type: 'turn_context', payload: {} }],
+    } },
+  Claude: { read: readClaudeConversation, ask: claudeUser('GOAL'), reply: claudeAnswer([{ type: 'text', text: 'ok' }], { id: 'm1' }),
+    lost: {
+      'a prompt of an unknown block': [claudeUser([{ type: 'rich_text', body: 'DEC' }])],
+      'an unknown block next to an image': [claudeUser([image, { type: 'rich_text', body: 'DEC' }])],
+      'an answer of an unknown block': [claudeAnswer([{ type: 'thinking', thinking: 'x' }], { stop_reason: null }), claudeAnswer([{ type: 'rich_text', body: 'DEC' }])],
+      'content of another shape': [claudeUser({ body: 'DEC' })],
+    },
+    fine: {
+      'only an image': [claudeUser([image])],
+      'tool results, also next to an unknown block': [claudeUser([{ type: 'tool_result', tool_use_id: 't', content: 'x' }]), claudeUser([{ type: 'tool_result', tool_use_id: 't', content: 'x' }, { type: 'new' }])],
+      'an unknown block next to an answer or a call': [claudeAnswer([{ type: 'new' }]), claudeAnswer([{ type: 'text', text: 'y' }]),
+        claudeAnswer([{ type: 'new' }, { type: 'tool_use', id: 't', name: 'Read', input: {} }], { id: 'm8', stop_reason: 'tool_use' })],
+      'reminders, commands, subagents and bookkeeping': [claudeUser([{ type: 'new' }], { isMeta: true }), claudeUser('<command-name>/x</command-name>'), claudeUser('[Request interrupted by user]'),
+        claudeUser([{ type: 'rich_text' }], { isSidechain: true }), { type: 'system', uuid: 's' }, { type: 'new-kind', data: 1 }, claudeAnswer([{ type: 'thinking', thinking: 'x' }], { stop_reason: null })],
+    } },
+  Antigravity: { read: readAntigravityConversation, ask: agyUser({ content: '<USER_REQUEST>GOAL</USER_REQUEST>' }), reply: agyAnswer({ content: 'ok' }),
+    lost: {
+      'a prompt under another name': [agyUser({ body: 'DEC' })],
+      'a prompt with unknown parts': [agyUser({ content: [{ rich: 'DEC' }] })],
+      'an answer under another name': [agyAnswer({ body: 'DEC' })],
+      'a prompt that was cut': [agyUser({ content: '<USER_REQUEST>DE <truncated 9 bytes>', truncated_fields: ['content'] })],
+    },
+    fine: {
+      'only an image': [agyUser({ content: '<USER_REQUEST></USER_REQUEST>' }), agyUser({ content: '', media: [{}] }), agyUser({ media: [{}] }), agyUser({ parts: [{ inlineData: {} }] })],
+      'calls, results, errors and silence': [agyAnswer({ tool_calls: [{ name: 'x' }], thinking: 'x', truncated_fields: ['tool_calls', 'thinking'] }), { type: 'GENERIC', source: 'MODEL', content: 'x', truncated_fields: ['content'] },
+        agyAnswer({ status: 'ERROR', error: 'x', new_field: 1 }), agyAnswer({ thinking: 'x', model: 'm' }), { type: 'SYSTEM_NOTE', source: 'SYSTEM', data: 1 }],
+      'machine text': [agyUser({ content: '<system-reminder>x</system-reminder>' })],
+    } },
+};
+
+for (const [name, { read, ask, reply, lost, fine }] of Object.entries(RECORDS)) {
+  test(`${name}: messages that cannot be read are counted, and ordinary records are not`, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-handoff-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'transcript.jsonl');
+    const text = (records) => records.map((x) => `${JSON.stringify(x)}\n`).join('');
+    const whole = (content) => { fs.writeFileSync(file, content); return read(file, { all: true }); };
+    for (const [what, records] of Object.entries(lost)) {
+      const { turns, failed, gap, missed } = whole(text([ask, reply, ...records, reply]));
+      assert.deepEqual([failed, gap, missed], [null, false, 1], what);
+      assert.match(buildHandoff({ turns, agent: name, git, gap, missed }).context, /기록 일부를 읽지 못해/);
+      // The user must see that before anything is sent, although every message that was read is the same.
+      assert.notEqual(conversationDigest(turns, { gap, missed }), conversationDigest(turns, { gap, missed: 0 }), what);
+      assert.equal(read(file).partial, what === 'content of another shape', `the conversation view stays as it was: ${what}`);
+    }
+    for (const [what, records] of Object.entries(fine)) {
+      const { turns, failed, gap, missed } = whole(text([ask, reply, ...records, reply]));
+      assert.deepEqual([failed, gap, missed], [null, false, 0], what);
+      assert.doesNotMatch(buildHandoff({ turns, agent: name, git, gap, missed }).context, /읽지 못해/);
+    }
+    // A line that is no JSON was lost, unless it is the last one and still being written.
+    assert.equal(whole(`${text([ask])}{"type":"us\n${text([reply])}`).missed, 1);
+    assert.equal(whole(`${text([ask, reply])}{"type":"us`).missed, 0);
+    assert.equal(whole(`${text([ask, reply])}{"type":"us\n`).missed, 1);
+    assert.equal(whole(text([ask, reply]).trimEnd()).missed, 0);
+    assert.equal(whole(text(Object.values(lost)[0])).failed, 'format', 'not an empty conversation');
+  });
+}
+
 // Answers every prompt, except one with HOLD: that one keeps working until it is stopped.
 const FAKE_CLAUDE = `#!${process.execPath}
 import fs from 'node:fs';
@@ -316,7 +405,7 @@ test('the server previews, refuses an outdated text, starts the new session and 
 });
 
 test('the server says that a part of a record was not read', async (t) => {
-  const { dir, call, until } = await startApp(t);
+  const { dir, call, until, prompts } = await startApp(t);
   const noise = line('user', [{ type: 'tool_result', tool_use_id: 'x', content: 'n'.repeat(1024 * 1024) }]);
   const file = path.join(dir, '.claude/projects/p/huge.jsonl');
   fs.writeFileSync(file, `${line('user', 'GOAL')}\n${line('user', 'KEY')}\n${`${noise}\n`.repeat(33)}${line('user', 'LAST')}\n${line('assistant', [{ type: 'text', text: 'done' }])}\n`);
@@ -331,6 +420,13 @@ test('the server says that a part of a record was not read', async (t) => {
   await until((x) => x.id === 'claude:odd');
   const partial = (await call(`/api/tasks/${encodeURIComponent('claude:odd')}/handoff`)).data;
   assert.match(partial.context || JSON.stringify(partial), /기록 일부를 읽지 못해/);
+  // One more of them after the preview stops the sending, as any other message does.
+  fs.appendFileSync(odd, `${line('user', [{ type: 'rich_text', body: 'DECISION' }])}\n`);
+  fs.utimesSync(odd, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
+  const late = await call(`/api/tasks/${encodeURIComponent('claude:odd')}/handoff`, { agent: 'Claude', permissionMode: 'readonly',
+    digest: partial.digest, prompt: 'x' });
+  assert.deepEqual([late.status, late.data.code], [409, 'handoff_changed']);
+  assert.deepEqual(prompts(), []);
 });
 
 const ID = 'claude:a';

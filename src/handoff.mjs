@@ -109,18 +109,21 @@ function readHandoff(prompt) {
   return null;
 }
 
-/** Changes when the conversation does. Neither the Git status nor other records of the file count. */
-export function conversationDigest(turns) {
-  return crypto.createHash('sha256').update(JSON.stringify(turns.map(({ role, text }) => [role, text]))).digest('hex');
+/**
+ * Changes when the conversation does, also by a message that cannot be read. Neither the Git status nor
+ * other records of the file count.
+ */
+export function conversationDigest(turns, { gap = false, missed = 0 } = {}) {
+  return crypto.createHash('sha256').update(JSON.stringify([gap, missed, turns.map(({ role, text }) => [role, text])])).digest('hex');
 }
 
 /**
  * What the next agent is told, in the order of `turns`. The page puts the user's instruction between
  * `intro` and `context` and sends exactly the text it showed. `received` says that the session itself
  * began with such a text: what it holds is then passed on as the conversation it was. `gap` says that
- * not all messages could be read, whether for the size of the record or its format.
+ * the record was too large to be read as a whole, and `missed` how many messages were not understood.
  */
-export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = false, gap = false }) {
+export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = false, gap = false, missed = 0 }) {
   const text = Object.hasOwn(TEXT, lang) ? TEXT[lang] : TEXT.ko;
   const startAt = own.findIndex((turn) => turn.role === 'user');
   const earlier = received && startAt >= 0 ? readHandoff(own[startAt].text) : null;
@@ -158,7 +161,7 @@ export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = f
   // What stands before the first instruction is not shown either.
   const omitted = from - firstAt - 1 - middle.length + Math.max(firstAt, 0) + (earlier?.omitted || 0);
   if (omitted > 0) middle.unshift(text.omitted(omitted));
-  if (gap || earlier?.gap) middle.unshift(text.gap);
+  if (gap || missed || earlier?.gap) middle.unshift(text.gap);
 
   const status = !git?.isGitRepo ? [text.noGit] : [
     `${text.branch}: ${git.branch || '-'}`,
@@ -176,7 +179,7 @@ export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = f
       section(text.git, status),
       section(text.rules, text.guide(agents)),
     ].filter(Boolean).join('\n\n'),
-    digest: conversationDigest(own),
+    digest: conversationDigest(own, { gap, missed }),
   };
 }
 
