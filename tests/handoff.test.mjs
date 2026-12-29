@@ -13,6 +13,7 @@ import { attachHandoffs, buildHandoff, conversationDigest, HANDOFF_CHARS } from 
 import { readAntigravityConversation } from '../src/adapters/antigravity.mjs';
 import { readClaudeConversation } from '../src/adapters/claude.mjs';
 import { readCodexConversation } from '../src/adapters/codex.mjs';
+import { conversationStamp } from '../src/adapters/index.mjs';
 import { instruction } from '../src/adapters/family.mjs';
 import { stripClefTags } from '../src/adapters/utils.mjs';
 import { openPage } from './helpers/page.mjs';
@@ -431,6 +432,63 @@ test('the server says that a part of a record was not read', async (t) => {
   assert.deepEqual(prompts(), []);
 });
 
+// Runs what `later` was given inside of the server, once: after a conversation was read and before it is sent.
+function hookReading(home) {
+  const index = path.join(home, 'src', 'adapters', 'index.mjs');
+  const head = 'export async function readConversation(task, options) {';
+  const code = fs.readFileSync(index, 'utf8');
+  assert.ok(code.includes(head));
+  fs.writeFileSync(index, code.replace(head, `${head}
+  const read = await readNow(task, options);
+  const late = path.join(os.homedir(), 'late.cjs');
+  if (fs.existsSync(late)) {
+    const run = (0, eval)(fs.readFileSync(late, 'utf8'));
+    fs.rmSync(late);
+    await run(fs, task[Symbol.for('clef.transcript')], (name) => import(name));
+  }
+  return read;
+}
+async function readNow(task, options) {`));
+}
+const later = (dir, run) => fs.writeFileSync(path.join(dir, 'late.cjs'), `(${run})`);
+
+test('work that starts elsewhere while the conversation is read stops the sending', async (t) => {
+  const { dir, call, until, prompts } = await startApp(t, hookReading);
+  const target = `/api/tasks/${encodeURIComponent('claude:src1')}/handoff`;
+  const { data } = await call(target);
+  const send = () => call(target, { agent: 'Claude', permissionMode: 'readonly', digest: data.digest, prompt: `${data.intro}\n\n${data.context}` });
+  assert.equal((await send()).status, 202);
+  const made = await until((x) => x.id.startsWith('claude:new') && x.handoff && x.liveRun?.status === 'done');
+  await until((x) => x.id === 'claude:src1' && x.handoff && !x.handoff.busy);
+
+  // The session it was handed to goes on. The conversation that is read stays the same.
+  const url = `/api/tasks/${encodeURIComponent(made.id)}`;
+  later(dir, `async (fs) => {
+    const res = await fetch('http://127.0.0.1:' + process.env.PORT + '${url}/prompt', { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: '{"prompt":"HOLD","permissionMode":"default"}' });
+    fs.writeFileSync(${JSON.stringify(path.join(dir, 'started'))}, String(res.status));
+  }`);
+  const held = await send();
+  assert.equal(fs.readFileSync(path.join(dir, 'started'), 'utf8'), '202');
+  assert.deepEqual([held.status, held.data.code], [409, 'handoff_running']);
+  await call(`${url}/stop`, {});
+  await until((x) => x.id === 'claude:src1' && x.handoff && !x.handoff.busy);
+
+  // A schedule takes the folder.
+  later(dir, async (fs, file, load) => { (await load('../scheduler.mjs')).Scheduler.prototype.protectedTask = () => true; });
+  const taken = await send();
+  assert.deepEqual([taken.status, taken.data.error], [409, '예약 실행 중']);
+  assert.ok(!fs.existsSync(path.join(dir, 'late.cjs')));
+  assert.equal(prompts().filter((x) => x.text !== 'HOLD').length, 1, 'only the first one was sent');
+});
+
+test('a run changes what a conversation is compared by, also before its record does', () => {
+  const stamp = (liveRun) => conversationStamp({ [Symbol.for('clef.transcript')]: fileURLToPath(import.meta.url), liveRun });
+  const stamps = [stamp(), stamp({ startedAt: 1 }), stamp({ startedAt: 1, endedAt: 2 }), stamp({ startedAt: 3, endedAt: 2 })];
+  assert.equal(new Set(stamps).size, 4);
+  assert.equal(stamp({ startedAt: 1, endedAt: 2 }), stamps[2]);
+});
+
 test('a compressed session is handed off like any other, also when its form changes after the preview',
   { skip: !zlib.zstdCompressSync && 'this Node.js has no zstd' }, async (t) => {
     const at = Math.floor(Date.now() / 1000) - 8 * 24 * 3600;
@@ -445,18 +503,7 @@ test('a compressed session is handed off like any other, also when its form chan
 c=sqlite3.connect(sys.argv[1]);c.execute('create table threads(id,rollout_path,created_at,updated_at,cwd,title)')
 c.execute('insert into threads values(?,?,?,?,?,?)',('x',sys.argv[2],int(sys.argv[3]),int(sys.argv[3]),sys.argv[4],'t'));c.commit()`,
       path.join(home, '.codex', 'state_5.sqlite'), file, String(at), path.join(home, 'work ')]);
-      // Something can happen after the conversation was read and before it is sent.
-      const index = path.join(home, 'src', 'adapters', 'index.mjs');
-      const head = 'export async function readConversation(task, options) {';
-      const code = fs.readFileSync(index, 'utf8');
-      assert.ok(code.includes(head));
-      fs.writeFileSync(index, code.replace(head, `${head}
-  const read = await readNow(task, options);
-  const late = path.join(os.homedir(), 'late.cjs');
-  if (fs.existsSync(late)) { (0, eval)(fs.readFileSync(late, 'utf8'))(fs, task[Symbol.for('clef.transcript')]); fs.rmSync(late); }
-  return read;
-}
-async function readNow(task, options) {`));
+      hookReading(home);
     });
     const convert = (from, to, change) => {
       fs.writeFileSync(to, change(fs.readFileSync(from)));
@@ -481,16 +528,15 @@ async function readNow(task, options) {`));
     const made = await until((x) => x.id.startsWith('claude:new') && x.liveRun?.status === 'done');
     assert.equal(made.handoff.from.id, 'codex:x');
 
-    const later = (run) => fs.writeFileSync(path.join(dir, 'late.cjs'), `(${run})`);
     convert(`${file}.zst`, file, zlib.zstdDecompressSync);
     fs.writeFileSync(`${file}.new`, whole);
     fs.utimesSync(`${file}.new`, at, at);
-    later((fs, name) => { fs.renameSync(`${name}.new`, `${name}.zst`); fs.rmSync(name); });
+    later(dir, (fs, name) => { fs.renameSync(`${name}.new`, `${name}.zst`); fs.rmSync(name); });
     assert.equal((await send()).status, 202, 'compressed while it was sent');
     await until((x) => x.id.startsWith('claude:new') && x.id !== made.id && x.liveRun?.status === 'done');
 
     convert(`${file}.zst`, file, zlib.zstdDecompressSync);
-    later((fs, name) => fs.appendFileSync(name, '{"type":"event_msg","payload":{"type":"user_message","message":"LATE"}}\n{"type":"event_msg","payload":{"type":"task_complete"}}\n'));
+    later(dir, (fs, name) => fs.appendFileSync(name, '{"type":"event_msg","payload":{"type":"user_message","message":"LATE"}}\n{"type":"event_msg","payload":{"type":"task_complete"}}\n'));
     const late = await send();
     assert.deepEqual([late.status, late.data.code], [409, 'handoff_changed']);
     assert.ok(!fs.existsSync(path.join(dir, 'late.cjs')));

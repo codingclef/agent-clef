@@ -111,6 +111,21 @@ test('a compressed rollout is unpacked once, also by collections that overlap', 
   assert.deepEqual(await Promise.all(both), [{ n: 1 }, { n: 1 }]);
 });
 
+test('a file that is gone once it is read is neither kept nor in the way when it returns', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-zst-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'a');
+  const look = (result) => cachedByFile(file, () => result);
+  fs.writeFileSync(file, 'a');
+  assert.deepEqual(look({ n: 1 }), { n: 1 });
+  assert.deepEqual(look({ n: 2 }), { n: 1 }, 'unchanged');
+  fs.writeFileSync(file, 'ab');
+  assert.deepEqual(look({ missing: true }), { missing: true });
+  assert.deepEqual(look({ n: 3 }), { n: 3 });
+  fs.rmSync(file);
+  assert.deepEqual(look({ missing: true }), { missing: true });
+});
+
 test('the plain rollout counts as long as it is there, also when it comes back while looking', { skip }, async (t) => {
   const { files: { a }, collect } = codexHome(t, { a: { records: ANSWERED } });
   const summary = async () => (await collect()).tasks[0].summary;
@@ -237,7 +252,9 @@ test('a whole conversation is the same for a hand-off, compressed or not', { ski
     const all = await readCodexConversation(a, { all: true });
     return { all, digest: conversationDigest(all.turns, all), view: await readCodexConversation(a) };
   };
-  for (const [label, content, gap, missed, first = 'GOAL'] of [
+  // Few but long records: then up to 64 MB of the end are searched.
+  const long = text({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'c', output: 'n'.repeat(5 * 1024 * 1024) } });
+  for (const [label, content, gap, missed, first = 'GOAL', failed = null] of [
     ['whole', text(ask('GOAL'), ...Array.from({ length: 70 }, (_, i) => reply(`r${i}`))), false, 0],
     ['a message that is not understood', text(ask('GOAL'), event('user_message', { content: 'x' }), reply('ok')), false, 1],
     ['a broken line', `${text(ask('GOAL'))}{"type":"ev\n${text(reply('ok'))}`, false, 1],
@@ -245,10 +262,12 @@ test('a whole conversation is the same for a hand-off, compressed or not', { ski
     ['too large', text(ask('GOAL'), ask('BETWEEN')) + noise.repeat(70) + text(ask('LAST'), reply('ok')), true, 0],
     ['barely too large', noise.repeat(2) + text(ask('GOAL')) + noise.repeat(31) + text(reply('ok')), false, 0],
     ['too large, first prompt out of reach', noise.repeat(5) + text(ask('GOAL')) + noise.repeat(40) + text(ask('LAST'), reply('ok')), true, 0, 'LAST'],
+    ['less than 64 MB before the end', long.repeat(7) + text(ask('GOAL')) + long.repeat(8), true, 0],
+    ['more than 64 MB before the end', long + text(ask('GOAL')) + long.repeat(14), true, 0, undefined, 'format'],
   ]) {
     fs.writeFileSync(a, content);
     const plain = await read();
-    assert.deepEqual([plain.all.failed, plain.all.gap, plain.all.missed, plain.all.turns[0].text], [null, gap, missed, first], label);
+    assert.deepEqual([plain.all.failed, plain.all.gap, plain.all.missed, plain.all.turns[0]?.text], [failed, gap, missed, failed ? undefined : first], label);
     pack(a);
     assert.deepEqual(await read(), plain, label);
     fs.rmSync(`${a}.zst`);
