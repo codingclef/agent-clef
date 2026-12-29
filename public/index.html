@@ -175,6 +175,8 @@
 
       <form id="request-panel" class="request-panel hidden" aria-labelledby="request-title"></form>
 
+      <section id="question-panel" class="request-panel hidden" aria-labelledby="question-title"></section>
+
       <div class="meta-grid">
         <div class="meta-box">
           <div class="meta-label" data-i18n="meta_elapsed">소요 시간</div>
@@ -280,6 +282,17 @@
             <button type="button" id="btn-stop-run" class="btn btn-danger hidden" data-i18n="btn_stop">⏹ 중단</button>
           </div>
           <div id="drawer-live-logs" class="log-box live-log-box mono"></div>
+        </div>
+
+        <div id="drawer-suggestion" class="suggestion hidden">
+          <div class="suggestion-header">
+            <span id="suggestion-label" class="muted" data-i18n="suggestion_label">추천 다음 메시지</span>
+            <button type="button" id="btn-copy-suggestion" class="btn btn-ghost btn-sm" data-i18n="btn_copy">복사</button>
+          </div>
+          <button type="button" id="btn-use-suggestion" class="suggestion-use" aria-describedby="suggestion-label">
+            <span id="suggestion-text"></span>
+            <small data-i18n="suggestion_use">↓ 입력창에 넣기</small>
+          </button>
         </div>
 
         <form id="drawer-prompt-form" class="prompt-form">

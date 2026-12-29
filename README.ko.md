@@ -126,7 +126,10 @@ CLI 경로나 환경변수를 바꿨다면 서버를 재시작하세요. 로그�
   - 사용자의 결정·선택·승인·답변이 필요할 때: `<!-- clef:status=decision | action=사용자가 결정/확인할 핵심 1줄 -->`
   - CI/CD·리뷰·배포·다른 작업 완료를 기다릴 때: `<!-- clef:status=waiting | reason=대기 중인 사유 1줄 -->`
   - 작업 완료 보고나 단순 안내일 때: `<!-- clef:status=review | summary=완료된 핵심 결과 1줄 -->`
+  - 사용자가 이어서 보낼 만한 메시지가 분명하면 태그의 마지막 항목으로 덧붙인다: `| next=그대로 보낼 수 있는 완성된 메시지`. 없으면 생략한다.
 ```
+
+0.11.0 이하에서 규칙을 설치했다면 `npm run setup:remove`와 `npm run setup -- --lang=ko`를 차례로 한 번 실행해야 추천 다음 메시지(`next` 줄)가 나옵니다.
 
 ### 2. Claude Code / Codex 네이티브 Hook 연동 (즉시 감지)
 

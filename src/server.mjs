@@ -101,6 +101,7 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
       status: 'attention',
       actionType: 'decision',
       actionHighlight: `실행 승인 대기 중: ${toolName || message || '도구 실행'}`,
+      toolName: toolName || (ev === 'notification' && open?.toolName) || '', // a notification does not name the tool
       receivedAt: now,
     };
     hookSignals.set(taskId, signal);
@@ -239,7 +240,10 @@ async function refreshState({ notifyTransitions = false } = {}) {
         statusBasis: hook.status === 'attention' ? null : next.statusBasis,
         turnActive: true,
         actionType: hook.actionType ?? next.actionType,
-        actionHighlight: hook.actionHighlight || next.actionHighlight,
+        // Claude also asks permission for its question tool. The question says more than the tool's name.
+        actionHighlight: hook.status === 'attention' && next.actionType === 'decision' && next.questions?.length
+          && ['', 'AskUserQuestion'].includes(hook.toolName)
+          ? next.actionHighlight : hook.actionHighlight || next.actionHighlight,
       };
     } else if (hook) {
       hookSignals.delete(task.id);

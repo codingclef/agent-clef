@@ -46,6 +46,15 @@ export function awaitsApproval(task) {
     (task.status === 'attention' && Boolean(task.actionHighlight?.startsWith('실행 승인 대기 중')));
 }
 
+/** The questions to show read-only: asked in an app or a terminal, where they also have to be answered. */
+export function openQuestions(task) {
+  const run = task.liveRun;
+  // What our own run asked has its own form, and nobody can answer it any more once that run has ended.
+  const own = run && (run.status === 'running' || (task.updatedAt >= run.startedAt && task.updatedAt <= run.endedAt + 1000));
+  const shown = !task.archived && task.status !== 'done' && !own;
+  return (shown && task.questions) || [];
+}
+
 // Group only within the current archive partition. A missing parent must never
 // hide a selectable task, and the original task stays intact for the drawer.
 // With `byEpic`, a child that was given another Epic starts its own group there.
