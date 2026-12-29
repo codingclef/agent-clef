@@ -336,6 +336,8 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
         logs.push(`${timeTag} ❌ ${msg}`.trim());
         summary = msg;
         fullSummary = truncatePreserveLines(rawErr, 2000);
+        sent = [];
+        sentBefore = [];
       } else if (obj.type === 'assistant') {
         lastRole = 'assistant';
         hasError = false;
