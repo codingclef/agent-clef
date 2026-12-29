@@ -135,7 +135,7 @@ let shownSummary = null;
 function renderSummary(text) {
   if (shownSummary === text) return;
   shownSummary = text;
-  document.getElementById('drawer-summary').innerHTML = markdownHtml(text);
+  document.getElementById('drawer-summary').innerHTML = text === '-' ? '-' : markdownHtml(text); // no summary, and no list either
 }
 
 // The last few turns, shortened. Without any, the full record may still hold a conversation: tool

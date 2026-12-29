@@ -541,7 +541,7 @@ export function previewTurn(raw, maxLen) {
   let tables = 0;
   for (let i = 0; i < lines.length; i++) {
     const rule = (lines[i + 1] || '').trim();
-    if (lines[i].includes('|') && /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(rule) && rule.includes('|')) {
+    if (lines[i].includes('|') && rule.includes('|') && rule.replace(/^\||\|$/g, '').split('|').every((mark) => /^:?-+:?$/.test(mark.trim()))) {
       tables++;
       for (i += 2; i < lines.length && lines[i].includes('|'); i++);
       i--;
