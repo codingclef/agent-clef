@@ -132,8 +132,12 @@ test('the plain rollout counts as long as it is there, also when it comes back w
 
 test('a compressed rollout that cannot be read is reported, and the others stay', { skip }, async (t) => {
   const cut = (file) => fs.truncateSync(`${file}.zst`, fs.statSync(`${file}.zst`).size - 5);
+  // Node.js 22 ends without an error where the file does.
+  const lenient = () => setUnpacker(t, (options) => createZstdDecompress({ ...options, finishFlush: zlib.constants.ZSTD_e_flush }));
   for (const [label, damage, reason] of [
     ['cut off', cut, /^Z_BUF_ERROR$/],
+    ['cut off, as Node.js 22 sees it', (file) => { cut(file); lenient(); }, /^Z_BUF_ERROR$/],
+    ['empty, as Node.js 22 sees it', (file) => { fs.truncateSync(`${file}.zst`); lenient(); }, /^Z_BUF_ERROR$/],
     ['empty', (file) => fs.truncateSync(`${file}.zst`), /^Z_BUF_ERROR$/],
     ['not zstd', (file) => fs.writeFileSync(`${file}.zst`, 'something else'), /^ZSTD_error/],
     ['Node.js without zstd', () => setUnpacker(t, undefined), /^zstd: Node\.js 22\.15\+$/],
@@ -193,4 +197,20 @@ test('a huge rollout is read from its end within limits, while the server goes o
   const before = read({ relevant: () => false, maxBytes: 8 * 1024 * 1024, hardMaxBytes: 8 * 1024 * 1024 });
   assert.ok(before.lines < 2000, 'what comes before is not kept');
   await assert.rejects(unpackTail(file, 1024, 10 * 1024 * 1024), { code: 'EFBIG' });
+});
+
+test('the size stated in a compressed file is understood for every length it can have', { skip }, async (t) => {
+  const { unpackTail } = await import('../src/adapters/zstd.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-zst-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'r.jsonl.zst');
+  setUnpacker(t, (options) => createZstdDecompress({ ...options, finishFlush: zlib.constants.ZSTD_e_flush }));
+  for (const length of [20, 255, 256, 300, 65791, 65792, 70_000, 5_000_000]) {
+    const line = `{"a":"${'x'.repeat(length - 8)}"}`;
+    const packed = zlib.zstdCompressSync(Buffer.from(line));
+    fs.writeFileSync(file, packed);
+    assert.equal((await unpackTail(file, 8 * 1024 * 1024))({ relevant: () => true }).records.length, 1, `${length}`);
+    fs.writeFileSync(file, packed.subarray(0, -4));
+    await assert.rejects(unpackTail(file, 8 * 1024 * 1024), { code: 'Z_BUF_ERROR' }, `${length}, cut off`);
+  }
 });
