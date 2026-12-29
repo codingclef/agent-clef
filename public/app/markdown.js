@@ -196,6 +196,7 @@ function inline(text, depth = 0, inLink = false) {
   let plain = '';
   const missing = new Set(); // marks without an end further on, so they are not looked for again
   const add = (piece) => { html += escapeHtml(plain) + piece; plain = ''; };
+  const lastLink = text.lastIndexOf(']('); // no bracket after it can start a link
   let i = 0;
   scan: while (i < text.length) {
     const char = text[i];
@@ -225,7 +226,7 @@ function inline(text, depth = 0, inLink = false) {
     }
 
     const isImage = char === '!' && text[i + 1] === '[';
-    if (isImage || char === '[') {
+    if (i < lastLink && (isImage || char === '[')) {
       const link = linkAt(text, isImage ? i + 1 : i);
       if (link) {
         const web = WEB.test(link.target);
