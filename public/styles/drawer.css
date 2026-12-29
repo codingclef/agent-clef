@@ -285,7 +285,7 @@
   width: 100%;
   min-width: 0;
 }
-.prompt-options-row .needs-choice { border-color: var(--attention); }
+.select-input.needs-choice { border-color: var(--attention); }
 
 .prompt-actions {
   display: flex;

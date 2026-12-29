@@ -4,7 +4,7 @@ import {
   showToast, t, trySave,
 } from './common.js';
 import {
-  bindImageInputHandlers, handleModelChange, keptLabel, populateAgentModelControls, readModelControlValue,
+  bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   renderImageChips, renderModelNote,
 } from './controls.js';
 import { renderRequest } from './request.js';
@@ -39,9 +39,7 @@ function renderPermissionNote() {
   const note = document.getElementById('drawer-permission-note');
   note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
   note.classList.toggle('hidden', !show);
-  const missing = needsPermission();
-  document.getElementById('drawer-permission-mode').classList.toggle('needs-choice', missing);
-  document.getElementById('drawer-permission-unknown').classList.toggle('hidden', !missing);
+  markMissingPermission(document.getElementById('drawer-permission-mode'), document.getElementById('drawer-permission-unknown'), needsPermission());
 }
 
 const needsPermission = () => Boolean(state.drawerUsed.unknown) && !document.getElementById('drawer-permission-mode').value;
@@ -611,7 +609,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
-  if (!prompt || sendingPrompts.has(taskId) || needsPermission()) return;
+  if (!prompt || sendingPrompts.has(taskId)) return;
+  if (needsPermission()) return document.getElementById('drawer-permission-mode').focus();
 
   const model = readModelControlValue('drawer-model', 'drawer-model-custom');
   const reasoningEffort = document.getElementById('drawer-effort')?.value || '';

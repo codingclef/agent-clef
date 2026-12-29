@@ -259,6 +259,7 @@ test('with an unknown permission nothing is sent until the user picks one', asyn
     await page.type('#drawer-prompt-input', 'typed');
     assert.deepEqual(held(), HELD, id);
     assert.equal(mode().options[0].textContent, '권한: 선택하세요');
+    assert.equal(mode().getAttribute('aria-describedby'), 'drawer-permission-unknown');
     // Neither a live update nor another language makes the choice or enables the button.
     await page.push(page.snapshot);
     await page.choose('#lang-select', 'en');
@@ -267,10 +268,12 @@ test('with an unknown permission nothing is sent until the user picks one', asyn
     page.$('#drawer-prompt-form').requestSubmit(); // what ⌘+Enter does
     await page.settle();
     assert.equal(sent(), before, id);
+    assert.equal(page.document.activeElement, mode());
     assert.equal(page.$('#drawer-prompt-input').value, 'typed');
 
     await page.choose('#drawer-permission-mode', pick);
     assert.deepEqual(held(), FREE, id);
+    assert.equal(mode().getAttribute('aria-describedby'), null);
     await page.push(page.snapshot);
     assert.deepEqual(held(), FREE, id);
     assert.equal((await send(page))[2], pick);
