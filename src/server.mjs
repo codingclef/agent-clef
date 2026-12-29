@@ -841,9 +841,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (task.recoveryOnly) return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
 
+      const preBoot = Symbol.for('clef.preBoot');
+      const verify = Boolean(task[preBoot] && !body.force);
+      let idle = false;
       if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
         // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
-        const holders = await codexThreadHolders(task.rawId,{strict:recover});
+        const holders = await codexThreadHolders(task.rawId,{strict:recover || verify});
+        idle = holders?.length === 0;
         // A conversation loaded in this dashboard's own process can be held by nobody else.
         if (!holders && (recover || !hasResident(task.id))) {
           return sendJson(res, 409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
@@ -858,7 +862,12 @@ const server = http.createServer(async (req, res) => {
       if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
         // Decide on the state right now, not on a snapshot that may be several seconds old.
         if (task.agent === 'Claude' || task.handoff) {
-          const sessions = await claudeAgents({ fresh:true, strict:recover });
+          const sessions = await claudeAgents({ fresh:true, strict:recover || verify });
+          if (task.agent==='Claude') {
+            idle = Boolean(sessions && !sessions.has(task.rawId));
+            // A cached snapshot must never overrule the fresh session list.
+            if (verify && !idle) return sendJson(res,409,{code:'external_active',error:'다른 곳에서 실행 중인 세션입니다.'});
+          }
           if (recover && task.agent==='Claude' && (!sessions || sessions.has(task.rawId))) {
             return sendJson(res,409,{error:'다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.'});
           }
@@ -872,7 +881,10 @@ const server = http.createServer(async (req, res) => {
           }
           body = journal.options(task,request);
         }
-        if (!body.force && task.externalActive) {
+        // An unfinished pre-reboot turn is not a live process. Only a fresh,
+        // successful CLI check may clear this estimate for a manual follow-up.
+        const stale = verify && idle && snapshot.tasks.includes(task) && task[preBoot];
+        if (!body.force && task.externalActive && !stale) {
           return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
         }
         if (!body.skipHandoffCheck && task.handoff?.busy) {

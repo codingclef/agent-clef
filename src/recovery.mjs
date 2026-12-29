@@ -1,3 +1,4 @@
+import { boot, earlierBoot, protectTranscript, staleTurn } from './recovery-storage.mjs';
 import { codexOperations } from './recovery-commands.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,14 +15,15 @@ const transcript = Symbol.for('clef.transcript');
 const conflict = () => Object.assign(new Error('복구 상태가 바뀌었습니다. 다시 확인해 주세요.'), { statusCode:409 });
 const owner = newOwner();
 function active(row) {
-  if (row.closed || row.ended) return false;
+  if (row.closed || row.ended || earlierBoot(row)) return false;
   if (row.owner.pid!==owner.pid) return running(row.owner);
   // A previous process can have this PID after a reboot, even where ps is unavailable.
   return row.owner.token===owner.token && row.owner.started===owner.started;
 }
-const occupied = row => !row.closed && (active(row) || groupAlive(row.pid));
-function groupAlive(pid) {
-  if (!pid) return false;
+const occupied = row => !row.closed && (active(row) || groupAlive(row));
+function groupAlive(row) {
+  const pid=row.pid;
+  if (!pid || earlierBoot(row)) return false;
   try { process.kill(process.platform === 'win32' ? pid : -pid, 0); return true; }
   catch (err) { return err.code !== 'ESRCH'; }
 }
@@ -104,7 +106,7 @@ function evidence(task, row) {
 
 function inspect(task,row) {
   if (!row.sent || !row.pid || !task.rawId || task.id.startsWith('new:') || task.source==='agy-external') return 'history';
-  if (task[Symbol.for('clef.liveHook')] || task.handed || task.cli || task.handoff?.busy || groupAlive(row.pid)) return 'busy';
+  if (task[Symbol.for('clef.liveHook')] || task.handed || task.cli || task.handoff?.busy || groupAlive(row)) return 'busy';
   if (task.lastSettings?.unknown || !row.mode) return 'permission';
   if (task.missingCwd || !task.cwd || !fs.existsSync(task.cwd) || row.folder !== folder(task.cwd)) return 'folder';
   return evidence(task,row);
@@ -112,6 +114,7 @@ function inspect(task,row) {
 
 const directory = fileURLToPath(new URL('../data/recovery/', import.meta.url));
 export class Recovery {
+  writers = new Map();
   constructor(dir = directory) {
     this.dir = dir;
     this.file = path.join(dir,'runs.json');
@@ -163,7 +166,7 @@ export class Recovery {
     if (request && (text!==continuation || images.length)) throw conflict();
     const row = {
       id:randomUUID(), task:run.taskId, agent:run.agent, cwd:run.cwd, folder:folder(run.cwd),
-      owner, start:run.startedAt, mode:run.permissionMode, model:run.model, effort:run.reasoningEffort,
+      owner, boot:boot.id, start:run.startedAt, mode:run.permissionMode, model:run.model, effort:run.reasoningEffort,
       digest:hash(text.trim()), images:Boolean(images.length), source:run.isNewTask?'new':'followup',
     };
     this.edit(rows=>{
@@ -193,6 +196,8 @@ export class Recovery {
       }
       rows.push(row);
     });
+    const writer = protectTranscript(run.agent,task);
+    this.writers.set(row.id,{writer});
     const update = patch => this.update(row.id,patch);
     const safe = patch => {
       try { update(patch); }
@@ -210,7 +215,12 @@ export class Recovery {
       permission: mode=>safe({mode}),
       stop: ()=>safe({userStop:true}),
       finish: (run,terminal)=>{
+        writer.finish();
         const ended=Date.now();
+        // Session binding can race a short turn's completion. The completion
+        // refresh may be the first one that actually sees the CLI's file.
+        if (row.sent && !writer.located) this.writers.set(row.id,{writer,until:ended+60000});
+        else this.writers.delete(row.id);
         const reason = run.shutdown ? 'shutdown' : run.status;
         if (row.replaces && !row.sent && !run.stoppedByUser) {
           try {
@@ -245,10 +255,10 @@ export class Recovery {
     this.edit(rows=>{
       for (const r of rows) {
         if (r.closed || !(r.task===task || r.cwd===cwd || r.cwd.startsWith(cwd+path.sep))) continue;
-        if (active(r) || groupAlive(r.pid)) throw conflict();
+        if (active(r) || groupAlive(r)) throw conflict();
         if (r.task===task) r.pending=true;
       }
-      rows.push({id,task:'guard:'+id,cwd,guard:true,from:task,owner});
+      rows.push({id,task:'guard:'+id,cwd,guard:true,from:task,owner,boot:boot.id,start:Date.now()});
     });
     return ()=>{
       try { this.update(id,{closed:Date.now()}); }
@@ -259,7 +269,18 @@ export class Recovery {
     let rows;
     try { rows=this.read(); } catch { this.failed=true; return; }
     const index=new Map(tasks.map(task=>[task.id,task]));
+    for (const [id,entry] of this.writers) {
+      if (entry.until<Date.now()) this.writers.delete(id);
+    }
     for (const r of rows) {
+      const entry=this.writers.get(r.id);
+      if (entry) {
+        entry.writer.observe(index.get(r.task));
+        if (entry.until && entry.writer.located) {
+          entry.writer.finish();
+          this.writers.delete(r.id);
+        }
+      }
       if (r.reason==='dismissed' && index.has(r.task) && !(index.get(r.task).updatedAt>r.closed)) {
         index.get(r.task).recoveryDismissed=true;
       }
@@ -283,6 +304,7 @@ export class Recovery {
       const ready=Boolean(proof.stamp);
       const reason = ready ? (r.ended && r.reason!=='shutdown' ? 'lost' : 'restart') : proof;
       task.recovery={id:r.id,ready,version:ready?hash(proof.stamp):'',reason};
+      if (task.externalActive && staleTurn(task,r)) task[Symbol.for('clef.preBoot')]=true;
       task.status='attention';
       task.actionType='blocked';
       task.statusBasis=null;

@@ -732,7 +732,9 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
  */
 export function codexThreadHolders(rawId, { homeDir = CODEX_HOME, strict = false } = {}) {
   const file = path.join(homeDir, 'thread-writer-locks', `${rawId}.lock`);
-  if (!/^[a-zA-Z0-9_-]+$/.test(String(rawId || '')) || !fs.existsSync(file)) return Promise.resolve([]);
+  if (!/^[a-zA-Z0-9_-]+$/.test(String(rawId || ''))) return Promise.resolve(strict ? null : []);
+  try { fs.statSync(file); }
+  catch (err) { return Promise.resolve(strict && err.code!=='ENOENT' ? null : []); }
   // A login service may start without /usr/sbin, where macOS keeps lsof.
   const env = { ...process.env, PATH: `${process.env.PATH || ''}${path.delimiter}/usr/sbin` };
   return new Promise((resolve) => {

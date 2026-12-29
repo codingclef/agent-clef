@@ -112,6 +112,8 @@ Codex matches commands to their results after the last instruction. Completed re
 
 For **Check outcome**, inspect the conversation, files and external results. Close other sessions and check again, or send instructions manually. **Dismiss** only clears the notice. Claude needs live session listing and Codex needs lsof when checking a lock. External actions and sessions started in other apps can still overlap. Scheduled runs retain their own checks.
 
+Once a running Codex, Claude or Antigravity CLI (agy) transcript is located, AgentClef requests a disk sync of changed files about once a second. Unwritten or unsynced data and storage failures can still cause loss. For manual follow-ups, a pre-reboot unfinished turn alone no longer triggers a warning when a fresh check confirms the session is idle. Uncertain command results still require review.
+
 Local `data/recovery/runs.json` records IDs, directories, process and delivery state and prompt hashes without another copy of messages. Resolved entries expire on the next write after 30 days. An unreadable journal can prevent sending. Preserve both files and verify results before any repair. Restoring an older backup may reopen a spent request.
 
 ### Optional Antigravity CLI

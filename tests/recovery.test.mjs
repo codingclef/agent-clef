@@ -545,3 +545,113 @@ test('only confirmed local additions and updates settle Codex file edits',async(
   assert.ok(!ready(start,end({call_id:'b'})));
   assert.ok(!ready(start,end({changes:{'src/a':{type:'delete'}}})));
 });
+
+test('only old, untouched turns with uncertain tool results can be stale after a reboot',async t=>{
+  const {staleTurn}=await import('../src/recovery-storage.mjs');
+  for(const agent of ['Codex','Claude','Gemini']){
+    const {task,journal,file}=sample(t,agent);
+    const row={...journal.read()[0],boot:'old'};
+    const boot={id:'new',at:Date.now()+5000};
+    const card={...task,updatedAt:Date.now(),recovery:{reason:'tools'}};
+    assert.equal(staleTurn(card,row,boot),true);
+    for(const change of [{cli:{}},{handed:true},{handoff:{busy:true}},{updatedAt:boot.at},
+        {recovery:{reason:'history'}},{[Symbol.for('clef.liveHook')]:true},{[Symbol.for('clef.invalidHistory')]:true}]){
+      assert.equal(staleTurn({...card,...change},row,boot),false);
+    }
+    for(const change of [{boot:'new'},{boot:undefined},{pid:null},{sent:boot.at}]){
+      assert.equal(staleTurn(card,{...row,...change},boot),false);
+    }
+    assert.equal(staleTurn(card,row,{}),false);
+    fs.utimesSync(file,new Date(),new Date(boot.at+1000));
+    assert.equal(staleTurn(card,row,boot),false);
+    fs.unlinkSync(file);
+    assert.equal(staleTurn(card,row,boot),false);
+  }
+});
+
+test('flushes existing and newly bound CLI files without writing text or following symlinks',async t=>{
+  const {protectTranscript}=await import('../src/recovery-storage.mjs');
+  const dir=temporary(t), log=path.join(dir,'transcript.jsonl'),full=path.join(dir,'transcript_full.jsonl');
+  const task={[Symbol.for('clef.transcript')]:log};
+  const opened=[];
+  const open=fs.promises.open;
+  t.mock.method(fs.promises,'open',async function(name,...args){
+    const handle=await open(name,...args);
+    if(name===log || name===full){
+      const sync=handle.sync.bind(handle);
+      handle.sync=async()=>{await sync();opened.push(name);};
+    }
+    return handle;
+  });
+  fs.writeFileSync(log,'first');
+  fs.writeFileSync(full,'whole');
+  for(const agent of ['Claude','Codex','Gemini']){
+    const writer=protectTranscript(agent,null);
+    writer.observe(task);
+    await writer.finish();
+    assert.deepEqual(opened.splice(0).sort(),(agent==='Gemini'?[log,full]:[log]).sort());
+  }
+  const writer=protectTranscript('Claude',task);
+  await waitFor(()=>opened.length);
+  fs.appendFileSync(log,' next');
+  await waitFor(()=>opened.length===2);
+  await writer.finish();
+  assert.equal(fs.readFileSync(log,'utf8'),'first next');
+  fs.unlinkSync(log);
+  fs.symlinkSync(full,log);
+  await protectTranscript('Claude',task).finish();
+  assert.equal(opened.length,2);
+  assert.equal(fs.readFileSync(full,'utf8'),'whole');
+});
+
+test('an unrelated process group reusing the old CLI PID after a reboot is not the CLI',async t=>{
+  const {boot}=await import('../src/recovery-storage.mjs');
+  if(!boot.id) return t.skip('boot identity unavailable');
+  const {journal,attempt,run,read,task}=sample(t);
+  const other=spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{detached:true,stdio:'ignore'});
+  t.after(()=>other.kill());
+  await once(other,'spawn');
+  attempt.finish(run);
+  journal.update(journal.read()[0].id,{pid:other.pid,boot:'previous',sent:1,start:1});
+  assert.equal(read().recovery.ready,true);
+  task.cli={status:'busy'};
+  assert.equal(read().recovery.reason,'busy');
+  delete task.cli;
+  journal.begin(run,'new',task,null,[]).finish(run);
+});
+
+test('quick new sessions discovered on the completion refresh still sync their file',async t=>{
+  const dir=temporary(t),journal=new Recovery(dir);
+  const open=fs.promises.open, synced=[];
+  t.mock.method(fs.promises,'open',async function(name,...args){
+    const handle=await open(name,...args);
+    if(name.endsWith('.jsonl')){
+      const sync=handle.sync.bind(handle);
+      handle.sync=async()=>{await sync();synced.push(name);};
+    }
+    return handle;
+  });
+  const tasks=[];
+  for(const agent of ['Codex','Claude','Gemini']){
+    const run={taskId:'new:'+agent,cwd:dir,agent,isNewTask:true,startedAt:Date.now(),status:'done'};
+    const attempt=journal.begin(run,'new',null,null,[]);
+    attempt.beforeSend(2147483646);
+    const file=path.join(dir,agent+'.jsonl');
+    attempt.bind(agent+':s');
+    fs.writeFileSync(file,'{}\n');
+    attempt.finish(run,true);
+    tasks.push({id:agent+':s',agent,[Symbol.for('clef.transcript')]:file});
+  }
+  journal.attach([],{taskMeta:{}});
+  journal.attach(tasks,{taskMeta:{}});
+  await waitFor(()=>synced.length>=3);
+  assert.equal(synced.length,3);
+});
+
+test('strict Codex verification cannot treat a broken lock directory as idle',async t=>{
+  const {codexThreadHolders}=await import('../src/adapters/codex.mjs');
+  const homeDir=temporary(t);
+  assert.deepEqual(await codexThreadHolders('s',{homeDir,strict:true}),[]);
+  fs.writeFileSync(path.join(homeDir,'thread-writer-locks'),'not a directory');
+  assert.equal(await codexThreadHolders('s',{homeDir,strict:true}),null);
+});
