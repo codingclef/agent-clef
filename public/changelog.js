@@ -3,6 +3,30 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.14.0',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'add',
+        ko: '답장의 표·목록·제목·코드를 기호 대신 서식대로 표시. 긴 요약은 더 높은 상자에 표시',
+        ja: '返信の表・リスト・見出し・コードを、記号ではなく書式どおりに表示。長い要約はより大きな枠で表示',
+        en: 'Tables, lists, headings and code in answers appear formatted, not as symbols. Long summaries get a taller box',
+      },
+      {
+        type: 'add',
+        ko: '에이전트가 답장에서 보여준 사진을 미리보기로 표시하고, 누르면 크게 보기. 이 컴퓨터의 PNG·JPG·WebP·GIF만 해당',
+        ja: 'エージェントが返信で示した画像をプレビュー表示し、クリックで拡大。対象はこのパソコンのPNG・JPG・WebP・GIFのみ',
+        en: 'Pictures an agent shows in an answer appear as previews. Click one to enlarge it. PNG, JPG, WebP and GIF files on your computer only',
+      },
+      {
+        type: 'add',
+        ko: 'Antigravity가 따로 쓴 문서를 ‘대화 크게 보기’에서 열어 보기. HTML 문서는 이름만 표시',
+        ja: 'Antigravityが別に作成した文書を、「会話を大きく表示」から閲覧。HTML文書は名前のみ表示',
+        en: 'Open the documents Antigravity writes beside its answers, from “Full Conversation”. HTML documents show their name only',
+      },
+    ],
+  },
+  {
     version: '0.13.1',
     date: '2026-12-29',
     changes: [
