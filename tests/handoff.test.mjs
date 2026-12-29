@@ -85,7 +85,7 @@ test('nothing is lost silently when headings, tags or gaps get in the way', () =
   // Unread and unshown messages are reported, also one hand-off later and in another language.
   for (const lang of ['ko', 'ja', 'en']) {
     const context = on([user('GOAL'), answer('a1')], '', { gap: true, lang });
-    assert.match(context, /기록이 너무 커서 앞부분이나 중간 일부를 읽지 못함/);
+    assert.match(context, /기록 일부를 읽지 못해 빠진 메시지가 있을 수 있음/);
     assert.ok(!context.includes('개 생략'));
   }
   assert.match(buildHandoff({ turns: [answer('EARLY'), user('GOAL')], agent: 'Claude', git }).context, /중간 메시지 1개 생략/);
@@ -149,6 +149,9 @@ test('the whole conversation is read, and of a huge file still the first instruc
   fs.writeFileSync(long, `${line('user', `${'x'.repeat(45000)}END`)}\n`);
   assert.equal(readClaudeConversation(long).turns[0].text.length, 20000);
   assert.ok(readClaudeConversation(long, { all: true }).turns[0].text.endsWith('END'));
+  // The request often stands below a pasted log, however long that is.
+  fs.writeFileSync(long, `${line('user', `${'x'.repeat(200000)}\nREQUEST`)}\n`);
+  assert.match(buildHandoff({ turns: readClaudeConversation(long, { all: true }).turns, agent: 'Claude', git }).context, /…\(생략\)…\n\s*x+\n\s*REQUEST/);
   const noise = line('user', [{ type: 'tool_result', tool_use_id: 'x', content: 'n'.repeat(1024 * 1024) }]);
   fs.writeFileSync(file, `${turns[0]}\n${`${noise}\n`.repeat(70)}${turns.slice(-4).join('\n')}\n`);
   const huge = readClaudeConversation(file, { all: true });
@@ -312,7 +315,7 @@ test('the server previews, refuses an outdated text, starts the new session and 
   assert.ok(onward.context.includes('Claude: finished'));
 });
 
-test('the server says that a part of a huge record was not read', async (t) => {
+test('the server says that a part of a record was not read', async (t) => {
   const { dir, call, until } = await startApp(t);
   const noise = line('user', [{ type: 'tool_result', tool_use_id: 'x', content: 'n'.repeat(1024 * 1024) }]);
   const file = path.join(dir, '.claude/projects/p/huge.jsonl');
@@ -320,7 +323,14 @@ test('the server says that a part of a huge record was not read', async (t) => {
   fs.utimesSync(file, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
   await until((x) => x.id === 'claude:huge');
   const { data } = await call(`/api/tasks/${encodeURIComponent('claude:huge')}/handoff`);
-  assert.match(data.context || JSON.stringify(data), /^\[처음 지시\]\nGOAL\n\n\[중간 사용자 메시지\]\n\(기록이 너무 커서[^\n]*\n\n\[최근 대화\]\n사용자: LAST/);
+  assert.match(data.context || JSON.stringify(data), /^\[처음 지시\]\nGOAL\n\n\[중간 사용자 메시지\]\n\(기록 일부를 읽지 못해[^\n]*\n\n\[최근 대화\]\n사용자: LAST/);
+  // A message in a format that is not understood is as missing as one that was never reached.
+  const odd = path.join(dir, '.claude/projects/p/odd.jsonl');
+  fs.writeFileSync(odd, `${line('user', 'GOAL')}\n${line('assistant', [{ type: 'text', text: 'a' }])}\n${line('user', { renamed: 'DECISION' })}\n${line('assistant', [{ type: 'text', text: 'b' }])}\n`);
+  fs.utimesSync(odd, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
+  await until((x) => x.id === 'claude:odd');
+  const partial = (await call(`/api/tasks/${encodeURIComponent('claude:odd')}/handoff`)).data;
+  assert.match(partial.context || JSON.stringify(partial), /기록 일부를 읽지 못해/);
 });
 
 const ID = 'claude:a';

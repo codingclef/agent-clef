@@ -166,8 +166,6 @@ export function isFormatSuspect(check, records) {
 
 const CONVERSATION_TURNS = 50;
 const TURN_CHARS = 20000;
-// Of a conversation read as a whole. One message can then be the full text of another hand-off.
-export const WHOLE_TURN_CHARS = 60000;
 
 /** One message in full, with its line breaks. Null when nothing is left to show. */
 export function fullTurn(role, raw, ts, max = TURN_CHARS) {
@@ -199,7 +197,7 @@ function firstPrompt(filePath, messages) {
  * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
  * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
  * `partial` means that a message among the returned ones was recorded in such a format.
- * With `all`, every message is returned, and of a file too large for that at least the first prompt.
+ * With `all`, every message is returned uncut, and of a file too large for that at least the first prompt.
  * `gap` says that what stands between that one and the rest was not read.
  */
 export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, copies = 1, all = false }) {
@@ -222,7 +220,7 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
     for (const { role, text } of safely(obj)) {
       const key = `${role}:${stripClefTags(text).replace(/\s+/g, '')}`;
       if (copies > 1 && key === last) continue;
-      const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at), all ? WHOLE_TURN_CHARS : undefined);
+      const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at), all ? Infinity : undefined);
       if (!turn) continue;
       last = key;
       turns.push(turn);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn, WHOLE_TURN_CHARS } from './utils.mjs';
+import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn } from './utils.mjs';
 import { CODEX_HOME, codexRollouts, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
 import { CLAUDE_HOME, collectJsonlFiles, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
@@ -182,7 +182,7 @@ export function readConversation(task, options) {
   if (read.failed || read.turns.length) return read;
   // A session that has just started, or a scheduled one no longer listed, is known only by its run.
   const run = task.liveRun;
-  const max = options?.all ? WHOLE_TURN_CHARS : undefined;
+  const max = options?.all ? Infinity : undefined;
   const turns = run ? [fullTurn('user', run.prompt, run.startedAt, max), fullTurn('assistant', run.lastMessage, run.endedAt, max)] : [];
   return { turns: turns.filter(Boolean), failed: null };
 }

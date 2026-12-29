@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.12.0',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'add',
+        ko: '하던 작업을 다른 에이전트에게 넘기기. 보낼 내용을 미리 보고 같은 폴더에서 새 세션으로 이어감',
+        ja: '作業中のタスクを別のエージェントに引き継ぎ。送信内容を事前に確認し、同じフォルダの新しいセッションで続行',
+        en: 'Hand a task off to another agent. Preview what is sent, and carry on in a new session in the same folder',
+      },
+      {
+        type: 'add',
+        ko: '넘긴 세션과 넘겨받은 세션을 서로 연결. 한쪽이 작업 중이면 다른 쪽에 지시하기 전에 확인',
+        ja: '引き継ぎ元と引き継ぎ先のセッションを相互にリンク。片方の作業中は、もう片方に指示する前に確認',
+        en: 'Both sessions of a hand-off link to each other. While one works, you are asked before prompting the other',
+      },
+    ],
+  },
+  {
     version: '0.11.0',
     date: '2026-12-29',
     changes: [
