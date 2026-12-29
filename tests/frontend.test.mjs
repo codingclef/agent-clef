@@ -1244,6 +1244,29 @@ test('the conversation window shows full text safely and only changes on refresh
   assert.equal(page.document.activeElement.id, 'btn-open-conversation');
 });
 
+test('answers are formatted in the conversation and the summary, and what the user wrote is not', async (t) => {
+  const id = 'codex:a';
+  const text = '**굵게**\n\n| a | b |\n|---|---|\n| 1 | 2 |';
+  const shown = (over) => snap([talk(id, { fullSummary: text, recentTurns: [turn('assistant', 'short', { tables: 1 })], ...over })]);
+  const page = await openPage(t, { snapshot: shown(),
+    routes: { [`GET ${url(id, '/conversation')}`]: { turns: [turn('user', text), turn('assistant', text)] } } });
+  await page.click(card(id));
+  assert.equal(page.$$('#drawer-summary td').length, 2);
+  assert.equal(page.text('#drawer-summary strong'), '굵게');
+  assert.match(page.text('#drawer-timeline .turn-chip'), /1/);
+  const cell = page.$('#drawer-summary td');
+  await page.push(shown({ updatedAt: Date.now() }));
+  assert.equal(page.$('#drawer-summary td'), cell, 'an update with the same answer leaves the text alone');
+  await page.push(shown({ fullSummary: '다음', recentTurns: [turn('assistant', 'short')] }));
+  assert.equal(page.text('#drawer-summary'), '다음');
+  assert.equal(page.$$('#drawer-timeline .turn-chip').length, 0);
+
+  await page.click('#btn-open-conversation');
+  const [asked, answered] = page.$$('#conversation-list .conversation-text');
+  assert.equal(asked.textContent, text);
+  assert.equal(answered.querySelectorAll('td').length, 2);
+});
+
 test('loading, no messages and a failed read are told apart, and a failure can be retried', async (t) => {
   const id = 'claude:a';
   const route = `GET ${url(id, '/conversation')}`;

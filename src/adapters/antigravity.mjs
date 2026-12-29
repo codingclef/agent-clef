@@ -17,6 +17,7 @@ import {
   readFullTurns,
   truncate,
   truncatePreserveLines,
+  previewTurn,
   stripMarkdown,
   analyzeAssistantMessage,
   pickRunningDetail,
@@ -526,7 +527,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
               fullSummary = truncatePreserveLines(txt, 2000);
               recentTurns.push({
                 role: 'assistant',
-                text: truncate(plainModel, 280),
+                ...previewTurn(txt, 280),
                 time: ts ? formatLogTime(ts) : '',
               });
             }

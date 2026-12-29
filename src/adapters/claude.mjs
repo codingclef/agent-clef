@@ -15,6 +15,7 @@ import {
   readFullTurns,
   truncate,
   truncatePreserveLines,
+  previewTurn,
   stripMarkdown,
   analyzeAssistantMessage,
   askedQuestions,
@@ -382,7 +383,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
                 fullSummary = truncatePreserveLines(block.text, block.isPlan ? 65536 : 2000);
                 recentTurns.push({
                   role: 'assistant',
-                  text: truncate(plainModel, 280),
+                  ...previewTurn(block.text, 280),
                   time: ts ? formatLogTime(ts) : '',
                 });
               }
@@ -400,7 +401,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
             fullSummary = truncatePreserveLines(rawText, 2000);
             recentTurns.push({
               role: 'assistant',
-              text: truncate(plainModel, 280),
+              ...previewTurn(rawText, 280),
               time: ts ? formatLogTime(ts) : '',
             });
           }

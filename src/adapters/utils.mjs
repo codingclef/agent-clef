@@ -513,8 +513,8 @@ export function truncatePreserveLines(str, maxLen = 2000) {
 export function stripMarkdown(str) {
   return decodeBasicEntities(stripClefTags(str))
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^[\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^[\]]+)\]\([^)]+\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
@@ -529,6 +529,25 @@ export function stripMarkdown(str) {
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * A message of the short list on the task: { text, tables }. There is no room for a table, whose cells
+ * would take the place of the words around it, so tables are only counted.
+ */
+export function previewTurn(raw, maxLen) {
+  const lines = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?```/g, ' ').split('\n');
+  const kept = [];
+  let tables = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const rule = (lines[i + 1] || '').trim();
+    if (lines[i].includes('|') && rule.includes('|') && rule.replace(/^\||\|$/g, '').split('|').every((mark) => /^:?-+:?$/.test(mark.trim()))) {
+      tables++;
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++);
+      i--;
+    } else kept.push(lines[i]);
+  }
+  return { text: truncate(stripMarkdown(kept.join('\n')), maxLen), ...(tables && { tables }) };
 }
 
 export function extractPrLinks(text) {
