@@ -111,17 +111,18 @@ export async function cachedByDb(dbPath, args, query) {
  * One tool result can exceed any fixed window, and dozens of bookkeeping records can follow it.
  * With `isBoundary`, reading also continues until a record that starts or ends a turn is found.
  * `capped` means the byte limit was reached before any relevant record appeared, and `failed`
- * holds the error code when the file could not be read.
+ * holds the error code when the file could not be read. `broken` counts lines that are no JSON, but
+ * not a last one without its end, which may still be being written.
  */
 export function readTailRecords(filePath, { relevant, isPrompt = () => true, isBoundary, want = 30,
-  promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
-  const empty = { records: [], lines: 0, found: 0, complete: true, capped: false, failed: null };
+  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
+  const empty = { records: [], lines: 0, broken: 0, found: 0, complete: true, capped: false, failed: null };
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
     const { size } = fs.fstatSync(fd);
     let result = empty;
-    for (let bytes = 65536; size > 0; bytes *= 2) {
+    for (let bytes = firstBytes; size > 0; bytes *= 2) {
       const length = Math.min(size, bytes);
       const buf = Buffer.alloc(length);
       fs.readSync(fd, buf, 0, length, size - length);
@@ -131,19 +132,21 @@ export function readTailRecords(filePath, { relevant, isPrompt = () => true, isB
       const lines = !complete && start === 0 ? [] :
         buf.toString('utf8', start).split(/\r?\n/).filter((l) => l.trim());
       const records = [];
-      for (const line of lines) {
+      const unfinished = length > 0 && buf[length - 1] !== 10 ? lines.length - 1 : -1;
+      let broken = 0;
+      lines.forEach((line, i) => {
         try {
           const obj = JSON.parse(line);
           if (obj && typeof obj === 'object') records.push(obj);
         } catch {
-          // The last line may still be being written.
+          if (i !== unfinished) broken++;
         }
-      }
+      });
       const hits = records.filter(relevant);
       // A few huge lines are ordinary tool output, so look further before calling the format unknown.
       const limit = hits.length === 0 && records.length < 20 ? hardMaxBytes : maxBytes;
       const capped = !complete && length >= limit;
-      result = { records, lines: lines.length, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
+      result = { records, lines: lines.length, broken, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
       if (complete || capped) break;
       if (isBoundary && !hits.some(isBoundary)) continue;
       if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
@@ -168,14 +171,27 @@ const CONVERSATION_TURNS = 50;
 const TURN_CHARS = 20000;
 
 /** One message in full, with its line breaks. Null when nothing is left to show. */
-export function fullTurn(role, raw, ts) {
+export function fullTurn(role, raw, ts, max = TURN_CHARS) {
   const text = stripClefTags(raw).replace(/\r\n?/g, '\n');
   if (!text) return null;
   const time = ts ? formatLogTime(ts) : '';
-  if (text.length <= TURN_CHARS) return { role, text, time };
+  if (text.length <= max) return { role, text, time };
   // Do not cut a character in half.
-  const end = /[\uD800-\uDBFF]/.test(text[TURN_CHARS - 1]) ? TURN_CHARS - 1 : TURN_CHARS;
+  const end = /[\uD800-\uDBFF]/.test(text[max - 1]) ? max - 1 : max;
   return { role, text: text.slice(0, end), time, truncated: true };
+}
+
+// The record with the first prompt, from the start of a transcript that is not read as a whole.
+function firstPrompt(filePath, messages) {
+  for (const line of readHeadLines(filePath, 4 * 1024 * 1024, Infinity)) {
+    try {
+      const obj = JSON.parse(line);
+      if (messages(obj).some(({ role }) => role === 'user')) return [obj];
+    } catch {
+      // The last line may be cut.
+    }
+  }
+  return [];
 }
 
 /**
@@ -184,27 +200,42 @@ export function fullTurn(role, raw, ts) {
  * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
  * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
  * `partial` means that a message among the returned ones was recorded in such a format.
+ * With `all`, every message is returned uncut, and of a file too large for that at least the first prompt.
+ * `gap` then says that what stands between that one and the rest was not read, and `missed` counts the
+ * messages that were found but not understood. The adapter's `missed(records)` finds those that `isBroken`
+ * does not know; the shorter view is left as it is.
  */
-export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, copies = 1 }) {
+export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, missed = () => 0, copies = 1, all = false }) {
   const safely = (obj) => { try { return messages(obj); } catch { return []; } };
   const tail = readTailRecords(filePath, {
-    relevant: (obj) => safely(obj).length > 0, want: CONVERSATION_TURNS * copies,
-    maxBytes: 32 * 1024 * 1024, hardMaxBytes: 64 * 1024 * 1024,
+    relevant: (obj) => safely(obj).length > 0, want: all ? Infinity : CONVERSATION_TURNS * copies,
+    maxBytes: 32 * 1024 * 1024, hardMaxBytes: 64 * 1024 * 1024, ...(all && { firstBytes: 32 * 1024 * 1024 }),
   });
   if (tail.failed) return { turns: [], failed: tail.failed };
   const turns = [];
   let last = '';
   let gapAt = -1;
-  for (const obj of tail.records) {
+  let start = all && !tail.complete ? firstPrompt(filePath, safely) : [];
+  // The part that was read may reach back to the first prompt.
+  const reached = start.length > 0 && tail.records.find((obj) => safely(obj).some(({ role }) => role === 'user'));
+  if (reached && JSON.stringify(reached) === JSON.stringify(start[0])) start = [];
+  const gap = all && !tail.complete && (start.length > 0 || !reached);
+  for (const obj of [...start, ...tail.records]) {
     if (isBroken(obj)) gapAt = turns.length;
     for (const { role, text } of safely(obj)) {
       const key = `${role}:${stripClefTags(text).replace(/\s+/g, '')}`;
       if (copies > 1 && key === last) continue;
-      const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at));
+      const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at), all ? Infinity : undefined);
       if (!turn) continue;
       last = key;
       turns.push(turn);
     }
+  }
+  if (all) {
+    let count = tail.broken;
+    try { count += tail.records.filter(isBroken).length + missed(tail.records); } catch { count++; }
+    const unknown = tail.complete && tail.lines >= 10 && !tail.records.some(isKnown);
+    return { turns, failed: turns.length === 0 && (tail.capped || count > 0 || unknown) ? 'format' : null, gap, missed: count };
   }
   const unreadable = turns.length === 0 &&
     (tail.capped || tail.records.some(isBroken) || (tail.complete && tail.lines >= 10 && !tail.records.some(isKnown)));

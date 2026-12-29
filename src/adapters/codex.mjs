@@ -540,9 +540,52 @@ function readVersion(rolloutPath) {
   return '';
 }
 
-export function readCodexConversation(rolloutPath) {
+// Which message a record holds, and whether its text can be found. Null for any other record.
+function codexCopy(obj) {
+  const p = obj.payload;
+  if (obj.type === 'response_item' && p?.type === 'message' && p.role === 'assistant') {
+    return { role: 'assistant', kind: 'response', known: isKnownContent(p.content) };
+  }
+  if (obj.type !== 'event_msg' || !p) return null;
+  const item = p.type === 'item_completed' ? p.item : null;
+  if (p.type === 'user_message' || p.type === 'agent_message') {
+    return { role: p.type === 'user_message' ? 'user' : 'assistant', kind: 'event',
+      known: typeof p.message === 'string' || Boolean(p.images?.length || p.local_images?.length) };
+  }
+  if (item?.type !== 'UserMessage' && item?.type !== 'AgentMessage') return null;
+  return { role: item.type === 'UserMessage' ? 'user' : 'assistant', kind: 'item', known: isKnownContent(item.content) };
+}
+
+// Only an attachment may come without text.
+const isKnownContent = (content) => Array.isArray(content) && (content.length === 0 ||
+  content.some((part) => typeof part?.text === 'string') || content.every((part) => /image|file|audio/i.test(part?.type || '')));
+
+/** Messages none of whose copies can be read. Copies stand together, each recorded in its own way. */
+function codexMissed(records) {
+  let count = 0;
+  let copies = new Map(); // kind of record -> whether that copy of the current message can be read
+  let role = '';
+  const next = () => {
+    if (copies.size && ![...copies.values()].some(Boolean)) count++;
+    copies = new Map();
+  };
+  for (const obj of records) {
+    const copy = codexCopy(obj);
+    if (!copy) {
+      if (isTurnBoundary(obj) || (obj.type === 'response_item' && obj.payload && isCall(obj.payload))) next();
+      continue;
+    }
+    if (copy.role !== role || copies.has(copy.kind)) next();
+    role = copy.role;
+    copies.set(copy.kind, copy.known);
+  }
+  next();
+  return count;
+}
+
+export function readCodexConversation(rolloutPath, { all } = {}) {
   // The same message can be recorded as an event, as an item and as a response.
-  return readFullTurns(rolloutPath, { messages: codexMessages, isKnown: isCodexTurn, copies: 3 });
+  return readFullTurns(rolloutPath, { all, messages: codexMessages, isKnown: isCodexTurn, missed: codexMissed, copies: 3 });
 }
 
 const ASK_AFTER_MS = 15 * 1000;

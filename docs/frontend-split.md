@@ -69,6 +69,7 @@
 | `public/app/drawer.js` | 상세 창, 승인, Git, 권한 선택, 후속 지시, 상세 창 이벤트 | state, common, controls, request | 885줄 |
 | `public/app/board.js` | 상단 수치, 카드, 하위 세션 목록, 보드 보기, 확인·대기 | state, common, request, drawer | 602줄 |
 | `public/app/dialogs.js` | 새 작업 창, Epic 창, 대화 창, 변경 내역 창과 그 이벤트 | state, common, controls, board, drawer | 382줄 |
+| `public/app/handoff.js` | 다른 에이전트에게 넘기는 창: 미리보기, 바뀐 대화 안내, 새 세션 시작 | state, common, controls, dialogs | 207줄 |
 | `public/schedule-ui.js` | 예약 봇 창. 위치와 이름을 유지한다 | state, common, controls, drawer, schedule-clock | 371줄 |
 | `public/app.js` | 시작점. 상단 이벤트, 언어·테마, 첫 조회, SSE | 위 전부 | 226줄 |
 
