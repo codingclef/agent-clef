@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.13.1',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'improve',
+        ko: '작업 폴더가 없어진 세션은 전송하기 전에 이유와 경로를 안내. 입력한 내용은 새 Task로 옮겨 시작 가능',
+        ja: '作業フォルダがなくなったセッションでは、送信前に理由とパスを案内。入力した内容は新しいタスクに引き継いで開始可能',
+        en: 'A session whose working folder is gone says so, with its path, before you send. Your text can move to a new task',
+      },
+    ],
+  },
+  {
     version: '0.13.0',
     date: '2026-12-29',
     changes: [

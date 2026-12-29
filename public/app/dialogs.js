@@ -2,7 +2,7 @@ import { applySnapshot, EPIC_COLORS, state } from './state.js';
 import { api, escapeHtml, showToast, t, trySave } from './common.js';
 import {
   bindImageInputHandlers, handleModelChange, populateAgentModelControls, readModelControlValue,
-  renderImageChips, renderModelNote,
+  renderImageChips, renderModelNote, uploadsDone,
 } from './controls.js';
 import { openDrawer } from './drawer.js';
 import { renderBoard } from './board.js';
@@ -140,13 +140,23 @@ export function renderAgyAvailability() {
   agyBtn.parentElement.style.gridTemplateColumns = cli ? '' : 'repeat(2, minmax(0, 1fr))';
 }
 
-function openNewTaskModal() {
+// While the window is open for a session that cannot go on: its permission, and the agent an ordinary new task had.
+let carried = null;
+
+// Choosing an agent resets the permission. What the session was limited to stays.
+function applyCarriedPermission() {
+  if (carried && state.newTaskAgent !== 'Antigravity') document.getElementById('new-task-permission').value = carried.permission;
+}
+
+/** `from` is a session that cannot go on: { agent, prompt, images, permission }. The user then picks the folder, none is assumed. */
+function openNewTaskModal(from = null) {
   const repoSelect = document.getElementById('new-task-repo-select');
   const customInput = document.getElementById('new-task-cwd-custom');
   const customRow = document.getElementById('new-task-cwd-row');
   const repos = state.knownRepos || [];
 
   repoSelect.innerHTML = [
+    ...(from && repos.length ? [`<option value="">${t('opt_choose_cwd')}</option>`] : []),
     ...repos.map(
       (r) => `<option value="${escapeHtml(r.cwd)}">${escapeHtml(r.repo)} (${escapeHtml(r.branch)}) — ${escapeHtml(r.cwd)}</option>`
     ),
@@ -157,7 +167,7 @@ function openNewTaskModal() {
     repoSelect.value = '__custom__';
     customRow.classList.remove('hidden');
   } else {
-    repoSelect.value = repos[0].cwd;
+    repoSelect.value = from ? '' : repos[0].cwd;
     customRow.classList.add('hidden');
   }
   customInput.value = '';
@@ -172,8 +182,12 @@ function openNewTaskModal() {
   document.getElementById('new-task-branch-row').classList.add('hidden');
   document.getElementById('new-task-branch').value = '';
   document.getElementById('new-task-title').value = '';
-  document.getElementById('new-task-prompt').value = '';
-  state.newTaskImages = [];
+  document.getElementById('new-task-prompt').value = from?.prompt || '';
+  state.newTaskImages = [...(from?.images || [])];
+  if (from) {
+    carried = { permission: from.permission, plainAgent: state.newTaskAgent };
+    state.newTaskAgent = from.agent;
+  }
   renderImageChips('newTaskImages', 'new-task-image-list');
 
   document.querySelectorAll('[data-new-agent]').forEach((btn) => {
@@ -187,6 +201,7 @@ function openNewTaskModal() {
     compact: false,
     preserveValue: false,
   });
+  applyCarriedPermission();
 
   document.getElementById('new-task-backdrop').classList.remove('hidden');
   document.getElementById('new-task-modal').classList.remove('hidden');
@@ -196,6 +211,26 @@ function openNewTaskModal() {
 function closeNewTaskModal() {
   document.getElementById('new-task-backdrop').classList.add('hidden');
   document.getElementById('new-task-modal').classList.add('hidden');
+  if (!carried) return;
+  state.newTaskAgent = carried.plainAgent;
+  carried = null;
+  document.getElementById('btn-missing-new-task').focus();
+}
+
+/** Goes on with what was typed for a session whose folder is gone. It stays there too, so cancelling loses nothing. */
+async function continueAsNewTask() {
+  const id = state.selectedTaskId;
+  await uploadsDone('drawerImages');
+  const task = state.tasks.find((item) => item.id === id);
+  // Meanwhile the user may have moved on. Pressed twice, the open window keeps what was changed in it.
+  if (!task || state.selectedTaskId !== id || !document.getElementById('new-task-modal').classList.contains('hidden')) return;
+  openNewTaskModal({
+    agent: task.source === 'agy' ? 'Antigravity' : task.agent,
+    prompt: document.getElementById('drawer-prompt-input').value,
+    images: state.drawerImages,
+    // Only a narrower permission carries over by itself, as in follow-ups.
+    permission: document.getElementById('drawer-permission-mode').value === 'readonly' ? 'readonly' : 'default',
+  });
 }
 
 let pickedFolder = null; // the last one Finder gave
@@ -295,7 +330,8 @@ export async function openStartedTask(run, agent, { show = true } = {}) {
 
 // Connects the controls of the windows. app.js calls it once.
 export function initDialogs() {
-  document.getElementById('btn-new-task').addEventListener('click', openNewTaskModal);
+  document.getElementById('btn-new-task').addEventListener('click', () => openNewTaskModal());
+  document.getElementById('btn-missing-new-task').addEventListener('click', continueAsNewTask);
   document.getElementById('btn-close-new-task').addEventListener('click', closeNewTaskModal);
   document.getElementById('btn-cancel-new-task').addEventListener('click', closeNewTaskModal);
   document.getElementById('new-task-backdrop').addEventListener('click', closeNewTaskModal);
@@ -314,6 +350,7 @@ export function initDialogs() {
         compact: false,
         preserveValue: false,
       });
+      applyCarriedPermission();
     });
   });
 

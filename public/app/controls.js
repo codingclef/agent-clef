@@ -291,7 +291,24 @@ export function renderImageChips(listKey, containerId) {
   });
 }
 
+const uploading = new WeakMap(); // image list -> its uploads under way
+
+/** Resolves once the images attached to this list so far are uploaded, or have failed. */
+export const uploadsDone = (listKey) => Promise.all(uploading.get(state[listKey]) || []);
+
 async function attachImageFiles(files, listKey, containerId) {
+  const list = state[listKey];
+  if (!uploading.has(list)) uploading.set(list, new Set());
+  const upload = uploadImages(files, listKey, containerId);
+  uploading.get(list).add(upload);
+  try {
+    await upload;
+  } finally {
+    uploading.get(list).delete(upload);
+  }
+}
+
+async function uploadImages(files, listKey, containerId) {
   if (listKey === 'newTaskImages' ? state.newTaskAgent === 'Antigravity' :
     state.tasks.find(task => task.id === state.selectedTaskId)?.source === 'agy') {
     showToast(t('agy_image'));

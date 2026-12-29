@@ -34,6 +34,7 @@ import {
   getTaskGitSummary,
   isAllowedLocalRequest,
   isManagedWorktree,
+  missingFolder,
   pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
@@ -312,6 +313,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
     task.startedHere = own;
     task.interactive = own && residentAvailable(task.agent);
+    task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
@@ -717,6 +719,8 @@ const server = http.createServer(async (req, res) => {
       );
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      // Asked whenever the details open. While idle the next collection may be half a minute away.
+      if (missingFolder(task.cwd) !== task.missingCwd) refreshState({ notifyTransitions: false }).catch(() => {});
       const git = await getTaskGitSummary(task.cwd);
       return sendJson(res, 200, git);
     }
