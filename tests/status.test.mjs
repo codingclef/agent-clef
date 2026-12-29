@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { fetchClaudeTasks, extractClaudeUsage } from '../src/adapters/claude.mjs';
+import { fetchClaudeTasks, extractClaudeUsage, readClaudeConversation } from '../src/adapters/claude.mjs';
 import { parseClaudeAgents } from '../src/adapters/claude-status.mjs';
 import { fetchCodexTasks } from '../src/adapters/codex.mjs';
 import { readScript } from '../src/adapters/codex-approvals.mjs';
@@ -146,6 +146,48 @@ test('new bookkeeping kinds and empty sessions raise no warning', async (t) => {
   assert.deepEqual([res.state, task.actionType], ['ok', 'review']);
   const cleared = await claude(t, [user('<command-name>/clear</command-name>'), ...extra]);
   assert.deepEqual([cleared.res.state, cleared.res.tasks.length], ['ok', 0]);
+});
+
+// The shapes that Claude Code 2.1.358 writes.
+const sentCommand = (name, args) => user(`<command-message>${name}</command-message>\n<command-name>/${name}</command-name>` +
+  (args ? `\n<command-args>${args}</command-args>` : ''));
+const expanded = (text) => user([{ type: 'text', text }], { isMeta: true, turnCompanion: true });
+const localCommand = (name, args = '') => [
+  user('<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>', { isMeta: true }),
+  user(`<command-name>/${name}</command-name>\n            <command-message>${name}</command-message>\n            <command-args>${args}</command-args>`)];
+
+test('a command that was sent to the model shows as it was typed', async (t) => {
+  const { task } = await claude(t, [sentCommand('fix-it', 'first\nask'), expanded('BODY')]);
+  assert.deepEqual([task.status, task.title, task.lastUserPrompt], ['running', '/fix-it first ask', '/fix-it first ask']);
+  assert.deepEqual(task.recentTurns.map((x) => [x.role, x.text]), [['user', '/fix-it first ask']]);
+  assert.doesNotMatch(task.logs.join(), /command-/);
+
+  const file = path.join(tempDir(t), 'c.jsonl');
+  const shown = (records, all) => {
+    write(file, records);
+    const { turns, missed } = readClaudeConversation(file, { all });
+    return [turns.filter((x) => x.role === 'user').map((x) => x.text), missed];
+  };
+  const args = 'see <b>this</b> </command-args> and\n<command-name>/x</command-name>';
+  const odd = '<command-message>a</command-message>\n<command-name>/a</command-name>\n<new-tag>DEC</new-tag>';
+  const records = [sentCommand('fix-it', 'first\nask'), expanded('BODY'), reply('ok'), sentCommand('plug:in'), expanded('BODY'),
+    reply('ok'), sentCommand('fix-it', args), user(odd), user('why does <command-message>a</command-message> show?')];
+  const texts = ['/fix-it first\nask', '/plug:in', `/fix-it ${args}`, odd, 'why does <command-message>a</command-message> show?'];
+  assert.deepEqual(shown(records, true), [texts, 0]);
+  assert.deepEqual(shown(records)[0], texts);
+});
+
+test('a command that the CLI ran by itself is no prompt and leaves the state alone', async (t) => {
+  const stdout = '<local-command-stdout>done</local-command-stdout>';
+  for (const output of [user(stdout), { type: 'system', subtype: 'local_command', uuid: 's', content: stdout }]) {
+    for (const command of [localCommand('model', 'sonnet'), localCommand('compact', 'keep the plan'), localCommand('clear'), localCommand('not-known-yet', 'words')]) {
+      const { task } = await claude(t, [user('시작'), reply('끝났습니다'), ...command, output]);
+      assert.deepEqual([task.status, task.actionType, task.title, task.lastUserPrompt], ['attention', 'review', '시작', '시작']);
+      assert.deepEqual(task.recentTurns.map((x) => x.text), ['시작', '끝났습니다']);
+      const { turns, missed } = readClaudeConversation(task[Symbol.for('clef.transcript')], { all: true });
+      assert.deepEqual([turns.map((x) => x.text), missed], [['시작', '끝났습니다'], 0]);
+    }
+  }
 });
 
 // ---------- Tokens ----------

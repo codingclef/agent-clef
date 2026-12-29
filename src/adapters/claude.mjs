@@ -106,9 +106,19 @@ function looksChanged(records) {
     Boolean(stop && (!CLAUDE_STOPS.has(stop) || (kinds.has('unknown') && !kinds.has(expected))));
 }
 
+// A skill or a custom command is sent to the model. The CLI writes it with <command-message> first,
+// which tells it from a command that the CLI ran by itself: that one has <command-name> first.
+const SENT_COMMAND = /^<command-message>[^<]*<\/command-message>\s*<command-name>\s*(\/[^<]+?)\s*<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/;
+
+// Show it as it was typed. In any other shape the text stays as it is, so that nothing gets lost.
+function asTyped(text) {
+  const [, name, args = ''] = text.match(SENT_COMMAND) || [];
+  return name ? `${name} ${args.trim()}`.trim() : text;
+}
+
 function promptText(content) {
   const parts = Array.isArray(content) ? content : [content];
-  return parts.map(part => instruction(extractTextContent([part]))).filter(Boolean).join('\n');
+  return parts.map(part => asTyped(instruction(extractTextContent([part])))).filter(Boolean).join('\n');
 }
 
 // A record without a human prompt still starts a turn when an event resumed the session, or when
@@ -120,6 +130,7 @@ function startsTurn(obj, content) {
   return texts.some(resumesTurn) || (texts.length > 0 && !obj.isMeta && Boolean(obj.promptSource));
 }
 
+// Text that starts with <command-name> is a command of the CLI itself, such as /model or /compact.
 function isUserPrompt(obj) {
   if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
   const text = promptText(obj.message?.content ?? obj.content);
