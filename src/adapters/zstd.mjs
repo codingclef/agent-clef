@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
-import { tailRecords } from './utils.mjs';
+import { headLines, tailRecords } from './utils.mjs';
 
 const MAX_UNPACKED = 2 * 1024 * 1024 * 1024;
 
@@ -20,13 +20,14 @@ function statedSize(header) {
 }
 
 /**
- * Unpack a .zst transcript and return `read(options)`, which finds records at its end like
- * readTailRecords. Unpacking goes from the start to the end outside of the main thread. Only the
- * last `keep` bytes stay in memory, and nothing is written to disk.
+ * Unpack a .zst transcript to read its ends like those of a plain file (see fileEnds). Unpacking goes
+ * from the start to the end outside of the main thread. Only the first `head` and the last `tail`
+ * bytes stay in memory, and nothing is written to disk.
  */
-export async function unpackTail(filePath, keep, maxBytes = MAX_UNPACKED) {
+export async function unpackEnds(filePath, { head, tail, maxBytes = MAX_UNPACKED }) {
   // Node.js has it since 22.15 and 23.8.
   if (!zlib.createZstdDecompress) throw failure('zstd: Node.js 22.15+');
+  const first = [];
   const chunks = [];
   let kept = 0;
   let size = 0;
@@ -39,11 +40,12 @@ export async function unpackTail(filePath, keep, maxBytes = MAX_UNPACKED) {
       }
     }, zlib.createZstdDecompress({ chunkSize: 256 * 1024 }), async (unpacked) => {
       for await (const chunk of unpacked) {
+        if (size < head) first.push(Buffer.from(chunk.subarray(0, head - size)));
         size += chunk.length;
         if (size > maxBytes) throw failure('EFBIG');
         chunks.push(chunk);
         kept += chunk.length;
-        while (kept - chunks[0].length >= keep) kept -= chunks.shift().length;
+        while (kept - chunks[0].length >= tail) kept -= chunks.shift().length;
       }
     });
   } catch (err) {
@@ -51,8 +53,12 @@ export async function unpackTail(filePath, keep, maxBytes = MAX_UNPACKED) {
   }
   // Node.js 22 takes a file that was cut off for a complete one.
   if (!header.length || size < statedSize(header)) throw failure('Z_BUF_ERROR');
-  const tail = Buffer.concat(chunks);
-  return (options) => tailRecords(size, (length) => tail.subarray(tail.length - length), options);
+  const start = Buffer.concat(first);
+  const end = Buffer.concat(chunks);
+  return {
+    head: (maxBytes, maxLines) => headLines(start.subarray(0, maxBytes), maxLines),
+    tail: (options) => tailRecords(size, (length) => end.subarray(end.length - length), options),
+  };
 }
 
 /** Will reading the file again fail in the same way, as long as neither it nor Node.js changes? */

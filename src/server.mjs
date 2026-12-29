@@ -14,8 +14,8 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
-import { DAY_MS } from './adapters/utils.mjs';
+import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
+import { DAY_MS, truncate } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
@@ -39,6 +39,7 @@ import {
 } from './system.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { modelCatalog } from './models.mjs';
+import { agentName, attachHandoffs, buildHandoff, conversationDigest, HANDOFF_PROMPT_CHARS, isBusy } from './handoff.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -190,8 +191,13 @@ const scheduler = new Scheduler({
 });
 // If the metadata store is damaged, even apparently external sessions may be scheduled.
 const publicSnapshot = snap => ({
-  ...snap, schedules:true, tasks:snap.tasks.map(task => publicTask(task, snap.settings?.readOnly)),
+  ...snap, schedules:true, tasks:snap.tasks.map(task => shortPrompt(publicTask(task, snap.settings?.readOnly))),
 });
+// Every update repeats the prompt of a run, and one that hands over a conversation is long.
+function shortPrompt(task) {
+  if (!(task.liveRun?.prompt?.length > 2000)) return task;
+  return { ...task, liveRun: { ...task.liveRun, prompt: truncate(task.liveRun.prompt, 2000) } };
+}
 let refreshNumber = 0;
 let lastApplied = 0;
 function dashboardStore() {
@@ -294,6 +300,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   });
   const tasks = [...pendingNew, ...mergedCollected];
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
+  attachHandoffs(tasks, store);
   // After the schedules: they add cards and live runs that decide what counts as a result.
   markResults(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
@@ -346,6 +353,78 @@ async function refreshState({ notifyTransitions = false } = {}) {
 
   broadcastSse(latestSnapshot);
   return latestSnapshot;
+}
+
+// Starts a new session and keeps its card up to date.
+async function launchNewTask(options, { agy, handoffFrom }) {
+  const run = await startNewTask(options, {
+    agy,
+    handoffFrom,
+    onSessionBound: (realTaskId, record) => {
+      const patch = {};
+      if (record.customTitle) patch.customTitle = record.customTitle;
+      if (record.epicId) patch.epicId = record.epicId;
+      if (record.handoffFrom) patch.handoffFrom = record.handoffFrom;
+      if (record.agy) {
+        patch.agy = {cwd:record.cwd, repo:record.repo, branch:record.branch,
+          createdAt:record.startedAt, time:record.startedAt, state:'running', handed:false};
+      }
+      bindLocalTask(realTaskId, patch);
+      prevStatuses.set(realTaskId, 'running');
+      refreshState({ notifyTransitions: false }).catch(() => {});
+    },
+    onUpdate: run => {
+      const current = latestSnapshot.tasks.find(t => t.id === run.taskId);
+      if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
+        current.liveRun = run;
+        broadcastSse(latestSnapshot);
+      } else refreshState({ notifyTransitions: true }).catch(() => {});
+    },
+    onComplete: () => {
+      refreshState({ notifyTransitions: true }).catch(() => {});
+    },
+  });
+
+  await refreshState({ notifyTransitions: false });
+  return run;
+}
+
+/** Shows (no `body`) or sends what another agent is told about a task: { status, data }. */
+async function handOver(id, { body, lang }) {
+  const refuse = (status, error, code) => ({ status, data: { error, code } });
+  if (latestSnapshot.settings?.readOnly) return refuse(503, 'store.json 읽기 실패 · 읽기 전용 관제');
+  // Asked first: it may wait for the CLI, and nothing may change after the checks below.
+  const agy = body?.agent === 'Antigravity' ? await requireAgy() : undefined;
+  // Reading may take a moment too, and the session can go on meanwhile.
+  const seen = (await refreshState()).tasks.find((t) => t.id === id);
+  const stamp = seen && conversationStamp(seen);
+  const conversation = seen && await readConversation(seen, { all: true });
+  await claudeAgents({ fresh: true });
+  const { tasks } = await refreshState();
+  const task = seen && tasks.find((t) => t.id === id);
+  if (!task) return refuse(404, 'Task not found');
+  // A temporary ID leads nowhere once the session has its own.
+  if (id.startsWith('new:')) return refuse(409, '아직 시작 중인 세션입니다. 잠시 뒤 다시 시도해 주세요.');
+  if (isBusy(task)) return refuse(409, '실행 중에는 넘길 수 없습니다. 작업이 끝나거나 중단한 뒤 넘겨 주세요.', 'handoff_running');
+  if (task.handoff?.busy) return refuse(409, '연결된 세션이 같은 폴더에서 작업 중입니다. 끝난 뒤 넘겨 주세요.', 'handoff_running');
+  if (!task.cwd || !fs.existsSync(task.cwd)) return refuse(409, '유효한 작업 폴더 경로가 없습니다.');
+  if (scheduler.protectedTask(task) || scheduler.protectedTask({ id: '', cwd: fs.realpathSync(task.cwd) })) {
+    return refuse(409, '예약 실행 중');
+  }
+  const git = body ? null : await getTaskGitSummary(task.cwd);
+  const { turns, failed, gap, missed } = conversation;
+  if (failed) return refuse(500, '대화 기록을 읽지 못했습니다.', 'unreadable');
+  if (!turns.length) return refuse(409, '넘길 대화가 없습니다.');
+  if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap, missed, received: Boolean(task.handoff?.from) }) };
+
+  // The user approved the text on the screen, so an outdated one is not replaced silently.
+  if (body.digest !== conversationDigest(turns, { gap, missed }) || conversationStamp(task) !== stamp) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
+  if (String(body.prompt || '').length > HANDOFF_PROMPT_CHARS) return refuse(413, '보낼 내용이 너무 깁니다. 추가 지시를 줄여 주세요.');
+  const run = await launchNewTask({
+    agent: body.agent, prompt: body.prompt, permissionMode: body.permissionMode, model: body.model,
+    reasoningEffort: body.reasoningEffort, cwd: task.cwd, exactCwd: true, title: task.title, epicId: task.epicId,
+  }, { agy, handoffFrom: { id: task.id, agent: agentName(task), to: agy ? 'Antigravity CLI' : body.agent, at: Date.now() } });
+  return { status: 202, data: { run } };
 }
 
 function broadcastSse(payload) {
@@ -671,34 +750,15 @@ const server = http.createServer(async (req, res) => {
       const agy = body.agent === 'Antigravity' ? await requireAgy() : undefined; // may wait, so before the check
       const folder = resolveFolder(body.cwd, { exact: body.exactCwd === true }); // the one the task would run in
       if (folder && scheduler.protectedTask({id:'',cwd:folder})) return sendJson(res,409,{error:'예약 실행 중'});
-      const run = await startNewTask(body, {
-        agy,
-        onSessionBound: (realTaskId, record) => {
-          const patch = {};
-          if (record.customTitle) patch.customTitle = record.customTitle;
-          if (record.epicId) patch.epicId = record.epicId;
-          if (record.agy) {
-            patch.agy = {cwd:record.cwd, repo:record.repo, branch:record.branch,
-              createdAt:record.startedAt, time:record.startedAt, state:'running', handed:false};
-          }
-          bindLocalTask(realTaskId, patch);
-          prevStatuses.set(realTaskId, 'running');
-          refreshState({ notifyTransitions: false }).catch(() => {});
-        },
-        onUpdate: run => {
-          const current = latestSnapshot.tasks.find(t => t.id === run.taskId);
-          if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
-            current.liveRun = run;
-            broadcastSse(latestSnapshot);
-          } else refreshState({ notifyTransitions: true }).catch(() => {});
-        },
-        onComplete: () => {
-          refreshState({ notifyTransitions: true }).catch(() => {});
-        },
-      });
-
-      await refreshState({ notifyTransitions: false });
+      const run = await launchNewTask(body, { agy });
       return sendJson(res, 202, { run });
+    }
+
+    if (pathname.startsWith('/api/tasks/') && pathname.endsWith('/handoff') && ['GET', 'POST'].includes(req.method)) {
+      const id = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/handoff'.length));
+      const body = req.method === 'POST' ? await readJsonBody(req) : null;
+      const answer = await handOver(id, { body, lang: url.searchParams.get('lang') });
+      return sendJson(res, answer.status, answer.data);
     }
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/prompt')) {
@@ -723,13 +783,16 @@ const server = http.createServer(async (req, res) => {
 
       // Asked first: it may wait for the CLI, and nothing may change after the checks below.
       const agy = task.source === 'agy' ? await requireAgy() : null;
-      if (!body.force && getRunState(task.id)?.status !== 'running') {
+      if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
         // Decide on the state right now, not on a snapshot that may be several seconds old.
-        if (task.agent === 'Claude') await claudeAgents({ fresh: true });
+        if (task.agent === 'Claude' || task.handoff) await claudeAgents({ fresh: true });
         const snapshot = await refreshState({ notifyTransitions: false });
         task = snapshot.tasks.find((t) => t.id === taskId) || task;
-        if (task.externalActive) {
+        if (!body.force && task.externalActive) {
           return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
+        }
+        if (!body.skipHandoffCheck && task.handoff?.busy) {
+          return sendJson(res, 409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
         }
       }
 
@@ -786,9 +849,17 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/open'.length)
       );
-      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+      if (body.target === 'resume' && task.handoff && !body.skipHandoffCheck) {
+        await claudeAgents({ fresh: true });
+        const { tasks } = await refreshState();
+        task = tasks.find((t) => t.id === taskId) || task;
+        if (task.handoff?.busy) {
+          return sendJson(res, 409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
+        }
+      }
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       if (body.target === 'reclaim') {
         if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });

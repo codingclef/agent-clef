@@ -9,12 +9,12 @@ import {
   cachedByFile,
   cachedByDb,
   CONVERSATION_BYTES,
+  CONVERSATION_HEAD_BYTES,
   DAY_MS,
   describeQueryError,
+  fileEnds,
   isFormatSuspect,
   openTurnStatus,
-  readHeadLines,
-  readTailRecords,
   readFullTurns,
   truncate,
   truncatePreserveLines,
@@ -22,8 +22,9 @@ import {
   analyzeAssistantMessage,
   pickRunningDetail,
   formatLogTime,
+  writtenAt,
 } from './utils.mjs';
-import { isLasting, unpackTail } from './zstd.mjs';
+import { isLasting, unpackEnds } from './zstd.mjs';
 import { isEffort, isSafeModelId } from '../models.mjs';
 import {
   answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
@@ -196,6 +197,7 @@ export function extractCodexRolloutSummary(rolloutPath) {
 }
 
 const SUMMARY_BYTES = 32 * 1024 * 1024;
+const FIRST_LINE_BYTES = 512 * 1024; // it also holds the instructions, which can be long
 
 /**
  * Codex compresses a rollout to .jsonl.zst a week after it was last written, and unpacks it before
@@ -211,27 +213,18 @@ async function readEitherForm(rolloutPath, readPlain, readPacked) {
 }
 
 const summarizeRollout = (rolloutPath) => readEitherForm(rolloutPath, extractCodexRolloutSummary,
-  (packed) => cachedByFile(packed, parsePackedRollout));
+  (packed) => cachedByFile(packed, parsePackedRollout, rolloutPath));
 
 async function parsePackedRollout(packed) {
   const result = emptyRollout();
   try {
     // The compressed file keeps the time of the original.
     result.lastActivityMs = fs.statSync(packed).mtimeMs;
-    return parseRecords(result, await unpackTail(packed, SUMMARY_BYTES), packed);
+    return parseRecords(result, await unpackEnds(packed, { head: FIRST_LINE_BYTES, tail: SUMMARY_BYTES }));
   } catch (err) {
     const failed = err.code || 'EIO';
     return { ...result, failed, lasting: isLasting(failed) };
   }
-}
-
-/** When a rollout was last written, in either form. 0 if there is none. */
-function rolloutTime(rolloutPath) {
-  for (const file of [rolloutPath, `${rolloutPath}.zst`]) {
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    if (stat) return stat.mtimeMs;
-  }
-  return 0;
 }
 
 // Thread settings carry a permission profile instead of the sandbox policy that turns have.
@@ -244,11 +237,11 @@ function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
 
 const threadSettings = (obj) => (obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings);
 
-function readSettings(readTail, tail) {
+function readSettings(ends, tail) {
   let { records } = tail;
   // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
   if (!tail.complete && !records.some(threadSettings)) {
-    records = readTail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+    records = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
   }
   const last = { model: '', reasoningEffort: '', permissionMode: '' };
   for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);
@@ -308,12 +301,12 @@ function parseCodexRollout(rolloutPath) {
   } catch (err) {
     return { ...result, failed: err.code };
   }
-  return parseRecords(result, (options) => readTailRecords(rolloutPath, options), rolloutPath);
+  return parseRecords(result, fileEnds(rolloutPath));
 }
 
-/** Fills `result` with what the records say that `readTail(options)` finds at the end of a rollout. */
-function parseRecords(result, readTail, rolloutPath) {
-  const tail = readTail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
+/** Fills `result` with what the records at the end of a rollout say. */
+function parseRecords(result, ends) {
+  const tail = ends.tail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
   if (tail.failed) return { ...result, failed: tail.failed };
   // Without a boundary in a partly read file, the current turn is longer than what was read.
   const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
@@ -473,7 +466,7 @@ function parseRecords(result, readTail, rolloutPath) {
     }
   }
 
-  result.lastSettings = readSettings(readTail, tail);
+  result.lastSettings = readSettings(ends, tail);
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -490,7 +483,7 @@ function parseRecords(result, readTail, rolloutPath) {
   // New event kinds are routine; a transcript in which no turn can be found at all is not.
   result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
   result.suspect = !result.unreadable && isFormatSuspect(looksChanged, tail.records);
-  if (result.suspect) result.version = readVersion(rolloutPath);
+  if (result.suspect) result.version = readVersion(ends);
   result.logs = parsedLogs.slice(-8);
   result.recentTurns = result.recentTurns.slice(-6);
   return result;
@@ -576,9 +569,8 @@ function looksChanged(records) {
 
 const hasText = (value) => typeof value === 'string' && Boolean(value.trim());
 
-function readVersion(rolloutPath) {
-  // The first line also holds the instructions, which can be long.
-  for (const line of readHeadLines(rolloutPath, 512 * 1024, 1)) {
+function readVersion(ends) {
+  for (const line of ends.head(FIRST_LINE_BYTES, 1)) {
     try {
       const version = JSON.parse(line).payload?.cli_version;
       if (typeof version === 'string') return version;
@@ -589,12 +581,60 @@ function readVersion(rolloutPath) {
   return '';
 }
 
-export function readCodexConversation(rolloutPath) {
+// Which message a record holds, and whether its text can be found. Null for any other record.
+function codexCopy(obj) {
+  const p = obj.payload;
+  if (obj.type === 'response_item' && p?.type === 'message' && p.role === 'assistant') {
+    return { role: 'assistant', kind: 'response', known: isKnownContent(p.content) };
+  }
+  if (obj.type !== 'event_msg' || !p) return null;
+  const item = p.type === 'item_completed' ? p.item : null;
+  if (p.type === 'user_message' || p.type === 'agent_message') {
+    return { role: p.type === 'user_message' ? 'user' : 'assistant', kind: 'event',
+      known: typeof p.message === 'string' || Boolean(p.images?.length || p.local_images?.length) };
+  }
+  if (item?.type !== 'UserMessage' && item?.type !== 'AgentMessage') return null;
+  return { role: item.type === 'UserMessage' ? 'user' : 'assistant', kind: 'item', known: isKnownContent(item.content) };
+}
+
+// Only an attachment may come without text.
+const isKnownContent = (content) => Array.isArray(content) && (content.length === 0 ||
+  content.some((part) => typeof part?.text === 'string') || content.every((part) => /image|file|audio/i.test(part?.type || '')));
+
+/** Messages none of whose copies can be read. Copies stand together, each recorded in its own way. */
+function codexMissed(records) {
+  let count = 0;
+  let copies = new Map(); // kind of record -> whether that copy of the current message can be read
+  let role = '';
+  const next = () => {
+    if (copies.size && ![...copies.values()].some(Boolean)) count++;
+    copies = new Map();
+  };
+  for (const obj of records) {
+    const copy = codexCopy(obj);
+    if (!copy) {
+      if (isTurnBoundary(obj) || (obj.type === 'response_item' && obj.payload && isCall(obj.payload))) next();
+      continue;
+    }
+    if (copy.role !== role || copies.has(copy.kind)) next();
+    role = copy.role;
+    copies.set(copy.kind, copy.known);
+  }
+  next();
+  return count;
+}
+
+export function readCodexConversation(rolloutPath, { all } = {}) {
   // The same message can be recorded as an event, as an item and as a response.
-  const options = { messages: codexMessages, isKnown: isCodexTurn, copies: 3 };
-  return readEitherForm(rolloutPath, (file) => readFullTurns(file, options), async (packed) => {
+  const options = { all, messages: codexMessages, isKnown: isCodexTurn, missed: codexMissed, copies: 3 };
+  return readEitherForm(rolloutPath, (file) => {
+    const read = readFullTurns(file, options);
+    // Both ends are read one after the other. If it was compressed in between, the start is missing.
+    return fs.existsSync(file) ? read : { turns: [], failed: 'ENOENT' };
+  }, async (packed) => {
     try {
-      return readFullTurns(packed, { ...options, read: await unpackTail(packed, CONVERSATION_BYTES) });
+      const ends = await unpackEnds(packed, { head: CONVERSATION_HEAD_BYTES, tail: CONVERSATION_BYTES });
+      return readFullTurns(packed, { ...options, ends });
     } catch (err) {
       return { turns: [], failed: err.code || 'EIO' };
     }
@@ -682,7 +722,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     if (!row.parent_thread_id) return Boolean(row.archived);
     if (row.archived || !row.rollout_path) return false;
     try {
-      if (rolloutTime(row.rollout_path) < cutoffMs) return false;
+      if (writtenAt(row.rollout_path) < cutoffMs) return false;
       const live = await summarizeRollout(row.rollout_path);
       return !live.turnCompleted && !live.hasError && (live.turnStarted || live.openTools.length > 0 || live.lastRole === 'user');
     } catch {

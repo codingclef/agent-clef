@@ -1,6 +1,7 @@
 import { stripMarkdown, truncate } from './utils.mjs';
 
-const ENVELOPE_START = /[ \t]*<(system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification)\b[^>\n]*>/iy;
+export const ENVELOPES = 'system-reminder|ci-monitor-event|environment_context|subagent_notification|turn_aborted|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|task-notification';
+const ENVELOPE_START = new RegExp(`[ \\t]*<(${ENVELOPES})\\b[^>\\n]*>`, 'iy');
 
 // Remove complete blocks that open a line, never a tag quoted inside a sentence. Each block ends at
 // its own closing tag, so text written after it survives. A tag found to have no closing tag is not

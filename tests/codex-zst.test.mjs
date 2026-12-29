@@ -6,6 +6,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fetchCodexTasks, readCodexConversation } from '../src/adapters/codex.mjs';
+import { cachedByFile } from '../src/adapters/utils.mjs';
+import { conversationDigest } from '../src/handoff.mjs';
 import { isBusy } from '../src/poll-pace.mjs';
 
 const DAY = 24 * 3600;
@@ -76,6 +78,8 @@ test('compressing a Codex rollout changes neither its card nor its conversation'
     child: { records: ANSWERED, parent: 'answered' },
     // The database is behind: only the file says that this one is recent enough to show.
     stale: { records: START, parent: 'answered', indexed: 20 },
+    // Only a recent one is doubted, and then the version it was made with is named.
+    odd: { records: [{ type: 'session_meta', payload: { cli_version: '1.2.3' } }, ...START, event('turn_done', { last_agent_message: 'x' })], days: 0.1 },
   });
   const look = async () => ({ ...await collect(),
     talks: await Promise.all(Object.values(files).map((file) => readCodexConversation(file))) });
@@ -84,7 +88,8 @@ test('compressing a Codex rollout changes neither its card nor its conversation'
   assert.deepEqual([card.title, card.recentTurns.length, card.tokensCached, card.lastSettings.permissionMode, card.workers.length],
     ['the question', 2, 900, 'readonly', 2]);
   assert.deepEqual(plain.tasks.map((task) => [task.rawId, task.status]).sort(),
-    [['answered', 'done'], ['archived', 'done'], ['failed', 'attention'], ['unread', 'attention']]);
+    [['answered', 'done'], ['archived', 'done'], ['failed', 'attention'], ['odd', 'done'], ['unread', 'attention']]);
+  assert.equal(plain.tasks.find((task) => task.rawId === 'odd').cliVersion, '1.2.3');
 
   Object.values(files).forEach((file) => pack(file));
   assert.deepEqual(await look(), plain, 'compressed');
@@ -99,6 +104,11 @@ test('a compressed rollout is unpacked once, also by collections that overlap', 
   await Promise.all([collect(), collect()]);
   await collect();
   assert.equal(count.n, 2);
+
+  let runs = 0;
+  const slow = () => new Promise((resolve) => { runs++; setTimeout(resolve, 20, { n: runs }); });
+  const both = [1, 2].map(() => cachedByFile(`${files.a}.zst`, slow, 'slow'));
+  assert.deepEqual(await Promise.all(both), [{ n: 1 }, { n: 1 }]);
 });
 
 test('the plain rollout counts as long as it is there, also when it comes back while looking', { skip }, async (t) => {
@@ -176,17 +186,17 @@ test('a compressed rollout that cannot be read is reported, and the others stay'
 });
 
 test('a huge rollout is read from its end within limits, while the server goes on', { skip }, async (t) => {
-  const { unpackTail } = await import('../src/adapters/zstd.mjs');
+  const { unpackEnds } = await import('../src/adapters/zstd.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-zst-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'r.jsonl.zst');
   const line = JSON.stringify({ type: 'x', text: 'y'.repeat(1000) }) + '\n';
-  fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from(line.repeat(200_000) + '{"type":"last"}\n')));
+  fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from('{"type":"first"}\n' + line.repeat(200_000) + '{"type":"last"}\n')));
 
   let ticks = 0;
   const timer = setInterval(() => ticks++, 1);
   t.after(() => clearInterval(timer));
-  const read = await unpackTail(file, 1024 * 1024);
+  const { head, tail: read } = await unpackEnds(file, { head: 100_000, tail: 1024 * 1024 });
   clearInterval(timer);
   assert.ok(ticks > 0, 'the main thread was free in between');
   const tail = read({ relevant: () => true, want: 1 });
@@ -196,11 +206,13 @@ test('a huge rollout is read from its end within limits, while the server goes o
   assert.deepEqual([all.complete, all.capped], [false, true]);
   const before = read({ relevant: () => false, maxBytes: 8 * 1024 * 1024, hardMaxBytes: 8 * 1024 * 1024 });
   assert.ok(before.lines < 2000, 'what comes before is not kept');
-  await assert.rejects(unpackTail(file, 1024, 10 * 1024 * 1024), { code: 'EFBIG' });
+  const start = head(Infinity, Infinity);
+  assert.deepEqual([start[0], start.length < 100, head(50, 1).length], ['{"type":"first"}', true, 1]);
+  await assert.rejects(unpackEnds(file, { head: 0, tail: 1024, maxBytes: 10 * 1024 * 1024 }), { code: 'EFBIG' });
 });
 
 test('the size stated in a compressed file is understood for every length it can have', { skip }, async (t) => {
-  const { unpackTail } = await import('../src/adapters/zstd.mjs');
+  const { unpackEnds } = await import('../src/adapters/zstd.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-zst-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'r.jsonl.zst');
@@ -209,8 +221,96 @@ test('the size stated in a compressed file is understood for every length it can
     const line = `{"a":"${'x'.repeat(length - 8)}"}`;
     const packed = zlib.zstdCompressSync(Buffer.from(line));
     fs.writeFileSync(file, packed);
-    assert.equal((await unpackTail(file, 8 * 1024 * 1024))({ relevant: () => true }).records.length, 1, `${length}`);
+    assert.equal((await unpackEnds(file, { head: 0, tail: 8 * 1024 * 1024 })).tail({ relevant: () => true }).records.length, 1, `${length}`);
     fs.writeFileSync(file, packed.subarray(0, -4));
-    await assert.rejects(unpackTail(file, 8 * 1024 * 1024), { code: 'Z_BUF_ERROR' }, `${length}, cut off`);
+    await assert.rejects(unpackEnds(file, { head: 0, tail: 8 * 1024 * 1024 }), { code: 'Z_BUF_ERROR' }, `${length}, cut off`);
   }
+});
+
+test('a whole conversation is the same for a hand-off, compressed or not', { skip }, async (t) => {
+  const { files: { a } } = codexHome(t, { a: { records: ANSWERED } });
+  const text = (...records) => records.map((r) => `${JSON.stringify(r)}\n`).join('');
+  const ask = (message) => event('user_message', { message });
+  const reply = (message) => event('agent_message', { message });
+  const noise = text({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'c', output: 'n'.repeat(1024 * 1024) } });
+  const read = async () => {
+    const all = await readCodexConversation(a, { all: true });
+    return { all, digest: conversationDigest(all.turns, all), view: await readCodexConversation(a) };
+  };
+  for (const [label, content, gap, missed, first = 'GOAL'] of [
+    ['whole', text(ask('GOAL'), ...Array.from({ length: 70 }, (_, i) => reply(`r${i}`))), false, 0],
+    ['a message that is not understood', text(ask('GOAL'), event('user_message', { content: 'x' }), reply('ok')), false, 1],
+    ['a broken line', `${text(ask('GOAL'))}{"type":"ev\n${text(reply('ok'))}`, false, 1],
+    ['a last line without its end', `${text(ask('GOAL'), reply('ok'))}{"type":"ev`, false, 0],
+    ['too large', text(ask('GOAL'), ask('BETWEEN')) + noise.repeat(70) + text(ask('LAST'), reply('ok')), true, 0],
+    ['barely too large', noise.repeat(2) + text(ask('GOAL')) + noise.repeat(31) + text(reply('ok')), false, 0],
+    ['too large, first prompt out of reach', noise.repeat(5) + text(ask('GOAL')) + noise.repeat(40) + text(ask('LAST'), reply('ok')), true, 0, 'LAST'],
+  ]) {
+    fs.writeFileSync(a, content);
+    const plain = await read();
+    assert.deepEqual([plain.all.failed, plain.all.gap, plain.all.missed, plain.all.turns[0].text], [null, gap, missed, first], label);
+    pack(a);
+    assert.deepEqual(await read(), plain, label);
+    fs.rmSync(`${a}.zst`);
+  }
+
+  // The start of a large file is read after its end. Codex may compress it in between.
+  fs.writeFileSync(a, text(ask('GOAL')) + noise.repeat(34) + text(ask('LAST')));
+  const expected = await read();
+  const { openSync } = fs;
+  t.after(() => Object.assign(fs, { openSync }));
+  let opened = 0;
+  fs.openSync = (file, ...args) => {
+    if (file === a && ++opened === 2) { fs.openSync = openSync; pack(a); }
+    return openSync(file, ...args);
+  };
+  assert.deepEqual(await readCodexConversation(a, { all: true }), expected.all);
+  assert.equal(opened, 2);
+  assert.ok(!fs.existsSync(a));
+  setUnpacker(t, undefined);
+  assert.match((await readCodexConversation(a, { all: true })).failed, /^zstd/);
+});
+
+test('what was read before stays when a compressed rollout can no longer be read', { skip }, async (t) => {
+  const { files: { a }, collect } = codexHome(t, { a: { records: ANSWERED } });
+  const look = async () => {
+    const { tasks: [task], readFailed, lasting, readError } = await collect();
+    return [/^Done/.test(task.summary), task.lastSettings.permissionMode, readFailed, lasting, readError];
+  };
+  await collect();
+  // The plain one was read, but this Node.js cannot unpack.
+  pack(a);
+  setUnpacker(t, undefined);
+  assert.deepEqual(await look(), [true, 'readonly', 1, 1, 'zstd: Node.js 22.15+']);
+  setUnpacker(t, createZstdDecompress);
+  fs.utimesSync(`${a}.zst`, 1.7e9, 1.7e9);
+  assert.deepEqual(await look(), [true, 'readonly', 0, 0, undefined]);
+  const good = fs.readFileSync(`${a}.zst`);
+  fs.writeFileSync(`${a}.zst`, good.subarray(0, -5));
+  for (let i = 0; i < 2; i++) assert.deepEqual(await look(), [true, 'readonly', 1, 1, 'Z_BUF_ERROR']);
+  if (process.platform !== 'win32' && process.getuid() !== 0) {
+    // Another problem with a changed file may go away by itself.
+    fs.appendFileSync(`${a}.zst`, 'x');
+    fs.chmodSync(`${a}.zst`, 0);
+    assert.deepEqual(await look(), [true, 'readonly', 1, 0, 'EACCES']);
+    fs.chmodSync(`${a}.zst`, 0o600);
+  }
+  fs.writeFileSync(`${a}.zst`, good);
+  assert.deepEqual(await look(), [true, 'readonly', 0, 0, undefined]);
+});
+
+test('a damaged compressed rollout does not keep the server busy', { skip }, (t) => {
+  const { files: { a } } = codexHome(t, { a: { records: ANSWERED } });
+  pack(a);
+  fs.truncateSync(`${a}.zst`, 20);
+  fs.utimesSync(`${a}.zst`, 1.7e9, 1.7e9);
+  const home = path.dirname(a);
+  const src = new URL('../src/', import.meta.url).href;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const { collectAllTasks } = await import('${src}adapters/index.mjs');
+    const { isBusy } = await import('${src}poll-pace.mjs');
+    const collected = await collectAllTasks();
+    console.log(JSON.stringify([collected.adapters.Codex.readFailed, isBusy(collected)]));`],
+  { env: { ...process.env, HOME: home, CODEX_HOME: home }, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out), [1, false]);
 });

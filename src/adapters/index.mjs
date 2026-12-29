@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn } from './utils.mjs';
+import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn, writtenAt } from './utils.mjs';
 import { CODEX_HOME, codexRollouts, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
 import { CLAUDE_HOME, collectJsonlFiles, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
@@ -176,14 +176,23 @@ export function sourceStamp(tasks) {
 
 const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };
 
-/** Recent messages of a collected task in full: { turns, failed, partial }. */
-export async function readConversation(task) {
+/** Changes when something is added to the conversation of a task, but not when its record is only compressed. */
+export function conversationStamp(task) {
   const file = task[Symbol.for('clef.transcript')];
-  const read = file ? await readers[task.agent](file) : { turns: [], failed: null };
+  let at;
+  try { at = file && writtenAt(file); } catch (err) { at = err.code; }
+  return [file, at, task.liveRun?.startedAt, task.liveRun?.endedAt].join('|');
+}
+
+/** Recent messages of a collected task in full: { turns, failed, partial }, or `all` of them: { turns, failed, gap, missed }. */
+export async function readConversation(task, options) {
+  const file = task[Symbol.for('clef.transcript')];
+  const read = file ? await readers[task.agent](file, options) : { turns: [], failed: null };
   if (read.failed || read.turns.length) return read;
   // A session that has just started, or a scheduled one no longer listed, is known only by its run.
   const run = task.liveRun;
-  const turns = run ? [fullTurn('user', run.prompt, run.startedAt), fullTurn('assistant', run.lastMessage, run.endedAt)] : [];
+  const max = options?.all ? Infinity : undefined;
+  const turns = run ? [fullTurn('user', run.prompt, run.startedAt, max), fullTurn('assistant', run.lastMessage, run.endedAt, max)] : [];
   return { turns: turns.filter(Boolean), failed: null };
 }
 
