@@ -3,6 +3,60 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.14.1',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'improve',
+        ko: '카드에서 하위 세션과 하위 에이전트를 구분해 개수, 종류와 필요한 결정을 표시. 열 수 있는 세션에는 › 표시',
+        ja: 'カードで子セッションとサブエージェントを区別し、件数、種類、必要な判断を表示。開けるセッションには › を表示',
+        en: 'Cards tell subsessions and subagents apart in their counts, labels and needed decisions. A › marks the sessions you can open',
+      },
+      {
+        type: 'fix',
+        ko: '펼친 목록에서 하위 에이전트의 확인 버튼이 일반 글자처럼 보이던 문제 수정',
+        ja: '展開した一覧で、サブエージェントの確認ボタンが通常の文字のように見える問題を修正',
+        en: 'The acknowledge button of a subagent in the open list looks like a button again',
+      },
+    ],
+  },
+  {
+    version: '0.14.0',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'add',
+        ko: '답장의 표·목록·제목·코드를 기호 대신 서식대로 표시. 긴 요약은 더 높은 상자에 표시',
+        ja: '返信の表・リスト・見出し・コードを、記号ではなく書式どおりに表示。長い要約はより大きな枠で表示',
+        en: 'Tables, lists, headings and code in answers appear formatted, not as symbols. Long summaries get a taller box',
+      },
+      {
+        type: 'add',
+        ko: '에이전트가 답장에서 보여준 사진을 미리보기로 표시하고, 누르면 크게 보기. 이 컴퓨터의 PNG·JPG·WebP·GIF만 해당',
+        ja: 'エージェントが返信で示した画像をプレビュー表示し、クリックで拡大。対象はこのパソコンのPNG・JPG・WebP・GIFのみ',
+        en: 'Pictures an agent shows in an answer appear as previews. Click one to enlarge it. PNG, JPG, WebP and GIF files on your computer only',
+      },
+      {
+        type: 'add',
+        ko: 'Antigravity가 따로 쓴 문서를 ‘대화 크게 보기’에서 열어 보기. HTML 문서는 이름만 표시',
+        ja: 'Antigravityが別に作成した文書を、「会話を大きく表示」から閲覧。HTML文書は名前のみ表示',
+        en: 'Open the documents Antigravity writes beside its answers, from “Full Conversation”. HTML documents show their name only',
+      },
+    ],
+  },
+  {
+    version: '0.13.1',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'improve',
+        ko: '작업 폴더가 없어진 세션은 전송하기 전에 이유와 경로를 안내. 입력한 내용은 새 Task로 옮겨 시작 가능',
+        ja: '作業フォルダがなくなったセッションでは、送信前に理由とパスを案内。入力した内容は新しいタスクに引き継いで開始可能',
+        en: 'A session whose working folder is gone says so, with its path, before you send. Your text can move to a new task',
+      },
+    ],
+  },
+  {
     version: '0.13.0',
     date: '2026-12-29',
     changes: [

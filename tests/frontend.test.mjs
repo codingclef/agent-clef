@@ -1223,6 +1223,31 @@ test('internal agents stay under their parent and do not expose resume controls'
   assert.equal(page.$$('.family-child').length, 2);
 });
 
+test('subsessions and subagents are counted and labelled apart, and only a subsession offers to open', async t => {
+  const agent = (id, extra) => ({ id, parentId: 'claude:root', title: id, updatedAt: T0, status: 'done', ...extra });
+  const asks = { status: 'attention', actionType: 'decision', actionHighlight: 'Which?' };
+  const root = workers => task('claude:root', { status: 'running', workers });
+  const child = extra => task('claude:child', { parentId: 'claude:root', title: 'child', status: 'running', ...extra });
+  const badges = () => page.$$('.badge-row .badge-decision').map(el => el.textContent);
+  const heading = () => page.text('.family-toggle').trim().split('\n')[0];
+  const page = await openPage(t, { snapshot: snap([root([agent('a', asks), agent('b')]), child(asks)]) });
+  assert.equal(heading(), '하위 세션 1 · 하위 에이전트 2');
+  assert.deepEqual(badges(), ['💬 하위 세션 결정 필요 1건', '💬 하위 에이전트 결정 필요 1건']);
+  await page.click('.family-toggle');
+  for (const row of page.$$('.family-child')) {
+    const session = row.dataset.childId === 'claude:child';
+    assert.equal(row.querySelector('.family-kind').textContent, session ? '세션' : '에이전트');
+    assert.equal(row.querySelector('.family-open').textContent, session ? '›' : '');
+  }
+  // A kind that is absent is left out instead of being counted as 0.
+  await page.push(snap([root([agent('a', asks)])]));
+  assert.equal(heading(), '하위 에이전트 1');
+  assert.deepEqual(badges(), ['💬 하위 에이전트 결정 필요 1건']);
+  await page.push(snap([root([]), child()]));
+  assert.equal(heading(), '하위 세션 1');
+  assert.deepEqual(badges(), []);
+});
+
 test('a decision moves its branch with it and internal results can be acknowledged', async t => {
   const parent = task('claude:root', { status: 'running' });
   const nested = task('claude:branch', { parentId: parent.id, workers: [
@@ -1401,6 +1426,79 @@ test('the conversation window shows full text safely and only changes on refresh
   assert.equal(page.isVisible('#conversation-modal'), false);
   assert.equal(page.isVisible('#detail-drawer'), true);
   assert.equal(page.document.activeElement.id, 'btn-open-conversation');
+});
+
+test('answers are formatted in the conversation and the summary, and what the user wrote is not', async (t) => {
+  const id = 'codex:a';
+  const text = '**굵게**\n\n| a | b |\n|---|---|\n| 1 | 2 |';
+  const shown = (over) => snap([talk(id, { fullSummary: text, recentTurns: [turn('assistant', 'short', { tables: 1 })], ...over })]);
+  const page = await openPage(t, { snapshot: shown(),
+    routes: { [`GET ${url(id, '/conversation')}`]: { turns: [turn('user', text), turn('assistant', text)] } } });
+  await page.click(card(id));
+  assert.equal(page.$$('#drawer-summary td').length, 2);
+  assert.equal(page.text('#drawer-summary strong'), '굵게');
+  assert.match(page.text('#drawer-timeline .turn-chip'), /1/);
+  const cell = page.$('#drawer-summary td');
+  await page.push(shown({ updatedAt: Date.now() }));
+  assert.equal(page.$('#drawer-summary td'), cell, 'an update with the same answer leaves the text alone');
+  await page.push(shown({ fullSummary: '다음', recentTurns: [turn('assistant', 'short')] }));
+  assert.equal(page.text('#drawer-summary'), '다음');
+  assert.equal(page.$$('#drawer-timeline .turn-chip').length, 0);
+
+  await page.click('#btn-open-conversation');
+  const [asked, answered] = page.$$('#conversation-list .conversation-text');
+  assert.equal(asked.textContent, text);
+  assert.equal(answered.querySelectorAll('td').length, 2);
+});
+
+test('pictures of an answer are shown, enlarged on a click and explained when they are missing', async (t) => {
+  const id = 'claude:a';
+  const pictures = [{ id: 'P1', version: '7', label: '전', name: 'a.png', target: '/x/a.png' }, { id: 'P2', label: '보낸 시안', name: 'b.png' }];
+  const page = await openPage(t, { snapshot: snap([talk(id, { fullSummary: '글\n\n![전](/x/a.png)', pictures, recentTurns: [turn('assistant', '글', { pictures: 2 })] })]),
+    routes: { 'GET /api/pictures/P2': new Error('gone') } });
+  await page.click(card(id));
+  assert.deepEqual(page.$$('#drawer-summary .pic').map((el) => el.dataset.label), ['전', '보낸 시안']);
+  assert.match(page.text('#drawer-timeline .turn-chip'), /2/);
+  await page.click('#drawer-summary .pic');
+  assert.equal(page.$('#picture-viewer').hasAttribute('open'), true);
+  assert.match(page.$('#picture-large').src, /\/api\/pictures\/P1\?v=7$/);
+  assert.equal(page.text('#picture-name'), '전 · a.png');
+  page.$('#btn-close-picture').focus();
+  await page.click('#btn-close-picture');
+  assert.equal(page.$('#picture-viewer').hasAttribute('open'), false);
+  assert.equal(page.document.activeElement.id, 'btn-close-drawer', 'the focus is not left in the closed window');
+
+  page.$$('#drawer-summary .pic img')[1].dispatchEvent({ type: 'error', bubbles: true });
+  await page.settle();
+  assert.equal(page.$$('#drawer-summary .pic').length, 1);
+  assert.match(page.text('#drawer-summary .pic-gone'), /보낸 시안 · ./);
+});
+
+test('documents of an answer have a card and open from it and from their link', async (t) => {
+  const id = 'gemini:a';
+  const doc = (over) => ({ title: '개선안', name: 'a.md', summary: '비교한 문서', asks: false, kind: 'text', targets: [], card: true, ...over });
+  const page = await openPage(t, { snapshot: snap([talk(id)]), routes: {
+    [`GET /api/tasks/${encodeURIComponent(id)}/conversation`]: { turns: [turn('assistant', '[여기](file:///b/a.md) <b>', { documents: [
+      doc({ id: 'D1', asks: true, targets: ['file:///b/a.md'] }), doc({ title: '정리', name: 'b.html', kind: 'html' }), doc({ title: '옛 문서', name: 'c.md', kind: 'missing' }), doc({ id: 'D2', title: '숨김', card: false })] })] },
+    'GET /api/documents/D1': { title: '개선안', name: 'a.md', text: '## 문제\n\n<img src=x>\n\n![전](a.png)', pictures: [{ id: 'P1', label: '전', name: 'a.png', target: 'a.png' }] },
+  } });
+  await page.click(card(id));
+  await page.click('#btn-open-conversation');
+  const cards = page.$$('#conversation-list .doc');
+  assert.equal(cards.length, 3);
+  assert.equal(cards[0].querySelectorAll('.doc-asks').length, 1);
+  assert.deepEqual(cards.map((el) => el.querySelectorAll('[data-document]').length), [1, 0, 0]);
+  assert.match(cards[1].textContent, /b\.html · ./);
+  assert.match(cards[2].textContent, /c\.md · ./);
+  for (const from of ['#conversation-list .doc-link', '#conversation-list .doc .btn']) {
+    await page.click(from);
+    assert.equal(page.$('#document-viewer').hasAttribute('open'), true);
+    assert.equal(page.text('#document-title'), '개선안');
+    assert.equal(page.$$('#document-body .pic').length, 1);
+    assert.equal(page.$$('#document-body img').length, 1, 'HTML in a document stays text');
+    await page.click('#btn-close-document');
+    assert.equal(page.$('#document-viewer').hasAttribute('open'), false);
+  }
 });
 
 test('loading, no messages and a failed read are told apart, and a failure can be retried', async (t) => {

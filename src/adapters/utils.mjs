@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pictureReferences } from '../pictures.mjs';
 
 export const ANTIGRAVITY_HOME = process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
 
@@ -257,8 +258,10 @@ function firstPrompt(ends, messages) {
 /**
  * The latest messages of a transcript in full, for a reader who asked for them. They are too large
  * for the task list, which is sent on every update and keeps its short `recentTurns`.
- * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
- * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
+ * `messages(record)` returns the { role, text } entries of a record. For files handed over it returns
+ * { role, sent }, which belong to what was said before, or { role, docs }, which belong to the last answer
+ * to the same instruction. `copies` is how many records can repeat one message. `isKnown` tells an empty
+ * session from a format that is not understood.
  * `partial` means that a message among the returned ones was recorded in such a format.
  * With `all`, every message is returned uncut, and of a file too large for that at least the first prompt.
  * `gap` then says that what stands between that one and the rest was not read, and `missed` counts the
@@ -270,7 +273,7 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
   ends = fileEnds(filePath) }) {
   const safely = (obj) => { try { return messages(obj); } catch { return []; } };
   const tail = ends.tail({
-    relevant: (obj) => safely(obj).length > 0, want: all ? Infinity : CONVERSATION_TURNS * copies,
+    relevant: (obj) => safely(obj).some(({ text }) => text !== undefined), want: all ? Infinity : CONVERSATION_TURNS * copies,
     maxBytes: 32 * 1024 * 1024, hardMaxBytes: CONVERSATION_BYTES, ...(all && { firstBytes: 32 * 1024 * 1024 }),
   });
   if (tail.failed) return { turns: [], failed: tail.failed };
@@ -282,9 +285,31 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
   const reached = start.length > 0 && tail.records.find((obj) => safely(obj).some(({ role }) => role === 'user'));
   if (reached && JSON.stringify(reached) === JSON.stringify(start[0])) start = [];
   const gap = all && !tail.complete && (start.length > 0 || !reached);
+  let docs = new Map(); // path -> document written since the last instruction; the latest version counts
+  const handOverDocs = (time) => {
+    if (!docs.size) return;
+    if (turns.at(-1)?.role !== 'assistant') turns.push({ role: 'assistant', text: '', time });
+    turns.at(-1).docs = [...docs.values()];
+    docs = new Map();
+  };
+  let time = '';
   for (const obj of [...start, ...tail.records]) {
     if (isBroken(obj)) gapAt = turns.length;
-    for (const { role, text } of safely(obj)) {
+    for (const { role, text, sent, docs: written } of safely(obj)) {
+      if (written) {
+        if (!all) for (const doc of written) docs.set(doc.path, doc);
+        time = formatLogTime(normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts));
+        continue;
+      }
+      if (role === 'user') handOverDocs(time);
+      if (sent) {
+        // Pictures handed over next to the text belong to what was said before them.
+        if (all) continue;
+        if (turns.at(-1)?.role !== role) turns.push({ role, text: '', time: formatLogTime(normalizeTimestampMs(obj.timestamp)) });
+        (turns.at(-1).sent ||= []).push(...sent);
+        last = '';
+        continue;
+      }
       const key = `${role}:${stripClefTags(text).replace(/\s+/g, '')}`;
       if (copies > 1 && key === last) continue;
       const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at), all ? Infinity : undefined);
@@ -293,6 +318,7 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
       turns.push(turn);
     }
   }
+  handOverDocs(time);
   if (all) {
     let count = tail.broken;
     try { count += tail.records.filter(isBroken).length + missed(tail.records); } catch { count++; }
@@ -513,8 +539,8 @@ export function truncatePreserveLines(str, maxLen = 2000) {
 export function stripMarkdown(str) {
   return decodeBasicEntities(stripClefTags(str))
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^[\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^[\]]+)\]\([^)]+\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
@@ -529,6 +555,37 @@ export function stripMarkdown(str) {
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * A message of the short list on the task: { text, tables, pictures }. There is no room for a table, whose
+ * cells would take the place of the words around it, or for pictures, so both are only counted.
+ */
+export function previewTurn(raw, maxLen) {
+  let source = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?```/g, ' ');
+  const shown = pictureReferences(source);
+  const pictures = new Set(shown.map(({ target }) => target)).size;
+  // The name of a linked picture is part of the sentence.
+  let at = 0;
+  const pieces = [];
+  for (const { image, start, end } of shown) {
+    if (!image || start < at) continue;
+    pieces.push(source.slice(at, start));
+    at = end;
+  }
+  source = pieces.join('') + source.slice(at);
+  const lines = source.split('\n');
+  const kept = [];
+  let tables = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const rule = (lines[i + 1] || '').trim();
+    if (lines[i].includes('|') && rule.includes('|') && rule.replace(/^\||\|$/g, '').split('|').every((mark) => /^:?-+:?$/.test(mark.trim()))) {
+      tables++;
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++);
+      i--;
+    } else kept.push(lines[i]);
+  }
+  return { text: truncate(stripMarkdown(kept.join('\n')), maxLen), ...(tables && { tables }), ...(pictures && { pictures }) };
 }
 
 export function extractPrLinks(text) {

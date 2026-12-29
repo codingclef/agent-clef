@@ -11,6 +11,17 @@ export function isManagedWorktree(cwd, baseDir = MANAGED_WORKTREES_DIR) {
   return resolved.startsWith(path.resolve(baseDir) + path.sep);
 }
 
+/** The folder as shown to the user when it no longer exists, otherwise null. Other read errors are not called missing. */
+export function missingFolder(cwd, home = os.homedir()) {
+  if (!cwd || typeof cwd !== 'string') return null;
+  try {
+    if (fs.statSync(cwd).isDirectory()) return null;
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') return null;
+  }
+  return cwd.startsWith(home + path.sep) ? '~' + cwd.slice(home.length) : cwd;
+}
+
 export function isAllowedLocalRequest({ method = 'GET', host = '', origin = '', port = 4173 }) {
   // Reads expose transcripts and diffs, so DNS rebinding must be blocked for every method.
   const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);

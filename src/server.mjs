@@ -34,6 +34,7 @@ import {
   getTaskGitSummary,
   isAllowedLocalRequest,
   isManagedWorktree,
+  missingFolder,
   pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
@@ -42,6 +43,8 @@ import {
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { modelCatalog } from './models.mjs';
+import { listPictures, readPicture } from './pictures.mjs';
+import { readDocument, withDocuments } from './documents.mjs';
 import { agentName, attachHandoffs, buildHandoff, conversationDigest, HANDOFF_PROMPT_CHARS, isBusy } from './handoff.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
@@ -195,8 +198,14 @@ const scheduler = new Scheduler({
 });
 // If the metadata store is damaged, even apparently external sessions may be scheduled.
 const publicSnapshot = snap => ({
-  ...snap, schedules:true, tasks:snap.tasks.map(task => shortPrompt(publicTask(task, snap.settings?.readOnly))),
+  ...snap, schedules:true, tasks:snap.tasks.map(task => shortPrompt(withPictures(publicTask(task, snap.settings?.readOnly)))),
 });
+// A task whose content is hidden has no full summary, and so no pictures either.
+function withPictures(task) {
+  if (!task.fullSummary) return task;
+  const pictures = listPictures(task.fullSummary, task.cwd, task[Symbol.for('clef.sent')]);
+  return pictures.length ? { ...task, pictures } : task;
+}
 // Every update repeats the prompt of a run, and one that hands over a conversation is long.
 function shortPrompt(task) {
   if (!(task.liveRun?.prompt?.length > 2000)) return task;
@@ -332,6 +341,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     task.interactive = own && residentAvailable(task.agent);
     const queue = queueView(task.id, store.taskMeta[task.id], isAdvancing(task.id), endedAt(task.id));
     if (queue) task.queue = queue;
+    task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
@@ -834,7 +844,7 @@ const server = http.createServer(async (req, res) => {
       if (!task?.scheduleRunId) return sendJson(res,404,{error:'Task not found'});
       // The dashboard hides session content in this mode, so it is not handed out here either.
       if (latestSnapshot.settings?.readOnly) return sendJson(res,503,{error:'store.json 읽기 실패 · 읽기 전용 관제'});
-      return sendJson(res,200,{...task,liveRun:getRunState(id)||task.liveRun});
+      return sendJson(res,200,{...withPictures(task),liveRun:getRunState(id)||task.liveRun});
     }
     if (req.method === 'GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/conversation')) {
       const id = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/conversation'.length));
@@ -845,8 +855,33 @@ const server = http.createServer(async (req, res) => {
       if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
       const { turns, failed, partial } = await readConversation(task);
       if (failed) return sendJson(res, 500, { error: '대화 기록을 읽지 못했습니다.', code: 'unreadable' });
-      return sendJson(res, 200, { turns, partial: Boolean(partial) });
+      return sendJson(res, 200, { partial: Boolean(partial), turns: withDocuments(turns).map(({ sent, ...turn }) => {
+        const pictures = turn.role === 'assistant' ? listPictures(turn.text, task.cwd, sent) : [];
+        return pictures.length ? { ...turn, pictures } : turn;
+      }) });
     }
+    if (req.method === 'GET' && /^\/api\/(?:pictures|documents)\//.test(pathname)) {
+      // Another website could otherwise show a file from here. Older browsers do not send this header.
+      if (!['same-origin', 'none', undefined].includes(req.headers['sec-fetch-site'])) return sendJson(res, 403, { error: 'Forbidden' });
+      if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
+      const id = pathname.split('/')[3];
+      if (pathname.startsWith('/api/documents/')) {
+        const { status, ...found } = await readDocument(id);
+        return status ? sendJson(res, status, { error: 'Document not available', code: status === 410 ? 'gone' : 'unreadable' }) : sendJson(res, 200, found);
+      }
+      const { status, type, data } = await readPicture(id);
+      if (status) return sendJson(res, status, { error: 'Picture not available' });
+      res.writeHead(200, {
+        'Content-Type': type,
+        'Content-Length': data.length,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'Cross-Origin-Resource-Policy': 'same-origin',
+      });
+      return res.end(data);
+    }
+
     if (req.method === 'GET' && pathname === '/api/state') {
       const snap = await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, publicSnapshot(snap));
@@ -915,6 +950,8 @@ const server = http.createServer(async (req, res) => {
       );
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      // Asked whenever the details open. While idle the next collection may be half a minute away.
+      if (missingFolder(task.cwd) !== task.missingCwd) refreshState({ notifyTransitions: false }).catch(() => {});
       const git = await getTaskGitSummary(task.cwd);
       return sendJson(res, 200, git);
     }

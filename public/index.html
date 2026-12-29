@@ -240,7 +240,7 @@
 
       <div class="drawer-section">
         <div class="field-label" data-i18n="label_summary">현재 요약</div>
-        <div id="drawer-summary" class="summary-box"></div>
+        <div id="drawer-summary" class="summary-box md"></div>
       </div>
 
       <div id="drawer-git-section" class="drawer-section">
@@ -352,6 +352,17 @@
               <button type="button" id="btn-locked-retry" class="btn btn-primary btn-sm" data-i18n="btn_try_again">다시 시도</button>
             </div>
           </div>
+          <div id="drawer-missing" class="external-box hidden" role="status">
+            <strong data-i18n="missing_title">📁 작업 폴더가 없어 이 세션을 이어갈 수 없습니다</strong>
+            <div data-i18n="missing_desc">폴더가 삭제되었거나 다른 곳으로 옮겨졌습니다. 대화 기록은 계속 볼 수 있습니다.</div>
+            <div>
+              <span class="muted" data-i18n="missing_folder">없어진 폴더</span>
+              <div id="drawer-missing-path" class="mono missing-path"></div>
+            </div>
+            <div class="external-actions">
+              <button type="button" id="btn-missing-new-task" class="btn btn-primary btn-sm" data-i18n="btn_missing_new_task">＋ 새 Task로 시작</button>
+            </div>
+          </div>
           <div class="prompt-actions">
             <div class="prompt-tools">
               <button type="button" id="btn-drawer-attach-image" class="btn btn-ghost btn-sm" title="이미지 파일 첨부 (또는 입력창에 ⌘+V)" data-i18n-title="tip_attach_image" data-i18n="btn_attach_image_short">📎 이미지</button>
@@ -374,7 +385,7 @@
   </aside>
 
   <!-- New Task Modal -->
-  <div id="new-task-backdrop" class="backdrop hidden"></div>
+  <div id="new-task-backdrop" class="backdrop conversation-backdrop hidden"></div>
   <div id="new-task-modal" class="modal modal-lg hidden" role="dialog" aria-modal="true" aria-labelledby="new-task-modal-title">
     <div class="modal-header">
       <h2 id="new-task-modal-title" data-i18n="modal_new_task_title">새 Task 시작</h2>
@@ -596,6 +607,25 @@
     </div>
     <div id="release-list" class="modal-body release-body" tabindex="0" role="region" aria-labelledby="version-title"></div>
   </div>
+
+  <dialog id="document-viewer" class="modal conversation-modal document-viewer" aria-labelledby="document-title">
+    <div class="modal-header">
+      <div class="conversation-heading">
+        <h2 id="document-title" class="truncate"></h2>
+        <div id="document-subtitle" class="conversation-subtitle truncate"></div>
+      </div>
+      <button id="btn-close-document" type="button" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <div id="document-body" class="document-body md" tabindex="0" role="region" aria-labelledby="document-title"></div>
+  </dialog>
+
+  <dialog id="picture-viewer" class="picture-viewer" aria-label="사진 크게 보기" data-i18n-label="label_picture">
+    <div class="picture-header">
+      <span id="picture-name" class="truncate"></span>
+      <button id="btn-close-picture" type="button" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <img id="picture-large" alt="" />
+  </dialog>
 
   <dialog id="schedules" class="schedule-pane" aria-labelledby="schedule-heading"></dialog>
 

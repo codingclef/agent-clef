@@ -7,6 +7,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   renderImageChips, renderModelNote,
 } from './controls.js';
+import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
@@ -34,12 +35,14 @@ export function renderPermissionOptions(value) {
 // Wider permissions are never continued silently: the note names them and the user picks.
 function renderPermissionNote() {
   const used = state.drawerUsed.permissionMode;
-  const show = ['auto', 'workspace_auto'].includes(used) &&
+  const missing = Boolean(missingFolderOf(state.selectedTaskId)); // then no permission makes it possible to send
+  const show = !missing && ['auto', 'workspace_auto'].includes(used) &&
     document.getElementById('drawer-permission-mode').value === 'default';
   const note = document.getElementById('drawer-permission-note');
-  note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  const text = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  if (note.textContent !== text) note.textContent = text; // live updates would have it read out again
   note.classList.toggle('hidden', !show);
-  markMissingPermission(document.getElementById('drawer-permission-mode'), document.getElementById('drawer-permission-unknown'), needsPermission());
+  markMissingPermission(document.getElementById('drawer-permission-mode'), document.getElementById('drawer-permission-unknown'), !missing && needsPermission());
 }
 
 const needsPermission = () => Boolean(state.drawerUsed.unknown) && !document.getElementById('drawer-permission-mode').value;
@@ -60,12 +63,20 @@ function renderSendButton() {
   button.textContent = t(mode === 'locked' ? 'btn_running' : sending ? 'btn_sending' : mode === 'queue' ? 'btn_queue' : 'btn_send');
 }
 
+// Without its folder a session cannot go on. A run that is still going is left to finish.
+function missingFolderOf(taskId) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  return task?.liveRun?.status === 'running' ? '' : task?.missingCwd || '';
+}
+
 function renderPromptHint() {
   const task = state.tasks.find((item) => item.id === state.selectedTaskId);
   const readonly = document.getElementById('drawer-permission-mode').value === 'readonly';
   const queueing = sendMode() === 'queue';
   document.getElementById('drawer-prompt-hint').textContent =
-    queueing ? t(shownQueue?.items.length >= shownQueue?.max ? 'queue_full_hint' : 'queue_hint', { n: shownQueue?.max }) : task?.source === 'agy' ? t('agy_hint')
+    missingFolderOf(state.selectedTaskId) ? t('missing_hint')
+      : queueing ? t(shownQueue?.items.length >= shownQueue?.max ? 'queue_full_hint' : 'queue_hint', { n: shownQueue?.max })
+      : task?.source === 'agy' ? t('agy_hint')
       : task?.agent === 'Claude' && readonly && !task.interactive ? t('rq_once') : t('prompt_hint');
 }
 
@@ -247,6 +258,21 @@ function applySuggestion() {
   input.focus();
 }
 
+// Every update comes by here. The same text is left alone, so what is selected or being read stays.
+let shownSummary = null;
+function renderSummary(text, pictures) {
+  const html = text === '-' ? '-' : answerHtml(text, pictures); // no summary, and no list either
+  if (shownSummary === html) return;
+  shownSummary = html;
+  document.getElementById('drawer-summary').innerHTML = html;
+}
+
+// What the short text of a turn leaves out. The conversation window shows it.
+function turnChips({ tables, pictures }) {
+  const chips = [tables && `▦ ${t('turn_tables', { n: Number(tables) })}`, pictures && `🖼 ${t('turn_pictures', { n: Number(pictures) })}`].filter(Boolean);
+  return chips.length ? `<div class="turn-chips">${chips.map((chip) => `<span class="turn-chip">${chip}</span>`).join('')}</div>` : '';
+}
+
 // The last few turns, shortened. Without any, the full record may still hold a conversation: tool
 // output can fill the part the preview is made from, and a new task has no record yet.
 function renderTimeline(task) {
@@ -264,6 +290,7 @@ function renderTimeline(task) {
             <span class="mono">${escapeHtml(turn.time || '')}</span>
           </div>
           <div>${escapeHtml(turn.text)}</div>
+          ${turnChips(turn)}
         </div>
       `
       )
@@ -297,7 +324,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
       ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
     : '-';
-  document.getElementById('drawer-summary').textContent = agyText(task, task.fullSummary || task.summary || '-');
+  renderSummary(agyText(task, task.fullSummary || task.summary || '-'), task.pictures);
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
@@ -335,6 +362,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   renderSuggestion(task, canPrompt);
   renderQueue(task);
   renderPromptHint();
+  renderPermissionNote();
 
   document.querySelector('#drawer-prompt-form .prompt-options-row').classList.toggle('hidden', agy);
   document.getElementById('btn-drawer-attach-image').classList.toggle('hidden', agy);
@@ -718,20 +746,24 @@ function setSendBlock(block) {
 }
 
 function renderSendBlock() {
-  const { code = null, checkedAt } = state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
+  // Written only when it changes: the notices are read out, and live updates would repeat them.
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  const missing = missingFolderOf(state.selectedTaskId);
+  document.getElementById('drawer-missing').classList.toggle('hidden', !missing);
+  setText(document.getElementById('drawer-missing-path'), missing);
+  // The other reasons no longer matter once the folder is gone.
+  const { code = null, checkedAt } = !missing && state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
   const sending = sendingPrompts.get(state.selectedTaskId);
   const checking = Boolean(sending) && !sending.skipLockCheck;
   const unchecked = code === 'codex_unchecked';
   document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
   renderPeerHold('drawer-send-hold', 'handoff_busy_send', code === 'handoff_active' ? state.sendBlock.peer : null);
   document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked' && !unchecked);
-  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
+  document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code || missing));
   const retry = document.getElementById('btn-locked-retry');
   const sendAnyway = document.getElementById('btn-unchecked-send');
   retry.disabled = sendAnyway.disabled = Boolean(sending);
   sendAnyway.classList.toggle('hidden', !unchecked);
-  // Written only when it changes: the notice is an alert, and live updates would have it read out again.
-  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   for (const [id, key] of [['drawer-locked-title', unchecked ? 'unchecked_title' : 'locked_title'],
     ['drawer-locked-desc', unchecked ? 'unchecked_desc' : 'locked_desc']]) {
     const el = document.getElementById(id);
@@ -754,7 +786,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
-  if (!prompt || sendingPrompts.has(taskId)) return;
+  if (!prompt || sendingPrompts.has(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
   if (needsPermission()) return document.getElementById('drawer-permission-mode').focus();
   const queueing = sendMode() === 'queue';
   if (queueing && document.getElementById('btn-send-prompt').disabled) return showToast(t('queue_full_hint', { n: shownQueue.max }));
