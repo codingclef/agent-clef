@@ -77,6 +77,7 @@ const isKnownBlock = (block) => typeof block === 'string' ||
  * routine, so an unknown one counts only where something that has to be there is missing.
  */
 function looksChanged(records) {
+  const commands = commandLog(records);
   let message = {}; // the last one of the model; each of its blocks is a record of its own
   let waiting = new Set(); // messages with calls, none of which has a result
   let resultLost = false;
@@ -97,7 +98,7 @@ function looksChanged(records) {
       else if (waiting.size && blocks.length && !blocks.some(isKnownBlock)) resultLost = true;
       // A command or a resumed session: the calls before it were cut off and get no result.
       else waiting = new Set();
-      if (isUserPrompt(obj) || startsTurn(obj, content) || promptText(content).trim().startsWith('[Request interrupted')) {
+      if (isUserPrompt(obj, commands) || startsTurn(obj, content) || promptText(content).trim().startsWith('[Request interrupted')) {
         message = {};
         resultLost = false;
       }
@@ -109,9 +110,50 @@ function looksChanged(records) {
     Boolean(stop && (!CLAUDE_STOPS.has(stop) || (kinds.has('unknown') && !kinds.has(expected))));
 }
 
-function promptText(content) {
-  const parts = Array.isArray(content) ? content : [content];
-  return parts.map(part => instruction(extractTextContent([part]))).filter(Boolean).join('\n');
+// The CLI writes a command with its tags: <command-message> first for a skill, a custom command or one
+// of a plugin, which it always sends to the model, and <command-name> first for a command of its own.
+const COMMAND = /^(?:<command-message>([^<]*)<\/command-message>\s*)?<command-name>([^<]+)<\/command-name>(?:\s*<command-message>([^<]*)<\/command-message>)?(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/;
+
+// Show it as it was typed. In any other shape the text stays as it is, so that nothing gets lost.
+function asTyped(text) {
+  const [, before, name = '', after, args = ''] = text.match(COMMAND) || [];
+  const typed = name.trim();
+  return typed.startsWith('/') && (before ?? after ?? '').trim() === typed.slice(1) ? `${typed} ${args.trim()}`.trim() : text;
+}
+
+function rawTexts(content) {
+  return (Array.isArray(content) ? content : [content]).map(part => instruction(extractTextContent([part]))).filter(Boolean);
+}
+const promptText = (content) => rawTexts(content).map(asTyped).join('\n');
+const ownCommand = (obj) => {
+  const [text = ''] = obj.type === 'user' && !obj.isMeta ? rawTexts(obj.message?.content ?? obj.content) : [];
+  return text.startsWith('<command-name>') ? text : '';
+};
+
+/**
+ * Commands of the CLI itself, such as /model, are no prompts, but some also give the model work: /goal
+ * and /plan with a text. Only the records linked to a command tell them apart: one that was just run
+ * follows a note, and one that was sent, or its output, is marked as the start of a turn. Prompt IDs
+ * do not help: a forked session gives all the records it copied the same one, or none.
+ */
+function commandLog(records = []) {
+  const notes = new Set();
+  const started = new Set(); // commands whose output started a turn
+  const log = {
+    note(obj) {
+      if (obj.type !== 'user') return;
+      const text = String(extractTextContent(obj.message?.content ?? obj.content)).trimStart();
+      if (text.startsWith('<local-command-caveat>')) notes.add(obj.uuid);
+      else if (obj.turnPromptId && text.startsWith('<local-command-std')) started.add(obj.parentUuid);
+    },
+    /** true: sent to the model, false: only run, undefined: the records do not say. */
+    wasSent(obj) {
+      if (obj.parentUuid && notes.has(obj.parentUuid)) return false;
+      return Boolean(obj.turnPromptId || (obj.uuid && started.has(obj.uuid))) || undefined;
+    },
+  };
+  records.forEach(log.note);
+  return log;
 }
 
 // A record without a human prompt still starts a turn when an event resumed the session, or when
@@ -123,10 +165,11 @@ function startsTurn(obj, content) {
   return texts.some(resumesTurn) || (texts.length > 0 && !obj.isMeta && Boolean(obj.promptSource));
 }
 
-function isUserPrompt(obj) {
+function isUserPrompt(obj, commands) {
   if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
+  if (ownCommand(obj)) return commands.wasSent(obj) === true;
   const text = promptText(obj.message?.content ?? obj.content);
-  return Boolean(text) && !text.startsWith('<local-command-') && !text.startsWith('<command-name>') &&
+  return Boolean(text) && !text.startsWith('<local-command-') &&
     !text.startsWith('<bash-') &&
     !text.startsWith('[Request interrupted');
 }
@@ -187,7 +230,9 @@ function withPlanText(content) {
 function parseClaudeTranscript(filePath, { worker = false } = {}) {
   const headLines = readHeadLines(filePath, 65536, 50);
   // Older versions wrote subagent turns into the parent transcript; look past them.
-  const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj), want: 25 });
+  // While it is read, a command counts as no prompt. At worst that reads a little further back.
+  const unknown = commandLog();
+  const read = (relevant) => readTailRecords(filePath, { relevant, isPrompt: (obj) => relevant(obj) && isUserPrompt(obj, unknown), want: 25 });
   let tail = read((obj) => isTurn(obj) && !obj.isSidechain);
   if (tail.found === 0 && tail.records.some(isTurn)) tail = read(isTurn);
 
@@ -211,9 +256,12 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   let lastTurnAt = 0;
   let version = '';
 
-  for (const line of headLines) {
+  const headRecords = headLines.flatMap((line) => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  }).filter((obj) => obj && typeof obj === 'object');
+  const commands = commandLog([...headRecords, ...tail.records]);
+  for (const obj of headRecords) {
     try {
-      const obj = JSON.parse(line);
       metadata(obj);
       if (!cwd && obj.cwd) cwd = obj.cwd;
       if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
@@ -224,7 +272,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
       }
       if (!title && !obj.isMeta && !obj.isCompactSummary && (obj.type === 'user' || (isUnknownTurn(obj) && obj.message.role === 'user'))) {
         const txt = promptText(obj.message?.content ?? obj.content);
-        if (txt && !txt.startsWith('<')) {
+        if (txt && !txt.startsWith('<') && (!ownCommand(obj) || commands.wasSent(obj))) {
           title = truncate(txt, 100);
         }
       }
@@ -369,7 +417,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
           // Escape, or a plan that was closed from the dashboard: the turn is over, not failed.
           openTools.clear();
           turnEnded = true;
-        } else if (isUserPrompt(obj) || (!txt && startsTurn(obj, content))) {
+        } else if (isUserPrompt(obj, commands) || (!txt && startsTurn(obj, content))) {
           openTools.clear();
           turnEnded = false;
           lastRole = 'user';
@@ -454,18 +502,26 @@ function noteSettings(settings, obj, planExits) {
   }
 }
 
-function claudeMessages(obj) {
+function claudeMessages(obj, commands) {
   if (!isTurn(obj) || isBrokenTurn(obj) || obj.isApiErrorMessage) return [];
   const content = obj.message?.content ?? obj.content;
-  if (obj.type === 'user') return isUserPrompt(obj) ? [{ role: 'user', text: promptText(content) }] : [];
+  if (obj.type === 'user') return isUserPrompt(obj, commands) ? [{ role: 'user', text: promptText(content) }] : [];
   return (Array.isArray(content) ? withPlanText(content) : [{ type: 'text', text: content }])
     .filter((block) => block?.type === 'text' && block.text?.trim())
     .map((block) => ({ role: 'assistant', text: block.text }));
 }
 
-/** Messages that hold blocks of an unknown kind where their text should be. */
-function claudeMissed(records) {
-  let count = 0;
+/**
+ * Messages that hold blocks of an unknown kind where their text should be, and commands with a text of
+ * which nothing says whether it was sent to the model.
+ */
+function claudeMissed(records, commands) {
+  const unclear = (obj) => {
+    const text = ownCommand(obj);
+    const known = text.match(COMMAND);
+    return text && (!known || known[4]?.trim()) && commands.wasSent(obj) === undefined;
+  };
+  let count = records.filter(unclear).length;
   const answers = new Map(); // message ID -> what its blocks are; each is a record of its own
   for (const obj of records) {
     const content = obj.message?.content ?? obj.content;
@@ -491,12 +547,24 @@ export function readClaudeConversation(filePath, { all } = {}) {
   // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
   // conversation, unless the file holds nothing else.
   let ownTurns = false;
+  const commands = commandLog();
+  // The first prompt of a large file is looked for apart from the rest, record by record.
+  if (all) {
+    for (const line of readHeadLines(filePath, 4 * 1024 * 1024, Infinity)) {
+      if (!line.includes('<local-command-') && !line.includes('<command-name>')) continue;
+      try { commands.note(JSON.parse(line)); } catch { /* the last line may be cut */ }
+    }
+  }
   const read = (included) => readFullTurns(filePath, {
     all,
-    messages: (obj) => (included(obj) ? claudeMessages(obj) : []),
+    // Every record comes by here once while the file is read, and again when the turns are put together.
+    messages: (obj) => {
+      commands.note(obj);
+      return included(obj) ? claudeMessages(obj, commands) : [];
+    },
     isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
     isBroken: (obj) => included(obj) && (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))),
-    missed: (records) => claudeMissed(records.filter(included)),
+    missed: (records) => claudeMissed(records.filter(included), commands),
   });
   const main = read((obj) => {
     if (obj.isSidechain) return false;
