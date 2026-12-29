@@ -109,8 +109,8 @@ function listAt(lines, start, depth) {
   const first = ordered ? parseInt(marker, 10) : 1;
   let expected = first;
   const html = items.map((item, n) => {
-    // "1. 1. 1." is counted on, but a number that was left out stays left out.
-    const skipped = ordered && numbers[n] > expected;
+    // "1. 1. 1." is counted on, but any other number is shown as it was written.
+    const skipped = ordered && n > 0 && numbers[n] !== expected && numbers[n] !== numbers[n - 1];
     expected = (skipped ? numbers[n] : expected) + 1;
     while (item.length && isBlank(item.at(-1))) item.pop();
     const task = /^\[([ xX])\] /.exec(item[0] || '');
@@ -199,7 +199,8 @@ const PUNCTUATION = /[!-/:-@[-`{-~]/;
 const WEB = /^(?:https?:\/\/|mailto:)[^\s<>"]+$/i;
 
 // Words in brackets behind other words are no link: "[note](cannot be undone)", "list[0](x, y)".
-const PATH = /^(?:file:|[~.]{0,2}\/|#)|^\S+\/\S*$|\.[a-z\d]{1,10}(?:[:#][\w-]+)?$/i;
+// Nor are "[unit](km/h)" and "[version](2.0)".
+const PATH = /^(?:file:|[~.]{0,2}\/|#)|^\S+\/(?:\S+\/\S*)?$|^(?!.*, ).*\.(?=\d*[a-z])[a-z\d]{1,10}(?:[:#][\w-]+)?$/i;
 
 /** The link or image that starts at `at`, or null: { image, web, label, target, end }. */
 function targetAt(text, at) {
@@ -280,6 +281,7 @@ function takeLinked() {
   return picturesHtml(list);
 }
 
+const PATTERN = /^(?:\/|\.\w)/; // after "/*", as in "src/**/*.js" and "*.js/*.ts"
 const MARKS = [['**', 'strong'], ['__', 'strong'], ['~~', 'del'], ['*', 'em'], ['_', 'em']];
 
 function inline(text, depth = 0, inLink = false) {
@@ -351,7 +353,7 @@ function inline(text, depth = 0, inLink = false) {
       while (end >= 0) {
         while (marks[end + mark.length] === mark[0]) end++;
         const single = mark.length > 1 || marks[end - 1] !== mark[0];
-        if (single && !/[\s([{/]/.test(text[end - 1]) && !(mark[0] === '_' && WORD.test(text[end + mark.length] || ''))) break;
+        if (single && !/[\s([{]/.test(text[end - 1]) && !(text[end - 1] === '/' && PATTERN.test(text.slice(end + mark.length, end + mark.length + 2))) && !(mark[0] === '_' && WORD.test(text[end + mark.length] || ''))) break;
         end = marks.indexOf(mark, end + mark.length);
       }
       if (end < 0) { missing.add(mark); continue; }
@@ -375,7 +377,8 @@ export function markdownHtml(text, list = []) {
   let fence = '';
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n').map((line) => {
     // Code keeps its tabs, which a Makefile needs when it is copied.
-    const marks = ANY_FENCE.exec(line)?.[1];
+    const [start, found] = ANY_FENCE.exec(line) || [];
+    const marks = found?.[0] === '`' && line.includes('`', start.length) ? undefined : found; // code within a line
     const inside = Boolean(fence);
     if (!fence) fence = marks || '';
     else if (marks && marks[0] === fence[0] && marks.length >= fence.length && line.trim() === marks) fence = '';

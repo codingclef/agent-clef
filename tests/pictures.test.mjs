@@ -96,6 +96,7 @@ test('the summary keeps the pictures of its own answer until there is a new one'
   const old = [say('user', '하나', { cwd: home }), say('assistant', [text('옛 답')]), say('assistant', [send(['/x/old.png'])]), say('user', '둘')];
   assert.deepEqual(await read(...old, say('assistant', [send(['/x/new.png'])])), ['옛 답', ['/x/old.png']]);
   assert.deepEqual(await read(...old, say('assistant', [send(['/x/new.png'])]), say('assistant', [text('새 답')])), ['새 답', ['/x/new.png']]);
+  assert.deepEqual(await read(...old, say('assistant', [text('API Error: 500')], { isApiErrorMessage: true })), ['API Error: 500', []]);
 });
 
 test('the server gives pictures to its own page only', async (t) => {
