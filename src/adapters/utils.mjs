@@ -513,8 +513,8 @@ export function truncatePreserveLines(str, maxLen = 2000) {
 export function stripMarkdown(str) {
   return decodeBasicEntities(stripClefTags(str))
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^[\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^[\]]+)\]\([^)]+\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
