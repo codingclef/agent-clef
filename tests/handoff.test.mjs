@@ -595,6 +595,48 @@ test('the window sends exactly the text it shows, and an outdated one needs a re
   assert.ok(hidden(page, '#handoff-modal'));
 });
 
+test('with an unknown permission the hand-off waits until the user picks one', async (t) => {
+  const cli = { Gemini: { cli: { available: true } } };
+  const lost = card(ID, { lastSettings: { model: '', reasoningEffort: '', permissionMode: '', unknown: true } });
+  const page = await openPage(t, { snapshot: { ...snap(lost, card(NEW)), adapters: cli }, routes: {
+    'GET /api/models?agent=Codex': MODELS, 'GET /api/models?agent=Claude': MODELS,
+    [`GET ${base}/handoff?lang=ko`]: () => preview(1), [`GET /api/tasks/${encodeURIComponent(NEW)}/handoff?lang=ko`]: () => preview(1),
+    [`POST ${base}/handoff`]: { run: {} } } });
+  await page.click(`[data-task-id="${ID}"]`);
+  await page.click('#btn-open-handoff');
+  const mode = page.$('#handoff-permission');
+  const text = () => mode.options.find((o) => o.value === mode.value).textContent;
+  const held = () => [mode.value === '', mode.classList.contains('needs-choice'), !hidden(page, '#handoff-permission-unknown'), page.$('#btn-handoff-start').disabled];
+  const HELD = [true, true, true, true], FREE = [false, false, false, false];
+  assert.deepEqual(held(), HELD);
+  assert.equal(text(), '선택하세요');
+  await page.press('#handoff-instruction', 'Enter', { metaKey: true });
+  assert.equal(page.sent('POST', '/handoff').length, 0);
+  assert.equal(page.document.activeElement, mode);
+
+  // Antigravity CLI has no such choice. It is asked for again with the others, also in another language.
+  await page.click('[data-handoff-agent="Antigravity"]');
+  assert.deepEqual(held(), FREE);
+  await page.click('[data-handoff-agent="Claude"]');
+  await page.choose('#lang-select', 'en');
+  assert.deepEqual(held(), HELD);
+  assert.equal(text(), 'Choose one');
+  await page.choose('#lang-select', 'ko');
+
+  await page.choose('#handoff-permission', 'readonly');
+  assert.deepEqual(held(), FREE);
+  await page.click('[data-handoff-agent="Codex"]');
+  assert.deepEqual([mode.value, held()], ['readonly', FREE]);
+  await page.click('#btn-handoff-start');
+  assert.equal(page.sent('POST', '/handoff')[0].body.permissionMode, 'readonly');
+
+  // Another session whose permission is known starts with its own.
+  await page.click('#btn-close-drawer');
+  await page.click(`[data-task-id="${NEW}"]`);
+  await page.click('#btn-open-handoff');
+  assert.deepEqual([mode.value, held()], ['default', FREE]);
+});
+
 test('a tag in the instruction cannot pair up with the conversation', async (t) => {
   const page = await open(t, { routes: { [`GET ${base}/handoff?lang=ko`]: () => ({ ...preview(1), context: 'DECISION\nx --> y' }) } });
   await page.click('#btn-open-handoff');

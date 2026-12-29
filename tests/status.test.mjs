@@ -105,6 +105,32 @@ test('Claude questions and plans need the user at once, interrupted turns are no
   assert.equal(stopped.task.lastUserPrompt, '시작');
 });
 
+test('Claude questions carry their choices until they are answered', async (t) => {
+  const questions = [{ question: '언제 저장할까요?', header: '저장', multiSelect: true, options: [{ label: '즉시', description: '바로' }, { label: '나중' }] }];
+  const ask = [user('시작'), call('q', 'AskUserQuestion', { questions })];
+  assert.deepEqual((await claude(t, ask)).task.questions, [{ question: '언제 저장할까요?', header: '저장', multiSelect: true,
+    options: [{ label: '즉시', description: '바로' }, { label: '나중', description: '' }] }]);
+  assert.deepEqual((await claude(t, [...ask, result('q')])).task.questions, []);
+  const odd = [{ question: '' }, { question: '정상?', options: [{ label: 'A', description: '&#99999999;' }] }];
+  const { task: kept } = await claude(t, [user('시작'), call('q', 'AskUserQuestion', { questions: odd })]);
+  assert.deepEqual([kept.actionHighlight, kept.questions[0].options[0].description], ['답변 대기 중: 정상?', '&#99999999;'], 'one broken part hides nothing else');
+  for (const odd of [null, 'x', [null, { question: 5 }]]) {
+    const { task } = await claude(t, [user('시작'), call('q', 'AskUserQuestion', { questions: odd })]);
+    assert.deepEqual(task.questions, []);
+  }
+});
+
+test('a suggested message is offered only with a finished answer', async (t) => {
+  const answer = reply('끝 <!-- clef:status=review | summary=x | next=이어서 해줘 -->');
+  assert.equal((await claude(t, [user('시작'), answer])).task.nextMessage, '이어서 해줘');
+  assert.equal((await claude(t, [user('시작'), answer, user('다른 일')])).task.nextMessage, '', 'a newer instruction makes it outdated');
+  // The new turn has not said anything yet, but it already did something.
+  for (const next of [[call('q', 'AskUserQuestion', { questions: [{ question: '?' }] })], [call('p', 'ExitPlanMode')], [call('b', 'Bash', BASH)],
+    [call('b', 'Bash', BASH), user([{ type: 'text', text: '[Request interrupted by user for tool use]' }])]]) {
+    assert.equal((await claude(t, [user('시작'), answer, user('다른 일'), ...next], { age: 60 })).task.nextMessage, '');
+  }
+});
+
 test('long lines and runs of bookkeeping records do not hide a running turn', async (t) => {
   const start = [user('시작'), call('t1', 'Bash', BASH)];
   const big = await claude(t, [...start, result('t1', 'x'.repeat(300_000))], { age: 20 });
@@ -372,6 +398,60 @@ test('Codex asks the user only for escalated calls that the user reviews', async
   }
 });
 
+const fn = (name, id, args) => ({ type: 'response_item', payload: { type: 'function_call', call_id: id, name, arguments: JSON.stringify(args) } });
+const fnOutput = (id) => ({ type: 'response_item', payload: { type: 'function_call_output', call_id: id, output: '{"accepted":true}' } });
+const answerTo = (...ids) => item('UserMessage', `<send_user_message_question_reply>\n${JSON.stringify(ids.map(([id, n]) => (
+  { questionItemId: JSON.stringify(['request_user_input_async', id, n]), question: '?', answer: '답' })))}\n</send_user_message_question_reply>`);
+
+test('Codex questions stay open past their call and turn until the user answers or moves on', async (t) => {
+  const ask = [event('task_started'), item('UserMessage', '시작'),
+    fn('request_user_input_async', 'q', { questions: [{ title: '어디에?', options: ['앞면', '뒷면'] }, { title: '이름은?' }] }), fnOutput('q')];
+  const ended = [...ask, item('AgentMessage', '정리했습니다'), event('task_complete')];
+  const read = async (records, age = 1) => (await fetchCodexTasks({ homeDir: codexHome(t, records, age) })).tasks[0];
+  const open = (task) => task.questions.map((q) => [q.question, q.options.map((o) => o.label)]);
+  const both = [['어디에?', ['앞면', '뒷면']], ['이름은?', []]];
+
+  const working = await read(ask);
+  assert.deepEqual([working.status, open(working)], ['running', both], 'it works on after asking');
+  const done = await read(ended);
+  assert.deepEqual([done.status, done.actionType, done.actionHighlight], ['attention', 'decision', '답변 대기 중: 어디에?']);
+  assert.deepEqual(open(done), both);
+  assert.deepEqual(Object.keys(done.questions[0]).sort(), ['header', 'multiSelect', 'options', 'question']);
+
+  assert.deepEqual(open(await read([...ended, answerTo(['q', 0])])), [both[1]], 'only the answered one goes');
+  assert.deepEqual(open(await read([...ended, answerTo(['q', 0], ['q', 1])])), []);
+  assert.deepEqual(open(await read([...ended, item('UserMessage', '다른 일 해줘')])), []);
+  assert.deepEqual(open(await read([...ask, event('turn_aborted', { reason: 'interrupted' })])), []);
+  assert.deepEqual(open(await read([...ended, event('item_completed', { item: { type: 'UserMessage', content: [{ type: 'local_image', path: '/x.png' }] } })])), [], 'an image is an instruction too');
+  assert.equal((await read(ended, 25 * 3600)).status, 'done', 'an old question does not call the user back');
+
+  const noisy = Array.from({ length: 60 }, (_, i) => [fn('exec_command', 'c' + i, { cmd: 'x' }),
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c' + i, output: 'x'.repeat(30_000) } }]).flat();
+  assert.deepEqual(open(await read([...ask, ...noisy, item('AgentMessage', '끝'), event('task_complete')])), both, 'a lot of output came after it');
+
+  const partly = [...ask, ...noisy.slice(0, 24), ...Array(30).fill(item('AgentMessage', '진행 중')), item('AgentMessage', '끝'), event('task_complete'), event('task_started'), answerTo(['q', 0]),
+    ...noisy.slice(0, 6), event('task_complete')];
+  assert.deepEqual(open(await read(partly)), [both[1]], 'an answer to one does not lose the other');
+
+  const refused = { type: 'response_item', payload: { type: 'function_call_output', call_id: 'q', output: 'unavailable in this mode' } };
+  const failed = await read([...ask.slice(0, 3), refused, item('AgentMessage', '질문 없이 끝냈습니다'), event('task_complete')]);
+  assert.deepEqual([failed.actionType, failed.questions], ['review', []], 'the user was never asked');
+
+  const suggested = [event('task_started'), item('UserMessage', '시작'), item('AgentMessage', '끝 <!-- clef:status=review | next=이어서 -->'), event('task_complete')];
+  assert.equal((await read(suggested)).nextMessage, '이어서');
+  assert.equal((await read([...suggested, event('task_started'), item('UserMessage', '다른 일'), ...noisy.slice(0, 2), event('task_complete')])).nextMessage, '');
+});
+
+test('a Codex question that holds the turn needs the user at once', async (t) => {
+  const ask = [event('task_started'), item('UserMessage', '시작'),
+    fn('request_user_input', 'q', { questions: [{ id: 'a', header: '범위', question: '어디까지?', options: [{ label: '전부', description: '모두' }] }] })];
+  const read = async (records) => (await fetchCodexTasks({ homeDir: codexHome(t, records, 1) })).tasks[0];
+  const task = await read(ask);
+  assert.deepEqual([task.status, task.actionType, task.actionHighlight], ['attention', 'decision', '답변 대기 중: 어디까지?']);
+  const answered = await read([...ask, fnOutput('q')]);
+  assert.deepEqual([answered.status, answered.questions], ['running', []]);
+});
+
 test('Codex: not installed, unreadable and unknown formats are told apart', async (t) => {
   assert.equal((await fetchCodexTasks({ homeDir: path.join(tempDir(t), 'none') })).state, 'missing');
 
@@ -528,6 +608,28 @@ test('hooks confirm an approval and notify, estimates and unreadable records do 
   assert.equal(state.tasks[0].actionType, 'unreadable');
   assert.equal(state.adapters.Claude.state, 'partial');
   assert.equal(odd.notes(), '');
+});
+
+test('the permission hook of the question tool does not hide the question', async (t) => {
+  const s = await serve(t, { records: [user('시작'), call('q', 'AskUserQuestion', { questions: [{ question: '어느 쪽?', options: [{ label: 'A' }, { label: 'B' }] }] })] });
+  await s.hook('PermissionRequest', 'AskUserQuestion');
+  const task = await s.task();
+  assert.deepEqual([task.status, task.actionHighlight, task.questions.length], ['attention', '답변 대기 중: 어느 쪽?', 1]);
+  await s.hook('PermissionRequest', 'Bash');
+  assert.equal((await s.task()).actionHighlight, '실행 승인 대기 중: Bash', 'background work may need an approval meanwhile');
+});
+
+test('an approval without a tool name still shows while Codex works on after asking', async (t) => {
+  const s = await serve(t, { records: [user('시작')] });
+  const home = codexHome(t, [event('task_started'), item('UserMessage', '시작'),
+    fn('request_user_input_async', 'q', { questions: [{ title: '어디에?' }] }), fnOutput('q')], 1);
+  fs.cpSync(home, path.join(s.dir, '.codex'), { recursive: true });
+  await s.poll();
+  const task = async () => (await s.state()).tasks.find((x) => x.id === 'codex:x');
+  const before = await task();
+  assert.deepEqual([before?.status, before?.questions.length], ['running', 1]);
+  await s.post('/api/hook', { agent: 'codex', sessionId: before.rawId, event: 'PermissionRequest', message: 'rm x' });
+  assert.equal((await task()).actionHighlight, '실행 승인 대기 중: rm x');
 });
 
 test('a CLI report newer than the hook clears an answered approval', async (t) => {

@@ -7,6 +7,7 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   cachedByFile,
+  finishSettings,
   cachedByDb,
   CONVERSATION_BYTES,
   CONVERSATION_HEAD_BYTES,
@@ -20,6 +21,8 @@ import {
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  askedQuestions,
+  suggestedMessage,
   pickRunningDetail,
   formatLogTime,
   writtenAt,
@@ -42,6 +45,8 @@ const CODEX_NON_APPROVAL_TOOLS = new Set([
   'read_file',
   'list_dir',
   'grep_files',
+  'request_user_input',
+  'request_user_input_async',
 ]);
 
 export function findLatestStateDb(codexHome) {
@@ -183,13 +188,35 @@ const isCall = (p) => p.type === 'function_call' || (/_call$/.test(p.type || '')
 const isCallOutput = (p) => /_call_output$/.test(p.type || '');
 const isTurnBoundary = (obj) => obj.type === 'event_msg' &&
   ['task_started', 'task_complete', 'turn_aborted'].includes(obj.payload?.type);
-const isCodexPrompt = (obj) => obj.type === 'event_msg' &&
-  (obj.payload?.type === 'user_message' || obj.payload?.item?.type === 'UserMessage') &&
-  Boolean(instruction(obj.payload.item ? itemText(obj.payload.item) : obj.payload.message));
+const QUESTION_REPLY_RE = /<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>/i;
+
+// An answer does not end the search for the instruction: the same turn may have asked more than was answered.
+const isCodexPrompt = (obj) => {
+  if (obj.type !== 'event_msg' || (obj.payload?.type !== 'user_message' && obj.payload?.item?.type !== 'UserMessage')) return false;
+  const raw = obj.payload.item ? itemText(obj.payload.item) : obj.payload.message;
+  return Boolean(instruction(raw)) && !QUESTION_REPLY_RE.test(raw);
+};
 
 function itemText(item) {
   return (Array.isArray(item?.content) ? item.content : [])
     .map((part) => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
+}
+
+// `request_user_input` holds the turn until it is answered. The asynchronous one returns at once and
+// Codex works on; the answer comes later as a user message that names the question.
+const ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async']);
+
+/** The questions of `asked` that are still open after the user wrote `raw`. */
+function unanswered(asked, raw) {
+  const reply = String(raw || '').match(QUESTION_REPLY_RE);
+  // Any other instruction moves on from the questions, also one that is only an image. Machine notes do not.
+  if (!reply) return instruction(raw) || !raw?.trim() ? [] : asked;
+  try {
+    const ids = JSON.parse(reply[1]).map((item) => JSON.parse(item.questionItemId));
+    return asked.filter((q) => !ids.some(([, callId, index]) => callId === q.callId && index === q.index));
+  } catch {
+    return [];
+  }
 }
 
 export function extractCodexRolloutSummary(rolloutPath) {
@@ -223,7 +250,7 @@ async function parsePackedRollout(packed) {
     return parseRecords(result, await unpackEnds(packed, { head: FIRST_LINE_BYTES, tail: SUMMARY_BYTES }));
   } catch (err) {
     const failed = err.code || 'EIO';
-    return { ...result, failed, lasting: isLasting(failed) };
+    return { ...unreadRollout(result, failed), lasting: isLasting(failed) };
   }
 }
 
@@ -237,15 +264,17 @@ function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
 
 const threadSettings = (obj) => (obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings);
 
-function readSettings(ends, tail) {
+function readSettings(ends, tail, unreadable) {
   let { records } = tail;
   // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
   if (!tail.complete && !records.some(threadSettings)) {
-    records = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+    const more = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 });
+    records = more.records;
+    unreadable ||= !more.found && !more.complete;
   }
-  const last = { model: '', reasoningEffort: '', permissionMode: '' };
+  const last = { model: '', reasoningEffort: '' };
   for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);
-  return last;
+  return finishSettings(last, unreadable);
 }
 
 function noteSettings(last, settings) {
@@ -283,11 +312,14 @@ function emptyRollout() {
     asksUser: false,
     unreadable: false,
     suspect: false,
+    asked: [], // { callId, index, blocking, ...question } without an answer
     version: '',
     cachedShare: 0,
     lastSettings: { model: '', reasoningEffort: '', permissionMode: '' },
   };
 }
+
+const unreadRollout = (result, failed) => ({ ...result, failed, lastSettings: { ...result.lastSettings, unknown: true } });
 
 function parseCodexRollout(rolloutPath) {
   const result = emptyRollout();
@@ -299,15 +331,17 @@ function parseCodexRollout(rolloutPath) {
     if (!stat) return { ...result, missing: true };
     result.lastActivityMs = stat.mtimeMs;
   } catch (err) {
-    return { ...result, failed: err.code };
+    return unreadRollout(result, err.code);
   }
   return parseRecords(result, fileEnds(rolloutPath));
 }
 
 /** Fills `result` with what the records at the end of a rollout say. */
 function parseRecords(result, ends) {
-  const tail = ends.tail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
-  if (tail.failed) return { ...result, failed: tail.failed };
+  const tail = ends.tail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, want: 30,
+    // Up to the start of the turn, also when it has ended: it may have asked something early on.
+    isBoundary: (obj) => isTurnBoundary(obj) && obj.payload.type === 'task_started' });
+  if (tail.failed) return unreadRollout(result, tail.failed);
   // Without a boundary in a partly read file, the current turn is longer than what was read.
   const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
   const hasBoundaries = longTurn || tail.records.some(isTurnBoundary);
@@ -372,6 +406,7 @@ function parseRecords(result, ends) {
         if (p.type === 'turn_aborted' && p.reason === 'interrupted') {
           // The user pressed Escape: the turn is over, not failed.
           result.turnCompleted = true;
+          result.asked = [];
           openTools.clear();
           result.commands = commandLedger(); // this also stops scripts in the background
           parsedLogs.push(`${timeTag} ⏹ 중단됨`.trim());
@@ -404,7 +439,9 @@ function parseRecords(result, ends) {
             say('assistant', text, ts, timeTag);
           }
         } else if (p.type === 'user_message' || (p.type === 'item_completed' && p.item?.type === 'UserMessage')) {
-          const text = instruction(p.item ? itemText(p.item) : p.message);
+          const raw = p.item ? itemText(p.item) : p.message;
+          const text = instruction(raw);
+          result.asked = unanswered(result.asked, raw);
           if (text) {
             beginUserTurn();
             say('user', text, ts, timeTag);
@@ -428,6 +465,9 @@ function parseRecords(result, ends) {
         } else if (isCallOutput(p)) {
           if (p.call_id) {
             const closed = openTools.get(p.call_id);
+            // The result is the answer, unless it only confirms that the user is being asked.
+            const waits = /accepted\W+true/.test(JSON.stringify(p.output) || '');
+            result.asked = result.asked.filter((q) => q.callId !== p.call_id || (!q.blocking && waits));
             openTools.delete(p.call_id);
             callClosed(result.commands, closed, p.output, ts);
           }
@@ -443,6 +483,13 @@ function parseRecords(result, ends) {
           result.lastToolDetail = '';
           let args = input;
           try { if (typeof input === 'string') args = JSON.parse(input); } catch { args = { cmd: commandFromInput(input) }; }
+          if (ASK_TOOLS.has(name)) {
+            const blocking = name === 'request_user_input';
+            // The position in the call is what an answer refers to.
+            const list = Array.isArray(args?.questions) ? args.questions : [];
+            result.asked.push(...list.flatMap((q, index) =>
+              askedQuestions([q]).map((question) => ({ ...question, callId: p.call_id, index, blocking }))));
+          }
           if (name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
             const doneCount = args.plan.filter((s) => s.status === 'completed').length;
             const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
@@ -466,7 +513,6 @@ function parseRecords(result, ends) {
     }
   }
 
-  result.lastSettings = readSettings(ends, tail);
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -482,6 +528,7 @@ function parseRecords(result, ends) {
   result.pendingToolLabel = (result.openTools.find((tool) => tool.approval === 'user') || approvable)?.label || '';
   // New event kinds are routine; a transcript in which no turn can be found at all is not.
   result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
+  result.lastSettings = readSettings(ends, tail, result.unreadable);
   result.suspect = !result.unreadable && isFormatSuspect(looksChanged, tail.records);
   if (result.suspect) result.version = readVersion(ends);
   result.logs = parsedLogs.slice(-8);
@@ -642,6 +689,7 @@ export function readCodexConversation(rolloutPath, { all } = {}) {
 }
 
 const ASK_AFTER_MS = 15 * 1000;
+const waitingFor = (question) => `답변 대기 중: ${question.question}`;
 
 const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.script);
 
@@ -655,6 +703,8 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
   if (rollout.turnCompleted || rollout.hasError) return finished();
 
   const hasOpenTool = rollout.openTools.length > 0;
+  const blocking = rollout.asked.find((q) => q.blocking);
+  if (blocking && ageMs < DAY_MS) return { status: 'attention', turnActive: true, question: waitingFor(blocking) };
   if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
     const { waiting, unknown } = rollout.asksUser ? judgeApprovals(plainAsks(rollout), rollout.commands, answered) : {};
     if (waiting) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${truncate(waiting, 100)}` };
@@ -790,8 +840,10 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       if (rollout.lasting) lasting++;
     } else if (state.unreadable) unreadable++;
 
+    // An open question outlives the turn that asked it.
+    const asked = rollout.hasError || state.unreadable ? [] : rollout.asked;
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
-      forcedQuestion: state.question || '',
+      forcedQuestion: state.question || (status === 'attention' && asked.length ? waitingFor(asked[0]) : ''),
     });
     if (status === 'attention' && !rollout.hasError && !state.unreadable && analysis.actionType === 'waiting') {
       status = 'waiting';
@@ -831,6 +883,9 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
         rollout.fullSummary ||
         rollout.summary ||
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
+      questions: status === 'done' ? [] : asked.map(({ callId, index, blocking, ...question }) => question),
+      nextMessage: status !== 'running' && rollout.currentTurnSummary && !state.question && !rollout.hasError
+        ? suggestedMessage(rollout.rawLastAssistant) : '',
       actionType:
         status === 'attention'
           ? state.unreadable

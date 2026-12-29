@@ -1487,3 +1487,60 @@ test('a scheduled task never claims to have no preview while its details are on 
   await page.push(listed({ updatedAt: T0 + 2 }));
   shows('second');
 });
+
+const asked = [{ question: 'Where <b>to</b>?', header: 'Scope', multiSelect: false,
+  options: [{ label: 'Front', description: 'Only <i>there</i>' }, { label: 'Back', description: '' }] },
+{ question: 'Name?', header: '', multiSelect: false, options: [] }];
+
+test('questions from an app are shown on the card and in the details, without anything to choose', async (t) => {
+  const id = 'codex:q';
+  const open = (over) => snap([task(id, { agent: 'Codex', status: 'attention', actionType: 'decision', actionHighlight: 'x', questions: asked, ...over })]);
+  const page = await openPage(t, { snapshot: open() });
+  const choices = () => page.$$(`${card(id)} .callout-options li`).map((el) => el.textContent);
+  assert.match(page.text(card(id)), /2.*Where <b>to<\/b>\?/);
+  assert.deepEqual(choices(), ['Front', 'Back']);
+
+  await page.click(card(id));
+  assert.equal(page.isVisible('#question-panel'), true);
+  for (const text of ['Codex', 'Scope', 'Where <b>to</b>?', 'Only <i>there</i>', 'Back', 'Name?']) assert.ok(page.text('#question-panel').includes(text), text);
+  assert.equal(page.$$('#question-panel input, #question-panel button').length, 0);
+
+  await page.push(open({ status: 'running', actionType: null, actionHighlight: 'Working on it' }));
+  assert.match(page.text(card(id)), /Working on it[\s\S]*Where/, 'Codex works on after asking');
+  assert.equal(page.isVisible('#question-panel'), true);
+  for (const over of [{ status: 'done' }, { questions: [] }, { liveRun: { status: 'running', logs: [] } }, { liveRun: { status: 'stopped', startedAt: T0 - 5000, endedAt: T0, logs: [] } }]) {
+    await page.push(open(over));
+    assert.deepEqual([choices(), page.isVisible('#question-panel')], [[], false], JSON.stringify(over));
+  }
+  for (const [startedAt, endedAt] of [[T0 - 60_000, T0 - 50_000], [T0 + 5000, T0 + 6000]]) {
+    await page.push(open({ updatedAt: T0, liveRun: { status: 'done', startedAt, endedAt, logs: [] } }));
+    assert.equal(page.isVisible('#question-panel'), true, 'asked elsewhere, after or before our own run');
+  }
+  await page.push(open({ actionHighlight: '실행 승인 대기 중: rm' }));
+  assert.deepEqual(choices(), [], 'an approval comes first on the card');
+});
+
+test('a suggested message goes into the box without being sent or replacing text', async (t) => {
+  const id = 'claude:n';
+  const open = (over) => snap([task(id, { status: 'attention', actionType: 'decision', nextMessage: 'Go <on>\nplease', ...over })]);
+  const page = await openPage(t, { snapshot: open() });
+  await page.click(card(id));
+  assert.equal(page.text('#suggestion-text'), 'Go <on>\nplease');
+  await page.click('#btn-copy-suggestion');
+  assert.equal(page.clipboard, 'Go <on>\nplease');
+  await page.click('#btn-use-suggestion');
+  await page.click('#btn-use-suggestion');
+  assert.equal(page.$('#drawer-prompt-input').value, 'Go <on>\nplease', 'not added twice');
+  await page.type('#drawer-prompt-input', 'Mine ');
+  await page.click('#btn-use-suggestion');
+  assert.equal(page.$('#drawer-prompt-input').value, 'Mine\nGo <on>\nplease');
+  await page.type('#drawer-prompt-input', 'Do not Go <on>\nplease yet');
+  await page.click('#btn-use-suggestion');
+  assert.equal(page.$('#drawer-prompt-input').value, 'Do not Go <on>\nplease yet\nGo <on>\nplease', 'a similar text is not the same message');
+  assert.equal(page.sent('POST').length, 0);
+
+  for (const over of [{ nextMessage: '' }, { status: 'running' }, { agent: 'Gemini' }]) {
+    await page.push(open(over));
+    assert.equal(page.isVisible('#drawer-suggestion'), false, JSON.stringify(over));
+  }
+});

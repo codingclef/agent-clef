@@ -6,6 +6,7 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   cachedByFile,
+  finishSettings,
   DAY_MS,
   isFormatSuspect,
   openTurnStatus,
@@ -16,6 +17,8 @@ import {
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  askedQuestions,
+  suggestedMessage,
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
@@ -250,6 +253,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     }
   }
   let createdAt = Infinity;
+  let lastTurnAt = 0;
   let version = '';
 
   const headRecords = headLines.flatMap((line) => {
@@ -301,6 +305,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     if (obj.isSidechain && inlineSubagents) continue;
     try {
       metadata(obj);
+      if (isTurn(obj) || isUnknownTurn(obj)) lastTurnAt = Math.max(lastTurnAt, normalizeTimestampMs(obj.timestamp) || 0);
       if (obj.version) version = obj.version;
       if (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))) {
         unreadable++;
@@ -349,10 +354,11 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
               } else if (typeof descArg === 'string' && descArg.trim()) {
                 lastToolDetail = truncate(descArg, 60);
               }
-              const question = block.name === 'AskUserQuestion' && block.input?.questions?.[0]?.question;
+              const questions = block.name === 'AskUserQuestion' ? askedQuestions(block.input?.questions) : [];
               openTools.set(block.id || `${openTools.size}`, {
                 name: block.name,
-                label: truncate(String(question || block.input?.description || block.input?.command || block.name), 100),
+                questions,
+                label: truncate(String(questions[0]?.question || block.input?.description || block.input?.command || block.name), 100),
               });
               if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
                 const todos = block.input.todos;
@@ -449,17 +455,17 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   const suspect = !unreadableLast && !tail.failed &&
     isFormatSuspect(looksChanged, tail.records.filter((obj) => isTurn(obj) && !(obj.isSidechain && inlineSubagents)));
 
-  return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
+  return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, lastTurnAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress,
-    lastSettings: worker ? null : readSettings(filePath, tail) };
+    lastSettings: worker ? null : readSettings(filePath, tail, unreadableLast) };
 }
 
 // The dashboard's names for the modes it can continue. Modes it does not offer stay unnamed.
 const CLAUDE_MODES = { plan: 'readonly', acceptEdits: 'workspace_auto', auto: 'auto' };
 
-function readSettings(filePath, tail) {
+function readSettings(filePath, tail, unreadable) {
   const read = (records) => {
     const settings = { model: '', reasoningEffort: '' };
     const planExits = new Set();
@@ -472,8 +478,9 @@ function readSettings(filePath, tail) {
     const more = readTailRecords(filePath, { want: 1,
       relevant: (obj) => obj.type === 'user' && !obj.isSidechain && typeof obj.permissionMode === 'string' });
     if (more.found) settings = read(more.records);
+    else unreadable ||= !more.complete;
   }
-  return { ...settings, permissionMode: settings.permissionMode || '' };
+  return finishSettings(settings, unreadable || tail.failed);
 }
 
 function noteSettings(settings, obj, planExits) {
@@ -601,6 +608,19 @@ function classifyClaude(s, ageMs, cli, cliAbsent) {
   return { ...open, turnActive: open.status === 'running' && ageMs < 30 * 60 * 1000 };
 }
 
+/**
+ * The record of a session that its card is made from. The CLI may still add bookkeeping to one that
+ * the session has left, so the last turn decides. The time of the file stands in where that is unknown.
+ */
+function latestRecord(files) {
+  const hasTurns = ({ s }) => Boolean(s.summary || s.logs.length || s.unreadable || s.failed);
+  // No turn is later than its file: such a time comes from a clock that was wrong.
+  const lastAt = ({ file, s }) => Math.min(s.lastTurnAt || Infinity, file.mtimeMs);
+  return files.map((file) => ({ file, s: cachedByFile(file.path, parseClaudeTranscript) }))
+    .filter((r) => r.s.failed !== 'ENOENT' && (hasTurns(r) || r.s.title)) // deleted since it was listed, or empty
+    .sort((a, b) => hasTurns(b) - hasTurns(a) || lastAt(b) - lastAt(a) || b.file.mtimeMs - a.file.mtimeMs)[0];
+}
+
 export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
   let found;
@@ -618,8 +638,15 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const files = found
     .filter((f) => f.mtimeMs >= cutoffMs)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, 40);
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // A session that moved to another folder leaves its old record behind. Two cards with one ID would
+  // overwrite each other's state, so all records of a session count as one.
+  const sessions = new Map(); // session ID -> its files
+  for (const file of files) {
+    const sessionId = path.basename(file.path, '.jsonl');
+    if (sessions.has(sessionId)) sessions.get(sessionId).push(file);
+    else if (sessions.size < 40) sessions.set(sessionId, [file]);
+  }
 
   const tasks = [];
   const workers = [];
@@ -631,15 +658,14 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     agents = homeDir === CLAUDE_HOME && files.some((f) => now - f.mtimeMs < DAY_MS) ? await claudeAgents() : null;
   }
 
-  for (const file of files) {
-    const s = cachedByFile(file.path, parseClaudeTranscript);
-    if (s.failed === 'ENOENT') continue; // deleted since it was listed
+  for (const [sessionId, copies] of sessions) {
+    const record = latestRecord(copies);
+    if (!record) continue;
+    const { file, s } = record;
     if (s.failed) readErrors.push(s.failed);
     const { cwd, gitBranch, title, summary, logs, hasError, progress } = s;
-    if (!title && !summary && logs.length === 0 && !s.unreadable && !s.failed) continue;
 
     const ageMs = now - file.mtimeMs;
-    const sessionId = path.basename(file.path, '.jsonl');
     const listed = agents?.get(sessionId);
     if (listed) listedSessions.add(file.path);
     // An older report of "idle" says nothing about a turn that was written after it.
@@ -669,35 +695,43 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       lastToolDetail: s.lastToolDetail,
     });
 
-    const workerDir = path.join(path.dirname(file.path), sessionId, 'subagents');
-    if (fs.existsSync(workerDir)) {
+    // Subagents may still write to the folder that the session has left.
+    const children = new Map(); // file name -> its latest record
+    for (const copy of found) {
+      if (path.basename(copy.path, '.jsonl') !== sessionId) continue;
+      const workerDir = path.join(path.dirname(copy.path), sessionId, 'subagents');
+      if (!fs.existsSync(workerDir)) continue;
       // One folder that cannot be read must not take the other sessions down.
-      let found = [];
+      let records = [];
       try {
-        found = collectJsonlFiles(workerDir, [], 0, (code) => { folderError = code; });
+        records = collectJsonlFiles(workerDir, [], 0, (code) => { folderError = code; });
       } catch (err) {
         if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') folderError = err.code || err.message;
       }
-      const files = found.filter(f => f.mtimeMs >= cutoffMs && path.basename(f.path).startsWith('agent-'));
-      for (const child of files) {
-        const detail = cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true }));
-        const childAge = now - child.mtimeMs;
-        const phase = classifyClaude(detail, childAge, null, null);
-        // A parent may finish before its background work. Only discount an
-        // estimated run after the existing active-turn grace period expires.
-        const staleTool = phase.statusBasis === 'estimate' && !phase.turnActive &&
-          (state.status !== 'running' || cliAbsent?.closed || cli?.status === 'idle');
-        const report = analyzeAssistantMessage(detail.rawLastAssistant, { forcedQuestion: phase.question || '' });
-        const unknown = staleTool || detail.failed || detail.unreadableLast || (!detail.lastRole && !detail.openTools.length && !detail.hasError);
-        workers.push({
-          id: 'worker:' + sessionId + ':' + path.basename(child.path), parentId: 'claude:' + sessionId,
-          title: detail.title || detail.lastUserPrompt || 'Claude',
-          ...workerState(phase.status, report, detail.hasError, unknown),
-          updatedAt: child.mtimeMs,
-          actionHighlight: phase.question || detail.progress?.currentStep || report.actionHighlight || detail.summary,
-          progress: detail.progress, lastUserPrompt: detail.lastUserPrompt,
-        });
+      for (const child of records) {
+        const name = path.basename(child.path);
+        if (child.mtimeMs < cutoffMs || !name.startsWith('agent-')) continue;
+        if (!(children.get(name)?.mtimeMs >= child.mtimeMs)) children.set(name, child);
       }
+    }
+    for (const child of children.values()) {
+      const detail = cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true }));
+      const childAge = now - child.mtimeMs;
+      const phase = classifyClaude(detail, childAge, null, null);
+      // A parent may finish before its background work. Only discount an
+      // estimated run after the existing active-turn grace period expires.
+      const staleTool = phase.statusBasis === 'estimate' && !phase.turnActive &&
+        (state.status !== 'running' || cliAbsent?.closed || cli?.status === 'idle');
+      const report = analyzeAssistantMessage(detail.rawLastAssistant, { forcedQuestion: phase.question || '' });
+      const unknown = staleTool || detail.failed || detail.unreadableLast || (!detail.lastRole && !detail.openTools.length && !detail.hasError);
+      workers.push({
+        id: 'worker:' + sessionId + ':' + path.basename(child.path), parentId: 'claude:' + sessionId,
+        title: detail.title || detail.lastUserPrompt || 'Claude',
+        ...workerState(phase.status, report, detail.hasError, unknown),
+        updatedAt: child.mtimeMs,
+        actionHighlight: phase.question || detail.progress?.currentStep || report.actionHighlight || detail.summary,
+        progress: detail.progress, lastUserPrompt: detail.lastUserPrompt,
+      });
     }
     const usage = readTokenUsage(file.path, '"usage"', extractClaudeUsage, budget);
 
@@ -711,6 +745,10 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       fullSummary: s.fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
+      // Only while the card itself says that an answer is awaited.
+      questions: (state.question && s.openTools.find((tool) => tool.questions.length)?.questions) || [],
+      // Without text in the current turn, the last answer belongs to an earlier instruction.
+      nextMessage: status !== 'running' && s.currentTurnSummary && !state.question && !hasError ? suggestedMessage(s.rawLastAssistant) : '',
       actionType:
         status === 'attention'
           ? state.unreadable

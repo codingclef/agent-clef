@@ -1,7 +1,7 @@
 import { state } from './state.js';
 import { api, escapeHtml, showToast, t } from './common.js';
 import {
-  handleModelChange, populateAgentModelControls, readModelControlValue, renderModelNote,
+  handleModelChange, markMissingPermission, populateAgentModelControls, readModelControlValue, renderModelNote,
 } from './controls.js';
 import { openStartedTask } from './dialogs.js';
 
@@ -35,6 +35,9 @@ function renderPreview() {
   $('handoff-preview').textContent = text;
 }
 
+// Antigravity CLI has no such choice.
+const needsPermission = () => state.handoffAgent !== 'Antigravity' && !view.permission;
+
 function renderHold() {
   const { hold } = view;
   $('handoff-hold').classList.toggle('hidden', !hold);
@@ -44,7 +47,9 @@ function renderHold() {
     $('btn-handoff-rebuild').textContent = t(hold.changed ? 'btn_handoff_rebuild' : 'btn_try_again');
   }
   $('btn-handoff-rebuild').disabled = Boolean(view.loading);
-  $('btn-handoff-start').disabled = Boolean(!view.preview || hold || view.starting);
+  const missing = needsPermission();
+  markMissingPermission($('handoff-permission'), $('handoff-permission-unknown'), missing);
+  $('btn-handoff-start').disabled = Boolean(!view.preview || hold || view.starting || missing);
   $('btn-handoff-start').textContent = t(view.starting ? 'btn_starting_task' : 'btn_handoff_start');
 }
 
@@ -101,7 +106,7 @@ function openHandoff() {
     title: task.title,
     agent: task.source?.startsWith('agy') ? 'Antigravity CLI' : task.agent,
     // Only a narrower permission carries over by itself, as in follow-ups.
-    permission: state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default',
+    permission: state.drawerUsed.unknown ? '' : state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default',
     preview: null,
     hold: null,
   };
@@ -138,6 +143,7 @@ async function rebuildPreview() {
 async function startHandoff() {
   const current = view;
   if (!current?.preview || current.hold || current.starting) return;
+  if (needsPermission()) return $('handoff-permission').focus();
   const agent = state.handoffAgent;
   const model = readModelControlValue(PANEL.modelSelectId, PANEL.customInputId);
   if ($(PANEL.modelSelectId).value === '__custom__' && !model) return showToast(t('toast_need_model'));
@@ -179,7 +185,7 @@ export function initHandoff() {
   document.querySelectorAll('[data-handoff-agent]').forEach((btn) => {
     btn.addEventListener('click', () => chooseAgent(btn.dataset.handoffAgent));
   });
-  $('handoff-permission').addEventListener('change', (e) => { view.permission = e.target.value; });
+  $('handoff-permission').addEventListener('change', (e) => { view.permission = e.target.value; renderHold(); });
   $('handoff-model').addEventListener('change', (e) => {
     const custom = e.target.value === '__custom__';
     $('handoff-model-custom').classList.toggle('hidden', !custom);
