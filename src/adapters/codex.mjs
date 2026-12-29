@@ -114,7 +114,7 @@ if "thread_spawn_edges" in tables:
               JOIN threads t ON t.id=e.child_thread_id JOIN family ON family.id=e.parent_thread_id
               ORDER BY t.updated_at DESC LIMIT 1000
             """
-            # Only ids are joined and sorted: with the prompts, SQLite copies megabytes of text through temporary files.
+            # Only ids are joined and sorted. With the prompts, SQLite copies megabytes of text into temporary storage.
             links = cur.execute(query, roots).fetchall()
             ids = list(dict.fromkeys(r["id"] for r in links))
             found = {}
