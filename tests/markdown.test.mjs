@@ -144,6 +144,7 @@ test('a picture the server found is shown where it stands, and any other path st
   assert.match(md('[![t](/x/a (1).png)](/x/a (1).png)', list), /<span>t<\/span>/);
   assert.match(md('[**굵게** `a`](/x/a (1).png)', list), /^<div class="pics is-one">.*alt="굵게 a".*<span>굵게 a<\/span>/);
   assert.match(md('![x](/x/a (1).png)', [{ ...list[0], version: 'v&1' }]), /src="\/api\/pictures\/A\?v=v%261"/);
+  assert.deepEqual(ids(md('본문 ![x](a, b.png) 끝', [{ id: 'C', label: '', name: 'a, b.png', target: 'a, b.png' }])), ['C']);
   const evil = md('![x](/x/a (1).png)', [{ ...list[0], id: '"><b>', name: '"><b>' }]);
   assert.doesNotMatch(evil, /<b>/);
 });
