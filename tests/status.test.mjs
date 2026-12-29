@@ -157,14 +157,17 @@ const ownCommand = (name, args = '', extra = {}) =>
 const STDOUT = '<local-command-stdout>done</local-command-stdout>';
 const printed = (extra) => user(STDOUT, extra);
 const caveat = (extra) => user('<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>', { isMeta: true, ...extra });
-// Only run by the CLI: a note comes before it.
-const localCommand = (name, args, promptId = `p${++seq}`) => {
-  const note = caveat({ promptId });
-  return [note, ownCommand(name, args, { promptId, parentUuid: note.uuid }), printed({ promptId })];
+// Only run by the CLI: it follows a note.
+const localCommand = (name, args, ids = { promptId: `p${++seq}` }) => {
+  const note = caveat(ids);
+  const command = ownCommand(name, args, { ...ids, parentUuid: note.uuid });
+  return [note, command, printed({ ...ids, parentUuid: command.uuid })];
 };
 // Sent to the model: no note, and its output is marked as the start of a turn.
-const goalCommand = (name, args, promptId = `p${++seq}`) =>
-  [ownCommand(name, args, { promptId }), printed({ promptId, turnPromptId: promptId })];
+const goalCommand = (name, args, ids = { promptId: `p${++seq}` }, turnPromptId = ids.promptId) => {
+  const command = ownCommand(name, args, ids);
+  return [command, printed({ ...ids, parentUuid: command.uuid, turnPromptId })];
+};
 
 test('a command that was sent to the model shows as it was typed', async (t) => {
   const { task } = await claude(t, [sentCommand('fix-it', 'first\nask'), expanded('BODY')]);
@@ -191,14 +194,13 @@ test('a command that was sent to the model shows as it was typed', async (t) => 
 test('a command that the CLI ran by itself is no prompt and leaves the state alone', async (t) => {
   const done = [user('시작'), reply('끝났습니다')];
   const system = { type: 'system', subtype: 'local_command', uuid: 's', content: STDOUT };
-  const [note, command] = localCommand('model', 'sonnet', 'p-far');
+  const note = caveat();
   for (const [what, records] of Object.entries({
     model: localCommand('model', 'sonnet'), compact: localCommand('compact', 'keep the plan'), clear: localCommand('clear'),
     'a command without a text': localCommand('plan'), 'a command that is not known yet': localCommand('new-one', 'words'),
     'output in a system record': [...localCommand('model', 'sonnet').slice(0, 2), system],
-    'a record between the note and the command': [note, { type: 'attachment', uuid: 'x', parentUuid: note.uuid }, { ...command, parentUuid: 'x' }, printed({ promptId: 'p-far' })],
     'a block of another shape': [user([{ type: 'text', text: { new: 1 } }], { isMeta: true }), ...localCommand('model', 'sonnet')],
-    'no prompt ID': [{ ...caveat(), uuid: 'n' }, ownCommand('clear', '', { parentUuid: 'n' }), system],
+    'no prompt ID': [note, ownCommand('model', 'sonnet', { parentUuid: note.uuid }), system],
   })) {
     const { task } = await claude(t, [...done, ...records]);
     assert.deepEqual([task.status, task.actionType, task.title, task.lastUserPrompt], ['attention', 'review', '시작', '시작'], what);
@@ -209,7 +211,7 @@ test('a command that the CLI ran by itself is no prompt and leaves the state alo
     assert.deepEqual([busy.task.status, busy.task.lastUserPrompt], ['running', '시작'], what);
   }
   // Seen in a real record: the prompt after a command shares its ID and starts a turn.
-  const { task } = await claude(t, [...done, ...localCommand('model', 'sonnet', 'p1'), user('다음', { promptId: 'p1', turnPromptId: 'p1' })]);
+  const { task } = await claude(t, [...done, ...localCommand('model', 'sonnet', { promptId: 'p1' }), user('다음', { promptId: 'p1', turnPromptId: 'p1' })]);
   assert.deepEqual(task.recentTurns.map((x) => x.text), ['시작', '끝났습니다', '다음']);
 });
 
@@ -229,6 +231,33 @@ test('a command of the CLI that gives the model work is a prompt', async (t) => 
   }
 });
 
+test('a forked session keeps the commands apart that its copied records hold', async (t) => {
+  // --fork-session gives the copied records and the first new prompt one ID, /fork leaves it out.
+  // The mark of a turn keeps the ID it had.
+  for (const [what, ids] of [['--fork-session', { promptId: 'new' }], ['/fork', {}]]) {
+    const { task } = await claude(t, [...localCommand('model', 'sonnet', ids), ...goalCommand('goal', 'before', ids, 'old'), expanded('BODY'), reply('하나'),
+      user('일반', { ...ids, turnPromptId: 'old2' }), reply('둘'), ...localCommand('effort', 'high', ids),
+      ...goalCommand('goal', 'after', { promptId: 'new' })]);
+    assert.deepEqual([task.status, task.title, task.lastUserPrompt], ['running', '/goal before', '/goal after'], what);
+    const { turns, missed } = readClaudeConversation(task[Symbol.for('clef.transcript')], { all: true });
+    assert.deepEqual([turns.map((x) => x.text), missed], [['/goal before', '하나', '일반', '둘', '/goal after'], 0], what);
+  }
+});
+
+test('the title comes from a command at the start of a file whose start is not read again', async (t) => {
+  const filler = Array.from({ length: 40 }, (_, i) => [call(`f${i}`, 'Read'), result(`f${i}`, 'x'.repeat(60_000))]).flat();
+  const { task } = await claude(t, [...localCommand('model', 'sonnet'), ...goalCommand('goal', 'finish it'), ...filler, user('다음'), reply('끝')]);
+  assert.deepEqual([task.title, task.lastUserPrompt], ['/goal finish it', '다음']);
+});
+
+test('a doubt about the format ends with a command that was sent, not with one that was only run', async (t) => {
+  const odd = reply('', { message: { role: 'assistant', id: 'odd', stop_reason: 'brand_new', content: [{ type: 'text', text: 'ok' }] } });
+  const basis = async (records) => (await claude(t, [user('시작'), odd, ...records])).task.statusBasis;
+  assert.equal(await basis([]), 'suspect');
+  assert.equal(await basis(localCommand('model', 'sonnet')), 'suspect');
+  assert.equal(await basis(goalCommand('goal', 'finish it')), null);
+});
+
 test('a command is not guessed to be a prompt, but a hand-off says that it may be missing', async (t) => {
   const file = path.join(tempDir(t), 'c.jsonl');
   const whole = (records) => { write(file, records); return readClaudeConversation(file, { all: true }); };
@@ -238,6 +267,12 @@ test('a command is not guessed to be a prompt, but a hand-off says that it may b
     assert.deepEqual([read.turns.map((x) => x.text), read.missed], [['시작', '네', '했습니다'], missed], args);
     assert.equal((await claude(t, records)).task.lastUserPrompt, '시작');
   }
+  const unlinked = whole([user('시작'), reply('네'), caveat({ uuid: undefined }), ownCommand('plan', 'x', { uuid: undefined }), printed({ turnPromptId: 'p' })]);
+  assert.deepEqual([unlinked.turns.map((x) => x.text), unlinked.missed], [['시작', '네'], 1]);
+  // A prompt right after a command starts a turn of its own.
+  const command = ownCommand('plan', 'x');
+  const next = whole([user('시작'), reply('네'), command, user('다음', { parentUuid: command.uuid, turnPromptId: 'p' })]);
+  assert.deepEqual([next.turns.map((x) => x.text), next.missed], [['시작', '네', '다음'], 1]);
   // The first prompt of a file too large to be read as a whole is looked for on its own.
   const filler = Array.from({ length: 70 }, () => ({ type: 'attachment', uuid: 'x', data: 'x'.repeat(1024 * 1024) }));
   const large = whole([...localCommand('model', 'sonnet'), ...goalCommand('goal', 'finish it'), reply('네'), ...filler, user('다음'), reply('끝')]);

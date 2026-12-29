@@ -129,27 +129,24 @@ const ownCommand = (obj) => {
 
 /**
  * Commands of the CLI itself, such as /model, are no prompts, but some also give the model work: /goal
- * and /plan with a text. Only the records around a command tell them apart: a note comes before one
- * that was just run, and the start of a turn is marked on one that was sent, or on its output. The note
- * decides, since a prompt that follows a command can share its ID.
+ * and /plan with a text. Only the records linked to a command tell them apart: one that was just run
+ * follows a note, and one that was sent, or its output, is marked as the start of a turn. Prompt IDs
+ * do not help: a forked session gives all the records it copied the same one, or none.
  */
 function commandLog(records = []) {
-  const noted = new Set();
-  const sent = new Set();
+  const notes = new Set();
+  const started = new Set(); // commands whose output started a turn
   const log = {
     note(obj) {
       if (obj.type !== 'user') return;
       const text = String(extractTextContent(obj.message?.content ?? obj.content)).trimStart();
-      if (obj.isMeta && text.startsWith('<local-command-caveat>')) {
-        for (const id of [obj.uuid, obj.promptId]) if (id) noted.add(id);
-      } else if (obj.turnPromptId && obj.turnPromptId === obj.promptId && /^<(command-name|local-command-std(out|err))>/.test(text)) {
-        sent.add(obj.promptId);
-      }
+      if (text.startsWith('<local-command-caveat>')) notes.add(obj.uuid);
+      else if (obj.turnPromptId && text.startsWith('<local-command-std')) started.add(obj.parentUuid);
     },
     /** true: sent to the model, false: only run, undefined: the records do not say. */
     wasSent(obj) {
-      if (noted.has(obj.parentUuid) || noted.has(obj.promptId)) return false;
-      return sent.has(obj.promptId) || undefined;
+      if (obj.parentUuid && notes.has(obj.parentUuid)) return false;
+      return Boolean(obj.turnPromptId || (obj.uuid && started.has(obj.uuid))) || undefined;
     },
   };
   records.forEach(log.note);
