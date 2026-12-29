@@ -459,14 +459,40 @@ function claudeMessages(obj) {
     .map((block) => ({ role: 'assistant', text: block.text }));
 }
 
-export function readClaudeConversation(filePath) {
+/** Messages that hold blocks of an unknown kind where their text should be. */
+function claudeMissed(records) {
+  let count = 0;
+  const answers = new Map(); // message ID -> what its blocks are; each is a record of its own
+  for (const obj of records) {
+    const content = obj.message?.content ?? obj.content;
+    if (!isTurn(obj) || !Array.isArray(content) || obj.isApiErrorMessage || obj.isMeta || obj.isCompactSummary) continue;
+    const unknown = content.some((block) => !isKnownBlock(block));
+    if (obj.type === 'user') {
+      if (unknown && !promptText(content) && !content.some((block) => /(^|_)tool_result$/.test(block?.type || ''))) count++;
+      continue;
+    }
+    const id = obj.message?.id || obj;
+    const answer = answers.get(id) || {};
+    answers.set(id, answer);
+    answer.unknown ||= unknown;
+    answer.said ||= content.some((block) => typeof block === 'string' || (block?.type === 'text' && typeof block.text === 'string'));
+    answer.stop = obj.message?.stop_reason || answer.stop;
+  }
+  // New kinds of blocks next to a text or a call are routine.
+  for (const { unknown, said, stop } of answers.values()) if (unknown && !said && stop && stop !== 'tool_use') count++;
+  return count;
+}
+
+export function readClaudeConversation(filePath, { all } = {}) {
   // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
   // conversation, unless the file holds nothing else.
   let ownTurns = false;
   const read = (included) => readFullTurns(filePath, {
+    all,
     messages: (obj) => (included(obj) ? claudeMessages(obj) : []),
     isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
     isBroken: (obj) => included(obj) && (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))),
+    missed: (records) => claudeMissed(records.filter(included)),
   });
   const main = read((obj) => {
     if (obj.isSidechain) return false;

@@ -41,7 +41,7 @@ export const RULE_BLOCKS = {
 };
 
 // Every block a released version has written. The first version (Korean only) and the
-// EN/KO/JA one after it had no "waiting" line, and none up to 0.11.0 had the "next" line. When RULE_BLOCKS changes, keep the old
+// EN/KO/JA one after it had no "waiting" line, and none up to 0.12.0 had the "next" line. When RULE_BLOCKS changes, keep the old
 // text here so that removal still recognizes it.
 const KNOWN_BLOCKS = Object.values(RULE_BLOCKS).flatMap((block) => {
   const lines = block.trimEnd().split('\n');

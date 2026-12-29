@@ -211,6 +211,8 @@ export function renderDrawerDynamic(task, detailed = false) {
     unsupportedEl.textContent = t(external ? 'agy_external' : agy ? cli?.reason || 'agy_missing' : 'gemini_followup_hint');
   }
 
+  renderHandoffState(task);
+  renderOpenBlock();
   renderSendBlock();
 
   const sending = sendingPrompts.has(task.id);
@@ -268,6 +270,53 @@ export function renderDrawerDynamic(task, detailed = false) {
     promptInput.disabled = false;
     sendBtn.textContent = t(sending ? 'btn_sending' : 'btn_send');
   }
+}
+
+// Both ends of a hand-off are named, so the user sees which session knows about later changes.
+function renderHandoffState(task) {
+  const { from, to } = task.handoff || {};
+  const run = task.liveRun?.status === 'running';
+  const running = run || task.externalActive || (task.status === 'running' && !task.statusOverride);
+  const reason = running ? 'handoff_running' : task.cwd ? '' : 'handoff_no_cwd';
+  document.getElementById('btn-open-handoff').disabled = Boolean(reason);
+  const why = document.getElementById('drawer-handoff-why');
+  why.classList.toggle('hidden', !reason);
+  why.textContent = reason ? t(reason) : '';
+
+  const rows = [from && ['handoff_note_from', from, 'handoff_view_source'], to && ['handoff_note_to', to, 'handoff_view_new']].filter(Boolean);
+  const html = rows.map(([text, peer, link]) => `
+    <div class="handoff-note">
+      <span>${t(text, { agent: `<b>${escapeHtml(peer.agent)}</b>` })}</span>
+      ${peer.listed ? `<button type="button" class="handoff-link" data-handoff-peer="${escapeHtml(peer.id)}">${t(link)}</button>` : ''}
+    </div>`).join('');
+  const el = document.getElementById('drawer-handoff');
+  el.classList.toggle('hidden', !html);
+  // Rewriting identical text would drop the keyboard focus from the link.
+  if (el.handoffHtml !== html) el.innerHTML = el.handoffHtml = html;
+}
+
+// The other session works in the same folder: `peer` is { role, agent }.
+function renderPeerHold(id, desc, peer) {
+  document.getElementById(id).classList.toggle('hidden', !peer);
+  if (!peer) return;
+  const agent = peer.agent;
+  for (const [part, text] of [['title', t(peer.role === 'from' ? 'handoff_busy_from' : 'handoff_busy_to', { agent })], ['desc', t(desc, { agent })]]) {
+    const el = document.getElementById(`${id}-${part}`);
+    if (el.textContent !== text) el.textContent = text;
+  }
+}
+
+const peerOf = (taskId, err) => err.peer || state.tasks.find((task) => task.id === taskId)?.handoff?.busy || { role: 'to', agent: '' };
+
+let openBlock = null; // { taskId, peer }: opening the terminal was held back
+
+function setOpenBlock(block) {
+  openBlock = block;
+  renderOpenBlock();
+}
+
+function renderOpenBlock() {
+  renderPeerHold('drawer-open-hold', 'handoff_busy_open', openBlock?.taskId === state.selectedTaskId ? openBlock?.peer : null);
 }
 
 export function renderResumeLabel(task) {
@@ -403,6 +452,7 @@ export async function openDrawer(taskId) {
 
   if (isDifferentTask) {
     setSendBlock(null);
+    setOpenBlock(null);
     state.drawerUsed = usedSettings(task);
     renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
@@ -503,22 +553,30 @@ export function refreshDrawer() {
   }
 }
 
-async function triggerQuickOpen(target) {
+async function triggerQuickOpen(target, { skipHandoffCheck = false } = {}) {
   if (!state.selectedTaskId) return;
+  const taskId = state.selectedTaskId;
+  setOpenBlock(null);
   try {
-    const res = await api(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/open`, {
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/open`, {
       method: 'POST',
-      body: JSON.stringify({ target }),
+      body: JSON.stringify({ target, ...(skipHandoffCheck && { skipHandoffCheck }) }),
     });
     showToast(serverText(res.message) || t('toast_opened'));
   } catch (err) {
+    if (err.code === 'handoff_active') {
+      if (state.selectedTaskId !== taskId) return;
+      setOpenBlock({ taskId, peer: peerOf(taskId, err) });
+      document.getElementById('btn-open-hold-cancel').focus();
+      return;
+    }
     showToast(t('toast_open_failed', { reason: err.message }));
   }
 }
 
-// Why the last send was held back: { taskId, code, checkedAt, force, skipLockCheck }. The notice takes the
+// Why the last send was held back: { taskId, code, peer, checkedAt, force, skipLockCheck, skipHandoffCheck }. The notice takes the
 // place of the send button. checkedAt is set when a retry ended the same way, which would otherwise look
-// like nothing happened. The last two are what the user already chose to send past.
+// like nothing happened. The last three are what the user already chose to send past.
 function setSendBlock(block) {
   state.sendBlock = block;
   renderSendBlock();
@@ -530,6 +588,7 @@ function renderSendBlock() {
   const checking = Boolean(sending) && !sending.skipLockCheck;
   const unchecked = code === 'codex_unchecked';
   document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
+  renderPeerHold('drawer-send-hold', 'handoff_busy_send', code === 'handoff_active' ? state.sendBlock.peer : null);
   document.getElementById('drawer-locked').classList.toggle('hidden', code !== 'codex_locked' && !unchecked);
   document.getElementById('btn-send-prompt').classList.toggle('hidden', Boolean(code));
   const retry = document.getElementById('btn-locked-retry');
@@ -553,7 +612,7 @@ function renderSendBlock() {
 
 const sendingPrompts = new Map(); // by task ID, so a live update does not enable the button again
 
-async function submitFollowUpPrompt({ force = false, skipLockCheck = false } = {}) {
+async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skipHandoffCheck = false } = {}) {
   if (!state.selectedTaskId) return;
   const taskId = state.selectedTaskId;
   const input = document.getElementById('drawer-prompt-input');
@@ -580,8 +639,9 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false } = {
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/prompt`, {
       method: 'POST',
-      body: JSON.stringify(agy ? { prompt } : {
+      body: JSON.stringify(agy ? { prompt, ...(skipHandoffCheck && { skipHandoffCheck }) } : {
         prompt,
+        ...(skipHandoffCheck && { skipHandoffCheck }),
         force,
         skipLockCheck,
         permissionMode: document.getElementById('drawer-permission-mode').value || 'default',
@@ -601,12 +661,13 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false } = {
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
     const selected = state.selectedTaskId === taskId;
-    const held = selected && ['external_active', 'codex_locked', 'codex_unchecked'].includes(err.code);
+    const held = selected && ['external_active', 'codex_locked', 'codex_unchecked', 'handoff_active'].includes(err.code);
     if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
     if (selected) {
-      const again = err.code !== 'external_active' && state.sendBlock?.code === err.code;
+      const again = err.code?.startsWith('codex_') && state.sendBlock?.code === err.code;
       // An earlier reason no longer applies.
-      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null, force, skipLockCheck } : null);
+      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null, force, skipLockCheck, skipHandoffCheck,
+        ...(err.code === 'handoff_active' && { peer: peerOf(taskId, err) }) } : null);
       sendBtn.disabled = false;
       sendBtn.textContent = t('btn_send');
     }
@@ -849,9 +910,21 @@ export function initDrawer() {
   document.getElementById('btn-external-cancel').addEventListener('click', () => setSendBlock(null));
   document.getElementById('btn-locked-close').addEventListener('click', () => setSendBlock(null));
   document.getElementById('btn-locked-retry').addEventListener('click', () => submitFollowUpPrompt());
-  // Each goes past its own check and keeps the other choice, so the two notices do not take turns.
-  document.getElementById('btn-external-send').addEventListener('click', () => submitFollowUpPrompt({ force: true, skipLockCheck: state.sendBlock?.skipLockCheck }));
-  document.getElementById('btn-unchecked-send').addEventListener('click', () => submitFollowUpPrompt({ force: state.sendBlock?.force, skipLockCheck: true }));
+  document.getElementById('btn-send-hold-cancel').addEventListener('click', () => setSendBlock(null));
+  // Each goes past its own check and keeps the other choices, so the notices do not take turns.
+  const sendPast = (choice) => submitFollowUpPrompt({ ...state.sendBlock, ...choice });
+  document.getElementById('btn-external-send').addEventListener('click', () => sendPast({ force: true }));
+  document.getElementById('btn-unchecked-send').addEventListener('click', () => sendPast({ skipLockCheck: true }));
+  document.getElementById('btn-send-hold-send').addEventListener('click', () => sendPast({ skipHandoffCheck: true }));
+  document.getElementById('btn-open-hold-cancel').addEventListener('click', () => {
+    setOpenBlock(null);
+    document.getElementById('btn-open-resume').focus();
+  });
+  document.getElementById('btn-open-hold-open').addEventListener('click', () => triggerQuickOpen('resume', { skipHandoffCheck: true }));
+  document.getElementById('drawer-handoff').addEventListener('click', (e) => {
+    const link = e.target.closest('[data-handoff-peer]');
+    if (link) openDrawer(link.dataset.handoffPeer);
+  });
 
   document.getElementById('drawer-prompt-input').addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {

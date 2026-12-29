@@ -95,7 +95,7 @@ npm run teardown             # Both
 
 ### Running on another Mac
 
-Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer asks before each of them. Terminal shortcuts, the Finder folder picker, desktop notifications and login startup target macOS.
+Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. Codex compresses sessions after a week without activity; reading those takes Node.js 22.15+. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer asks before each of them. Terminal shortcuts, the Finder folder picker, desktop notifications and login startup target macOS.
 
 New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. Claude sessions started here also let you answer questions and review plans in the dashboard. A read-only plan stays read-only unless you approve it and pick a write permission; that permission then applies to the run, and a later read-only prompt starts a new process. Sessions that resume per request can't relay questions or plans. Read-only Codex tasks start a new process for each prompt so that saved "always allow" rules are ignored; this needs a Codex version with `codex exec --ignore-rules`. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
 
@@ -129,7 +129,7 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
   - If there is an obvious next message for the user to send, add it as the last field: `| next=The full message, ready to send as written`. Otherwise leave it out.
 ```
 
-If you installed the rule with version 0.11.0 or earlier, run `npm run setup:remove` and then `npm run setup` (with `-- --lang=ko` or `-- --lang=ja` for those languages) once to get suggested next messages (the `next` line).
+If you installed the rule with version 0.12.0 or earlier, run `npm run setup:remove` and then `npm run setup` (with `-- --lang=ko` or `-- --lang=ja` for those languages) once to get suggested next messages (the `next` line).
 
 ### 2. Claude Code / Codex Native Hooks (Instant Updates)
 
@@ -149,6 +149,7 @@ If you installed the rule with version 0.11.0 or earlier, run `npm run setup:rem
 - **Approval unconfirmed**: When a quiet tool could be either a long command or an approval prompt, the card stays in `Running` with this badge and sends no notification. Gemini gives no signal to confirm, so it always works this way.
 - **Read failed / Unreadable record**: These are shown separately from "not installed". A banner gives the cause and the last cards that were read stay visible. Sessions with a changed record format appear in `Your Turn`.
 - **Status uncertain**: Some records still open but no longer hold what the status is judged by, for example after a CLI update. The status, position and notifications stay as they are, and a badge and a banner say that the status may be wrong. Not every format change can be noticed.
+- **Hand off to agent**: The details start a new session in the same folder that carries on the work. It gets the first instruction, your messages in between, the latest turns and the Git status, within about 40,000 characters, without tool output and with a note where messages were left out. You can preview the text, and nothing is sent if the conversation changed in the meantime. The conversation goes to the model provider set up in the receiving CLI. Both sessions are linked, and you are asked first when you prompt one, or open it in Terminal, while the other works. A session you open in a terminal yourself cannot be held back.
 - **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app. While the Codex app or a terminal keeps a conversation open, Codex refuses other senders even between turns, so nothing is sent and you are told why. Quit the app completely, or exit Codex in the terminal, to send. This check uses `lsof`; without it, prompts are sent unchecked. If it takes over 10 seconds, nothing is sent and you choose whether to try again or send anyway.
 - **Total tokens**: Input, cache and output for the whole session. Claude subagent usage is not included.
 

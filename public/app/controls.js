@@ -18,6 +18,7 @@ const FALLBACK_EFFORTS = {
 
 const MODEL_PANELS = {
   'new-task-model': { customInputId: 'new-task-model-custom', effortSelectId: 'new-task-effort', compact: false },
+  'handoff-model': { customInputId: 'handoff-model-custom', effortSelectId: 'handoff-effort', compact: false },
   'drawer-model': { customInputId: 'drawer-model-custom', effortSelectId: 'drawer-effort', compact: true },
 };
 
@@ -37,6 +38,7 @@ function getModelPanelTask(modelSelectId) {
 }
 
 function getModelPanelAgent(modelSelectId) {
+  if (modelSelectId === 'handoff-model') return state.handoffAgent;
   return modelSelectId === 'drawer-model' ? getModelPanelTask(modelSelectId)?.agent : state.newTaskAgent;
 }
 
@@ -175,25 +177,27 @@ export function populateAgentModelControls({
   const customInput = document.getElementById(customInputId);
   const effortSelect = document.getElementById(effortSelectId);
   if (!modelSelect || !effortSelect) return;
-  if (modelSelectId === 'new-task-model') {
-    const agy = agent === 'Antigravity';
-    const perm = document.getElementById('new-task-permission');
-    const input = document.getElementById('new-task-prompt');
+  const agy = agent === 'Antigravity';
+  if (!compact) {
+    const perm = document.getElementById(modelSelectId.replace('model', 'permission'));
     if (!preserveValue || agy) perm.value = 'default';
     perm.options[0].textContent = t(agy ? 'agy_permission' : 'perm_default');
     modelSelect.disabled = effortSelect.disabled = perm.disabled = agy;
+  }
+  if (modelSelectId === 'new-task-model') {
+    const input = document.getElementById('new-task-prompt');
     input.placeholder = t(agy ? 'agy_new' : 'new_task_prompt_placeholder');
     document.getElementById('new-task-title').placeholder = agy ? 'Antigravity CLI' : t('title_placeholder');
     input.rows = agy ? 3 : 4;
     document.getElementById('agy-disclosure').classList.toggle('hidden', !agy);
     document.getElementById('btn-new-task-attach-image').hidden = agy;
     document.getElementById('new-task-image-list').hidden = agy;
-    if (agy) {
-      customInput.classList.add('hidden');
-      modelSelect.innerHTML = effortSelect.innerHTML = `<option value="">${escapeHtml(t('agy_default'))}</option>`;
-      renderModelNote(modelSelectId);
-      return;
-    }
+  }
+  if (agy && !compact) {
+    customInput.classList.add('hidden');
+    modelSelect.innerHTML = effortSelect.innerHTML = `<option value="">${escapeHtml(t('agy_default'))}</option>`;
+    renderModelNote(modelSelectId);
+    return;
   }
   if (!preserveValue) loadModelCatalog(agent);
 

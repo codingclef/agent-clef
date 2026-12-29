@@ -508,6 +508,7 @@ export function serializeRun(record) {
     agent: record.agent,
     scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
+    handoffFrom: record.handoffFrom,
     permissionMode: record.permissionMode,
     model: record.model,
     reasoningEffort: record.reasoningEffort,
@@ -851,7 +852,7 @@ export async function startNewTask(
     model = '',
     reasoningEffort = '',
   },
-  { onSessionBound, onUpdate, onComplete, schedule, agy } = {}
+  { onSessionBound, onUpdate, onComplete, schedule, agy, handoffFrom } = {}
 ) {
   if (agent === 'Antigravity') {
     checkAgyOptions(images, permissionMode, model, reasoningEffort);
@@ -912,6 +913,7 @@ export async function startNewTask(
     title: cleanTitle,
     customTitle: String(title || '').trim() || null,
     epicId: epicId || null,
+    handoffFrom,
     prompt: trimmedPrompt,
     status: 'running',
     startedAt: Date.now(),

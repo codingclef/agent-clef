@@ -70,6 +70,19 @@ test('demo entry handles state, stream, conversations, models, reviews and sched
   assert.equal(count, 1);
   assert.equal(snapshot.tasks.find(t => t.id === task.id).status, 'done');
   assert.equal((await api('reviews/undo', { batch })).count, 1);
+  const from = tasks.find(t => t.status !== 'running' && t.agent === 'Claude');
+  const handoff = 'tasks/' + encodeURIComponent(from.id) + '/handoff';
+  const { intro, label, context, digest } = await api(handoff);
+  assert.ok(intro && context && digest);
+  const started = await window.fetch('/api/' + handoff, { method: 'POST', body: JSON.stringify({ agent: 'Codex', prompt: [intro, label + '\nEXTRA', context].join('\n\n'), digest }) });
+  assert.equal(started.status, 201);
+  const { run } = await started.json();
+  assert.equal(snapshot.tasks.find(t => t.id === from.id).handoff.to.id, run.taskId);
+  assert.equal(snapshot.tasks.find(t => t.id === run.taskId).handoff.from.id, from.id);
+  // Handed on once more, it is still one text about the same conversation.
+  const again = await api('tasks/' + encodeURIComponent(run.taskId) + '/handoff');
+  assert.equal(again.context.split('[처음 지시]').length, 2);
+  assert.ok(again.context.includes('사용자: EXTRA') && again.context.includes('Claude: '));
   stream.close();
   await api('schedules', { name: 'sample', zone: 'UTC', repeat: 'daily', time: '09:00', enabled: true });
   const [job] = (await api('schedules')).jobs;

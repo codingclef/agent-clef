@@ -19,6 +19,7 @@ export const state = {
   selectedTaskId: null,
   selectedEpicColor: EPIC_COLORS[0],
   newTaskAgent: 'Codex',
+  handoffAgent: 'Codex',
   drawerImages: [],
   newTaskImages: [],
 };

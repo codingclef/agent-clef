@@ -183,6 +183,7 @@ function writeMeta(taskId, patch, local) {
     if (local) next.origin = 'agent-clef';
     if (local && patch.scheduleRunId) next.scheduleRunId = patch.scheduleRunId;
     if (local && taskId.startsWith('agy:') && patch.agy) next.agy = patch.agy;
+    if (local && patch.handoffFrom) next.handoffFrom = patch.handoffFrom;
 
     if ('epicId' in patch) {
       next.epicId = patch.epicId || null;
