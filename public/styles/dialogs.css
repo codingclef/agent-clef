@@ -108,6 +108,16 @@
 
 /* Conversation window. It opens over the drawer, so its backdrop has to cover the drawer too. */
 .conversation-backdrop { z-index:59; }
+.handoff-modal { display:flex; flex-direction:column; max-height:calc(100vh - 32px); }
+.handoff-modal .modal-body { overflow-y:auto; }
+.handoff-modal .modal-body > * { flex-shrink:0; }
+.handoff-header { gap:16px; }
+.handoff-small { font-size:12px; line-height:1.55; }
+.handoff-small b { color:var(--text); }
+.handoff-cwd { font-size:12px; overflow-wrap:anywhere; }
+.handoff-toggle { display:flex; justify-content:space-between; gap:10px; width:100%; padding:0; border:0; background:none; color:inherit; font:inherit; font-size:12.5px; font-weight:600; text-align:left; cursor:pointer; }
+.handoff-toggle .muted { font-weight:400; white-space:nowrap; }
+.handoff-preview { margin:10px 0 0; padding:10px 12px; max-height:330px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:11.5px; line-height:1.6; background:var(--surface); border:1px solid var(--border); border-radius:8px; }
 .conversation-modal { width:min(860px, calc(100vw - 32px)); height:min(88vh, 900px); display:flex; flex-direction:column; overflow:hidden; }
 .conversation-modal .modal-header { gap:16px; }
 .conversation-heading { min-width:0; }

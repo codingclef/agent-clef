@@ -455,9 +455,9 @@ function codexMessages(obj) {
   return text ? [{ role: 'user', text }] : [];
 }
 
-export function readCodexConversation(rolloutPath) {
+export function readCodexConversation(rolloutPath, { all } = {}) {
   // The same message can be recorded as an event, as an item and as a response.
-  return readFullTurns(rolloutPath, { messages: codexMessages, isKnown: isCodexTurn, copies: 3 });
+  return readFullTurns(rolloutPath, { all, messages: codexMessages, isKnown: isCodexTurn, copies: 3 });
 }
 
 const ASK_AFTER_MS = 15 * 1000;

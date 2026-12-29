@@ -175,7 +175,7 @@ function openNewTaskModal() {
   state.newTaskImages = [];
   renderImageChips('newTaskImages', 'new-task-image-list');
 
-  document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
+  document.querySelectorAll('[data-new-agent]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.newAgent === state.newTaskAgent);
   });
   populateAgentModelControls({
@@ -263,12 +263,17 @@ async function submitNewTaskForm() {
   state.newTaskImages = [];
   renderImageChips('newTaskImages', 'new-task-image-list');
   closeNewTaskModal();
-  if (state.view === 'archive') {
+  await openStartedTask(res.run, agent);
+}
+
+/** Announces a session that was just started and, unless told otherwise, opens its details. */
+export async function openStartedTask(run, agent, { show = true } = {}) {
+  if (show && state.view === 'archive') {
     state.view = 'status';
     localStorage.setItem('agentclef_view', 'status');
   }
   showToast(t('toast_task_started', { agent }));
-  if (!res.run?.taskId) return;
+  if (!run?.taskId || !show) return;
   let snap;
   try {
     snap = await api('/api/state');
@@ -279,7 +284,7 @@ async function submitNewTaskForm() {
   applySnapshot(snap);
   renderBoard();
   renderAgyAvailability();
-  openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === res.run.taskId)?.id || res.run.taskId);
+  openDrawer(state.tasks.find(t => t.liveRun?.temporaryId === run.taskId)?.id || run.taskId);
 }
 
 // Connects the controls of the windows. app.js calls it once.
@@ -289,10 +294,10 @@ export function initDialogs() {
   document.getElementById('btn-cancel-new-task').addEventListener('click', closeNewTaskModal);
   document.getElementById('new-task-backdrop').addEventListener('click', closeNewTaskModal);
 
-  document.querySelectorAll('.agent-toggle-btn').forEach((btn) => {
+  document.querySelectorAll('[data-new-agent]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.newTaskAgent = btn.dataset.newAgent;
-      document.querySelectorAll('.agent-toggle-btn').forEach((b) => {
+      document.querySelectorAll('[data-new-agent]').forEach((b) => {
         b.classList.toggle('active', b === btn);
       });
       populateAgentModelControls({

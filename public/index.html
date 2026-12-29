@@ -198,10 +198,20 @@
         <div class="field-label" data-i18n="label_quick_actions">바로가기</div>
         <div class="quick-actions">
           <button type="button" id="btn-open-resume" class="btn btn-primary">▶ 세션 이어하기</button>
+          <button type="button" id="btn-open-handoff" class="btn btn-ghost" data-i18n="btn_handoff">⇄ 다른 에이전트에게 넘기기</button>
           <button type="button" id="btn-open-finder" class="btn btn-ghost" data-i18n="btn_open_finder">폴더 열기</button>
           <button type="button" id="btn-open-terminal" class="btn btn-ghost" data-i18n="btn_open_terminal">터미널</button>
           <button type="button" id="btn-copy-cwd" class="btn btn-ghost" data-i18n="btn_copy_cwd">경로 복사</button>
           <button type="button" id="btn-remove-worktree" class="btn btn-danger hidden" title="AgentClef가 만든 격리 Worktree 삭제" data-i18n-title="tip_worktree" data-i18n="btn_remove_worktree">🌿 Worktree 정리</button>
+        </div>
+        <div id="drawer-handoff-why" class="muted handoff-small hidden"></div>
+        <div id="drawer-open-hold" class="external-box hidden" role="alert">
+          <strong id="drawer-open-hold-title"></strong>
+          <div id="drawer-open-hold-desc"></div>
+          <div class="external-actions">
+            <button type="button" id="btn-open-hold-cancel" class="btn btn-ghost btn-sm" data-i18n="btn_cancel">취소</button>
+            <button type="button" id="btn-open-hold-open" class="btn btn-danger btn-sm" data-i18n="btn_open_anyway">그래도 열기</button>
+          </div>
         </div>
       </div>
 
@@ -282,6 +292,7 @@
           <div id="drawer-live-logs" class="log-box live-log-box mono"></div>
         </div>
 
+        <div id="drawer-handoff" class="handoff-notes hidden"></div>
         <form id="drawer-prompt-form" class="prompt-form">
           <div id="drawer-image-list" class="image-chip-list hidden"></div>
           <textarea id="drawer-prompt-input" class="textarea-input" rows="2" data-i18n-placeholder="followup_placeholder" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
@@ -298,6 +309,14 @@
           <input id="drawer-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="사용할 모델 ID 입력" />
           <div id="drawer-model-note" class="model-note hidden" aria-live="polite"></div>
           <div id="drawer-permission-note" class="model-note hidden" aria-live="polite"></div>
+          <div id="drawer-send-hold" class="external-box hidden" role="alert">
+            <strong id="drawer-send-hold-title"></strong>
+            <div id="drawer-send-hold-desc"></div>
+            <div class="external-actions">
+              <button type="button" id="btn-send-hold-cancel" class="btn btn-ghost btn-sm" data-i18n="btn_cancel">취소</button>
+              <button type="button" id="btn-send-hold-send" class="btn btn-danger btn-sm" data-i18n="btn_send_anyway">그래도 전송</button>
+            </div>
+          </div>
           <div id="drawer-external" class="external-box hidden" role="alert">
             <strong data-i18n="external_title">⚠️ 다른 곳에서 실행 중인 세션입니다</strong>
             <div data-i18n="external_desc">지금 보내면 두 프로세스가 같은 세션에 동시에 기록합니다. 터미널이나 앱의 작업이 끝난 뒤 보내는 것이 안전합니다.</div>
@@ -464,6 +483,83 @@
     </div>
     <div id="conversation-list" class="conversation-list" tabindex="0" role="region" aria-labelledby="conversation-title"></div>
     <div id="conversation-note" class="conversation-note hidden" role="status"></div>
+  </div>
+
+  <!-- Hand-off Modal. It opens over the drawer, like the conversation. -->
+  <div id="handoff-backdrop" class="backdrop conversation-backdrop hidden"></div>
+  <div id="handoff-modal" class="modal modal-lg handoff-modal hidden" role="dialog" aria-modal="true" aria-labelledby="handoff-title">
+    <div class="modal-header handoff-header">
+      <div class="conversation-heading">
+        <h2 id="handoff-title" data-i18n="modal_handoff_title">다른 에이전트에게 넘기기</h2>
+        <div id="handoff-subtitle" class="conversation-subtitle truncate"></div>
+      </div>
+      <button type="button" id="btn-close-handoff" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <form id="handoff-form" class="modal-body">
+      <div class="drawer-section">
+        <span class="field-label" data-i18n="label_handoff_agent">넘겨받을 에이전트</span>
+        <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택" data-i18n-label="label_choose_agent">
+          <button type="button" class="agent-toggle-btn active" data-handoff-agent="Codex">Codex CLI</button>
+          <button type="button" class="agent-toggle-btn" data-handoff-agent="Claude">Claude CLI</button>
+          <button type="button" class="agent-toggle-btn" data-handoff-agent="Antigravity" disabled>Antigravity CLI</button>
+        </div>
+      </div>
+
+      <div class="modal-two-col">
+        <div class="drawer-section">
+          <label class="field-label" for="handoff-model" data-i18n="label_model">모델</label>
+          <select id="handoff-model" class="select-input"></select>
+          <input id="handoff-model-custom" type="text" class="text-input mono hidden" data-i18n-placeholder="model_custom_placeholder" placeholder="사용할 모델 ID 입력" />
+        </div>
+        <div class="drawer-section">
+          <label class="field-label" for="handoff-effort" data-i18n="label_effort">추론 레벨</label>
+          <select id="handoff-effort" class="select-input"></select>
+        </div>
+        <div id="handoff-model-note" class="model-note" aria-live="polite"></div>
+      </div>
+
+      <div class="drawer-section">
+        <span class="field-label" data-i18n="meta_cwd">작업 폴더</span>
+        <div id="handoff-cwd" class="mono handoff-cwd"></div>
+        <div class="muted handoff-small" data-i18n="handoff_cwd_note">같은 폴더에서 이어갑니다. 커밋하지 않은 변경도 그대로 있습니다.</div>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="handoff-permission" data-i18n="label_perm_mode">실행 권한 모드</label>
+        <select id="handoff-permission" class="select-input">
+          <option value="default" data-i18n="perm_default">기본 (CLI 기본 승인 정책)</option>
+          <option value="workspace_auto" data-i18n="perm_workspace_auto">작업공간 자동 승인 (편집·안전 명령 자동 허용)</option>
+          <option value="readonly" data-i18n="perm_readonly">읽기 전용 분석 (파일 수정 없이 조사·계획만)</option>
+        </select>
+      </div>
+
+      <div class="drawer-section">
+        <label class="field-label" for="handoff-instruction" data-i18n="label_handoff_instruction">추가 지시 (선택)</label>
+        <textarea id="handoff-instruction" class="textarea-input" rows="2"></textarea>
+      </div>
+
+      <div class="worktree-box">
+        <button type="button" id="handoff-preview-toggle" class="handoff-toggle" aria-expanded="false" aria-controls="handoff-preview">
+          <span><span id="handoff-preview-mark" aria-hidden="true">▸</span> <span data-i18n="handoff_preview">보낼 내용 미리보기</span></span>
+          <span id="handoff-size" class="mono muted"></span>
+        </button>
+        <pre id="handoff-preview" class="mono handoff-preview hidden" tabindex="0"></pre>
+      </div>
+      <div id="handoff-disclosure" class="muted handoff-small"></div>
+
+      <div id="handoff-hold" class="external-box hidden" role="alert">
+        <strong id="handoff-hold-title"></strong>
+        <div id="handoff-hold-desc"></div>
+        <div class="external-actions">
+          <button type="button" id="btn-handoff-rebuild" class="btn btn-primary btn-sm"></button>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-handoff" class="btn btn-ghost" data-i18n="btn_cancel">취소</button>
+        <button type="submit" id="btn-handoff-start" class="btn btn-primary">▶ 새 세션 시작</button>
+      </div>
+    </form>
   </div>
 
   <!-- Release Notes Modal -->

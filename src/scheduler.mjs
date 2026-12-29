@@ -461,7 +461,7 @@ export function publicTask(task, hideContent=false) {
   else if (!task.scheduleRunId) return task;
   const safe=pick(task,['id','rawId','agent','source','handed','title','repo','branch','cwd','createdAt','updatedAt','status',
     'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree',
-    'interactive','externalActive','statusBasis','readFailed','scheduleReason']);
+    'interactive','externalActive','statusBasis','readFailed','scheduleReason','handoff']);
   // The group on the card and its shared review button need these; the drawer loads the rest.
   if (!hideContent) {
     safe.reviewKey=task.reviewKey;

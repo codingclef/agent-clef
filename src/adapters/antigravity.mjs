@@ -193,8 +193,12 @@ function antigravityMessages(obj) {
   return isReply && raw.trim() ? [{ role: 'assistant', text: raw }] : [];
 }
 
-export function readAntigravityConversation(filePath) {
-  return readFullTurns(filePath, { messages: antigravityMessages, isKnown: isKnownStep });
+export function readAntigravityConversation(filePath, { all } = {}) {
+  const read = (file) => readFullTurns(file, { all, messages: antigravityMessages, isKnown: isKnownStep });
+  if (!all) return read(filePath);
+  // The CLI cuts long messages in transcript.jsonl and keeps them whole in a file next to it.
+  const whole = read(path.join(path.dirname(filePath), 'transcript_full.jsonl'));
+  return whole.turns.length ? whole : read(filePath);
 }
 
 export function extractAntigravityUsage(obj) {

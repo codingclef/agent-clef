@@ -407,11 +407,12 @@ function claudeMessages(obj) {
     .map((block) => ({ role: 'assistant', text: block.text }));
 }
 
-export function readClaudeConversation(filePath) {
+export function readClaudeConversation(filePath, { all } = {}) {
   // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
   // conversation, unless the file holds nothing else.
   let ownTurns = false;
   const read = (included) => readFullTurns(filePath, {
+    all,
     messages: (obj) => (included(obj) ? claudeMessages(obj) : []),
     isKnown: (obj) => (isTurn(obj) && !isBrokenTurn(obj)) || CLAUDE_META_TYPES.has(obj.type),
     isBroken: (obj) => included(obj) && (isUnknownTurn(obj) || (isTurn(obj) && isBrokenTurn(obj))),
