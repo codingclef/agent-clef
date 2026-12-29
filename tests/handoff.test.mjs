@@ -4,14 +4,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import net from 'node:net';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { attachHandoffs, buildHandoff, conversationDigest, HANDOFF_CHARS } from '../src/handoff.mjs';
 import { readAntigravityConversation } from '../src/adapters/antigravity.mjs';
 import { readClaudeConversation } from '../src/adapters/claude.mjs';
 import { readCodexConversation } from '../src/adapters/codex.mjs';
+import { conversationStamp } from '../src/adapters/index.mjs';
 import { instruction } from '../src/adapters/family.mjs';
 import { stripClefTags } from '../src/adapters/utils.mjs';
 import { openPage } from './helpers/page.mjs';
@@ -239,31 +241,31 @@ const RECORDS = {
 };
 
 for (const [name, { read, ask, reply, lost, fine }] of Object.entries(RECORDS)) {
-  test(`${name}: messages that cannot be read are counted, and ordinary records are not`, (t) => {
+  test(`${name}: messages that cannot be read are counted, and ordinary records are not`, async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef-handoff-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const file = path.join(dir, 'transcript.jsonl');
     const text = (records) => records.map((x) => `${JSON.stringify(x)}\n`).join('');
-    const whole = (content) => { fs.writeFileSync(file, content); return read(file, { all: true }); };
+    const whole = async (content) => { fs.writeFileSync(file, content); return read(file, { all: true }); };
     for (const [what, records] of Object.entries(lost)) {
-      const { turns, failed, gap, missed } = whole(text([ask, reply, ...records, reply]));
+      const { turns, failed, gap, missed } = await whole(text([ask, reply, ...records, reply]));
       assert.deepEqual([failed, gap, missed], [null, false, 1], what);
       assert.match(buildHandoff({ turns, agent: name, git, gap, missed }).context, /기록 일부를 읽지 못해/);
       // The user must see that before anything is sent, although every message that was read is the same.
       assert.notEqual(conversationDigest(turns, { gap, missed }), conversationDigest(turns, { gap, missed: 0 }), what);
-      assert.equal(read(file).partial, what === 'content of another shape', `the conversation view stays as it was: ${what}`);
+      assert.equal((await read(file)).partial, what === 'content of another shape', `the conversation view stays as it was: ${what}`);
     }
     for (const [what, records] of Object.entries(fine)) {
-      const { turns, failed, gap, missed } = whole(text([ask, reply, ...records, reply]));
+      const { turns, failed, gap, missed } = await whole(text([ask, reply, ...records, reply]));
       assert.deepEqual([failed, gap, missed], [null, false, 0], what);
       assert.doesNotMatch(buildHandoff({ turns, agent: name, git, gap, missed }).context, /읽지 못해/);
     }
     // A line that is no JSON was lost, unless it is the last one and still being written.
-    assert.equal(whole(`${text([ask])}{"type":"us\n${text([reply])}`).missed, 1);
-    assert.equal(whole(`${text([ask, reply])}{"type":"us`).missed, 0);
-    assert.equal(whole(`${text([ask, reply])}{"type":"us\n`).missed, 1);
-    assert.equal(whole(text([ask, reply]).trimEnd()).missed, 0);
-    assert.equal(whole(text(Object.values(lost)[0])).failed, 'format', 'not an empty conversation');
+    assert.equal((await whole(`${text([ask])}{"type":"us\n${text([reply])}`)).missed, 1);
+    assert.equal((await whole(`${text([ask, reply])}{"type":"us`)).missed, 0);
+    assert.equal((await whole(`${text([ask, reply])}{"type":"us\n`)).missed, 1);
+    assert.equal((await whole(text([ask, reply]).trimEnd())).missed, 0);
+    assert.equal((await whole(text(Object.values(lost)[0]))).failed, 'format', 'not an empty conversation');
   });
 }
 
@@ -293,7 +295,7 @@ createInterface({ input: process.stdin }).on('line', (l) => {
 });
 `;
 
-async function startApp(t) {
+async function startApp(t, setup = () => {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-handoff-한글 ')));
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(root, name), path.join(dir, name), { recursive: true });
@@ -310,6 +312,7 @@ async function startApp(t) {
     fs.utimesSync(file, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
   };
   say(line('user', 'GOAL'), line('assistant', [{ type: 'text', text: 'first answer' }]));
+  setup(dir);
   const probe = net.createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
@@ -428,6 +431,117 @@ test('the server says that a part of a record was not read', async (t) => {
   assert.deepEqual([late.status, late.data.code], [409, 'handoff_changed']);
   assert.deepEqual(prompts(), []);
 });
+
+// Runs what `later` was given inside of the server, once: after a conversation was read and before it is sent.
+function hookReading(home) {
+  const index = path.join(home, 'src', 'adapters', 'index.mjs');
+  const head = 'export async function readConversation(task, options) {';
+  const code = fs.readFileSync(index, 'utf8');
+  assert.ok(code.includes(head));
+  fs.writeFileSync(index, code.replace(head, `${head}
+  const read = await readNow(task, options);
+  const late = path.join(os.homedir(), 'late.cjs');
+  if (fs.existsSync(late)) {
+    const run = (0, eval)(fs.readFileSync(late, 'utf8'));
+    fs.rmSync(late);
+    await run(fs, task[Symbol.for('clef.transcript')], (name) => import(name));
+  }
+  return read;
+}
+async function readNow(task, options) {`));
+}
+const later = (dir, run) => fs.writeFileSync(path.join(dir, 'late.cjs'), `(${run})`);
+
+test('work that starts elsewhere while the conversation is read stops the sending', async (t) => {
+  const { dir, call, until, prompts } = await startApp(t, hookReading);
+  const target = `/api/tasks/${encodeURIComponent('claude:src1')}/handoff`;
+  const { data } = await call(target);
+  const send = () => call(target, { agent: 'Claude', permissionMode: 'readonly', digest: data.digest, prompt: `${data.intro}\n\n${data.context}` });
+  assert.equal((await send()).status, 202);
+  const made = await until((x) => x.id.startsWith('claude:new') && x.handoff && x.liveRun?.status === 'done');
+  await until((x) => x.id === 'claude:src1' && x.handoff && !x.handoff.busy);
+
+  // The session it was handed to goes on. The conversation that is read stays the same.
+  const url = `/api/tasks/${encodeURIComponent(made.id)}`;
+  later(dir, `async (fs) => {
+    const res = await fetch('http://127.0.0.1:' + process.env.PORT + '${url}/prompt', { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: '{"prompt":"HOLD","permissionMode":"default"}' });
+    fs.writeFileSync(${JSON.stringify(path.join(dir, 'started'))}, String(res.status));
+  }`);
+  const held = await send();
+  assert.equal(fs.readFileSync(path.join(dir, 'started'), 'utf8'), '202');
+  assert.deepEqual([held.status, held.data.code], [409, 'handoff_running']);
+  await call(`${url}/stop`, {});
+  await until((x) => x.id === 'claude:src1' && x.handoff && !x.handoff.busy);
+
+  // A schedule takes the folder.
+  later(dir, async (fs, file, load) => { (await load('../scheduler.mjs')).Scheduler.prototype.protectedTask = () => true; });
+  const taken = await send();
+  assert.deepEqual([taken.status, taken.data.error], [409, '예약 실행 중']);
+  assert.ok(!fs.existsSync(path.join(dir, 'late.cjs')));
+  assert.equal(prompts().filter((x) => x.text !== 'HOLD').length, 1, 'only the first one was sent');
+});
+
+test('a run changes what a conversation is compared by, also before its record does', () => {
+  const stamp = (liveRun) => conversationStamp({ [Symbol.for('clef.transcript')]: fileURLToPath(import.meta.url), liveRun });
+  const stamps = [stamp(), stamp({ startedAt: 1 }), stamp({ startedAt: 1, endedAt: 2 }), stamp({ startedAt: 3, endedAt: 2 })];
+  assert.equal(new Set(stamps).size, 4);
+  assert.equal(stamp({ startedAt: 1, endedAt: 2 }), stamps[2]);
+});
+
+test('a compressed session is handed off like any other, also when its form changes after the preview',
+  { skip: !zlib.zstdCompressSync && 'this Node.js has no zstd' }, async (t) => {
+    const at = Math.floor(Date.now() / 1000) - 8 * 24 * 3600;
+    let file;
+    const { dir, call, until, prompts } = await startApp(t, (home) => {
+      file = path.join(home, '.codex', 'r.jsonl');
+      fs.mkdirSync(path.dirname(file));
+      fs.writeFileSync(file, [codexEvent('user_message', { message: 'GOAL' }), codexEvent('agent_message', { message: 'answer' }), codexEvent('task_complete')]
+        .map((x) => `${JSON.stringify(x)}\n`).join(''));
+      fs.utimesSync(file, at, at);
+      execFileSync('python3', ['-c', `import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);c.execute('create table threads(id,rollout_path,created_at,updated_at,cwd,title)')
+c.execute('insert into threads values(?,?,?,?,?,?)',('x',sys.argv[2],int(sys.argv[3]),int(sys.argv[3]),sys.argv[4],'t'));c.commit()`,
+      path.join(home, '.codex', 'state_5.sqlite'), file, String(at), path.join(home, 'work ')]);
+      hookReading(home);
+    });
+    const convert = (from, to, change) => {
+      fs.writeFileSync(to, change(fs.readFileSync(from)));
+      fs.utimesSync(to, at, at);
+      fs.rmSync(from);
+    };
+    const target = `/api/tasks/${encodeURIComponent('codex:x')}/handoff`;
+    await until((x) => x.id === 'codex:x');
+    const { data } = await call(target);
+    assert.match(data.context, /^\[처음 지시\]\nGOAL\n\n\[최근 대화\]\nCodex: answer/);
+    const send = () => call(target, { agent: 'Claude', permissionMode: 'readonly', digest: data.digest, prompt: `${data.intro}\n\n${data.context}` });
+
+    convert(file, `${file}.zst`, zlib.zstdCompressSync);
+    assert.deepEqual((await call(target)).data, data);
+    const whole = fs.readFileSync(`${file}.zst`);
+    fs.writeFileSync(`${file}.zst`, whole.subarray(0, -5));
+    for (const refused of [await call(target), await send()]) assert.deepEqual([refused.status, refused.data.code], [500, 'unreadable']);
+    fs.writeFileSync(`${file}.zst`, whole);
+    fs.utimesSync(`${file}.zst`, at, at);
+    assert.deepEqual(prompts(), []);
+    assert.equal((await send()).status, 202, 'compressed since the preview');
+    const made = await until((x) => x.id.startsWith('claude:new') && x.liveRun?.status === 'done');
+    assert.equal(made.handoff.from.id, 'codex:x');
+
+    convert(`${file}.zst`, file, zlib.zstdDecompressSync);
+    fs.writeFileSync(`${file}.new`, whole);
+    fs.utimesSync(`${file}.new`, at, at);
+    later(dir, (fs, name) => { fs.renameSync(`${name}.new`, `${name}.zst`); fs.rmSync(name); });
+    assert.equal((await send()).status, 202, 'compressed while it was sent');
+    await until((x) => x.id.startsWith('claude:new') && x.id !== made.id && x.liveRun?.status === 'done');
+
+    convert(`${file}.zst`, file, zlib.zstdDecompressSync);
+    later(dir, (fs, name) => fs.appendFileSync(name, '{"type":"event_msg","payload":{"type":"user_message","message":"LATE"}}\n{"type":"event_msg","payload":{"type":"task_complete"}}\n'));
+    const late = await send();
+    assert.deepEqual([late.status, late.data.code], [409, 'handoff_changed']);
+    assert.ok(!fs.existsSync(path.join(dir, 'late.cjs')));
+    assert.equal(prompts().length, 2);
+  });
 
 const ID = 'claude:a';
 const NEW = 'codex:b';

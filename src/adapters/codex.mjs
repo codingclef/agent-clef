@@ -8,12 +8,13 @@ import {
   normalizeTimestampMs,
   cachedByFile,
   cachedByDb,
+  CONVERSATION_BYTES,
+  CONVERSATION_HEAD_BYTES,
   DAY_MS,
   describeQueryError,
+  fileEnds,
   isFormatSuspect,
   openTurnStatus,
-  readHeadLines,
-  readTailRecords,
   readFullTurns,
   truncate,
   truncatePreserveLines,
@@ -21,7 +22,9 @@ import {
   analyzeAssistantMessage,
   pickRunningDetail,
   formatLogTime,
+  writtenAt,
 } from './utils.mjs';
+import { isLasting, unpackEnds } from './zstd.mjs';
 import { isEffort, isSafeModelId } from '../models.mjs';
 import {
   answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
@@ -193,6 +196,37 @@ export function extractCodexRolloutSummary(rolloutPath) {
   return rolloutPath ? cachedByFile(rolloutPath, parseCodexRollout) : parseCodexRollout('');
 }
 
+const SUMMARY_BYTES = 32 * 1024 * 1024;
+const FIRST_LINE_BYTES = 512 * 1024; // it also holds the instructions, which can be long
+
+/**
+ * Codex compresses a rollout to .jsonl.zst a week after it was last written, and unpacks it before
+ * the thread goes on. The database keeps naming the .jsonl. The new file always appears before the
+ * old one goes, so when neither is found the plain one has just come back, or both were deleted.
+ */
+async function readEitherForm(rolloutPath, readPlain, readPacked) {
+  const isGone = (result) => result.missing || result.failed === 'ENOENT';
+  const plain = readPlain(rolloutPath);
+  if (!rolloutPath || !isGone(plain)) return plain;
+  const packed = await readPacked(`${rolloutPath}.zst`);
+  return isGone(packed) ? readPlain(rolloutPath) : packed;
+}
+
+const summarizeRollout = (rolloutPath) => readEitherForm(rolloutPath, extractCodexRolloutSummary,
+  (packed) => cachedByFile(packed, parsePackedRollout, rolloutPath));
+
+async function parsePackedRollout(packed) {
+  const result = emptyRollout();
+  try {
+    // The compressed file keeps the time of the original.
+    result.lastActivityMs = fs.statSync(packed).mtimeMs;
+    return parseRecords(result, await unpackEnds(packed, { head: FIRST_LINE_BYTES, tail: SUMMARY_BYTES }));
+  } catch (err) {
+    const failed = err.code || 'EIO';
+    return { ...result, failed, lasting: isLasting(failed) };
+  }
+}
+
 // Thread settings carry a permission profile instead of the sandbox policy that turns have.
 function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
   if (sandbox) return sandbox.type === 'read-only';
@@ -203,11 +237,11 @@ function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
 
 const threadSettings = (obj) => (obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings);
 
-function readSettings(rolloutPath, tail) {
+function readSettings(ends, tail) {
   let { records } = tail;
   // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
   if (!tail.complete && !records.some(threadSettings)) {
-    records = readTailRecords(rolloutPath, { relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+    records = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
   }
   const last = { model: '', reasoningEffort: '', permissionMode: '' };
   for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);
@@ -224,8 +258,8 @@ function noteSettings(last, settings) {
   if (settings.sandbox_policy || settings.permission_profile) last.permissionMode = isReadOnly(settings) ? 'readonly' : '';
 }
 
-function parseCodexRollout(rolloutPath) {
-  const result = {
+function emptyRollout() {
+  return {
     logs: [],
     recentTurns: [],
     lastActivityMs: 0,
@@ -253,18 +287,26 @@ function parseCodexRollout(rolloutPath) {
     cachedShare: 0,
     lastSettings: { model: '', reasoningEffort: '', permissionMode: '' },
   };
+}
+
+function parseCodexRollout(rolloutPath) {
+  const result = emptyRollout();
   if (!rolloutPath) return result;
 
   try {
-    const stat = fs.statSync(rolloutPath);
+    const stat = fs.statSync(rolloutPath, { throwIfNoEntry: false });
+    // A deleted rollout has nothing to say; one that cannot be read must not look finished.
+    if (!stat) return { ...result, missing: true };
     result.lastActivityMs = stat.mtimeMs;
   } catch (err) {
-    // A deleted rollout has nothing to say; one that cannot be read must not look finished.
-    if (err.code !== 'ENOENT') result.failed = err.code;
-    return result;
+    return { ...result, failed: err.code };
   }
+  return parseRecords(result, fileEnds(rolloutPath));
+}
 
-  const tail = readTailRecords(rolloutPath, { relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
+/** Fills `result` with what the records at the end of a rollout say. */
+function parseRecords(result, ends) {
+  const tail = ends.tail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
   if (tail.failed) return { ...result, failed: tail.failed };
   // Without a boundary in a partly read file, the current turn is longer than what was read.
   const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
@@ -424,7 +466,7 @@ function parseCodexRollout(rolloutPath) {
     }
   }
 
-  result.lastSettings = readSettings(rolloutPath, tail);
+  result.lastSettings = readSettings(ends, tail);
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -441,7 +483,7 @@ function parseCodexRollout(rolloutPath) {
   // New event kinds are routine; a transcript in which no turn can be found at all is not.
   result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
   result.suspect = !result.unreadable && isFormatSuspect(looksChanged, tail.records);
-  if (result.suspect) result.version = readVersion(rolloutPath);
+  if (result.suspect) result.version = readVersion(ends);
   result.logs = parsedLogs.slice(-8);
   result.recentTurns = result.recentTurns.slice(-6);
   return result;
@@ -527,9 +569,8 @@ function looksChanged(records) {
 
 const hasText = (value) => typeof value === 'string' && Boolean(value.trim());
 
-function readVersion(rolloutPath) {
-  // The first line also holds the instructions, which can be long.
-  for (const line of readHeadLines(rolloutPath, 512 * 1024, 1)) {
+function readVersion(ends) {
+  for (const line of ends.head(FIRST_LINE_BYTES, 1)) {
     try {
       const version = JSON.parse(line).payload?.cli_version;
       if (typeof version === 'string') return version;
@@ -585,7 +626,19 @@ function codexMissed(records) {
 
 export function readCodexConversation(rolloutPath, { all } = {}) {
   // The same message can be recorded as an event, as an item and as a response.
-  return readFullTurns(rolloutPath, { all, messages: codexMessages, isKnown: isCodexTurn, missed: codexMissed, copies: 3 });
+  const options = { all, messages: codexMessages, isKnown: isCodexTurn, missed: codexMissed, copies: 3 };
+  return readEitherForm(rolloutPath, (file) => {
+    const read = readFullTurns(file, options);
+    // Both ends are read one after the other. If it was compressed in between, the start is missing.
+    return fs.existsSync(file) ? read : { turns: [], failed: 'ENOENT' };
+  }, async (packed) => {
+    try {
+      const ends = await unpackEnds(packed, { head: CONVERSATION_HEAD_BYTES, tail: CONVERSATION_BYTES });
+      return readFullTurns(packed, { ...options, ends });
+    } catch (err) {
+      return { turns: [], failed: err.code || 'EIO' };
+    }
+  });
 }
 
 const ASK_AFTER_MS = 15 * 1000;
@@ -593,7 +646,10 @@ const ASK_AFTER_MS = 15 * 1000;
 const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.script);
 
 function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
-  if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
+  if (rollout.unreadable || rollout.failed) {
+    if (ageMs < DAY_MS) return { status: 'attention', unreadable: true };
+    return { status: hasUnread ? 'attention' : 'done' }; // unread is what the database says
+  }
   const finished = () => ({ status: rollout.hasError || hasUnread ||
     (rollout.lastRole === 'assistant' && ageMs < DAY_MS) ? 'attention' : 'done' });
   if (rollout.turnCompleted || rollout.hasError) return finished();
@@ -660,19 +716,22 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const cutoffMs = now - lookbackDays * DAY_MS;
   // Apply the same window before both approval lookup and transcript reads.
   // A live rollout can be newer than the thread index.
-  const threads = rows.filter(row => {
+  const isShown = async (row) => {
     const updated = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
     if (!updated || updated >= cutoffMs) return true;
     if (!row.parent_thread_id) return Boolean(row.archived);
     if (row.archived || !row.rollout_path) return false;
     try {
-      if (fs.statSync(row.rollout_path).mtimeMs < cutoffMs) return false;
-      const live = extractCodexRolloutSummary(row.rollout_path);
+      if (writtenAt(row.rollout_path) < cutoffMs) return false;
+      const live = await summarizeRollout(row.rollout_path);
       return !live.turnCompleted && !live.hasError && (live.turnStarted || live.openTools.length > 0 || live.lastRole === 'user');
     } catch {
       return false;
     }
-  }).map(row => ({ ...row })); // parents are changed below, and the query result is shared
+  };
+  const threads = [];
+  // Parents are changed below, and the query result is shared.
+  for (const row of rows) if (await isShown(row)) threads.push({ ...row });
   // An expired session in between is not shown, but its live descendants move up to the nearest one that is.
   const kept = new Set(threads.map(row => row.id));
   const parentOf = new Map(rows.map(row => [row.id, row.parent_thread_id]));
@@ -689,13 +748,14 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const workers = [];
   let unreadable = 0;
   const readErrors = [];
+  let lasting = 0;
 
   // Answers are looked up and kept for as long as the call is open, also while the session is busy.
   const waiting = new Map();
   for (const row of threads) {
     if (row.archived) continue;
     const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
-    const rollout = extractCodexRolloutSummary(row.rollout_path);
+    const rollout = await summarizeRollout(row.rollout_path);
     const { turnCompleted, lastActivityMs } = rollout;
     const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
     const asked = (rollout.asksUser ? [...plainAsks(rollout), ...rollout.commands.scripts.filter(mayStillAsk)] : [])
@@ -709,7 +769,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     const createdAt = normalizeTimestampMs(row.created_at);
     const updatedAt = normalizeTimestampMs(row.updated_at) || createdAt;
 
-    const rollout = extractCodexRolloutSummary(row.rollout_path);
+    const rollout = await summarizeRollout(row.rollout_path);
     const effectiveUpdatedAt = Math.max(updatedAt, rollout.lastActivityMs || 0);
     const ageMs = now - effectiveUpdatedAt;
 
@@ -725,8 +785,10 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
     const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
     let { status } = state;
-    if (rollout.failed) readErrors.push(rollout.failed);
-    else if (state.unreadable) unreadable++;
+    if (rollout.failed) {
+      readErrors.push(rollout.failed);
+      if (rollout.lasting) lasting++;
+    } else if (state.unreadable) unreadable++;
 
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
       forcedQuestion: state.question || '',
@@ -809,5 +871,5 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
   attachWorkers(tasks, workers);
   return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
-    readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
+    readFailed: readErrors.length, lasting, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }
