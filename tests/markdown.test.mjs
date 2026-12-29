@@ -1,4 +1,5 @@
 import test from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { previewTurn } from '../src/adapters/utils.mjs';
 
@@ -7,6 +8,11 @@ globalThis.localStorage ??= { getItem: () => null, setItem() {} };
 globalThis.sessionStorage ??= { getItem: () => null, setItem() {} };
 globalThis.document ??= { addEventListener() {} };
 const { markdownHtml: md } = await import('../public/app/markdown.js');
+
+test('the page and the server find links with the same code', () => {
+  const read = (file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
+  assert.equal(read('../src/links.mjs'), read('../public/app/links.js'));
+});
 
 test('a table keeps its alignment, bold cells and escaped bars', () => {
   assert.equal(md('| 구분 | 값 |\n|---|---:|\n| 여백 | **260px** |\n| a\\|b |'),
@@ -122,6 +128,27 @@ test('no answer can add a tag or an attribute of its own', () => {
   for (const text of places) assert.doesNotMatch(md(text).replace(known, ''), /[<>]/, text);
 });
 
+test('a picture the server found is shown where it stands, and any other path stays text', () => {
+  const list = [{ id: 'A', label: '', name: 'a (1).png', target: '/x/a (1).png' }, { id: 'B', label: '', name: 'b.png', target: 'file:///x/b.png' }];
+  const ids = (html) => [...html.matchAll(/<img src="\/api\/pictures\/(\w+)"/g)].map((m) => m[1]);
+  const both = md('![전](/x/a (1).png)\n![후](<file:///x/b.png>)', list);
+  assert.match(both, /^<div class="pics"><button[^>]*data-label="전"/);
+  assert.deepEqual(ids(both), ['A', 'B']);
+  assert.match(md('[하나](/x/a (1).png)', list), /^<div class="pics is-one">/);
+  const sentence = md('결과는 [여기](/x/a (1).png)와 [여기](/x/a (1).png)에 있습니다.', list);
+  assert.match(sentence, /^<p>결과는 <button type="button" class="pic-link"[^>]*>여기<\/button>와 .*<\/p><div class="pics is-one">/);
+  assert.deepEqual(ids(sentence), ['A'], 'one preview for both links');
+  assert.deepEqual(ids(md('| a |\n|---|\n| ![x](/x/a (1).png) |', list)), ['A']);
+  assert.deepEqual(ids(md('`![x](/x/a (1).png)`\n\n```\n![x](/x/a (1).png)\n```', list)), []);
+  assert.equal(md('![그림](/y/c.png)', list), '<p>![그림](/y/c.png)</p>');
+  assert.match(md('[![t](/x/a (1).png)](/x/a (1).png)', list), /<span>t<\/span>/);
+  assert.match(md('[**굵게** `a`](/x/a (1).png)', list), /^<div class="pics is-one">.*alt="굵게 a".*<span>굵게 a<\/span>/);
+  assert.match(md('![x](/x/a (1).png)', [{ ...list[0], version: 'v&1' }]), /src="\/api\/pictures\/A\?v=v%261"/);
+  assert.deepEqual(ids(md('본문 ![x](a, b.png) 끝', [{ id: 'C', label: '', name: 'a, b.png', target: 'a, b.png' }])), ['C']);
+  const evil = md('![x](/x/a (1).png)', [{ ...list[0], id: '"><b>', name: '"><b>' }]);
+  assert.doesNotMatch(evil, /<b>/);
+});
+
 test('long and broken answers are read quickly', () => {
   for (const piece of ['*a ', '**', '_a_', '[', '![a](', '`', '``a', '> ', '- ', '  - a\n', '|', '| a | b |\n|---|---|\n', '# ', ' ', '#', '\\', 'http://', '~~a', '<!--', '(', '- - x', '**`a` ', '*[a](/b) ', `${'[a]('.repeat(20)}${' '.repeat(80)}x${')'.repeat(20)}`, `a|b\n-${' '.repeat(9000)}x\n`,
     `x [a](${'a/'.repeat(980)} b)`, `[a](${'a.'.repeat(980)} b)`, `[a](${'a, '.repeat(600)}b)`]) {
@@ -132,6 +159,11 @@ test('long and broken answers are read quickly', () => {
       assert.ok(performance.now() - start < 1500, `${JSON.stringify(piece)} took ${performance.now() - start} ms`);
     }
   }
+});
+
+test('the short preview counts pictures and keeps the names of linked ones', () => {
+  assert.deepEqual(previewTurn('앞 ![전](/x/a.png) ![후](/x/b.png) [그림](/x/c.webp) 뒤', 280), { text: '앞 그림 뒤', pictures: 3 });
+  assert.deepEqual(previewTurn('![밖](https://a.example/a.png)', 280), { text: '밖' });
 });
 
 test('the short preview counts tables instead of writing them out', () => {

@@ -6,7 +6,7 @@ import {
 } from './controls.js';
 import { openDrawer } from './drawer.js';
 import { renderBoard } from './board.js';
-import { markdownHtml } from './markdown.js';
+import { answerHtml } from './markdown.js';
 
 const CHANGELOG = window.AGENTCLEF_CHANGELOG;
 
@@ -125,7 +125,7 @@ async function loadConversation() {
         <span class="mono">${escapeHtml(turn.time || '')}</span>
       </div>
       ${turn.role === 'user' ? `<div class="conversation-text">${escapeHtml(turn.text)}</div>`
-    : `<div class="conversation-text md">${markdownHtml(turn.text)}</div>`}
+    : `<div class="conversation-text md">${answerHtml(turn.text, turn.pictures)}</div>`}
       ${turn.truncated ? `<div class="conversation-cut">${t('conversation_cut')}</div>` : ''}
     </div>`).join('');
   listEl.scrollTop = listEl.scrollHeight;

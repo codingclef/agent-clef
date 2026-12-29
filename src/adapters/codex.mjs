@@ -375,7 +375,7 @@ function parseRecords(result, ends) {
     result.currentTurnSummary = msg;
     result.fullSummary = truncatePreserveLines(text, 2000);
     const last = result.recentTurns.at(-1);
-    if (last?.role === 'assistant' && last.text === turn.text && last.tables === turn.tables) return;
+    if (last?.role === 'assistant' && last.text === turn.text && last.tables === turn.tables && last.pictures === turn.pictures) return;
     result.recentTurns.push({ role, ...turn, time: ts ? formatLogTime(ts) : '' });
     parsedLogs.push(`${timeTag} ${msg}`.trim());
   }

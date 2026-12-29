@@ -7,7 +7,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   renderImageChips, renderModelNote,
 } from './controls.js';
-import { markdownHtml } from './markdown.js';
+import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
@@ -132,10 +132,17 @@ function applySuggestion() {
 
 // Every update comes by here. The same text is left alone, so what is selected or being read stays.
 let shownSummary = null;
-function renderSummary(text) {
-  if (shownSummary === text) return;
-  shownSummary = text;
-  document.getElementById('drawer-summary').innerHTML = text === '-' ? '-' : markdownHtml(text); // no summary, and no list either
+function renderSummary(text, pictures) {
+  const html = text === '-' ? '-' : answerHtml(text, pictures); // no summary, and no list either
+  if (shownSummary === html) return;
+  shownSummary = html;
+  document.getElementById('drawer-summary').innerHTML = html;
+}
+
+// What the short text of a turn leaves out. The conversation window shows it.
+function turnChips({ tables, pictures }) {
+  const chips = [tables && `▦ ${t('turn_tables', { n: Number(tables) })}`, pictures && `🖼 ${t('turn_pictures', { n: Number(pictures) })}`].filter(Boolean);
+  return chips.length ? `<div class="turn-chips">${chips.map((chip) => `<span class="turn-chip">${chip}</span>`).join('')}</div>` : '';
 }
 
 // The last few turns, shortened. Without any, the full record may still hold a conversation: tool
@@ -155,7 +162,7 @@ function renderTimeline(task) {
             <span class="mono">${escapeHtml(turn.time || '')}</span>
           </div>
           <div>${escapeHtml(turn.text)}</div>
-          ${turn.tables ? `<div class="turn-chips"><span class="turn-chip">▦ ${t('turn_tables', { n: Number(turn.tables) })}</span></div>` : ''}
+          ${turnChips(turn)}
         </div>
       `
       )
@@ -189,7 +196,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
       ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
     : '-';
-  renderSummary(agyText(task, task.fullSummary || task.summary || '-'));
+  renderSummary(agyText(task, task.fullSummary || task.summary || '-'), task.pictures);
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)
     .join('');
