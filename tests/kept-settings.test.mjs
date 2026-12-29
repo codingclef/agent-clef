@@ -101,6 +101,18 @@ test('Codex: settings changed after the last turn count', (t) => {
   assert.deepEqual(after({ type: 'disabled' }), settings('gpt-6', 'xhigh', ''));
 });
 
+test('a permission from before what is read is unknown, not the default', async (t) => {
+  const big = 'x'.repeat(200_000);
+  const said = Array.from({ length: 30 }, () => ({ type: 'event_msg', payload: { type: 'agent_message', message: big } }));
+  const lost = codex(t, turn('gpt-6', 'high', 'read-only'), ...said);
+  assert.deepEqual([lost.permissionMode, lost.unknown], ['', true]);
+  const work = Array.from({ length: 30 }, () => reply('claude-opus-5-6', 'high',
+    { message: { ...reply('claude-opus-5-6').message, content: [{ type: 'text', text: big }] } }));
+  assert.deepEqual(await claude(t, user('a', { permissionMode: 'plan' }), ...work), { ...settings('claude-opus-5-6', 'high', ''), unknown: true });
+  // Older versions did not record it: a file that was read to its start has nothing more to say.
+  assert.deepEqual(await claude(t, user('a'), ...work.slice(0, 15)), settings('claude-opus-5-6', 'high', ''));
+});
+
 test('a permission is unknown only when its record could not be read', async (t) => {
   const none = settings('', '', ''), unknown = { ...none, unknown: true };
   const odd = Array.from({ length: 12 }, (_, i) => ({ type: 'renamed', i }));
@@ -271,6 +283,27 @@ test('with an unknown permission nothing is sent until the user picks one', asyn
     assert.equal(mode().value, value, id);
     await page.click('#btn-close-drawer');
   }
+});
+
+test('a send that failed after coming back to a session waits for a permission again', async (t) => {
+  const lost = task('claude:a', { lastSettings: { ...settings('', '', ''), unknown: true } });
+  let fail;
+  const page = await open(t, { snapshot: snap(lost, task('claude:b')), routes: {
+    'GET /api/models?agent=Claude': LIST, 'GET /api/models?agent=Codex': LIST,
+    [`POST /api/tasks/${encodeURIComponent('claude:a')}/prompt`]: () => new Promise((_, reject) => { fail = () => reject(new Error('no')); }) } });
+  await page.click(card('claude:a'));
+  await page.choose('#drawer-permission-mode', 'readonly');
+  await page.type('#drawer-prompt-input', 'go');
+  await page.click('#btn-send-prompt');
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:b'));
+  await page.click('#btn-close-drawer');
+  await page.click(card('claude:a'));
+  fail();
+  await page.settle();
+  assert.deepEqual([page.$('#drawer-permission-mode').value, page.$('#btn-send-prompt').disabled], ['', true]);
+  await page.choose('#drawer-permission-mode', 'readonly');
+  assert.equal(page.$('#btn-send-prompt').disabled, false);
 });
 
 test('the last run from here goes before the record, and its wide permission is only named', async (t) => {

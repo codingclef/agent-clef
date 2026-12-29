@@ -107,8 +107,8 @@ function remember(name, key, value) {
 }
 
 /**
- * `unknown` is set when a transcript could not be read and so names no permission. That differs from
- * one that names a permission the dashboard does not offer.
+ * `unknown` is set when the permission was not found in a transcript that could not be read, or not far
+ * enough back. That differs from one that names a permission the dashboard does not offer.
  */
 export function finishSettings({ permissionMode, ...settings }, unreadable) {
   const unknown = Boolean(unreadable) && permissionMode === undefined;

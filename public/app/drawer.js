@@ -11,8 +11,7 @@ import { renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
 function usedSettings(task) {
-  if (task.liveRun?.permissionMode) return task.liveRun;
-  if (task.liveRun) return { ...task.liveRun, unknown: task.lastSettings?.unknown };
+  if (task.liveRun) return task.liveRun;
   return task.lastSettings ? { ...task.lastSettings, recorded: true } : {};
 }
 
@@ -624,6 +623,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const sendBtn = document.getElementById('btn-send-prompt');
   const pressed = document.activeElement?.closest('.external-box') ? document.activeElement : null;
   const images = [...state.drawerImages];
+  let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
@@ -661,11 +661,11 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       // An earlier reason no longer applies.
       setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null, force, skipLockCheck, skipHandoffCheck,
         ...(err.code === 'handoff_active' && { peer: peerOf(taskId, err) }) } : null);
-      sendBtn.disabled = false;
-      sendBtn.textContent = t('btn_send');
     }
+    failed = selected;
   } finally {
     sendingPrompts.delete(taskId);
+    if (failed) renderSendButton();
     renderSendBlock();
     // Disabling or hiding the pressed button drops the keyboard focus, at once or a moment later. Unless the
     // user moved on, it goes back to that button or to the first choice of the notice that took its place.

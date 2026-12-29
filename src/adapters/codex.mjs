@@ -242,7 +242,9 @@ function readSettings(ends, tail, unreadable) {
   let { records } = tail;
   // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
   if (!tail.complete && !records.some(threadSettings)) {
-    records = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+    const more = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 });
+    records = more.records;
+    unreadable ||= !more.found && !more.complete;
   }
   const last = { model: '', reasoningEffort: '' };
   for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);

@@ -425,6 +425,7 @@ function readSettings(filePath, tail, unreadable) {
     const more = readTailRecords(filePath, { want: 1,
       relevant: (obj) => obj.type === 'user' && !obj.isSidechain && typeof obj.permissionMode === 'string' });
     if (more.found) settings = read(more.records);
+    else unreadable ||= !more.complete;
   }
   return finishSettings(settings, unreadable || tail.failed);
 }
