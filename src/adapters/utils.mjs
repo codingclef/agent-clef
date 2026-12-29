@@ -380,10 +380,13 @@ export function getGitInfo(cwd) {
   };
 }
 
+// An impossible number stays as written; decoding it would throw.
+const fromCode = (raw, code) => (code <= 0x10ffff ? String.fromCodePoint(code) : raw);
+
 function decodeBasicEntities(str) {
   return str
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (raw, hex) => fromCode(raw, parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (raw, dec) => fromCode(raw, parseInt(dec, 10)))
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -438,6 +441,38 @@ export function parseClefTag(rawText) {
     actionType: actionType || 'review',
     actionHighlight: highlight ? truncate(highlight, 220) : '',
   };
+}
+
+// The suggestion is a whole message, so unlike the other fields it may contain "|".
+const NEXT_RE = /\|\s*next\s*=([\s\S]*?)(?=\|\s*(?:status|action|question|reason|summary)\s*=|$)/i;
+const MAX_NEXT = 2000;
+
+/** The reply that the agent suggests in its status tag, or ''. A cut message must not be sent, so a too long one is dropped. */
+export function suggestedMessage(rawText) {
+  const raw = String(rawText ?? '');
+  const tag = [...raw.matchAll(CLEF_TAG_RE)].at(-1);
+  const text = tag?.[1].match(NEXT_RE)?.[1].trim() || '';
+  // A second "-->" means that the message itself contained one and ended the tag early.
+  const cut = text && raw.slice(tag.index + tag[0].length).includes('-->');
+  return cut || text.length > MAX_NEXT ? '' : text;
+}
+
+const MAX_ASKED = 10;
+const label = (value, max) => (typeof value === 'string' ? truncate(value, max) : '');
+
+/**
+ * Questions as an agent wrote them into its transcript, for display only. Claude and Codex name the
+ * fields differently, and Codex may list plain strings or no choices at all.
+ */
+export function askedQuestions(list) {
+  return (Array.isArray(list) ? list : []).slice(0, MAX_ASKED).map((q) => ({
+    question: label(q?.question || q?.title, 1000),
+    header: label(q?.header, 100),
+    multiSelect: q?.multiSelect === true,
+    options: (Array.isArray(q?.options) ? q.options : []).slice(0, MAX_ASKED)
+      .map((o) => ({ label: label(typeof o === 'string' ? o : o?.label, 300), description: label(o?.description, 600) }))
+      .filter((o) => o.label),
+  })).filter((q) => q.question);
 }
 
 export function stripClefTags(str) {

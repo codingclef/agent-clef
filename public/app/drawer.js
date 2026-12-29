@@ -7,7 +7,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, populateAgentModelControls, readModelControlValue,
   renderImageChips, renderModelNote,
 } from './controls.js';
-import { renderRequest } from './request.js';
+import { renderQuestions, renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
 function usedSettings(task) {
@@ -49,6 +49,7 @@ function renderPromptHint() {
 
 function renderApproval(task) {
   renderRequest(task);
+  renderQuestions(task);
   const banner = document.getElementById('drawer-approval-banner');
   const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
   const direct = Boolean(request);
@@ -87,6 +88,23 @@ function renderApproval(task) {
       }
     };
   }
+}
+
+// The reply that the agent suggests at the end of its answer. It is never sent by itself.
+function renderSuggestion(task, canPrompt) {
+  const text = canPrompt && task.status !== 'running' && task.liveRun?.status !== 'running' ? task.nextMessage || '' : '';
+  document.getElementById('drawer-suggestion').classList.toggle('hidden', !text);
+  document.getElementById('suggestion-text').textContent = text;
+}
+
+function applySuggestion() {
+  const text = document.getElementById('suggestion-text').textContent;
+  const input = document.getElementById('drawer-prompt-input');
+  if (!text || input.disabled) return;
+  // Keep what is already written, and do not add the same message twice.
+  const added = input.value === text || input.value.endsWith(`\n${text}`);
+  if (!added) input.value = input.value.trim() ? `${input.value.trimEnd()}\n${text}` : text;
+  input.focus();
 }
 
 // The last few turns, shortened. Without any, the full record may still hold a conversation: tool
@@ -173,6 +191,7 @@ export function renderDrawerDynamic(task, detailed = false) {
 
   formEl.classList.toggle('hidden', !canPrompt);
   unsupportedEl.classList.toggle('hidden', canPrompt);
+  renderSuggestion(task, canPrompt);
   renderPromptHint();
 
   document.querySelector('#drawer-prompt-form .prompt-options-row').classList.toggle('hidden', agy);
@@ -866,6 +885,16 @@ export function initDrawer() {
       showToast(t('toast_cwd_copied'));
     } catch {
       showToast(task.cwd);
+    }
+  });
+
+  document.getElementById('btn-use-suggestion').addEventListener('click', applySuggestion);
+  document.getElementById('btn-copy-suggestion').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(document.getElementById('suggestion-text').textContent);
+      showToast(t('rq_copied'));
+    } catch {
+      showToast(t('rq_copy_failed'));
     }
   });
 
