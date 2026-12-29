@@ -468,6 +468,7 @@ export function publicTask(task, hideContent=false) {
   // The group on the card and its shared review button need these; the drawer loads the rest.
   if (!hideContent) {
     safe.reviewKey=task.reviewKey;
+    if (task.recovery) safe.recovery=task.recovery;
     if (task.workers) safe.workers=task.workers.map(w=>publicWorker(w,task.agent));
   }
   const live=task.liveRun;

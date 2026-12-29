@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 const defaultDir = fileURLToPath(new URL('../data/', import.meta.url));
 export const activeStates = new Set(['preparing','sending','running','approval','stopping']);
 const read = file => JSON.parse(fs.readFileSync(file,'utf8'));
-function atomic(file, value) {
+export function atomic(file, value) {
   const tmp = file+'.'+randomUUID()+'.tmp';
   const fd = fs.openSync(tmp,'wx',0o600);
   try { fs.writeFileSync(fd,JSON.stringify(value)); fs.fsyncSync(fd); }
@@ -54,11 +54,11 @@ function startedAt(pid) {
   } catch { return null; }
 }
 let ownStart;
-function newOwner() {
+export function newOwner() {
   if (ownStart===undefined) ownStart=startedAt(process.pid);
   return {pid:process.pid,token:randomUUID(),started:ownStart};
 }
-function running(owner) {
+export function running(owner) {
   try { process.kill(owner.pid,0); }
   catch (e) { return e.code!=='ESRCH'; }
   const started=startedAt(owner.pid);

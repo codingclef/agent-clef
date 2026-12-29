@@ -148,7 +148,10 @@ export function hasResident(taskId) {
 
 export function shutdown() {
   for (const record of new Set(runs.values())) {
-    if (record.status === 'running') stopFollowUp(record.boundTaskId || record.taskId);
+    if (record.status === 'running' && !record.stoppedByUser) {
+      record.shutdown = true;
+      stopFollowUp(record.boundTaskId || record.taskId);
+    }
   }
   return pool.shutdown();
 }
@@ -174,6 +177,13 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   const { onUpdate, onComplete, onSessionBound, permissionMode, owned } = callbacks;
   const text = buildFinalPrompt(record.prompt, record.agent, imagePaths);
   record.permissionMode = permissionMode;
+  if (callbacks.journal && !record.schedule) {
+    record.journal = callbacks.journal.begin(record, text, callbacks.task, callbacks.recovery, imagePaths);
+  }
+  if (record.agy && !record.isNewTask) {
+    try { markAgy(record.taskId, {state:'running',time:record.startedAt}); }
+    catch (err) { record.journal?.finish(record,true); throw err; }
+  }
   const { rawId, agent, model, reasoningEffort, cwd } = record;
   const spec = { schedule:record.schedule, agy:record.agy, rawId, agent, model, reasoningEffort, cwd, id: record.taskId, text, images: imagePaths, options, permissionMode };
   let timer;
@@ -205,6 +215,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     }
     if (record.status === 'error') record.error = String(error);
     pushLog(record, record.status === 'stopped' ? '⏹ 중단됨' : error || (record.declined ? '⏹ 요청을 거절해 끝남' : '✅ 응답 완료'));
+    record.journal?.finish(record, record.terminal);
     onComplete?.(serializeRun(record));
   }
   function once() {
@@ -213,15 +224,19 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     record.child = child;
     attachProcessListeners(record, child, cmd, callbacks);
     child.stdin.on('error', e => { record.error = e.message; });
+    try { record.journal?.beforeSend(child.pid); }
+    catch (err) { child.stdin.end(); terminate(child,'SIGTERM'); throw err; }
     child.stdin.end(text);
   }
   const turn = {
     spec, finish, once,
+    beforeSend: pid => record.journal?.beforeSend(pid),
+    terminal: () => { record.terminal = true; },
     stopped: () => record.stoppedByUser,
     attach: s => { record.resident = s; },
     bind: id => bindSessionIfNeeded(record, id, onSessionBound),
-    approval: view => { record.approval = view; onUpdate?.(serializeRun(record)); },
-    permission: mode => { record.permissionMode = mode; },
+    approval: view => { record.journal?.pending(Boolean(view)); record.approval = view; onUpdate?.(serializeRun(record)); },
+    permission: mode => { record.journal?.permission(mode); record.permissionMode = mode; },
     answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
     sent: () => { record.sent = true; },
@@ -389,6 +404,7 @@ function bindSessionIfNeeded(record, sessionId, onSessionBound) {
   const prefix = record.agy ? 'agy' : record.agent === 'Codex' ? 'codex' : 'claude';
   record.boundTaskId = `${prefix}:${sessionId}`;
   record.rawId = sessionId;
+  record.journal?.bind(record.boundTaskId);
   runs.delete(record.taskId);
   runs.set(record.boundTaskId, record);
   onSessionBound?.(record.boundTaskId, record);
@@ -427,6 +443,7 @@ function parseCodexJsonLine(record, line, onSessionBound) {
     }
 
     if (type === 'error' || type === 'turn.failed') {
+      if (type === 'turn.failed') record.terminal = true;
       const msg = obj.message || obj.error?.message || line;
       record.error = truncate(msg, 200);
       pushLog(record, `❌ ${msg}`);
@@ -434,6 +451,7 @@ function parseCodexJsonLine(record, line, onSessionBound) {
     }
 
     if (type === 'turn.completed') {
+      record.terminal = true;
       pushLog(record, '✅ 응답 완료');
       return;
     }
@@ -474,6 +492,7 @@ function parseClaudeJsonLine(record, line, onSessionBound) {
     }
 
     if (type === 'result') {
+      record.terminal = true;
       if (obj.is_error) {
         const msg = obj.result || 'Claude 실행 오류';
         record.error = truncate(msg, 200);
@@ -652,6 +671,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
         : err.message;
     pushLog(record, `❌ ${record.error}`);
     record.child = null;
+    record.journal?.finish(record, record.terminal);
     onComplete?.(serializeRun(record));
   });
 
@@ -689,6 +709,7 @@ function attachProcessListeners(record, child, cmd, { onSessionBound, onUpdate, 
       }
     }
 
+    record.journal?.finish(record, record.terminal);
     onComplete?.(serializeRun(record));
   });
 }
@@ -755,7 +776,7 @@ function formatRunOptionsSuffix({ model, reasoningEffort }) {
 export function startFollowUp(
   task,
   prompt,
-  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, agy, owned = false } = {}
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, agy, journal, recovery, owned = false } = {}
 ) {
   if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
@@ -831,9 +852,8 @@ export function startFollowUp(
     pushLog(record, `📎 이미지 ${imagePaths.length}장 첨부됨`);
   }
   pushLog(record, `▶ ${cmd} 실행 시작...${formatRunOptionsSuffix(modelOpt)}`);
-  if (agy) markAgy(task.id, {state:'running',time:record.startedAt});
   return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
-    onUpdate, onComplete, permissionMode, owned,
+    onUpdate, onComplete, permissionMode, owned, journal, task, recovery,
   });
 }
 
@@ -852,7 +872,7 @@ export async function startNewTask(
     model = '',
     reasoningEffort = '',
   },
-  { onSessionBound, onUpdate, onComplete, schedule, agy, handoffFrom } = {}
+  { onSessionBound, onUpdate, onComplete, schedule, agy, handoffFrom, journal } = {}
 ) {
   if (agent === 'Antigravity') {
     checkAgyOptions(images, permissionMode, model, reasoningEffort);
@@ -935,7 +955,7 @@ export async function startNewTask(
   }
   pushLog(record, `▶ ${cmd} 새 세션 시작...${formatRunOptionsSuffix(modelOpt)}`);
   return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
-    onSessionBound, onUpdate, onComplete, permissionMode, owned: true,
+    onSessionBound, onUpdate, onComplete, permissionMode, owned: true, journal,
   });
 }
 
@@ -945,6 +965,7 @@ export function stopFollowUp(taskId, runId) {
     return { stopped: false, reason: '실행 중인 작업이 없습니다.' };
   }
 
+  if (!record.shutdown) record.journal?.stop();
   record.stoppedByUser = true;
   if (record.resident) pool.stop(record.resident);
   if (!record.child) return { stopped: true };

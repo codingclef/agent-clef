@@ -104,6 +104,14 @@ New Claude and Codex tasks reuse a local process over stdio. External and unmark
 
 Restart after changing CLI paths or settings. For login startup, rerun `npm run autostart:install` from the desired environment.
 
+### Interrupted tasks
+
+AgentClef tracks tasks started here and follow-ups sent here to existing conversations. After a disconnect or restart it checks delivery, completion and running processes. It never sends automatically. **Resume** sends a new instruction in the same conversation to verify changes and continue remaining work. Read-only stays read-only. Broader permissions and prior approvals are not restored automatically.
+
+For **Check outcome**, inspect the conversation, files and external results. Close other sessions and check again, or send instructions manually. **Dismiss** only clears the notice. Claude needs live session listing and Codex needs lsof when checking a lock. External actions and sessions started in other apps can still overlap. Scheduled runs retain their own checks.
+
+Local `data/recovery/runs.json` records IDs, directories, process and delivery state and prompt hashes without another copy of messages. Resolved entries expire on the next write after 30 days. An unreadable journal can prevent sending. Preserve both files and verify results before any repair. Restoring an older backup may reopen a spent request.
+
 ### Optional Antigravity CLI
 
 Follow [Google’s installation guide](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli) and sign in from the terminal on each device. Tested with `agy` 1.6.4. The server checks PATH and `~/.local/bin`. Run `~/.local/bin/agy` directly if needed. Missing or incompatible ACP support prevents new CLI runs. App and IDE history remains visible.

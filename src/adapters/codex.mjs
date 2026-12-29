@@ -730,7 +730,7 @@ function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
  * it from another process fails. Returns [] when nobody holds it or lsof is missing,
  * and null when lsof did not answer in time. It takes well under a second, but several on a very busy computer.
  */
-export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
+export function codexThreadHolders(rawId, { homeDir = CODEX_HOME, strict = false } = {}) {
   const file = path.join(homeDir, 'thread-writer-locks', `${rawId}.lock`);
   if (!/^[a-zA-Z0-9_-]+$/.test(String(rawId || '')) || !fs.existsSync(file)) return Promise.resolve([]);
   // A login service may start without /usr/sbin, where macOS keeps lsof.
@@ -738,7 +738,7 @@ export function codexThreadHolders(rawId, { homeDir = CODEX_HOME } = {}) {
   return new Promise((resolve) => {
     execFile('lsof', ['-t', '--', file], { env, timeout: 10000, killSignal: 'SIGKILL' }, (err, stdout) => {
       const pids = String(stdout || '').split('\n').map(Number).filter((pid) => pid > 0);
-      resolve(err?.killed && !pids.length ? null : pids);
+      resolve((err?.killed || (strict && err && err.code !== 1)) && !pids.length ? null : pids);
     });
   });
 }

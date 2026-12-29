@@ -1,3 +1,4 @@
+import { Recovery } from './recovery.mjs';
 import { Scheduler, scheduleApi, attachScheduledTasks, publicTask } from './scheduler.mjs';
 import { markResults, acknowledgeResults, undoResults } from './review-batch.mjs';
 import http from 'node:http';
@@ -221,6 +222,7 @@ function dashboardStore() {
   }
 }
 
+const journal = new Recovery();
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
   const [{ tasks: collectedTasks, cliRecords, adapters }, system] = await Promise.all([
@@ -240,8 +242,10 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const task = applyTaskMeta(run ? settleSuspect(collected, run) : collected, store);
     observeTranscript(task);
     const hook = hookSignals.get(task.id);
+    if (adapters[collected.agent]?.state==='error' || collected.statusBasis==='suspect' || collected.actionType==='unreadable') task[Symbol.for('clef.invalidHistory')]=true;
     let next = task;
     const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
+    if (hookIsCurrent) task[Symbol.for('clef.liveHook')]=true;
     const asks = hookIsCurrent && hook.status === 'attention' && !hook.acknowledged && !task.statusOverride;
 
     if (hookIsCurrent && task.statusOverride) {
@@ -315,6 +319,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
   attachHandoffs(tasks, store);
   // After the schedules: they add cards and live runs that decide what counts as a result.
+  journal.attach(tasks,store,task=>task.scheduleRunId && scheduler.protectedTask(task,true));
   markResults(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
@@ -361,7 +366,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     adapters,
     system,
     setup: getSetupStatus(),
-    settings: store.settings,
+    settings: journal.failed ? {...store.settings,recoveryFailed:true} : store.settings,
     host: os.hostname(),
     updatedAt: Date.now(),
   };
@@ -373,6 +378,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
 // Starts a new session and keeps its card up to date.
 async function launchNewTask(options, { agy, handoffFrom }) {
   const run = await startNewTask(options, {
+    journal,
     agy,
     handoffFrom,
     onSessionBound: (realTaskId, record) => {
@@ -404,7 +410,12 @@ async function launchNewTask(options, { agy, handoffFrom }) {
   return run;
 }
 
-/** Shows (no `body`) or sends what another agent is told about a task: { status, data }. */
+async function guarded(task, operation) {
+  const release = journal.guard(fs.realpathSync(task.cwd),task.id);
+  try { return await operation(); } finally { release(); }
+}
+
+/** Shows or sends what another agent is told about a task. */
 async function handOver(id, { body, lang }) {
   const refuse = (status, error, code) => ({ status, data: { error, code } });
   if (latestSnapshot.settings?.readOnly) return refuse(503, 'store.json 읽기 실패 · 읽기 전용 관제');
@@ -417,7 +428,7 @@ async function handOver(id, { body, lang }) {
   await claudeAgents({ fresh: true });
   const { tasks } = await refreshState();
   const task = seen && tasks.find((t) => t.id === id);
-  if (!task) return refuse(404, 'Task not found');
+  if (!task || task.recoveryOnly) return refuse(404, 'Task not found');
   // A temporary ID leads nowhere once the session has its own.
   if (id.startsWith('new:')) return refuse(409, '아직 시작 중인 세션입니다. 잠시 뒤 다시 시도해 주세요.');
   if (isBusy(task)) return refuse(409, '실행 중에는 넘길 수 없습니다. 작업이 끝나거나 중단한 뒤 넘겨 주세요.', 'handoff_running');
@@ -435,10 +446,10 @@ async function handOver(id, { body, lang }) {
   // The user approved the text on the screen, so an outdated one is not replaced silently.
   if (body.digest !== conversationDigest(turns, { gap, missed }) || conversationStamp(task) !== stamp) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
   if (String(body.prompt || '').length > HANDOFF_PROMPT_CHARS) return refuse(413, '보낼 내용이 너무 깁니다. 추가 지시를 줄여 주세요.');
-  const run = await launchNewTask({
+  const run = await guarded(task, () => launchNewTask({
     agent: body.agent, prompt: body.prompt, permissionMode: body.permissionMode, model: body.model,
     reasoningEffort: body.reasoningEffort, cwd: task.cwd, exactCwd: true, title: task.title, epicId: task.epicId,
-  }, { agy, handoffFrom: { id: task.id, agent: agentName(task), to: agy ? 'Antigravity CLI' : body.agent, at: Date.now() } });
+  }, { agy, handoffFrom: { id: task.id, agent: agentName(task), to: agy ? 'Antigravity CLI' : body.agent, at: Date.now() } }));
   return { status: 202, data: { run } };
 }
 
@@ -573,7 +584,7 @@ async function openTaskTarget(task, target) {
       activate
       do script "${escapeAppleScript(fullCmd)}"
     end tell`;
-    await handOff(task, () => runExecFile('osascript', ['-e', script]));
+    await guarded(task, () => handOff(task, () => runExecFile('osascript', ['-e', script])));
     return { ok: true, message: `터미널에서 ${agy ? 'Antigravity CLI' : task.agent} 세션을 이어서 열었습니다.` };
   }
 
@@ -738,10 +749,10 @@ const server = http.createServer(async (req, res) => {
       if (task.source === 'agy-external') return sendJson(res, 403, { error: '외부 CLI 세션은 조회만 가능합니다.' });
       const body = await readJsonBody(req);
       if (scheduler.protectedTask(task,true)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
-      const result = await withWorktreeLock(task.cwd, () => {
+      const result = await guarded(task, () => withWorktreeLock(task.cwd, () => {
         if (scheduler.protectedTask(task,true)) throw Object.assign(new Error('예약 실행 중'),{statusCode:409});
         return removeManagedWorktree(task.cwd, { force: Boolean(body.force) });
-      });
+      }));
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
     }
@@ -804,19 +815,37 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, answer.status, answer.data);
     }
 
-    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/prompt')) {
+    const recover = pathname.endsWith('/recover');
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && (recover || pathname.endsWith('/prompt'))) {
       const taskId = decodeURIComponent(
-        pathname.slice('/api/tasks/'.length, -'/prompt'.length)
+        pathname.slice('/api/tasks/'.length, recover ? -'/recover'.length : -'/prompt'.length)
       );
       let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
-      const body = await readJsonBody(req);
+      let body = await readJsonBody(req);
+      const request = body;
+      if (recover) {
+        if (req.headers.origin !== 'http://'+req.headers.host || !/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')) {
+          return sendJson(res,403,{error:'origin'});
+        }
+        if (!body || typeof body.id!=='string') return sendJson(res,400,{error:'Bad Request'});
+        if (body.dismiss === true) {
+          journal.dismiss(taskId,body.id);
+          await refreshState({notifyTransitions:false});
+          return sendJson(res,200,{ok:true});
+        }
+        if (journal.read().some(r=>r.task===taskId && r.previous===body.id && r.requestId && r.requestId===body.requestId)) {
+          return sendJson(res,200,{ok:true});
+        }
+        body = {};
+      }
+      if (task.recoveryOnly) return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
 
       if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
         // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
-        const holders = await codexThreadHolders(task.rawId);
+        const holders = await codexThreadHolders(task.rawId,{strict:recover});
         // A conversation loaded in this dashboard's own process can be held by nobody else.
-        if (!holders && !hasResident(task.id)) {
+        if (!holders && (recover || !hasResident(task.id))) {
           return sendJson(res, 409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
         }
         if (holders?.length > 0 && !ownsProcesses(task.id, holders)) {
@@ -828,9 +857,21 @@ const server = http.createServer(async (req, res) => {
       const agy = task.source === 'agy' ? await requireAgy() : null;
       if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
         // Decide on the state right now, not on a snapshot that may be several seconds old.
-        if (task.agent === 'Claude' || task.handoff) await claudeAgents({ fresh: true });
+        if (task.agent === 'Claude' || task.handoff) {
+          const sessions = await claudeAgents({ fresh:true, strict:recover });
+          if (recover && task.agent==='Claude' && (!sessions || sessions.has(task.rawId))) {
+            return sendJson(res,409,{error:'다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.'});
+          }
+        }
         const snapshot = await refreshState({ notifyTransitions: false });
-        task = snapshot.tasks.find((t) => t.id === taskId) || task;
+        task = snapshot.tasks.find((t) => t.id === taskId) || (recover ? null : task);
+        if (recover) {
+          if (!task || snapshot.settings.readOnly || scheduler.protectedTask(task,true) ||
+              snapshot.tasks.some(t=>t.id!==task.id && t.cwd===task.cwd && (t.externalActive || t.liveRun?.status==='running'))) {
+            return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
+          }
+          body = journal.options(task,request);
+        }
         if (!body.force && task.externalActive) {
           return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
         }
@@ -842,6 +883,13 @@ const server = http.createServer(async (req, res) => {
       // Checked after the waits above, so a schedule that started meanwhile is seen.
       if (scheduler.protectedTask(task) || getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
       const run = startFollowUp(task, body.prompt, {
+        journal,
+        recovery: recover ? {
+          ...body.recovery,
+          check: () => !closing && !scheduler.protectedTask(task,true) &&
+            !isHookCurrent(hookSignals.get(task.id),task,getRunState(task.id)) &&
+            !loadStore().taskMeta[task.id]?.archived,
+        } : undefined,
         agy,
         owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
         images: body.images || [],
@@ -895,6 +943,7 @@ const server = http.createServer(async (req, res) => {
       let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+      if (body.target === 'resume' && task.recoveryOnly) return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
       if (body.target === 'resume' && task.handoff && !body.skipHandoffCheck) {
         await claudeAgents({ fresh: true });
         const { tasks } = await refreshState();
@@ -985,7 +1034,7 @@ await refreshState({ notifyTransitions: false });
 const pace = new PollPace({ base: POLL_INTERVAL_MS, idle: IDLE_POLL_MS });
 let polling = 0;
 // Reading the store also holds the schedules back at once when it cannot be read.
-const currentStamp = () => JSON.stringify(dashboardStore()) + sourceStamp(latestSnapshot.tasks);
+const currentStamp = () => JSON.stringify(dashboardStore()) + journal.lastChange() + sourceStamp(latestSnapshot.tasks);
 
 async function poll() {
   polling++;

@@ -1,0 +1,362 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Recovery, continuation } from '../src/recovery.mjs';
+
+function temporary(t) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'clef 복구 '));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:4}));
+  return dir;
+}
+function sample(t,agent='Claude',mode='readonly') {
+  const cwd=temporary(t), file=path.join(cwd,'s.jsonl');
+  const journal=new Recovery(path.join(cwd,'data'));
+  const id=(agent==='Gemini'?'agy':agent.toLowerCase())+':s';
+  const run={taskId:id,agent,startedAt:Date.now(),cwd,permissionMode:mode,status:'error'};
+  const task={id,rawId:'s',cwd,agent,source:agent==='Gemini'?'agy':undefined,[Symbol.for('clef.transcript')]:file};
+  const prompt='private command';
+  const attempt=journal.begin(run,prompt,task,null,[]);
+  attempt.beforeSend(2147483646);
+  const append=obj=>fs.appendFileSync(file,JSON.stringify({timestamp:new Date().toISOString(),...obj})+'\n');
+  append(agent==='Claude'?{type:'user',message:{content:prompt}}:agent==='Gemini'?{type:'USER_INPUT',content:prompt}:
+    {type:'event_msg',payload:{type:'user_message',message:prompt}});
+  const read=()=>{
+    const copy={...task};
+    journal.attach([copy],{taskMeta:{}});
+    return copy;
+  };
+  const request=()=>{const card=read();return journal.options(card,{...card.recovery,requestId:'test'});};
+  return {journal,task,attempt,run,read,request,file,append};
+}
+for (const agent of ['Claude','Codex','Gemini']) {
+  test(agent+' receipt after lost CLI: one durable claim, no prompt copy, no stale button',t=>{
+    const {journal,task,attempt,run,read,request}=sample(t,agent);
+    assert.equal(read().recovery,undefined);
+    attempt.finish(run);
+    assert.equal(read().recovery.ready,true);
+    const opts=request();
+    assert.equal(opts.prompt,continuation);
+    assert.equal(opts.permissionMode,'readonly');
+    const other=new Recovery(journal.dir);
+    const next=other.begin(run,opts.prompt,task,opts.recovery,[]);
+    assert.throws(()=>journal.begin(run,opts.prompt,task,opts.recovery,[]));
+    assert.throws(()=>journal.begin(run,'manual',task,null,[]));
+    assert.throws(()=>journal.guard(task.cwd,task.id));
+    next.beforeSend(2147483646);
+    next.finish(run);
+    assert.equal(read().recovery.ready,false);
+    assert.throws(()=>journal.begin(run,opts.prompt,task,opts.recovery,[]));
+    for(const file of [journal.file,journal.file+'.bak']) assert.doesNotMatch(fs.readFileSync(file,'utf8'),/private command|직전 작업/);
+  });
+}
+test('manual stop, decline and terminal outcome never offer a resume',t=>{
+  for (const why of ['stop','declined','terminal','done']) {
+    const {attempt,run,read}=sample(t);
+    if(why==='stop') attempt.stop();
+    if(why==='declined') run.declined=true;
+    if(why==='done') run.status='done';
+    attempt.finish(run,why==='terminal' || why==='done');
+    assert.equal(read().recovery,undefined);
+  }
+});
+test('pending approval, detached tool, stale folder and unreadable history fail closed',t=>{
+  for (const why of ['approval','tool','folder','tail','lost','unknown','cli']) {
+    const {attempt,run,read,append,file,task}=sample(t);
+    if(why==='approval') attempt.pending(true);
+    if(why==='tool') append({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id:'deploy'}]}});
+    if(why==='folder') task.cwd=os.tmpdir();
+    if(why==='tail') fs.appendFileSync(file,'{"type":');
+    if(why==='lost') fs.unlinkSync(file);
+    if(why==='unknown') task.lastSettings={unknown:true};
+    if(why==='cli') task.cli={status:'busy'};
+    attempt.finish(run);
+    assert.equal(read().recovery.ready,false,why);
+  }
+});
+test('appended completion invalidates an already displayed button even during setup',t=>{
+  const {attempt,run,request,task,journal,append,read}=sample(t,'Codex','workspace_auto');
+  attempt.finish(run);
+  const opts=request();
+  assert.equal(opts.permissionMode,'default');
+  const next=journal.begin({...run,permissionMode:opts.permissionMode},opts.prompt,task,opts.recovery,[]);
+  append({type:'event_msg',payload:{type:'task_complete'}});
+  assert.throws(()=>next.beforeSend(2147483646));
+  next.finish(run);
+  assert.equal(read().recovery,undefined);
+});
+test('corrupt or missing primary is never rebuilt from a pre-claim backup',t=>{
+  const {attempt,run,task,journal,read}=sample(t);
+  attempt.finish(run);
+  const id=read().recovery.id;
+  journal.dismiss(task.id,id);
+  assert.equal(read().recovery,undefined);
+  fs.writeFileSync(journal.file,'broken');
+  const backup=fs.readFileSync(journal.file+'.bak');
+  assert.throws(()=>journal.begin(run,'other',task,null,[]));
+  assert.equal(fs.readFileSync(journal.file,'utf8'),'broken');
+  fs.unlinkSync(journal.file);
+  assert.throws(()=>journal.dismiss(task.id,id));
+  assert.deepEqual(fs.readFileSync(journal.file+'.bak'),backup);
+});
+
+async function waitFor(fn) {
+  for(let i=0;i<160;i++) {
+    const result=await fn();
+    if(result) return result;
+    await sleep(50);
+  }
+  assert.fail('timed out');
+}
+
+// Both HTTP servers run real adapters with a local CLI double, no provider or personal history.
+test('SIGKILL between delivery and completion, two servers race, repeated HTTP response loss',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'clef 재시작 '));
+  fs.cpSync('src',path.join(dir,'src'),{recursive:true});
+  fs.cpSync('public',path.join(dir,'public'),{recursive:true});
+  const project=path.join(dir,'.claude/projects/p');
+  fs.mkdirSync(project,{recursive:true});
+  const transcript=path.join(project,'s.jsonl');
+  const user=text=>({type:'user',uuid:'first',timestamp:new Date().toISOString(),cwd:dir,sessionId:'s',permissionMode:'default',message:{role:'user',content:text}});
+  fs.writeFileSync(transcript,JSON.stringify(user('app'))+'\n'+JSON.stringify({...user(''),type:'assistant',uuid:'reply',message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'finished'}]}})+'\n');
+  fs.writeFileSync(path.join(dir,'claude'),'#!'+process.execPath+'\n'+`
+    const fs=require('fs');
+    if(process.argv[2]==='agents') {console.log(process.argv.includes('--help')?'Usage: claude agents --json list':'[]');process.exit(0)}
+    if(!process.argv.includes('--resume'))process.exit(1);
+    let text='';
+    process.stdin.on('data',s=>text+=s).on('end',()=>{
+      fs.appendFileSync('.claude/projects/p/s.jsonl',JSON.stringify({type:'user',uuid:String(process.pid),permissionMode:'default',sessionId:'s',cwd:process.cwd(),timestamp:new Date().toISOString(),message:{role:'user',content:text}})+'\\n');
+      fs.appendFileSync('received',JSON.stringify({text,pid:process.pid})+'\\n');
+      setTimeout(()=>process.exit(1),15000);
+    });
+  `,{mode:0o755});
+  const servers=[];
+  const received=()=>fs.existsSync(path.join(dir,'received'))?fs.readFileSync(path.join(dir,'received'),'utf8').trim().split('\n').map(JSON.parse):[];
+  const kill=async child=>{if(child.exitCode===null&&!child.signalCode){child.kill('SIGKILL');await once(child,'exit');}};
+  const stopCli=pid=>{try{process.kill(pid,'SIGKILL');}catch{}};
+  t.after(async()=>{
+    await Promise.all(servers.map(kill));
+    for(const r of received().slice(1)) stopCli(r.pid);
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:4});
+  });
+  async function start() {
+    const probe=net.createServer().listen(0,'127.0.0.1');
+    await once(probe,'listening');
+    const {port}=probe.address();probe.close();await once(probe,'close');
+    const child=spawn(process.execPath,['src/server.mjs'],{cwd:dir,env:{HOME:dir,PATH:dir+':/usr/bin:/bin',PORT:String(port),AGENTCLEF_NOTIFY:'off',AGENTCLEF_RESIDENT_MAX:'0'}});
+    servers.push(child);
+    let output='';
+    child.stdout.on('data',d=>output+=d);
+    child.stderr.on('data',d=>output+=d);
+    await waitFor(()=>{if(child.exitCode!==null)assert.fail(output);return output.includes('running at');});
+    const origin='http://127.0.0.1:'+port;
+    const card=async()=> (await (await fetch(origin+'/api/state')).json()).tasks.find(t=>t.id==='claude:s');
+    const post=(action,body)=>fetch(origin+'/api/tasks/claude%3As/'+action,{method:'POST',headers:{origin,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return {card,post,child};
+  }
+  const before=await start();
+  assert.ok(await before.card());
+  const sent=await before.post('prompt',{prompt:'do this'});
+  assert.equal(sent.status,202,await sent.text());
+  const cli=await waitFor(()=>received()[0]);
+  await kill(before.child);
+  const a=await start(), b=await start();
+  const busy=await a.card();
+  assert.equal(busy.recovery?.ready,false);
+  assert.equal((await a.post('recover',{id:busy.recovery.id,dismiss:true})).status,409);
+  assert.equal((await a.post('prompt',{prompt:'duplicate',force:true})).status,409);
+  assert.equal(received().length,1);
+  stopCli(cli.pid);
+  const ready=await waitFor(async()=>{const c=await a.card();return c.recovery?.ready && c;});
+  assert.equal(ready.startedHere,false);
+  assert.equal((await a.post('recover',{...ready.recovery,version:'outdated',requestId:'stale'})).status,409);
+  const body={...ready.recovery,requestId:'a',prompt:'bad',force:true,permissionMode:'workspace_auto'};
+  await b.card();
+  const results=await Promise.all([a.post('recover',body),b.post('recover',{...body,requestId:'b'})]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[202,409]);
+  const winner=results[0].status===202?'a':'b';
+  await waitFor(()=>received()[1]);
+  assert.equal((await a.post('recover',{...body,requestId:winner})).status,200);
+  assert.deepEqual(received().map(r=>r.text),['do this',continuation]);
+});
+
+test('a surviving CLI blocks dismissal, manual force and a second run in that folder',async t=>{
+  const {journal,attempt,task,run,read}=sample(t);
+  const orphan=spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{detached:true,stdio:'ignore'});
+  t.after(()=>orphan.kill());
+  await once(orphan,'spawn');
+  const id=journal.read()[0].id;
+  attempt.finish(run);
+  journal.update(id,{pid:orphan.pid});
+  assert.equal(read().recovery.reason,'busy');
+  assert.throws(()=>journal.dismiss(task.id,id));
+  assert.throws(()=>journal.begin(run,'other',task,null,[]));
+});
+test('identical prompt sent later in another app cannot authorize this run',t=>{
+  const {attempt,run,read,append}=sample(t);
+  attempt.finish(run);
+  append({type:'user',timestamp:new Date(Date.now()+100).toISOString(),uuid:'new',message:{content:'private command'}});
+  assert.ok(!read().recovery?.ready);
+});
+test('unknown formats and commands are not eligible even if the runner is gone',t=>{
+  for (const example of ['suspect','unreadable','command','unknown','aborted']) {
+    const {task,attempt,run,read,append}=sample(t,'Codex');
+    if(example==='suspect') task.statusBasis='suspect';
+    if(example==='unreadable') task.actionType='unreadable';
+    if(example==='command') append({type:'event_msg',payload:{type:'item_completed',item:{type:'CommandExecution'}}});
+    if(example==='unknown') append({type:'event_msg',payload:{type:'future_tool'}});
+    if(example==='aborted') append({type:'event_msg',payload:{type:'turn_aborted',reason:'unknown'}});
+    attempt.finish(run);
+    assert.equal(read().recovery?.ready,false,example);
+  }
+});
+test('manual follow-up after a completed schedule can recover and dismissal survives reload',t=>{
+  const {task,journal,attempt,run,read}=sample(t);
+  task.scheduleRunId='old';
+  attempt.finish(run);
+  const c=read();
+  assert.ok(c.recovery?.ready);
+  journal.dismiss(task.id,c.recovery.id);
+  assert.equal(read().recoveryDismissed,true);
+});
+test('dismissal is visible on the same task',t=>{
+  const {task,journal,attempt,run,read}=sample(t);
+  attempt.finish(run);
+  journal.dismiss(task.id,read().recovery.id);
+  assert.equal(read().recoveryDismissed,true);
+});
+test('a rejected agy launch preserves the original state',async t=>{
+  const dir=temporary(t);
+  fs.cpSync('src',path.join(dir,'src'),{recursive:true});
+  const {pathToFileURL}=await import('node:url');
+  const {startFollowUp}=await import(pathToFileURL(path.join(dir,'src/runner.mjs')));
+  const {loadStore,bindLocalTask}=await import(pathToFileURL(path.join(dir,'src/store.mjs')));
+  const task={id:'agy:s',agent:'Gemini',source:'agy',rawId:'s',cwd:fs.realpathSync(dir)};
+  bindLocalTask(task.id,{agy:{cwd:task.cwd,state:'done',time:1}});
+  const journal={begin(){throw new Error('busy');}};
+  assert.throws(()=>startFollowUp(task,'again',{journal,agy:{file:'no'} }),/busy/);
+  assert.equal(loadStore().taskMeta[task.id].agy.state,'done');
+});
+test('server process ID reused across boots does not keep the old lock',t=>{
+  const {journal,read}=sample(t);
+  const r=journal.read()[0];
+  journal.update(r.id,{owner:{...r.owner,token:'previous instance',started:'old boot'}});
+  assert.ok(read().recovery?.ready);
+});
+
+test('on reboot the same text after an intervening completed turn is not a receipt',t=>{
+  const {journal,task,read,append}=sample(t);
+  const row=journal.read()[0];
+  journal.update(row.id,{owner:{...row.owner,started:'previous boot'}});
+  append({type:'assistant',message:{stop_reason:'end_turn'}});
+  append({type:'user',message:{content:'private command'},uuid:'new'});
+  task.externalActive=true;
+  const current=read();
+  assert.equal(current.externalActive,true);
+  assert.equal(current.recovery,undefined);
+});
+
+test('unbound or missing sessions stay visible without enabling send; archive is respected',t=>{
+  const {attempt,run,journal,task}=sample(t);
+  attempt.finish(run);
+  const tasks=[];
+  journal.attach(tasks,{taskMeta:{}});
+  assert.equal(tasks[0].recovery.ready,false);
+  assert.equal(tasks[0].recoveryOnly,true);
+  const hidden=[];
+  journal.attach(hidden,{taskMeta:{[task.id]:{archived:true}}});
+  assert.equal(hidden.length,0);
+  const scheduled=[task];
+  journal.attach(scheduled,{taskMeta:{}},()=>true);
+  assert.equal(task.recovery,undefined);
+});
+
+test('the page checks a held task without sending and never includes prompt or permissions in resume',async t=>{
+  const {openPage}=await import('./helpers/page.mjs');
+  const task={id:'claude:a',rawId:'a',agent:'Claude',title:'work',repo:'shop',branch:'main',cwd:'/work',
+    status:'attention',actionType:'blocked',logs:[],recentTurns:[],prLinks:[],updatedAt:Date.now(),createdAt:Date.now(),
+    recovery:{id:'r',version:'v',ready:true,reason:'lost'}};
+  const held={...task,id:'claude:b',rawId:'b',recovery:{id:'b',ready:false,reason:'tools'}};
+  const page=await openPage(t,{snapshot:{tasks:[task,held],epics:[],settings:{},knownRepos:[],adapters:{},setup:{missing:[]}}});
+  assert.match(page.text('#board-root'),/재개 필요/);
+  await page.click('[data-recover="check"]');
+  assert.equal(page.sent('POST','/recover').length,0);
+  await page.click('[data-recover="resume"]');
+  const sends=page.sent('POST','/recover');
+  assert.equal(sends.length,1);
+  assert.deepEqual(Object.keys(sends[0].body).sort(),['dismiss','id','requestId','version']);
+  assert.equal(sends[0].body.id,'r');
+});
+
+test('terminal network loss can be continued but quota and login failures are ordinary errors',t=>{
+  for (const message of ['stream disconnected','quota reached','login required']) {
+    const {attempt,run,read,append}=sample(t,'Codex');
+    run.error=message;
+    append({type:'event_msg',payload:{type:'error',message}});
+    attempt.finish(run,true);
+    assert.equal(Boolean(read().recovery?.ready),message==='stream disconnected');
+  }
+});
+test('a failed write before sending leaves the original attempt available, duplicate write rejected',t=>{
+  const {attempt,run,task,journal,request,read}=sample(t);
+  attempt.finish(run);
+  const opts=request();
+  const next=journal.begin(run,opts.prompt,task,opts.recovery,[]);
+  const backup=journal.file+'.bak';
+  fs.renameSync(backup,backup+'.kept');
+  fs.mkdirSync(backup);
+  assert.throws(()=>next.beforeSend(2147483646));
+  fs.rmdirSync(backup);
+  next.finish(run);
+  assert.equal(read().recovery.id,opts.recovery.id);
+  const retry=journal.begin(run,opts.prompt,task,request().recovery,[]);
+  retry.beforeSend(2147483646);
+  assert.throws(()=>retry.beforeSend(2147483646));
+});
+test('a dashboard task binds its real ID and server shutdown is distinct from a user stop',t=>{
+  const {run,task,journal,attempt,read}=sample(t);
+  attempt.finish(run,true);
+  const fresh=journal.begin({...run,isNewTask:true,taskId:'new:temp'},'bound',null,null,[]);
+  fresh.bind(task.id);
+  fresh.beforeSend(2147483646);
+  fs.writeFileSync(task[Symbol.for('clef.transcript')],JSON.stringify({type:'user',uuid:'id',timestamp:new Date().toISOString(),message:{content:'bound'}})+'\n');
+  fresh.finish({...run,shutdown:true,stoppedByUser:true,status:'stopped'});
+  assert.equal(read().recovery.reason,'restart');
+  assert.equal(read().recovery.ready,true);
+});
+
+test('verified folder, branch and live guards must still match at send time',t=>{
+  for(const change of ['branch','guard','folder']) {
+    const {journal,run,attempt,task,request}=sample(t);
+    attempt.finish(run);
+    const opts=request();
+    const next=journal.begin(run,opts.prompt,task,{...opts.recovery,check:()=>change!=='guard'},[]);
+    if(change==='branch') {
+      fs.mkdirSync(path.join(task.cwd,'.git'));
+      fs.writeFileSync(path.join(task.cwd,'.git/HEAD'),'ref: refs/heads/new');
+    }
+    if(change==='folder') run.cwd=os.tmpdir();
+    assert.throws(()=>next.beforeSend(2147483646));
+  }
+});
+
+test('a subsession offers recovery in its own drawer, never on an internal subagent',async t=>{
+  const {openPage}=await import('./helpers/page.mjs');
+  const base={agent:'Claude',repo:'shop',branch:'main',cwd:'/work',logs:[],recentTurns:[],prLinks:[],updatedAt:Date.now(),createdAt:Date.now()};
+  const root={...base,id:'claude:root',title:'root',status:'done',workers:[{id:'worker:a',title:'worker',status:'done'}]};
+  const child={...base,id:'claude:child',rawId:'child',title:'child',parentId:root.id,status:'attention',actionType:'blocked',
+    recovery:{id:'child-run',version:'v',ready:true,reason:'lost'}};
+  const page=await openPage(t,{snapshot:{tasks:[root,child],epics:[],settings:{},knownRepos:[],adapters:{},setup:{missing:[]}}});
+  assert.match(page.text('.family-toggle'),/하위 세션 1 · 하위 에이전트 1/);
+  assert.match(page.text('.family-toggle'),/재개 필요 1/);
+  await page.click('.family-toggle');
+  assert.equal(page.$$('#board-root [data-recover]').length,0);
+  await page.click('[data-child-id="claude:child"]');
+  await page.click('#drawer-recovery [data-recover="resume"]');
+  assert.equal(page.sent('POST','/recover')[0].body.id,'child-run');
+});
