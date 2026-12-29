@@ -318,6 +318,18 @@ test('what was read before stays when a compressed rollout can no longer be read
   assert.deepEqual(await look(), [true, 'readonly', 0, 0, undefined]);
 });
 
+test('a compressed rollout that was never read does not tell a permission', { skip }, async (t) => {
+  const { files: { a }, collect } = codexHome(t, { a: { records: ANSWERED } });
+  pack(a);
+  const good = fs.readFileSync(`${a}.zst`);
+  fs.writeFileSync(`${a}.zst`, good.subarray(0, -5));
+  const settings = async () => (await collect()).tasks[0].lastSettings;
+  assert.deepEqual(await settings(), { model: '', reasoningEffort: '', permissionMode: '', unknown: true });
+  fs.writeFileSync(`${a}.zst`, good);
+  const { permissionMode, unknown } = await settings();
+  assert.deepEqual([permissionMode, unknown], ['readonly', undefined]);
+});
+
 test('a damaged compressed rollout does not keep the server busy', { skip }, (t) => {
   const { files: { a } } = codexHome(t, { a: { records: ANSWERED } });
   pack(a);

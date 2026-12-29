@@ -7,6 +7,7 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   cachedByFile,
+  finishSettings,
   cachedByDb,
   CONVERSATION_BYTES,
   CONVERSATION_HEAD_BYTES,
@@ -250,7 +251,7 @@ async function parsePackedRollout(packed) {
     return parseRecords(result, await unpackEnds(packed, { head: FIRST_LINE_BYTES, tail: SUMMARY_BYTES }));
   } catch (err) {
     const failed = err.code || 'EIO';
-    return { ...result, failed, lasting: isLasting(failed) };
+    return { ...unreadRollout(result, failed), lasting: isLasting(failed) };
   }
 }
 
@@ -264,15 +265,17 @@ function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
 
 const threadSettings = (obj) => (obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings);
 
-function readSettings(ends, tail) {
+function readSettings(ends, tail, unreadable) {
   let { records } = tail;
   // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
   if (!tail.complete && !records.some(threadSettings)) {
-    records = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+    const more = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 });
+    records = more.records;
+    unreadable ||= !more.found && !more.complete;
   }
-  const last = { model: '', reasoningEffort: '', permissionMode: '' };
+  const last = { model: '', reasoningEffort: '' };
   for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);
-  return last;
+  return finishSettings(last, unreadable);
 }
 
 function noteSettings(last, settings) {
@@ -317,6 +320,8 @@ function emptyRollout() {
   };
 }
 
+const unreadRollout = (result, failed) => ({ ...result, failed, lastSettings: { ...result.lastSettings, unknown: true } });
+
 function parseCodexRollout(rolloutPath) {
   const result = emptyRollout();
   if (!rolloutPath) return result;
@@ -327,7 +332,7 @@ function parseCodexRollout(rolloutPath) {
     if (!stat) return { ...result, missing: true };
     result.lastActivityMs = stat.mtimeMs;
   } catch (err) {
-    return { ...result, failed: err.code };
+    return unreadRollout(result, err.code);
   }
   return parseRecords(result, fileEnds(rolloutPath));
 }
@@ -339,7 +344,7 @@ function parseRecords(result, ends) {
     isBoundary: (obj) => isTurnBoundary(obj) && obj.payload.type === 'task_started',
     // A turn that began with an answer needs the one before it, however much was written since.
     promptBytes: MAX_TAIL_BYTES });
-  if (tail.failed) return { ...result, failed: tail.failed };
+  if (tail.failed) return unreadRollout(result, tail.failed);
   // Without a boundary in a partly read file, the current turn is longer than what was read.
   const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
   const hasBoundaries = longTurn || tail.records.some(isTurnBoundary);
@@ -511,7 +516,6 @@ function parseRecords(result, ends) {
     }
   }
 
-  result.lastSettings = readSettings(ends, tail);
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -527,6 +531,7 @@ function parseRecords(result, ends) {
   result.pendingToolLabel = (result.openTools.find((tool) => tool.approval === 'user') || approvable)?.label || '';
   // New event kinds are routine; a transcript in which no turn can be found at all is not.
   result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
+  result.lastSettings = readSettings(ends, tail, result.unreadable);
   result.suspect = !result.unreadable && isFormatSuspect(looksChanged, tail.records);
   if (result.suspect) result.version = readVersion(ends);
   result.logs = parsedLogs.slice(-8);

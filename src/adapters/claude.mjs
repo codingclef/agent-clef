@@ -6,6 +6,7 @@ import {
   getGitInfo,
   normalizeTimestampMs,
   cachedByFile,
+  finishSettings,
   DAY_MS,
   isFormatSuspect,
   openTurnStatus,
@@ -410,13 +411,13 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress,
-    lastSettings: worker ? null : readSettings(filePath, tail) };
+    lastSettings: worker ? null : readSettings(filePath, tail, unreadableLast) };
 }
 
 // The dashboard's names for the modes it can continue. Modes it does not offer stay unnamed.
 const CLAUDE_MODES = { plan: 'readonly', acceptEdits: 'workspace_auto', auto: 'auto' };
 
-function readSettings(filePath, tail) {
+function readSettings(filePath, tail, unreadable) {
   const read = (records) => {
     const settings = { model: '', reasoningEffort: '' };
     const planExits = new Set();
@@ -429,8 +430,9 @@ function readSettings(filePath, tail) {
     const more = readTailRecords(filePath, { want: 1,
       relevant: (obj) => obj.type === 'user' && !obj.isSidechain && typeof obj.permissionMode === 'string' });
     if (more.found) settings = read(more.records);
+    else unreadable ||= !more.complete;
   }
-  return { ...settings, permissionMode: settings.permissionMode || '' };
+  return finishSettings(settings, unreadable || tail.failed);
 }
 
 function noteSettings(settings, obj, planExits) {
