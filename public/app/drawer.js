@@ -133,7 +133,7 @@ function applySuggestion() {
 // Every update comes by here. The same text is left alone, so what is selected or being read stays.
 let shownSummary = null;
 function renderSummary(text, pictures) {
-  const html = answerHtml(text, pictures);
+  const html = text === '-' ? '-' : answerHtml(text, pictures); // no summary, and no list either
   if (shownSummary === html) return;
   shownSummary = html;
   document.getElementById('drawer-summary').innerHTML = html;

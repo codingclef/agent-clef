@@ -6,7 +6,7 @@ import { escapeHtml, t } from './common.js';
 function openPicture({ picture, label, name }) {
   const viewer = document.getElementById('picture-viewer');
   const shown = document.getElementById('picture-large');
-  shown.src = `/api/pictures/${encodeURIComponent(picture)}`;
+  shown.src = picture;
   shown.alt = label || name;
   document.getElementById('picture-name').textContent = label && label !== name ? `${label} · ${name}` : name;
   if (!viewer.open) viewer.showModal(); // it takes the focus and gives it back when closed, also with Esc
@@ -18,8 +18,27 @@ async function explain(button) {
   const key = status === 410 ? 'picture_gone' : [403, 413, 415].includes(status) ? 'picture_unsupported' : 'picture_failed';
   const { label, name } = button.dataset;
   button.className = 'pic-gone';
-  button.disabled = true;
+  // Not disabled, which would take the focus away from a reader who is here.
+  button.removeAttribute('data-picture');
+  button.setAttribute('aria-disabled', 'true');
   button.innerHTML = `🖼 ${escapeHtml(label || name)} · ${escapeHtml(t(key))}`;
+}
+
+/** Closes a dialog on a click next to its content, but not when text was selected up to there. */
+export function closeOnClickBeside(dialog) {
+  let pressed = null;
+  dialog.addEventListener('mousedown', (e) => { pressed = e.target; });
+  dialog.addEventListener('click', (e) => { if (e.target === dialog && pressed === dialog) dialog.close(); });
+}
+
+/** The browser gives the focus back to what opened a dialog. After a refresh that is gone. */
+export function keepFocus(dialog) {
+  dialog.addEventListener('close', () => {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const inDocument = document.getElementById('document-viewer')?.open && document.getElementById('btn-close-document');
+    const conversation = document.getElementById('conversation-modal');
+    (inDocument || document.getElementById(conversation.classList.contains('hidden') ? 'btn-close-drawer' : 'btn-close-conversation'))?.focus();
+  });
 }
 
 export function initPictures() {
@@ -34,6 +53,6 @@ export function initPictures() {
     if (button) explain(button);
   }, true);
   document.getElementById('btn-close-picture').addEventListener('click', () => viewer.close());
-  // The dialog fills the window, so a click next to the picture lands on the dialog itself.
-  viewer.addEventListener('click', (e) => { if (e.target === viewer) viewer.close(); });
+  closeOnClickBeside(viewer);
+  keepFocus(viewer);
 }

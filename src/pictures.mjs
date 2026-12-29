@@ -11,6 +11,7 @@ import { linksIn } from './links.mjs';
 const NAME = /\.(?:png|jpe?g|webp|gif)$/i;
 const MAX_BYTES = 30 * 1024 * 1024;
 const MAX_KNOWN = 5000;
+const MAX_LISTED = 200; // of one answer
 
 /** The local pictures an answer shows or links to: { image, start, end, label, target }, with the target as written. */
 export const pictureReferences = (text) => linksIn(String(text ?? '')).filter(({ target }) =>
@@ -43,15 +44,29 @@ function idOf(file) {
   return id;
 }
 
+/** Changes whenever the file does, so that the page loads a picture again that was made anew. */
+function versionOf(file) {
+  try {
+    const { mtimeMs, size } = fs.statSync(file);
+    return `${Math.round(mtimeMs).toString(36)}-${size.toString(36)}`;
+  } catch {
+    return '';
+  }
+}
+
 /**
- * What the page needs to show the pictures of one answer: [{ id, label, name, target }]. Those in `sent`
- * were handed over next to the text as { path, label } and have no target.
+ * What the page needs to show the pictures of one answer: [{ id, version, label, name, target }]. Those in
+ * `sent` were handed over next to the text as { path, label } and have no target.
  */
 export function listPictures(text, cwd, sent = []) {
   const list = [];
-  const add = (file, rest) => { if (file) list.push({ id: idOf(file), name: path.basename(file), ...rest }); };
+  const add = (file, rest) => {
+    if (file && list.length < MAX_LISTED) list.push({ id: idOf(file), version: versionOf(file), name: path.basename(file), ...rest });
+  };
+  const targets = new Set();
   for (const { target, label } of pictureReferences(text)) {
-    if (!list.some((item) => item.target === target)) add(pictureFile(target, cwd), { label, target });
+    if (!targets.has(target)) add(pictureFile(target, cwd), { label, target });
+    targets.add(target);
   }
   for (const { path: file, label, cwd: from } of sent) add(pictureFile(file, from || cwd), { label });
   return list;
