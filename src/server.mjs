@@ -834,7 +834,7 @@ const server = http.createServer(async (req, res) => {
           await refreshState({notifyTransitions:false});
           return sendJson(res,200,{ok:true});
         }
-        if (journal.read().some(r=>r.task===taskId && r.previous===body.id && r.requestId && r.requestId===body.requestId)) {
+        if (journal.read().some(r=>r.task===taskId && r.previous===body.id && (r.sent || !r.closed) && r.requestId && r.requestId===body.requestId)) {
           return sendJson(res,200,{ok:true});
         }
         body = {};

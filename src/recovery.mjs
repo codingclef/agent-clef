@@ -1,5 +1,5 @@
 import { boot, earlierBoot, protectTranscript, staleTurn } from './recovery-storage.mjs';
-import { codexOperations } from './recovery-commands.mjs';
+import { agyOperations, claudeOperations, codexOperations } from './recovery-commands.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +38,54 @@ function stamp(file) {
   return [file, s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('|');
 }
 
+// Claude may append startup accounting between claiming a turn and writing
+// stdin. Require the same inode, unchanged bytes and only same-session metadata.
+function claudeStartup(task,baseline) {
+  if (task.agent!=='Claude') return;
+  const file=task[transcript];
+  const initial=fs.statSync(file,{bigint:true});
+  const size=Number(initial.size);
+  if (size>32*1024*1024 || stamp(file)!==baseline) return;
+  const digest=hash(fs.readFileSync(file));
+  if (stamp(file)!==baseline) throw conflict();
+  return ()=>{
+    const current=stamp(file);
+    const stat=fs.statSync(file,{bigint:true});
+    if (initial.dev!==stat.dev || initial.ino!==stat.ino || stat.size<initial.size ||
+        stat.size-initial.size>262144n) return false;
+    const data=fs.readFileSync(file);
+    if (hash(data.subarray(0,size))!==digest || data.at(-1)!==10 || data[size-1]!==10) return false;
+    if (stat.size===initial.size) return stamp(file)===current;
+    const lines=data.toString('utf8',size).trim().split('\n');
+    return lines.every(line=>{
+      let o;
+      try { o=JSON.parse(line); } catch { return false; }
+      return o.sessionId===task.rawId && !o.message &&
+        (['api-request-route','cost-state','tools-used'].includes(o.type) ||
+          (o.type==='mode' && o.mode==='normal'));
+    }) && stamp(file)===current;
+  };
+}
+
+const agyUser=o=>o.type==='USER_INPUT' || o.source==='USER_EXPLICIT' || o.role==='user';
+const claudeUser=o=>o.type==='user' && !o.isSidechain && !o.isMeta &&
+  !o.message?.content?.some?.(b=>b.type==='tool_result');
+const codexUser=o=>o.type==='event_msg' && (o.payload?.type==='user_message' || o.payload?.item?.type==='UserMessage');
+const userRecord=agent=>agent==='Claude'?claudeUser:agent==='Gemini'?agyUser:codexUser;
+
+// Timestamp precision alone cannot prove delivery, especially for agy's
+// whole seconds. Remember the previous user step without copying its text.
+function deliveryAnchor(task,run) {
+  if (run.isNewTask) return run.agent==='Gemini' ? {priorUser:null} : {};
+  const file=task?.[transcript];
+  if (!file) return {};
+  const relevant=userRecord(run.agent);
+  const tail=readTailRecords(file,{relevant,want:1});
+  if (tail.failed || tail.lines!==tail.records.length) return {};
+  const prior=tail.records.filter(relevant).at(-1);
+  return prior ? {priorUser:hash(JSON.stringify(prior))} : {};
+}
+
 // Only a prompt actually recorded by the CLI is a receipt. Never infer it from stdin.write.
 // Missing boundaries, open tool calls and ambiguous answers require manual inspection.
 function evidence(task, row) {
@@ -45,10 +93,7 @@ function evidence(task, row) {
   if (!file || !file.endsWith('.jsonl') || task.readFailed || task.statusBasis==='suspect' || task.actionType==='unreadable' || task[Symbol.for('clef.invalidHistory')]) return 'history';
   const before = stamp(file);
   const claude = task.agent === 'Claude', agy = task.source === 'agy';
-  const user = o => claude ? o.type === 'user' && !o.isSidechain && !o.isMeta &&
-    !o.message?.content?.some?.(b=>b.type==='tool_result') :
-    agy ? o.type === 'USER_INPUT' || o.source==='USER_EXPLICIT' || o.role==='user' :
-    o.type === 'event_msg' && (o.payload?.type === 'user_message' || o.payload?.item?.type==='UserMessage');
+  const user=userRecord(task.agent);
   const tail = readTailRecords(file,{relevant:user,want:2});
   if (tail.failed || tail.broken || tail.lines !== tail.records.length || before !== stamp(file)) return 'history';
   const entries = tail.records;
@@ -62,14 +107,25 @@ function evidence(task, row) {
   const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
   const at = time(prompt);
   if (row.ended && at > row.ended) return 'later';
-  // An identical instruction sent again from an app is still a different turn.
-  if (entries.slice(0,index).some(o=>user(o) && time(o)>=row.sent)) return 'later';
-  if (!tail.complete && !entries.slice(0,index).some(user)) return 'history';
-  if (!(at >= row.sent) || typeof text !== 'string') return 'history';
+  const previous=entries.slice(0,index).filter(user).at(-1);
+  if (!tail.complete && !previous) return 'history';
+  if (typeof text !== 'string') return 'history';
+  if (Object.hasOwn(row,'priorUser')) {
+    const anchored=row.priorUser===null ? tail.complete && !previous && prompt.step_index===0 :
+      previous && hash(JSON.stringify(previous))===row.priorUser;
+    if (!anchored) {
+      if (row.receipt && row.receipt!==hash(JSON.stringify(prompt))) return 'later';
+      return 'history';
+    }
+    if (agy && (prompt.status!=='DONE' || prompt.truncated_fields?.length ||
+        !Number.isSafeInteger(prompt.step_index) || (previous && !(previous.step_index<prompt.step_index)))) return 'history';
+  } else if (entries.slice(0,index).some(o=>user(o) && time(o)>=row.sent)) return 'later';
+  const earliest=agy && Object.hasOwn(row,'priorUser') ? Math.floor(row.sent/1000)*1000 : row.sent;
+  if (!(at>=earliest)) return 'history';
   if (hash(text.trim()) !== row.digest) return 'history';
+  if (row.failedResume) return 'history';
   if (row.receipt && row.receipt !== hash(JSON.stringify(prompt))) return 'later';
-  const commands = codexOperations();
-  const pending = new Set();
+  const commands = claude ? claudeOperations() : agy ? agyOperations(prompt) : codexOperations();
   let unsafe = false;
   for (const o of entries.slice(index + 1)) {
     const p = o.payload || {};
@@ -79,20 +135,12 @@ function evidence(task, row) {
         if (!disconnected(JSON.stringify(o.message || o.content))) unsafe=true;
         continue;
       }
-      if (o.message?.stop_reason === 'end_turn' || o.type === 'result') return 'complete';
-      if (!['assistant','user','progress','file-history-snapshot','queue-operation','system','last-prompt'].includes(o.type)) unsafe=true;
-      if (o.type==='assistant' && !Array.isArray(o.message?.content)) unsafe=true;
-      for (const b of Array.isArray(o.message?.content) ? o.message.content : []) {
-        if (b.type === 'tool_use') {
-          pending.add(b.id);
-          if (!['Read','Glob','Grep','Edit','Write'].includes(b.name)) unsafe = true;
-        }
-        if (b.type === 'tool_result') pending.delete(b.tool_use_id);
-        if (b.type === 'text' && !o.message.stop_reason) unsafe = true;
-      }
+      if ((o.type==='assistant' && o.message?.stop_reason==='end_turn') || o.type==='result') return 'complete';
+      if (!commands.accept(o)) unsafe=true;
     } else if (agy) {
-      if (o.type === 'PLANNER_RESPONSE' && o.status === 'DONE' && !o.tool_calls?.length) return 'complete';
-      unsafe = true;
+      if (o.type==='PLANNER_RESPONSE' && o.status==='DONE' && !o.tool_calls?.length &&
+          !o.error && !commands.pending()) return 'complete';
+      if (!commands.accept(o)) unsafe=true;
     } else {
       if (o.type === 'event_msg' && (p.type==='task_complete' ||
           (p.type==='turn_aborted' && p.reason==='interrupted'))) return 'complete';
@@ -100,7 +148,7 @@ function evidence(task, row) {
       if (!commands.accept(o.type,p)) unsafe=true;
     }
   }
-  if (unsafe || commands.pending() || pending.size || row.pending || row.images) return 'tools';
+  if (unsafe || commands.pending() || row.pending || row.images) return 'tools';
   return { stamp:before, receipt:hash(JSON.stringify(prompt)) };
 }
 
@@ -164,6 +212,7 @@ export class Recovery {
   }
   begin(run, text, task, request, images) {
     if (request && (text!==continuation || images.length)) throw conflict();
+    let startup;
     const row = {
       id:randomUUID(), task:run.taskId, agent:run.agent, cwd:run.cwd, folder:folder(run.cwd),
       owner, boot:boot.id, start:run.startedAt, mode:run.permissionMode, model:run.model, effort:run.reasoningEffort,
@@ -189,6 +238,7 @@ export class Recovery {
         row.previous=prior.id;
         row.requestId=request.requestId;
         row.baseline=hash(proof.stamp);
+        startup=claudeStartup(task,proof.stamp);
       }
       if (prior) {
         prior.closed=Date.now();
@@ -203,12 +253,20 @@ export class Recovery {
       try { update(patch); }
       catch { this.failed = true; }
     };
+    const validate=()=>{
+      if (!request) return;
+      if ((request.check && !request.check()) || folder(run.cwd)!==row.folder ||
+          (hash(stamp(task[transcript]))!==row.baseline && !startup?.())) throw conflict();
+    };
     return {
       bind: task => safe({task}),
       beforeSend: pid => {
-        if (row.sent || (request?.check && !request.check())) throw conflict();
-        if (request && (hash(stamp(task[transcript]))!==row.baseline || folder(run.cwd)!==row.folder)) throw conflict();
-        update({pid,sent:Date.now()});
+        if (row.sent) throw conflict();
+        validate();
+        update({...deliveryAnchor(task,run),pid,sent:Date.now()});
+        // A competing app may append while the lock and fsyncs are pending.
+        // Throw before stdin.write. finish() restores the prior claim.
+        validate();
         row.sent=true;
       },
       pending: pending=>safe({pending}),
@@ -229,16 +287,20 @@ export class Recovery {
               const current=rows.find(r=>r.id===row.id);
               if (current && !current.closed && old) {
                 current.closed=ended;
+                delete current.sent;
+                delete current.pid;
                 delete old.closed;
               }
             });
           } catch { this.failed=true; }
           return;
         }
+        const failedResume = row.previous && terminal && !run.stoppedByUser && !run.declined &&
+          (run.status==='stopped' || (run.status==='error' && !disconnected(run.error)));
         const resolved = !row.sent || run.declined || (!run.shutdown && (
-          (terminal && !disconnected(run.error)) || run.stoppedByUser
+          (terminal && !failedResume && !disconnected(run.error)) || run.stoppedByUser
         ));
-        safe({ended,reason,...(resolved && {closed:ended})});
+        safe({ended,reason,...(failedResume && {failedResume:true}),...(resolved && {closed:ended})});
       },
     };
   }

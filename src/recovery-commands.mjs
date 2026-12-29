@@ -15,7 +15,7 @@ function operation([name,...args]) {
   if (readers.has(name)) return 'read';
   if (searches.has(name) && !args.some(a=>/^--(?:pre|hostname-bin)/.test(a))) return 'search';
   if (name==='find' && !args.some(a=>/^-(?:exec|ok|delete|fprint|fls)/.test(a))) return 'read';
-  if (name==='sort' && !args.some(a=>/^--(?:output|compress-program)|^-[^-]*o/.test(a))) return 'read';
+  if (name==='sort' && !args.some(a=>/^--(?:o|comp)|^-[^-]*o/.test(a))) return 'read';
   if (name==='sed' && args[0]==='-n' && /^\d+(?:,(?:\d+|\$))?p$/.test(args[1]) &&
       args.slice(2).every(a=>!a.startsWith('-'))) return 'read';
   if (name==='git') {
@@ -23,7 +23,7 @@ function operation([name,...args]) {
       if (args.shift()==='-C') args.shift();
     }
     const sub=args.shift();
-    if (args.some(a=>/^--(?:out|ext-diff|textconv|open-files-in-pager|exec|config-env|upload-pack)|^-O/.test(a))) return null;
+    if (args.some(a=>/^--(?:o(?:$|=|u|p)|ext-d|textc|exec|config-env|upload-pack)|^-[^-]*O/.test(a))) return null;
     if (gitReads.has(sub)) return sub==='grep' || (sub==='diff' && args.some(a=>['--exit-code','--quiet','--no-index'].includes(a)))?'search':'read';
     if (sub==='branch' && (!args.length || ['--show-current','--list','-a','-r','-v','-vv'].includes(args[0])) &&
         args.every(a=>['--show-current','--list','-a','-r','-v','-vv'].includes(a))) return 'read';
@@ -291,5 +291,99 @@ export function codexOperations() {
       return output(tool,p.output);
     },
     pending:()=>calls.size>0 || commands.size>0 || sessions.size>0 || edits.size>0,
+  };
+}
+
+// Claude repeats API request bodies as diagnostics. Only top-level assistant
+// calls and user results are receipts, never a copy inside a diagnostic.
+const claudeInfo = new Set(['progress','file-history-snapshot','queue-operation','system','last-prompt',
+  'session-owner','api-request-route','api-request-shape','api-request-blob','api-request',
+  'ai-title','tools-used','data-flow-records','atis-latch','cost-state','mode']);
+const attachments = new Set(['environment','model','deferred_tools_delta','agent_listing_delta',
+  'skill_listing','instructions','session_context','date','credential_org','remote_session_change',
+  'prompt_snapshot','mcp_instructions_delta']);
+const localTools = new Set(['Read','Glob','Grep','Edit','Write']);
+
+function unresolved(data) {
+  return data.interrupted || data.backgroundTaskId || data.backgroundOutputPath ||
+    data.timedOutAfterMs!=null || data.backgroundedToDeliverMessage || data.hiddenRunFailure ||
+    data.error_code || data.errorCode || data.error || data.is_error || data.signal ||
+    data.cancelled || data.canceled || data.running || data.background || data.success===false ||
+    data.timedOut || data.timed_out || data.session_id!=null;
+}
+
+function claudeResult(kind, block, result) {
+  if (block.is_error!==false || (result!=null && (typeof result!=='object' || Array.isArray(result)))) return false;
+  // Bash results typically carry is_error and interrupted, but no exit code.
+  // Never infer an exit code from stdout or a human-readable error message.
+  if (kind!=='native' && (result?.interrupted!==false || typeof result.stdout!=='string')) return false;
+  for (const data of [block,result ?? {}]) {
+    if (unresolved(data)) return false;
+    const hasCode=data.exit_code!==undefined || data.exitCode!==undefined;
+    if (!settled(kind,hasCode ? data : {...data,exit_code:0})) return false;
+  }
+  return true;
+}
+
+export function claudeOperations() {
+  const calls=new Map(), seen=new Set();
+  return {
+    pending:()=>calls.size>0,
+    accept(o) {
+      if (claudeInfo.has(o.type)) return true;
+      if (o.type==='attachment') return attachments.has(o.attachment?.type);
+      const blocks=o.message?.content;
+      if (!['assistant','user'].includes(o.type) || !Array.isArray(blocks)) return false;
+      for (const b of blocks) {
+        if (o.type==='assistant' && b?.type==='tool_use') {
+          const id=idOf(b.id);
+          if (!id || seen.has(id)) return false;
+          seen.add(id);
+          const kind=localTools.has(b.name)?'native':
+            b.name==='Bash' && !b.input?.run_in_background && !b.input?.dangerouslyDisableSandbox ?
+              shell(b.input?.command) : null;
+          if (!kind) return false;
+          calls.set(id,kind);
+        } else if (o.type==='user' && b?.type==='tool_result') {
+          const kind=calls.get(b.tool_use_id);
+          if (!kind || blocks.length!==1 || !claudeResult(kind,b,o.toolUseResult)) return false;
+          calls.delete(b.tool_use_id);
+        } else if (o.type!=='assistant' || !['text','thinking','redacted_thinking'].includes(b?.type) ||
+            (b.type==='text' && !o.message.stop_reason)) return false;
+      }
+      return true;
+    },
+  };
+}
+
+// agy 1.6 records no call IDs. Match only one synchronous command to the
+// immediately following numbered result. A later success cannot settle a gap.
+export function agyOperations(prompt) {
+  let step=prompt.step_index, kind;
+  return {
+    pending:()=>Boolean(kind),
+    accept(o) {
+      if (!Number.isSafeInteger(step) || step<0 || o.step_index!==++step ||
+          o.status!=='DONE' || unresolved(o) || o.truncated_fields?.length ||
+          (typeof o.content==='string' && o.content.includes('Tool is running as a background task'))) return false;
+      if (!kind && o.type==='SYSTEM_MESSAGE' && o.source==='SYSTEM' && !o.tool_calls) return true;
+      if (o.source!=='MODEL') return false;
+      if (!kind) {
+        if (o.type!=='PLANNER_RESPONSE' || !Array.isArray(o.tool_calls) || o.tool_calls.length!==1) return false;
+        const call=o.tool_calls[0], args=call?.args;
+        if (call?.name!=='run_command' || typeof args?.CommandLine!=='string' ||
+            Object.keys(args).some(key=>!['CommandLine','WaitMsBeforeAsync','toolSummary'].includes(key))) return false;
+        let command=args.CommandLine;
+        if (command.startsWith('"')) {
+          try { command=JSON.parse(command); } catch { return false; }
+        }
+        kind=shell(command);
+        return Boolean(kind);
+      }
+      if (o.type!=='GENERIC' || o.tool_calls?.length || !Number.isInteger(o.exit_code) ||
+          !settled(kind,{...o,status:'completed'})) return false;
+      kind=null;
+      return true;
+    },
   };
 }

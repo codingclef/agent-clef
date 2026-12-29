@@ -110,6 +110,8 @@ AgentClef tracks tasks started here and follow-ups sent here to existing convers
 
 Codex matches commands to their results after the last instruction. Completed reads, searches, recognized tests and file additions or updates can resume when no calls remain open. No search matches and differences from `git diff --quiet` are normal outcomes. Check deletions, deployments, external writes, opaque scripts and missing or conflicting results manually. Verify any external effects of project test scripts before resuming.
 
+Claude matches tool results by call ID and checks for failures and background execution. Antigravity CLI requires one command followed immediately by a numbered result with an exit code. Check destructive commands, external effects and uncertain results manually for all three agents. Failed continuations, including quota errors, do not replay the original prompt.
+
 For **Check outcome**, inspect the conversation, files and external results. Close other sessions and check again, or send instructions manually. **Dismiss** only clears the notice. Claude needs live session listing and Codex needs lsof when checking a lock. External actions and sessions started in other apps can still overlap. Scheduled runs retain their own checks.
 
 Once a running Codex, Claude or Antigravity CLI (agy) transcript is located, AgentClef requests a disk sync of changed files about once a second. Unwritten or unsynced data and storage failures can still cause loss. For manual follow-ups, a pre-reboot unfinished turn alone no longer triggers a warning when a fresh check confirms the session is idle. Uncertain command results still require review.

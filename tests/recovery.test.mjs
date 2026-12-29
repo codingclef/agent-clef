@@ -655,3 +655,169 @@ test('strict Codex verification cannot treat a broken lock directory as idle',as
   fs.writeFileSync(path.join(homeDir,'thread-writer-locks'),'not a directory');
   assert.equal(await codexThreadHolders('s',{homeDir,strict:true}),null);
 });
+
+const bashCall=(command,id='a',extra={})=>({type:'assistant',message:{stop_reason:'tool_use',
+  content:[{type:'tool_use',name:'Bash',id,input:{command,...extra}}]}});
+const bashResult=(id='a',extra={},block={})=>({type:'user',message:{content:[
+  {type:'tool_result',tool_use_id:id,is_error:false,content:'ok',...block}]},
+  toolUseResult:{stdout:'ok',stderr:'',interrupted:false,...extra}});
+
+test('Claude counts real calls once, ignores diagnostic copies and matches parallel results by ID',t=>{
+  const s=sample(t);
+  for(const o of [{type:'attachment',attachment:{type:'environment'}},{type:'api-request-blob',
+    message:{stop_reason:'end_turn',content:[{type:'tool_use',name:'Bash'}]}},
+    bashCall('git status -sb'),bashCall('npm test','b'),bashResult('b')]) s.append(o);
+  s.attempt.finish(s.run);
+  assert.equal(s.read().recovery.reason,'tools');
+  s.append(bashResult());
+  assert.equal(s.read().recovery.ready,true);
+  s.append(bashResult());
+  assert.equal(s.read().recovery.reason,'tools');
+});
+
+test('Claude rejects dangerous commands, background launches, missing and contradictory results',async()=>{
+  const {claudeOperations}=await import('../src/recovery-commands.mjs');
+  const ready=(...events)=>{const ops=claudeOperations();return events.every(o=>ops.accept(o))&&!ops.pending()};
+  for(const cmd of ['pwd','cat marker.txt','git status','rg pattern src','npm test','node --test']){
+    assert.ok(ready(bashCall(cmd),bashResult()),cmd);
+  }
+  for(const cmd of ['git push','git clean -fd','rm file','curl example.org','npm run deploy','cat a > b','cat a && git push','node simulate.cjs']){
+    assert.ok(!ready(bashCall(cmd),bashResult()),cmd);
+  }
+  for(const detail of [{backgroundTaskId:'bg'},{timedOutAfterMs:1},{interrupted:true},{signal:'SIGTERM'},
+    {hiddenRunFailure:true},{exitCode:1},{error:'failed'},{running:true},{backgroundOutputPath:'file'}]){
+    assert.ok(!ready(bashCall('npm test'),bashResult('a',detail)));
+  }
+  for(const events of [[bashCall('pwd')],[bashResult(),bashCall('pwd')],[bashCall('pwd'),bashResult('b')],
+    [bashCall('pwd','a',{run_in_background:true}),bashResult()],[bashCall('pwd'),bashCall('pwd'),bashResult()],
+    [bashCall('pwd'),bashResult('a',{},{is_error:true})],[bashCall('pwd'),bashResult('a',{},{is_error:undefined})],
+    [bashCall('pwd'),{...bashResult(),toolUseResult:undefined}]]) assert.ok(!ready(...events));
+});
+
+const agyCall=(command,step_index=1)=>({type:'PLANNER_RESPONSE',source:'MODEL',step_index,status:'DONE',
+  tool_calls:[{name:'run_command',args:{CommandLine:JSON.stringify(command),WaitMsBeforeAsync:'5000'}}]});
+const agyResult=(step_index=2,patch={})=>({type:'GENERIC',source:'MODEL',step_index,status:'DONE',exit_code:0,...patch});
+test('Antigravity accepts only sequential, unambiguous completed command results',async()=>{
+  const {agyOperations}=await import('../src/recovery-commands.mjs');
+  const ready=(...events)=>{const ops=agyOperations({step_index:0});return events.every(o=>ops.accept(o))&&!ops.pending()};
+  assert.ok(ready(agyCall('cat marker.txt'),agyResult(),agyCall('npm test',3),agyResult(4)));
+  assert.ok(ready(agyCall('rg pattern src'),agyResult(2,{exit_code:1})));
+  assert.ok(ready({type:'SYSTEM_MESSAGE',source:'SYSTEM',status:'DONE',step_index:1},agyCall('pwd',2),agyResult(3)));
+  for(const cmd of ['git push','git reset --hard','rm file','cat x > y','npm run deploy','node simulate.cjs']){
+    assert.ok(!ready(agyCall(cmd),agyResult()),cmd);
+  }
+  for(const patch of [{exit_code:1},{exit_code:undefined},{exit_code:'0'},{error:'refused'},
+    {status:'ERROR'},{status:'RUNNING'},{background:true},{running:true},{source:'USER_EXPLICIT'},{signal:9}]){
+    assert.ok(!ready(agyCall('npm test'),agyResult(2,patch)));
+  }
+  const call=agyCall('pwd');
+  for(const events of [[call],[agyResult()],[call,agyResult(3)],[call,agyResult(),agyResult(3)],
+    [call,agyCall('pwd',2),agyResult(3)],[{...call,tool_calls:[...call.tool_calls,...call.tool_calls]},agyResult()],
+    [{...call,tool_calls:[{name:'delete_file',args:{}}]},agyResult()]]){
+    assert.ok(!ready(...events));
+  }
+});
+
+test('Antigravity second-precision delivery needs the exact preceding user step',t=>{
+  const {journal,run,task,attempt,file,append,read}=sample(t,'Gemini');
+  attempt.finish(run,true);
+  const prompt=(step_index)=>({type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',step_index,
+    created_at:new Date(Math.floor(Date.now()/1000)*1000).toISOString(),content:'<USER_REQUEST>same</USER_REQUEST>'});
+  fs.writeFileSync(file,JSON.stringify(prompt(0))+'\n');
+  const next=journal.begin(run,'same',task,null,[]);
+  next.beforeSend(2147483646);
+  next.finish(run);
+  assert.equal(read().recovery.ready,false);
+  fs.appendFileSync(file,JSON.stringify(prompt(1))+'\n');
+  append(agyCall('cat marker.txt',2));
+  assert.equal(read().recovery.reason,'tools');
+  append(agyResult(3));
+  assert.equal(read().recovery.ready,true);
+  fs.appendFileSync(file,JSON.stringify(prompt(4))+'\n');
+  assert.ok(!read().recovery?.ready);
+});
+
+test('Claude startup allows a timestamp touch but rejects a new turn, replaced bytes or foreign metadata',t=>{
+  for(const change of ['touch','cost','new','foreign','replace','partial']){
+    const s=sample(t);s.attempt.finish(s.run);
+    const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    if(change==='touch')fs.utimesSync(s.file,new Date(),new Date(Date.now()+1000));
+    if(change==='cost'||change==='foreign')s.append({type:'cost-state',sessionId:change==='cost'?'s':'other'});
+    if(change==='new')s.append({type:'user',message:{content:'next'}});
+    if(change==='replace')fs.writeFileSync(s.file,fs.readFileSync(s.file,'utf8').replace('private','changed'));
+    if(change==='partial')fs.appendFileSync(s.file,'{');
+    if(['touch','cost'].includes(change))next.beforeSend(2147483646);
+    else assert.throws(()=>next.beforeSend(2147483646));
+    next.finish(s.run);
+  }
+});
+
+test('a quota failure on a continuation preserves review without replaying the old request',t=>{
+  for(const agent of ['Claude','Codex','Gemini']){
+    const s=sample(t,agent);s.attempt.finish(s.run);
+    const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    next.beforeSend(2147483646);
+    next.finish({...s.run,error:'quota exceeded'},true);
+    assert.equal(s.read().recovery.ready,false);
+    assert.throws(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+  }
+});
+
+test('a concurrent write while committing the send cancels the claim on all three CLIs',t=>{
+  for(const agent of ['Claude','Codex','Gemini']){
+    const s=sample(t,agent);
+    s.attempt.finish(s.run);
+    const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    const update=s.journal.update.bind(s.journal);
+    s.journal.update=(id,patch)=>{
+      update(id,patch);
+      if(patch.sent)s.append({type:'unknown',message:'new activity'});
+    };
+    assert.throws(()=>next.beforeSend(2147483646));
+    next.finish(s.run);
+    const [old,failed]=s.journal.read();
+    assert.equal(old.closed,undefined);
+    assert.equal(failed.sent,undefined);
+    assert.ok(failed.closed);
+  }
+});
+
+test('non-user cancellation of an Antigravity continuation keeps a review notice',t=>{
+  const s=sample(t,'Gemini');s.attempt.finish(s.run);
+  const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+  next.beforeSend(2147483646);
+  next.finish({...s.run,status:'stopped'},true);
+  assert.equal(s.read().recovery?.ready,false);
+});
+
+test('a previous identical prompt in the same millisecond cannot authorize a lost send',t=>{
+  for(const agent of ['Claude','Codex']){
+    const s=sample(t,agent);s.attempt.finish(s.run,true);
+    const previous=JSON.parse(fs.readFileSync(s.file,'utf8'));
+    const next=s.journal.begin(s.run,'private command',s.task,null,[]);
+    next.beforeSend(2147483646);next.finish(s.run);
+    s.journal.update(s.journal.read()[1].id,{sent:Date.parse(previous.timestamp)});
+    assert.equal(s.read().recovery?.ready,false);
+  }
+});
+
+test('all providers reject abbreviated output and pager options and contradictory receipts',async t=>{
+  const {claudeOperations,agyOperations}=await import('../src/recovery-commands.mjs');
+  for(const cmd of ['sort --ou=x y','git grep -nOless pattern','git grep --open-f=less pattern']){
+    assert.equal(claudeOperations().accept(bashCall(cmd)),false);
+    assert.equal(agyOperations({step_index:0}).accept(agyCall(cmd)),false);
+    assert.equal(recoverRows(t,[cmdRow(cmd,{exit_code:0})]).read().recovery.ready,false);
+  }
+  for(const patch of [{exitCode:1},{status:'failed'},{running:true},{backgroundTaskId:'1'},{interrupted:true}]){
+    const c=claudeOperations(),call=bashCall('pwd');
+    call.message.content[0].name='Edit';
+    assert.ok(c.accept(call));
+    assert.equal(c.accept(bashResult('a',patch)),false);
+  }
+  for(const patch of [{error_code:'TIMED_OUT'},{content:'Tool is running as a background task'},
+    {backgroundTaskId:1},{interrupted:true}]){
+    const a=agyOperations({step_index:0});
+    assert.ok(a.accept(agyCall('npm test')));
+    assert.equal(a.accept(agyResult(2,patch)),false);
+  }
+});
