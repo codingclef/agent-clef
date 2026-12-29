@@ -206,12 +206,13 @@ async function startApp(t) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(root, name), path.join(dir, name), { recursive: true });
   fs.mkdirSync(path.join(dir, 'bin'));
-  fs.mkdirSync(path.join(dir, 'work'));
+  fs.mkdirSync(path.join(dir, 'work '));
+  fs.mkdirSync(path.join(dir, 'work')); // must not be taken for the other one
   fs.writeFileSync(path.join(dir, 'bin', 'package.json'), '{"type":"module"}');
   fs.writeFileSync(path.join(dir, 'bin', 'claude'), FAKE_CLAUDE, { mode: 0o755 });
   const file = path.join(dir, '.claude/projects/p/src1.jsonl');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  process.env.HANDOFF_CWD = path.join(dir, 'work');
+  process.env.HANDOFF_CWD = path.join(dir, 'work ');
   const say = (...lines) => {
     fs.appendFileSync(file, `${lines.join('\n')}\n`);
     fs.utimesSync(file, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
@@ -263,7 +264,7 @@ test('the server previews, refuses an outdated text, starts the new session and 
   assert.equal((await send({ prompt: 'x'.repeat(60001) })).status, 413);
   assert.equal((await send({ agent: 'Nobody' })).status, 400);
   // Other files, such as an edit in the folder, do not make the preview outdated. A new message does.
-  fs.writeFileSync(path.join(dir, 'work', 'edited.txt'), 'x');
+  fs.writeFileSync(path.join(dir, 'work ', 'edited.txt'), 'x');
   assert.equal((await call(`${target}/handoff`)).data.digest, data.digest);
   say(line('user', 'NEW DECISION'), line('assistant', [{ type: 'text', text: 'noted' }]));
   assert.equal((await send()).data.code, 'handoff_changed');
@@ -275,7 +276,7 @@ test('the server previews, refuses an outdated text, starts the new session and 
   const made = await until((x) => x.id.startsWith('claude:new') && x.handoff);
   const [sent] = prompts();
   assert.equal(sent.text, text);
-  assert.equal(sent.cwd, path.join(dir, 'work'));
+  assert.equal(sent.cwd, path.join(dir, 'work '));
   assert.equal(made.handoff.from.id, 'claude:src1');
   const source = await until((x) => x.id === 'claude:src1' && x.handoff?.busy);
   assert.equal(source.handoff.to.id, made.id);
@@ -304,7 +305,7 @@ test('the server previews, refuses an outdated text, starts the new session and 
   // What it was given is unfolded again when it is handed on.
   assert.equal((await call(`/api/tasks/${encodeURIComponent(made.id)}/handoff`)).data.code, 'handoff_running');
   fs.appendFileSync(path.join(dir, `.claude/projects/p/${made.id.slice('claude:'.length)}.jsonl`),
-    `${JSON.stringify({ type: 'assistant', uuid: 'end', timestamp: new Date().toISOString(), cwd: path.join(dir, 'work'),
+    `${JSON.stringify({ type: 'assistant', uuid: 'end', timestamp: new Date().toISOString(), cwd: path.join(dir, 'work '),
       message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'finished' }] } })}\n`);
   const onward = (await call(`/api/tasks/${encodeURIComponent(made.id)}/handoff`)).data;
   assert.ok(onward.context.startsWith('[처음 지시]\nGOAL\n\n[최근 대화]\nClaude: first answer'), onward.context || JSON.stringify(onward));

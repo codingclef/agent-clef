@@ -7,6 +7,7 @@ import {
   normalizeTimestampMs,
   cachedByFile,
   DAY_MS,
+  isFormatSuspect,
   openTurnStatus,
   readHeadLines,
   readTailRecords,
@@ -22,7 +23,7 @@ import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
-const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+export const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const CLAUDE_SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
 // These tools always wait for the user, however quickly they were called.
 const CLAUDE_USER_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
@@ -60,6 +61,51 @@ function isBrokenTurn(obj) {
     block?.type === 'tool_use' && (!block.name || (obj.message?.id && !block.id)));
 }
 
+const CLAUDE_STOPS = new Set(['end_turn', 'tool_use', 'stop_sequence', 'max_tokens', 'pause_turn', 'refusal',
+  'model_context_window_exceeded', 'compaction']);
+const CLAUDE_BLOCKS = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'server_tool_use', 'mcp_tool_use',
+  'image', 'document', 'search_result', 'tool_reference', 'container_upload', 'compaction', 'fallback']);
+const isKnownBlock = (block) => typeof block === 'string' ||
+  (block?.type === 'text' ? typeof block.text === 'string'
+    : CLAUDE_BLOCKS.has(block?.type) || /(^|_)tool_result$/.test(block?.type || ''));
+
+/**
+ * Records can keep a shape we know while the part that decides the state was renamed. New kinds are
+ * routine, so an unknown one counts only where something that has to be there is missing.
+ */
+function looksChanged(records) {
+  let message = {}; // the last one of the model; each of its blocks is a record of its own
+  let waiting = new Set(); // messages with calls, none of which has a result
+  let resultLost = false;
+  for (const obj of records) {
+    const content = obj.message?.content ?? obj.content;
+    const blocks = Array.isArray(content) ? content : [];
+    if (obj.type === 'assistant' && !obj.isApiErrorMessage) {
+      const { id, stop_reason: stop } = obj.message || {};
+      if (!id || id !== message.id) message = { id, kinds: new Set() };
+      if (stop) message.stop = stop;
+      if (typeof content === 'string') message.kinds.add('text');
+      for (const block of blocks) message.kinds.add(isKnownBlock(block) ? block?.type || 'text' : 'unknown');
+      // Without an ID, parallel calls cannot be told from calls made one after the other. A response
+      // without a stop reason was cut off while it arrived; it is asked for again, and gets no result.
+      if (id && message.stop && message.kinds.has('tool_use')) waiting.add(id);
+    } else if (obj.type === 'user') {
+      if (blocks.some((block) => block?.type === 'tool_result')) waiting = new Set();
+      else if (waiting.size && blocks.length && !blocks.some(isKnownBlock)) resultLost = true;
+      // A command or a resumed session: the calls before it were cut off and get no result.
+      else waiting = new Set();
+      if (isUserPrompt(obj) || startsTurn(obj, content) || promptText(content).trim().startsWith('[Request interrupted')) {
+        message = {};
+        resultLost = false;
+      }
+    }
+  }
+  const { stop, kinds } = message;
+  const expected = stop === 'tool_use' ? 'tool_use' : 'text';
+  return resultLost || waiting.size >= 2 ||
+    Boolean(stop && (!CLAUDE_STOPS.has(stop) || (kinds.has('unknown') && !kinds.has(expected))));
+}
+
 function promptText(content) {
   const parts = Array.isArray(content) ? content : [content];
   return parts.map(part => instruction(extractTextContent([part]))).filter(Boolean).join('\n');
@@ -92,7 +138,7 @@ export function extractClaudeUsage(obj) {
     total: n(u.input_tokens) + n(u.cache_creation_input_tokens) + cached + n(u.output_tokens) };
 }
 
-function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
+export function collectJsonlFiles(dir, out = [], depth = 0, onError = () => {}) {
   if (depth > 3) return out;
   try {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -352,7 +398,10 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     unreadableLast = true;
   }
 
-  return { cwd, gitBranch, parentId, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
+  const suspect = !unreadableLast && !tail.failed &&
+    isFormatSuspect(looksChanged, tail.records.filter((obj) => isTurn(obj) && !(obj.isSidechain && inlineSubagents)));
+
+  return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress,
@@ -510,6 +559,8 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       unreadable++;
       version ||= s.version;
     }
+    // While the CLI itself says what the session does, the state does not come from the transcript.
+    const isSuspect = s.suspect && !s.failed && ageMs < DAY_MS && cli?.status !== 'busy' && cli?.status !== 'waiting';
 
     const gitInfo = getGitInfo(cwd);
     const analysis = analyzeAssistantMessage(s.rawLastAssistant, {
@@ -587,7 +638,8 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       recentTurns: s.recentTurns,
       lastSettings: s.lastSettings,
       status,
-      statusBasis: state.statusBasis || null,
+      statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,
+      ...(isSuspect && { cliVersion: s.version }),
       turnActive: Boolean(state.turnActive),
       readFailed: Boolean(state.unreadable && s.failed),
       cli: cli?.status ? cli : null,

@@ -1,9 +1,10 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { DAY_MS, fullTurn, WHOLE_TURN_CHARS } from './utils.mjs';
-import { fetchCodexTasks, readCodexConversation } from './codex.mjs';
-import { fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
+import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn, WHOLE_TURN_CHARS } from './utils.mjs';
+import { CODEX_HOME, codexRollouts, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
+import { CLAUDE_HOME, collectJsonlFiles, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
 
 const AGY_HOME = path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -33,7 +34,9 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       (a.state !== 'running' || (a.handed && record.updatedAt > (a.handedAt ?? a.time)));
     // An answer missing from the transcript makes it look settled, but nobody has seen the result yet.
     const recent = now - updatedAt <= DAY_MS;
-    const finished = a.state === 'done' && record && !(recent && record.status === 'done');
+    // The same goes for one that looks unfinished only because its format may have changed.
+    const suspect = record?.statusBasis === 'suspect';
+    const finished = a.state === 'done' && record && !(recent && (record.status === 'done' || (suspect && record.status === 'running')));
     const failed = a.state === 'running' || a.state === 'error';
     const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
       a.state === 'error' ? 'Antigravity CLI 실행 오류' :
@@ -50,6 +53,8 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       actionType: newer || finished ? record.actionType : failed ? 'blocked' : a.state === 'stopped' || !recent ? null :
         a.state === 'declined' ? 'decision' : record?.actionType || 'review',
       actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
+      // How a run from here ended is known without the transcript.
+      statusBasis: newer || (finished && !suspect) ? record.statusBasis : null,
       logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
     });
   }
@@ -126,6 +131,48 @@ export async function collectAllTasks({ lookbackDays = 14 } = {}) {
   };
 }
 
+/**
+ * Changes when any session goes on or a new one appears, also one that has no card: its next
+ * request can only notify if it was seen before. It looks at file times alone, so it is cheap
+ * enough to ask often.
+ */
+export function sourceStamp(tasks) {
+  const parts = [];
+  const add = (read) => {
+    try { parts.push(read()); } catch (err) { parts.push(err.code || 'error'); }
+  };
+  const file = (name) => add(() => {
+    const stat = fs.statSync(name, { throwIfNoEntry: false });
+    return stat ? `${stat.size}:${stat.mtimeMs}` : '-';
+  });
+  // Codex shows only what its database lists, so other rollouts do not matter.
+  codexRollouts().forEach(file);
+  add(() => {
+    const db = findLatestStateDb(CODEX_HOME);
+    return db ? dbStamp(db).key : '-';
+  });
+  add(() => collectJsonlFiles(path.join(CLAUDE_HOME, 'projects'), [], 0, (code) => parts.push(code))
+    .map((f) => f.mtimeMs).join(':'));
+  // A subagent can ask while the record of its parent stays as it is. Only those of cards are shown.
+  for (const task of tasks) {
+    const transcript = task.agent === 'Claude' && task[Symbol.for('clef.transcript')];
+    if (transcript) add(() => collectJsonlFiles(path.join(transcript.replace(/\.jsonl$/, ''), 'subagents'), [], 0, (code) => parts.push(code))
+      .map((f) => f.mtimeMs).join(':'));
+  }
+  for (const home of [ANTIGRAVITY_HOME, AGY_HOME]) {
+    const brain = path.join(home, 'brain');
+    add(() => {
+      const names = fs.readdirSync(brain);
+      for (const name of names) file(path.join(brain, name, '.system_generated', 'logs', 'transcript.jsonl'));
+      return names.length;
+    });
+    add(() => dbStamp(path.join(home, 'conversation_summaries.db')).key);
+  }
+  // Without python3 no database can be read. Nothing else tells that it was installed.
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) file(path.join(dir, 'python3'));
+  return parts.join('|');
+}
+
 const readers = { Codex: readCodexConversation, Claude: readClaudeConversation, Gemini: readAntigravityConversation };
 
 /** Recent messages of a collected task in full, or `all` of them: { turns, failed, partial, gap }. */
@@ -140,15 +187,29 @@ export function readConversation(task, options) {
   return { turns: turns.filter(Boolean), failed: null };
 }
 
+/**
+ * A finished run from here is known without the transcript, so a doubt about the format does not
+ * matter. Call this before applyTaskMeta: the user confirms the state that comes out of here.
+ */
+export function settleSuspect(task, run) {
+  if (task.statusBasis !== 'suspect' || !run.endedAt || run.status === 'unknown') return task;
+  // Someone went on elsewhere. The CLI writes the last records shortly after the end.
+  const newer = task.source === 'agy' ? newerAgyTranscript(task.updatedAt, run.endedAt) : task.updatedAt > run.endedAt + 1000;
+  if (newer) return task;
+  // How a run that failed or was stopped shows is decided where runs and transcripts are put together.
+  if (run.status !== 'done' && task.status === 'running') return task;
+  // Without its end or its answer the session looks unfinished or settled, but there is a result to see.
+  const unseen = run.status === 'done' && (task.status === 'done' || task.status === 'running');
+  return { ...task, statusBasis: null,
+    ...(unseen && { status: 'attention', actionType: 'review', actionHighlight: run.lastMessage || task.actionHighlight }) };
+}
+
 export function applyTaskMeta(task, store) {
   const meta = store.taskMeta?.[task.id] || {};
   const acknowledgedAt = typeof meta.acknowledgedAt === 'number' ? meta.acknowledgedAt : null;
   const rawOverride = meta.statusOverride === 'blocked' ? 'attention' : meta.statusOverride || null;
-  const isAcknowledged =
-    !rawOverride &&
-    acknowledgedAt != null &&
-    (task.status === 'attention' || task.status === 'waiting') &&
-    (task.updatedAt || 0) <= acknowledgedAt;
+  const isSeen = acknowledgedAt != null && (task.updatedAt || 0) <= acknowledgedAt;
+  const isAcknowledged = !rawOverride && isSeen && (task.status === 'attention' || task.status === 'waiting');
 
   const effectiveStatus = rawOverride || (isAcknowledged ? 'done' : task.status);
   const effectiveActionType =
@@ -168,7 +229,8 @@ export function applyTaskMeta(task, store) {
     status: effectiveStatus,
     actionType: effectiveActionType,
     statusOverride: rawOverride,
-    statusBasis: rawOverride ? null : task.statusBasis || null,
+    // Whoever set or confirmed the state knows it; the record no longer matters.
+    statusBasis: rawOverride || (isSeen && effectiveStatus === 'done') ? null : task.statusBasis || null,
     acknowledgedAt,
     epicId: meta.epicId || null,
     archived,

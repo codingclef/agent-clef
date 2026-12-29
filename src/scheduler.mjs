@@ -431,18 +431,21 @@ export class Scheduler {
       try {this.store.reload();} catch {this.fail();}
     }
     if (this.problem==='storage' && (removing || task.scheduleRunId)) return true;
-    const canonical = dir => fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir);
+    // The native call also settles upper and lower case and composed letters the way the disk has them.
+    const canonical = dir => { try { return fs.realpathSync.native(dir); } catch { return path.resolve(dir); } };
+    const same = dir => Boolean(task.cwd && dir) && canonical(dir)===canonical(task.cwd);
     const contains = dir => {
       if (!task.cwd || !dir) return false;
       const rel=path.relative(canonical(task.cwd),canonical(dir));
       return !rel || (!path.isAbsolute(rel) && rel!=='..' && !rel.startsWith('..'+path.sep));
     };
     return this.db.runs.some(r=>{
+      if (!active(r) && (r.status!=='unknown' || r.checked)) return false;
       const own=r.taskId===task.id || r.tempId===task.id;
-      const near=removing ? contains(r.cwd) : r.workBranch && r.cwd===task.cwd;
+      const near=removing ? contains(r.cwd) : Boolean(r.workBranch) && same(r.cwd);
       if (active(r)) return own || near;
       // Continuing the session itself is how an unknown outcome gets checked.
-      return r.status==='unknown' && !r.checked && (removing ? own || near : !own && near);
+      return removing ? own || near : !own && near;
     });
   }
   async close() {
@@ -461,7 +464,7 @@ export function publicTask(task, hideContent=false) {
   else if (!task.scheduleRunId) return task;
   const safe=pick(task,['id','rawId','agent','source','handed','title','repo','branch','cwd','createdAt','updatedAt','status',
     'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree',
-    'interactive','externalActive','statusBasis','readFailed','scheduleReason','handoff']);
+    'interactive','externalActive','statusBasis','cliVersion','readFailed','scheduleReason','handoff']);
   // The group on the card and its shared review button need these; the drawer loads the rest.
   if (!hideContent) {
     safe.reviewKey=task.reviewKey;

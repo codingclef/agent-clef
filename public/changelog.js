@@ -3,6 +3,66 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.11.0',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'add',
+        ko: '새 작업의 작업 폴더를 Finder에서 선택 (macOS)',
+        ja: '新しいタスクの作業フォルダをFinderで選択 (macOS)',
+        en: 'Pick the working folder of a new task in Finder (macOS)',
+      },
+      {
+        type: 'add',
+        ko: 'CLI의 기록 형식이 바뀐 것 같으면 카드에 ‘상태 불확실’을 표시하고 상단에 안내',
+        ja: 'CLIの記録形式が変わった可能性がある場合、カードに「状態が不確か」と表示し、上部でも案内',
+        en: 'When a CLI seems to have changed its record format, the card says Status uncertain and a banner explains it',
+      },
+      {
+        type: 'add',
+        ko: '한 줄 설치가 전역 규칙과 로그인 자동 실행을 바꾸기 전에 내용을 보여주고 각각 확인. 되돌리는 명령(npm run teardown) 추가',
+        ja: 'ワンライナーでのインストール時、グローバルルールとログイン時の自動起動を変更する前に内容を表示し、それぞれ確認。元に戻すコマンド(npm run teardown)を追加',
+        en: 'The one-line installer shows what it would change and asks before adding global rules or login startup. npm run teardown undoes both',
+      },
+      {
+        type: 'add',
+        ko: '다른 곳에서 열어 둔 Codex 대화에는 지시를 보내지 않고 이유와 해결 방법을 안내. 입력한 내용은 유지',
+        ja: '別の場所で開いているCodexの会話には指示を送らず、理由と解決方法を案内。入力内容はそのまま保持',
+        en: 'If a Codex conversation is open elsewhere, the prompt is held with the reason and what to do, and your text is kept',
+      },
+      {
+        type: 'add',
+        ko: '알림 메시지를 바로 닫는 X 버튼 추가',
+        ja: '通知メッセージをすぐに閉じるXボタンを追加',
+        en: 'Messages have an X to close them right away',
+      },
+      {
+        type: 'improve',
+        ko: '작업이 없을 때 CPU 사용을 크게 줄임. 승인 알림이 오는 시간은 그대로',
+        ja: 'タスクがないときのCPU使用を大幅に削減。承認通知の速さはそのまま',
+        en: 'Uses much less CPU while nothing is running. Approval alerts arrive as fast as before',
+      },
+      {
+        type: 'fix',
+        ko: '서버를 다시 시작한 뒤 열려 있던 화면의 갱신이 멈출 수 있던 문제 수정',
+        ja: 'サーバーの再起動後、開いていた画面の更新が止まることがある問題を修正',
+        en: 'An open page no longer stops updating after the server restarts',
+      },
+      {
+        type: 'fix',
+        ko: 'npm start로 켠 서버를 Ctrl+C로 끌 때 진행 중인 저장이 끊기던 문제 수정',
+        ja: 'npm startで起動したサーバーをCtrl+Cで止めると、進行中の保存が途切れる問題を修正',
+        en: 'Pressing Ctrl+C under npm start no longer cuts off a save in progress',
+      },
+      {
+        type: 'fix',
+        ko: '지시를 보내는 동안 새로 첨부한 이미지가 사라지던 문제 수정',
+        ja: '指示の送信中に新しく添付した画像が消える問題を修正',
+        en: 'Images attached while a prompt is being sent are no longer lost',
+      },
+    ],
+  },
+  {
     version: '0.10.0',
     date: '2026-12-28',
     changes: [

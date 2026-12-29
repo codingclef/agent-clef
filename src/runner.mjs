@@ -26,11 +26,13 @@ function inside(root, dir) {
   return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
 
-function checkedFolder(folder) {
-  if (!folder || !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
-    throw conflict('원래 작업 폴더를 찾을 수 없습니다.');
-  }
-  const real = fs.realpathSync(folder);
+/** `enter: false` is for looking at or removing a folder. Working in one needs the right to enter it. */
+function checkedFolder(folder, { enter = true } = {}) {
+  let real;
+  try {
+    if (isFolder(folder) && (!enter || canEnter(folder))) real = fs.realpathSync(folder);
+  } catch { /* it disappeared just now */ }
+  if (!real) throw conflict('원래 작업 폴더를 찾을 수 없습니다.');
   if (pool.closing || [...blockedRoots].some(root => inside(root, real))) throw conflict('작업 폴더 정리 중입니다.');
   return real;
 }
@@ -51,7 +53,7 @@ function checkAgyOptions(images, permissionMode, model, reasoningEffort) {
 export function assertAgyTask(task, handed = false) {
   const saved = loadStore().taskMeta[task.id]?.agy;
   if (!saved || task.id !== 'agy:' + task.rawId || !validAgyId(task.rawId) ||
-      saved.cwd !== checkedFolder(task.cwd) || Boolean(saved.handed) !== handed ||
+      saved.cwd !== checkedFolder(task.cwd, { enter: false }) || Boolean(saved.handed) !== handed ||
       handingOff.has(task.id)) throw conflict('Antigravity 세션 또는 폴더 상태가 변경되었습니다.');
   return saved;
 }
@@ -66,7 +68,7 @@ export function reclaimAgy(task) {
 }
 
 export async function withWorktreeLock(folder, remove) {
-  const root = checkedFolder(folder);
+  const root = checkedFolder(folder, { enter: false });
   if (Object.values(loadStore().taskMeta).some(m => m?.agy?.handed && inside(root, m.agy.cwd))) {
     throw conflict('터미널에서 사용 중인 폴더입니다.');
   }
@@ -284,12 +286,38 @@ function buildFinalPrompt(prompt, agent, imagePaths) {
   return `${prompt}\n\n[첨부 이미지 — Read 도구로 아래 로컬 이미지 파일을 확인해 주세요]\n${list}`;
 }
 
-function expandHome(inputPath) {
-  const p = String(inputPath || '').trim();
-  if (!p) return '';
+function expandHome(p) {
   if (p === '~') return os.homedir();
   if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
   return p;
+}
+
+/** False also for a folder that disappears meanwhile. */
+function isFolder(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function canEnter(folder) {
+  try {
+    fs.accessSync(folder, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The folder a path names. In a typed path a space at either end counts only when such a folder
+ * exists. A chosen folder (`exact`) never turns into another one, even if it is gone by now.
+ */
+export function resolveFolder(inputPath, { exact = false } = {}) {
+  const raw = typeof inputPath === 'string' ? inputPath : '';
+  const folder = expandHome(raw);
+  return exact || (raw.trim() && isFolder(folder)) ? folder : expandHome(raw.trim());
 }
 
 function execFileAsync(cmd, args, options = {}) {
@@ -814,6 +842,7 @@ export async function startNewTask(
     agent,
     cwd,
     prompt,
+    exactCwd = false,
     title = '',
     epicId = null,
     useWorktree = false,
@@ -836,8 +865,8 @@ export async function startNewTask(
 
   const modelOpt = buildModelAndReasoningArgs(agent, { model, reasoningEffort, permissionMode });
 
-  const expandedCwd = expandHome(cwd);
-  if (!expandedCwd || !fs.existsSync(expandedCwd) || !fs.statSync(expandedCwd).isDirectory()) {
+  const expandedCwd = resolveFolder(cwd, { exact: exactCwd === true });
+  if (!expandedCwd || !isFolder(expandedCwd) || !canEnter(expandedCwd)) {
     const err = new Error('존재하는 작업 폴더 경로를 선택하거나 입력해 주세요.');
     err.statusCode = 400;
     throw err;

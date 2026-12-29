@@ -35,6 +35,9 @@
 .agent-toggle-btn { overflow-wrap: anywhere; }
 #new-task-modal { max-height: calc(100dvh - 24px); overflow-y: auto; }
 
+.cwd-row { display: flex; gap: 8px; }
+.cwd-row .text-input { flex: 1; min-width: 0; }
+
 .worktree-box {
   background: var(--bg);
   border: 1px solid var(--border);
