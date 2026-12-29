@@ -1,4 +1,4 @@
-import { awaitsApproval, childState, filterTasks, getActiveTasks, getArchivedTasks, state } from './state.js';
+import { awaitsApproval, childState, filterTasks, getActiveTasks, getArchivedTasks, openQuestions, state } from './state.js';
 import {
   agentLabel, agyText, api, escapeHtml, formatElapsed, formatRelativeTime, getStatusMeta, showToast, t,
   trySave,
@@ -239,6 +239,18 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   const pendingRequest = task.liveRun?.approval;
   let calloutText = pendingRequest?.kind ? requestCardText(pendingRequest) : agyText(task, task.actionHighlight || task.summary || '-');
 
+  // Codex can work on after asking. Then the card keeps saying what runs and adds the question.
+  const questions = !awaitsApproval(task) && (task.status === 'running' || task.actionType === 'decision') ? openQuestions(task) : [];
+  let questionHtml = '';
+  if (questions.length) {
+    const text = requestCardText({ kind: 'question', questions, detail: questions[0].question });
+    if (task.status === 'running') questionHtml = `<p class="callout-text">${escapeHtml(text)}</p>`;
+    else calloutText = text;
+    if (questions[0].options.length) {
+      questionHtml += `<ul class="callout-options">${questions[0].options.map((o) => `<li>${escapeHtml(o.label)}</li>`).join('')}</ul>`;
+    }
+  }
+
   if (isUnreadable) {
     calloutLabel = t('callout_unreadable');
     calloutVariant = 'unsure';
@@ -347,6 +359,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             ${progressHtml}
           </div>
           <p class="callout-text">${escapeHtml(calloutText)}</p>
+          ${questionHtml}
           ${unsureNote}
         </div>
       </div>

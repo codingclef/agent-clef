@@ -8,6 +8,7 @@ import {
   extractPrLinks,
   formatToolActivity,
   parseClefTag,
+  suggestedMessage,
   pickRunningDetail,
   stripClefTags,
   stripMarkdown,
@@ -113,6 +114,19 @@ test('parseClefTag and analyzeAssistantMessage prioritize explicit inline clef t
   const resWait = analyzeAssistantMessage(waitingMsg);
   assert.equal(resWait.actionType, 'waiting');
   assert.equal(resWait.actionHighlight, 'Screwdriver CI 빌드 대기 중');
+});
+
+test('the suggested next message is read whole, or not at all', () => {
+  const next = (fields) => suggestedMessage(`done\n<!-- clef:status=decision | ${fields} -->`);
+  assert.equal(next('action=A | next=Run a | b, then go on.'), 'Run a | b, then go on.');
+  assert.equal(next('next=Go on | action=A'), 'Go on');
+  assert.equal(next('action=A'), '');
+  assert.equal(next('action=A | next='), '');
+  assert.equal(next(`action=A | next=${'x'.repeat(2001)}`), '', 'half a message must not be sent');
+  assert.equal(suggestedMessage('<!-- clef:status=review | next=old --> <!-- clef:status=review | summary=x -->'), '', 'only the last tag counts');
+  assert.equal(next('action=A | next=Change A --> B and push'), '', 'an arrow ends the tag early');
+  assert.equal(suggestedMessage(undefined), '');
+  assert.equal(parseClefTag('<!-- clef:status=decision | action=A | next=B -->').actionHighlight, 'A');
 });
 
 test('pickRunningDetail prefers Korean/Japanese progress text and maps tool names', () => {

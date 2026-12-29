@@ -17,6 +17,8 @@ import {
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  askedQuestions,
+  suggestedMessage,
   pickRunningDetail,
   formatLogTime,
 } from './utils.mjs';
@@ -302,10 +304,11 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
               } else if (typeof descArg === 'string' && descArg.trim()) {
                 lastToolDetail = truncate(descArg, 60);
               }
-              const question = block.name === 'AskUserQuestion' && block.input?.questions?.[0]?.question;
+              const questions = block.name === 'AskUserQuestion' ? askedQuestions(block.input?.questions) : [];
               openTools.set(block.id || `${openTools.size}`, {
                 name: block.name,
-                label: truncate(String(question || block.input?.description || block.input?.command || block.name), 100),
+                questions,
+                label: truncate(String(questions[0]?.question || block.input?.description || block.input?.command || block.name), 100),
               });
               if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
                 const todos = block.input.todos;
@@ -645,6 +648,10 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         `Claude 세션 (${sessionId.slice(0, 8)})`,
       summary: summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
       fullSummary: s.fullSummary || summary || `작업 폴더: ${cwd || path.basename(path.dirname(file.path))}`,
+      // Only while the card itself says that an answer is awaited.
+      questions: (state.question && s.openTools.find((tool) => tool.questions.length)?.questions) || [],
+      // Without text in the current turn, the last answer belongs to an earlier instruction.
+      nextMessage: status !== 'running' && s.currentTurnSummary && !state.question && !hasError ? suggestedMessage(s.rawLastAssistant) : '',
       actionType:
         status === 'attention'
           ? state.unreadable

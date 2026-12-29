@@ -1,4 +1,4 @@
-import { state } from './state.js';
+import { openQuestions, state } from './state.js';
 import { api, escapeHtml, showToast, t } from './common.js';
 
 // Claude plan approvals and questions. The panel is rebuilt only when its request or language
@@ -101,6 +101,25 @@ export function renderRequest(task) {
   panel.className = `request-panel${expired ? ' is-expired' : ''}`;
   if (expired) renderExpiredRequest(panel, entry, answered);
   else renderRequestForm(panel, entry);
+}
+
+/** Questions of a session that runs elsewhere. AgentClef cannot pass on an answer, so nothing here can be chosen. */
+export function renderQuestions(task) {
+  const panel = document.getElementById('question-panel');
+  const busy = !document.getElementById('request-panel').classList.contains('hidden');
+  const questions = busy ? [] : openQuestions(task);
+  panel.classList.toggle('hidden', questions.length === 0);
+  // Rebuilt only when it changes, so a live update does not undo a text selection.
+  const key = questions.length ? JSON.stringify([state.lang, task.agent, questions]) : '';
+  if (panel.dataset.key === key) return;
+  panel.dataset.key = key;
+  panel.innerHTML = !key ? '' : `<div><h3 id="question-title">${t('question_title', { agent: escapeHtml(task.agent) })}</h3><p>${t('question_desc')}</p></div>
+    ${questions.map((q) => {
+      const kind = [q.header, q.multiSelect ? t('rq_multi') : ''].filter(Boolean).join(' · ');
+      return `<div class="question-item"><div>${kind ? `<span class="request-kind">${escapeHtml(kind)}</span>` : ''}<strong>${escapeHtml(q.question)}</strong></div>
+        ${q.options.length ? `<ol class="question-options">${q.options.map((o) => `<li><span>${escapeHtml(o.label)}${
+          o.description ? `<small>${escapeHtml(o.description)}</small>` : ''}</span></li>`).join('')}</ol>` : ''}</div>`;
+    }).join('')}`;
 }
 
 function requestOption(type, name, value, label, description, { tag = '', body = '' } = {}) {
