@@ -9,6 +9,7 @@ import {
 import { foldedSearchResults, renderBoard } from './app/board.js';
 import { initDialogs, renderAgyAvailability, renderReleases } from './app/dialogs.js';
 import { initPictures } from './app/pictures.js';
+import { initDocuments } from './app/documents.js';
 import { initHandoff, renderHandoff } from './app/handoff.js';
 import { initSchedules } from './schedule-ui.js';
 
@@ -97,6 +98,7 @@ initDrawer();
 initDialogs();
 initHandoff();
 initPictures();
+initDocuments();
 
 document.getElementById('btn-test-notify').addEventListener('click', async () => {
   const res = await api('/api/notify/test', { method: 'POST' }).catch((err) => ({ reason: err.message }));

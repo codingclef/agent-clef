@@ -1288,6 +1288,33 @@ test('pictures of an answer are shown, enlarged on a click and explained when th
   assert.match(page.text('#drawer-summary .pic-gone'), /보낸 시안 · ./);
 });
 
+test('documents of an answer have a card and open from it and from their link', async (t) => {
+  const id = 'gemini:a';
+  const doc = (over) => ({ title: '개선안', name: 'a.md', summary: '비교한 문서', asks: false, kind: 'text', targets: [], card: true, ...over });
+  const page = await openPage(t, { snapshot: snap([talk(id)]), routes: {
+    [`GET /api/tasks/${encodeURIComponent(id)}/conversation`]: { turns: [turn('assistant', '[여기](file:///b/a.md) <b>', { documents: [
+      doc({ id: 'D1', asks: true, targets: ['file:///b/a.md'] }), doc({ title: '정리', name: 'b.html', kind: 'html' }), doc({ title: '옛 문서', name: 'c.md', kind: 'missing' }), doc({ id: 'D2', title: '숨김', card: false })] })] },
+    'GET /api/documents/D1': { title: '개선안', name: 'a.md', text: '## 문제\n\n<img src=x>\n\n![전](a.png)', pictures: [{ id: 'P1', label: '전', name: 'a.png', target: 'a.png' }] },
+  } });
+  await page.click(card(id));
+  await page.click('#btn-open-conversation');
+  const cards = page.$$('#conversation-list .doc');
+  assert.equal(cards.length, 3);
+  assert.equal(cards[0].querySelectorAll('.doc-asks').length, 1);
+  assert.deepEqual(cards.map((el) => el.querySelectorAll('[data-document]').length), [1, 0, 0]);
+  assert.match(cards[1].textContent, /b\.html · ./);
+  assert.match(cards[2].textContent, /c\.md · ./);
+  for (const from of ['#conversation-list .doc-link', '#conversation-list .doc .btn']) {
+    await page.click(from);
+    assert.equal(page.$('#document-viewer').hasAttribute('open'), true);
+    assert.equal(page.text('#document-title'), '개선안');
+    assert.equal(page.$$('#document-body .pic').length, 1);
+    assert.equal(page.$$('#document-body img').length, 1, 'HTML in a document stays text');
+    await page.click('#btn-close-document');
+    assert.equal(page.$('#document-viewer').hasAttribute('open'), false);
+  }
+});
+
 test('loading, no messages and a failed read are told apart, and a failure can be retried', async (t) => {
   const id = 'claude:a';
   const route = `GET ${url(id, '/conversation')}`;

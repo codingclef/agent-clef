@@ -41,6 +41,7 @@ import {
 import { PollPace } from './poll-pace.mjs';
 import { modelCatalog } from './models.mjs';
 import { listPictures, readPicture } from './pictures.mjs';
+import { readDocument, withDocuments } from './documents.mjs';
 import { agentName, attachHandoffs, buildHandoff, conversationDigest, HANDOFF_PROMPT_CHARS, isBusy } from './handoff.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
@@ -656,16 +657,21 @@ const server = http.createServer(async (req, res) => {
       if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
       const { turns, failed, partial } = await readConversation(task);
       if (failed) return sendJson(res, 500, { error: '대화 기록을 읽지 못했습니다.', code: 'unreadable' });
-      return sendJson(res, 200, { partial: Boolean(partial), turns: turns.map(({ sent, ...turn }) => {
+      return sendJson(res, 200, { partial: Boolean(partial), turns: withDocuments(turns).map(({ sent, ...turn }) => {
         const pictures = turn.role === 'assistant' ? listPictures(turn.text, task.cwd, sent) : [];
         return pictures.length ? { ...turn, pictures } : turn;
       }) });
     }
-    if (req.method === 'GET' && pathname.startsWith('/api/pictures/')) {
-      // Another website could otherwise show a picture from here. Older browsers do not send this header.
+    if (req.method === 'GET' && /^\/api\/(?:pictures|documents)\//.test(pathname)) {
+      // Another website could otherwise show a file from here. Older browsers do not send this header.
       if (!['same-origin', 'none', undefined].includes(req.headers['sec-fetch-site'])) return sendJson(res, 403, { error: 'Forbidden' });
       if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
-      const { status, type, data } = await readPicture(decodeURIComponent(pathname.slice('/api/pictures/'.length)));
+      const id = pathname.split('/')[3];
+      if (pathname.startsWith('/api/documents/')) {
+        const { status, ...found } = await readDocument(id);
+        return status ? sendJson(res, status, { error: 'Document not available', code: status === 410 ? 'gone' : 'unreadable' }) : sendJson(res, 200, found);
+      }
+      const { status, type, data } = await readPicture(id);
       if (status) return sendJson(res, status, { error: 'Picture not available' });
       res.writeHead(200, {
         'Content-Type': type,

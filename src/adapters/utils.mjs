@@ -258,8 +258,10 @@ function firstPrompt(ends, messages) {
 /**
  * The latest messages of a transcript in full, for a reader who asked for them. They are too large
  * for the task list, which is sent on every update and keeps its short `recentTurns`.
- * `messages(record)` returns the { role, text } entries of a record, or { role, sent } for
- * files handed over. `copies` is how many records can repeat one message. `isKnown` tells an empty session from a format that is not understood.
+ * `messages(record)` returns the { role, text } entries of a record. For files handed over it returns
+ * { role, sent }, which belong to what was said before, or { role, docs }, which belong to the last answer
+ * to the same instruction. `copies` is how many records can repeat one message. `isKnown` tells an empty
+ * session from a format that is not understood.
  * `partial` means that a message among the returned ones was recorded in such a format.
  * With `all`, every message is returned uncut, and of a file too large for that at least the first prompt.
  * `gap` then says that what stands between that one and the rest was not read, and `missed` counts the
@@ -271,7 +273,7 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
   ends = fileEnds(filePath) }) {
   const safely = (obj) => { try { return messages(obj); } catch { return []; } };
   const tail = ends.tail({
-    relevant: (obj) => safely(obj).some(({ sent }) => !sent), want: all ? Infinity : CONVERSATION_TURNS * copies,
+    relevant: (obj) => safely(obj).some(({ text }) => text !== undefined), want: all ? Infinity : CONVERSATION_TURNS * copies,
     maxBytes: 32 * 1024 * 1024, hardMaxBytes: CONVERSATION_BYTES, ...(all && { firstBytes: 32 * 1024 * 1024 }),
   });
   if (tail.failed) return { turns: [], failed: tail.failed };
@@ -283,9 +285,23 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
   const reached = start.length > 0 && tail.records.find((obj) => safely(obj).some(({ role }) => role === 'user'));
   if (reached && JSON.stringify(reached) === JSON.stringify(start[0])) start = [];
   const gap = all && !tail.complete && (start.length > 0 || !reached);
+  let docs = new Map(); // path -> document written since the last instruction; the latest version counts
+  const handOverDocs = (time) => {
+    if (!docs.size) return;
+    if (turns.at(-1)?.role !== 'assistant') turns.push({ role: 'assistant', text: '', time });
+    turns.at(-1).docs = [...docs.values()];
+    docs = new Map();
+  };
+  let time = '';
   for (const obj of [...start, ...tail.records]) {
     if (isBroken(obj)) gapAt = turns.length;
-    for (const { role, text, sent } of safely(obj)) {
+    for (const { role, text, sent, docs: written } of safely(obj)) {
+      if (written) {
+        if (!all) for (const doc of written) docs.set(doc.path, doc);
+        time = formatLogTime(normalizeTimestampMs(obj.created_at || obj.timestamp || obj.ts));
+        continue;
+      }
+      if (role === 'user') handOverDocs(time);
       if (sent) {
         // Pictures handed over next to the text belong to what was said before them.
         if (all) continue;
@@ -302,6 +318,7 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
       turns.push(turn);
     }
   }
+  handOverDocs(time);
   if (all) {
     let count = tail.broken;
     try { count += tail.records.filter(isBroken).length + missed(tail.records); } catch { count++; }

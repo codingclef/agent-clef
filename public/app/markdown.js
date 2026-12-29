@@ -1,4 +1,4 @@
-import { escapeHtml } from './common.js';
+import { escapeHtml, t } from './common.js';
 import { linkAt } from './links.js';
 
 // Turns the Markdown of an agent's answer into HTML. Every piece of the text goes through escapeHtml,
@@ -154,6 +154,7 @@ const WEB = /^(?:https?:\/\/|mailto:)[^\s<>"]+$/i;
 const webLink = (url, html) => `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${html}</a>`;
 
 let pictures = new Map(); // target as written -> picture from the server, for the text being read
+let documents = new Map(); // the same for documents that the page can open
 let linked = []; // pictures behind a link in the current block, shown below it
 
 export function pictureHtml({ id, label, name }) {
@@ -238,6 +239,12 @@ function inline(text, depth = 0, inLink = false) {
           i = link.end;
           continue;
         }
+        const doc = !inLink && !isImage && documents.get(link.target);
+        if (doc) {
+          add(`<button type="button" class="doc-link" data-document="${escapeHtml(doc.id)}">${inline(link.label || doc.title, depth + 1, true)}</button>`);
+          i = link.end;
+          continue;
+        }
         // Nothing is loaded from the internet by itself, so a picture there is a link.
         if (isImage) add(web && !inLink ? webLink(link.target, `${escapeHtml(link.label || link.target)} ↗`) : escapeHtml(text.slice(i, link.end)));
         else {
@@ -280,8 +287,10 @@ function inline(text, depth = 0, inLink = false) {
   return html;
 }
 
-/** `list` holds the pictures that the server found in this text: { id, label, name, target }. */
-export function markdownHtml(text, list = []) {
+/** `list` holds the pictures that the server found in this text: { id, label, name, target }.
+ * `docs` are the documents its links lead to: { id, title, targets }. */
+export function markdownHtml(text, list = [], docs = []) {
+  documents = new Map(docs.filter((doc) => doc.id).flatMap((doc) => doc.targets.map((target) => [target, doc])));
   pictures = new Map(list.filter((item) => item.target).map((item) => [item.target, item]));
   linked = [];
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
@@ -289,5 +298,13 @@ export function markdownHtml(text, list = []) {
   return blocks(lines, 0);
 }
 
-/** An answer with the pictures that were handed over next to its text. */
-export const answerHtml = (text, list = []) => markdownHtml(text, list) + picturesHtml(list.filter((item) => !item.target));
+function documentHtml({ id, title, name, summary, asks, kind }) {
+  const note = kind === 'html' ? `${name} · ${t('document_html')}` : kind === 'missing' ? `${name} · ${t('picture_gone')}` : summary || name;
+  return `<div class="doc"><span class="doc-icon" aria-hidden="true">📄</span><div><b>${escapeHtml(title)}</b>` +
+    `${asks ? `<span class="doc-asks">${escapeHtml(t('document_asks'))}</span>` : ''}<small>${escapeHtml(note)}</small></div>` +
+    `${id ? `<button type="button" class="btn btn-ghost" data-document="${escapeHtml(id)}">${escapeHtml(t('btn_document_open'))}</button>` : ''}</div>`;
+}
+
+/** An answer with the pictures and documents that were handed over next to its text. */
+export const answerHtml = (text, list = [], docs = []) => markdownHtml(text, list, docs) +
+  picturesHtml(list.filter((item) => !item.target)) + docs.filter((doc) => doc.card).map(documentHtml).join('');

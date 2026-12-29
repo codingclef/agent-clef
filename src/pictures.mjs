@@ -17,7 +17,7 @@ export const pictureReferences = (text) => linksIn(String(text ?? '')).filter(({
   NAME.test(target) && (!/^[a-z][a-z\d+.-]*:/i.test(target) || /^file:\/\/\//i.test(target)));
 
 /** Where a target points, or null. Relative ones start at the folder of the session. */
-export function pictureFile(target, cwd) {
+export function localFile(target, cwd) {
   let file = String(target ?? '').replace(/^file:\/\//i, '');
   if (file.includes('\0')) return null;
   if (file.startsWith('~/')) file = path.join(os.homedir(), file.slice(2));
@@ -29,19 +29,31 @@ export function pictureFile(target, cwd) {
     try { file = decodeURIComponent(file); } catch { /* the percent sign belongs to the name */ }
     if (file.includes('\0')) return null;
   }
-  return NAME.test(file) ? path.normalize(file) : null;
+  return path.normalize(file);
 }
 
-const secret = crypto.randomBytes(32);
-const known = new Map(); // ID -> file, least recently shown first
-
-function idOf(file) {
-  const id = crypto.createHmac('sha256', secret).update(file).digest('base64url').slice(0, 32);
-  known.delete(id);
-  known.set(id, file);
-  if (known.size > MAX_KNOWN) known.delete(known.keys().next().value);
-  return id;
+export function pictureFile(target, cwd) {
+  const file = localFile(target, cwd);
+  return file && NAME.test(file) ? file : null;
 }
+
+/** Gives files IDs that say nothing about them: only a file that got one can be asked for. */
+export function fileIds() {
+  const secret = crypto.randomBytes(32);
+  const known = new Map(); // ID -> file, least recently shown first
+  return {
+    file: (id) => known.get(id),
+    idOf(file) {
+      const id = crypto.createHmac('sha256', secret).update(file).digest('base64url').slice(0, 32);
+      known.delete(id);
+      known.set(id, file);
+      if (known.size > MAX_KNOWN) known.delete(known.keys().next().value);
+      return id;
+    },
+  };
+}
+
+const ids = fileIds();
 
 /**
  * What the page needs to show the pictures of one answer: [{ id, label, name, target }]. Those in `sent`
@@ -49,7 +61,7 @@ function idOf(file) {
  */
 export function listPictures(text, cwd, sent = []) {
   const list = [];
-  const add = (file, rest) => { if (file) list.push({ id: idOf(file), name: path.basename(file), ...rest }); };
+  const add = (file, rest) => { if (file) list.push({ id: ids.idOf(file), name: path.basename(file), ...rest }); };
   for (const { target, label } of pictureReferences(text)) {
     if (!list.some((item) => item.target === target)) add(pictureFile(target, cwd), { label, target });
   }
@@ -69,7 +81,7 @@ export function pictureType(head) {
 
 /** Reads a listed picture: { type, data }, or { status } with the reason why there is none. */
 export async function readPicture(id) {
-  const file = known.get(id);
+  const file = ids.file(id);
   if (!file) return { status: 404 };
   let handle;
   try {

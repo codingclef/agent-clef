@@ -125,7 +125,7 @@ async function loadConversation() {
         <span class="mono">${escapeHtml(turn.time || '')}</span>
       </div>
       ${turn.role === 'user' ? `<div class="conversation-text">${escapeHtml(turn.text)}</div>`
-    : `<div class="conversation-text md">${answerHtml(turn.text, turn.pictures)}</div>`}
+    : `<div class="conversation-text md">${answerHtml(turn.text, turn.pictures, turn.documents)}</div>`}
       ${turn.truncated ? `<div class="conversation-cut">${t('conversation_cut')}</div>` : ''}
     </div>`).join('');
   listEl.scrollTop = listEl.scrollHeight;

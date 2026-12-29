@@ -607,6 +607,17 @@
     <div id="release-list" class="modal-body release-body" tabindex="0" role="region" aria-labelledby="version-title"></div>
   </div>
 
+  <dialog id="document-viewer" class="modal conversation-modal document-viewer" aria-labelledby="document-title">
+    <div class="modal-header">
+      <div class="conversation-heading">
+        <h2 id="document-title" class="truncate"></h2>
+        <div id="document-subtitle" class="conversation-subtitle truncate"></div>
+      </div>
+      <button id="btn-close-document" type="button" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <div id="document-body" class="document-body md" tabindex="0" role="region" aria-labelledby="document-title"></div>
+  </dialog>
+
   <dialog id="picture-viewer" class="picture-viewer" aria-label="사진 크게 보기" data-i18n-label="label_picture">
     <div class="picture-header">
       <span id="picture-name" class="truncate"></span>
