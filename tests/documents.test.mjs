@@ -79,6 +79,19 @@ test('only documents in the folder of the conversation are opened', async (t) =>
   assert.deepEqual(await readDocument(id), { status: 403 }, 'a link that took its place is not followed');
 });
 
+test('documents open when the folder of Antigravity is reached through a link', async (t) => {
+  const home = temp(t);
+  fs.mkdirSync(path.join(home, 'dotfiles/gemini'), { recursive: true });
+  fs.symlinkSync(path.join(home, 'dotfiles/gemini'), path.join(home, '.gemini'));
+  const { file, folder } = conversation(home, (dir) => [ask('?'), write(`${dir}/a.md`), say('끝')]);
+  for (const [first, title] of [['# app_config.md 정리', 'app_config.md 정리'], ['# C#', 'C#'], ['# **개선안** `a` ##', '개선안 a'], ['# #', 'a.md']]) {
+    fs.writeFileSync(path.join(folder, 'a.md'), `${first}\n\n본문`);
+    const [doc] = withDocuments(readAntigravityConversation(file).turns).at(-1).documents;
+    assert.equal(doc.title, title);
+    assert.match((await readDocument(doc.id)).text, /본문$/);
+  }
+});
+
 test('a broken call loses no answer, a document from elsewhere leaves no empty one, and a long title is quick', async (t) => {
   const { file, folder } = conversation(temp(t), () => [ask('?'), { ...say('답'), tool_calls: [null, {}] }, ask('또'), write('/elsewhere/plan.md')]);
   assert.deepEqual(withDocuments(readAntigravityConversation(file).turns).map((turn) => turn.text), ['?', '답', '또']);

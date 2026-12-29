@@ -8,7 +8,6 @@ import { fileIds, listPictures, localFile } from './pictures.mjs';
 
 const MAX_BYTES = 512 * 1024;
 const ids = fileIds();
-const folders = new Map(); // file -> the folder it has to be in
 
 /** The real path of a file in `folder`, { missing } when it is gone, or null when it is somewhere else. */
 export function insideFolder(file, folder) {
@@ -26,8 +25,10 @@ export function insideFolder(file, folder) {
 function splitTitle(text) {
   const lines = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim().split('\n');
   let title = /^#[ \t]/.test(lines[0]) ? lines[0].slice(1).trim() : '';
-  while (/[ \t#]$/.test(title)) title = title.slice(0, -1);
-  return title && title.length <= 300 ? { title: title.replace(/[*_`]/g, ''), text: lines.slice(1).join('\n').trim() } : { title: '', text: lines.join('\n') };
+  let end = title.length;
+  while (title[end - 1] === '#') end--;
+  if (!title[end - 1]?.trim()) title = title.slice(0, end).trim(); // "C#" keeps its sign
+  return title && title.length <= 300 ? { title: title.replace(/(\*\*|`)(.+?)\1/g, '$2'), text: lines.slice(1).join('\n').trim() } : { title: '', text: lines.join('\n') };
 }
 
 function titleOf(file) {
@@ -55,7 +56,6 @@ export function withDocuments(turns) {
       const place = insideFolder(file, folder);
       if (!place) continue;
       const kind = place.missing ? 'missing' : /\.html?$/i.test(place.file) ? 'html' : 'text';
-      if (kind === 'text') folders.set(place.file, folder);
       all.set(path.resolve(file), { name: path.basename(file), summary, asks, kind,
         title: (kind === 'text' && titleOf(place.file)) || '', ...(kind === 'text' && { id: ids.idOf(place.file) }) });
     }
@@ -83,9 +83,8 @@ export async function readDocument(id) {
   try {
     handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
     const stat = await handle.stat();
-    // A link may have taken the place of a folder on the way since the document was listed.
-    const place = insideFolder(file, folders.get(file));
-    const now = place && !place.missing && fs.statSync(place.file);
+    // The path had no links when it was listed. One may have taken the place of a folder on the way since.
+    const now = fs.realpathSync(file) === file && fs.statSync(file);
     if (!now || now.ino !== stat.ino || now.dev !== stat.dev) return { status: 403 };
     if (!stat.isFile()) return { status: 415 };
     if (stat.size > MAX_BYTES) return { status: 413 };
