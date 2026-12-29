@@ -1,3 +1,4 @@
+import { pictureFile } from '../pictures.mjs';
 import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -284,6 +285,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
 
   const logs = [];
   const recentTurns = [];
+  let sent = []; // pictures handed over since the last instruction
   let lastRole = null;
   // Parallel calls finish one by one, so each call is tracked until its own result arrives.
   const openTools = new Map(); // tool_use id -> { name, label }
@@ -348,6 +350,12 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
           for (const block of content) {
             if (block?.type === 'tool_use' && block.name) {
               lastToolName = block.name;
+              const handed = sentPictures(block, obj.cwd);
+              if (handed.length) {
+                sent.push(...handed);
+                if (recentTurns.at(-1)?.role !== 'assistant') recentTurns.push({ role: 'assistant', text: '', time: ts ? formatLogTime(ts) : '' });
+                recentTurns.at(-1).pictures = (recentTurns.at(-1).pictures || 0) + handed.length;
+              }
               const fileArg = block.input?.file_path || block.input?.path || '';
               const descArg = block.input?.description || block.input?.pattern || block.input?.command || '';
               if (typeof fileArg === 'string' && fileArg.trim()) {
@@ -427,6 +435,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
           lastToolName = '';
           lastToolDetail = '';
           currentTurnSummary = '';
+          sent = [];
           if (!txt) continue;
           const plainUser = truncate(stripMarkdown(txt), 260);
           lastUserPrompt = truncate(plainUser, 100);
@@ -457,7 +466,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     isFormatSuspect(looksChanged, tail.records.filter((obj) => isTurn(obj) && !(obj.isSidechain && inlineSubagents)));
 
   return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, lastTurnAt, version, logs: logs.slice(-8),
-    recentTurns: recentTurns.slice(-6), lastRole, openTools: [...openTools.values()], turnEnded,
+    recentTurns: recentTurns.slice(-6), sent, lastRole, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress,
     lastSettings: worker ? null : readSettings(filePath, tail, unreadableLast) };
@@ -503,13 +512,24 @@ function noteSettings(settings, obj, planExits) {
   }
 }
 
+/** The pictures a call hands over to the user, as { path, label, cwd }. */
+function sentPictures(block, cwd) {
+  if (block?.type !== 'tool_use' || !/(^|__)SendUserFile$/.test(block.name || '') || !Array.isArray(block.input?.files)) return [];
+  const files = block.input.files.filter((file) => typeof file === 'string' && pictureFile(file, cwd));
+  const caption = files.length === 1 && typeof block.input.caption === 'string' ? truncate(block.input.caption, 200) : '';
+  return files.map((file) => ({ path: file, label: caption, cwd }));
+}
+
 function claudeMessages(obj, commands) {
   if (!isTurn(obj) || isBrokenTurn(obj) || obj.isApiErrorMessage) return [];
   const content = obj.message?.content ?? obj.content;
   if (obj.type === 'user') return isUserPrompt(obj, commands) ? [{ role: 'user', text: promptText(content) }] : [];
   return (Array.isArray(content) ? withPlanText(content) : [{ type: 'text', text: content }])
-    .filter((block) => block?.type === 'text' && block.text?.trim())
-    .map((block) => ({ role: 'assistant', text: block.text }));
+    .flatMap((block) => {
+      if (block?.type === 'text' && block.text?.trim()) return [{ role: 'assistant', text: block.text }];
+      const sent = sentPictures(block, obj.cwd);
+      return sent.length ? [{ role: 'assistant', sent }] : [];
+    });
 }
 
 /**
@@ -768,6 +788,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       prLinks: analysis.prLinks,
       lastUserPrompt: s.lastUserPrompt,
       recentTurns: s.recentTurns,
+      [Symbol.for('clef.sent')]: s.sent,
       lastSettings: s.lastSettings,
       status,
       statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,

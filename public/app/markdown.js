@@ -1,4 +1,5 @@
 import { escapeHtml } from './common.js';
+import { linkAt } from './links.js';
 
 // Turns the Markdown of an agent's answer into HTML. Every piece of the text goes through escapeHtml,
 // and only the tags written in this file are added, so HTML in an answer is shown and never run.
@@ -101,7 +102,7 @@ function blocks(lines, depth, tight = false) {
     if (heading) {
       // The headings of the window itself are h2, so those of an answer come below.
       const level = Math.min(heading[1].length + 2, 6);
-      out.push(`<h${level}>${inline(heading[2].trimEnd().replace(/ #+$/, '').trimEnd())}</h${level}>`);
+      out.push(`<h${level}>${inline(heading[2].trimEnd().replace(/ #+$/, '').trimEnd())}</h${level}>`, takeLinked());
       i++;
       continue;
     }
@@ -124,7 +125,7 @@ function blocks(lines, depth, tight = false) {
       const head = row(line, 'th');
       const body = [];
       for (i += 2; i < lines.length && !isBlank(lines[i]) && lines[i].includes('|'); i++) body.push(row(lines[i], 'td'));
-      out.push(`<div class="md-table"><table><thead>${head}</thead><tbody>${body.join('')}</tbody></table></div>`);
+      out.push(`<div class="md-table"><table><thead>${head}</thead><tbody>${body.join('')}</tbody></table></div>`, takeLinked());
       continue;
     }
 
@@ -137,8 +138,11 @@ function blocks(lines, depth, tight = false) {
 
     const text = [line];
     for (i++; i < lines.length && !isBlank(lines[i]) && !startsBlock(lines, i) && !interrupts(lines[i]); i++) text.push(lines[i]);
-    const html = inline(text.join('\n').trim());
-    out.push(tight ? html : `<p>${html}</p>`);
+    const words = text.join('\n').trim();
+    const alone = onlyPictures(words);
+    if (alone) { out.push(picturesHtml(alone)); continue; }
+    const html = inline(words);
+    out.push((tight ? html : `<p>${html}</p>`) + takeLinked());
   }
   return out.join('');
 }
@@ -147,38 +151,45 @@ const WORD = /[\p{L}\p{N}_]/u;
 const PUNCTUATION = /[!-/:-@[-`{-~]/;
 const WEB = /^(?:https?:\/\/|mailto:)[^\s<>"]+$/i;
 
-/** The label and target of the link whose "[" is at `at`, or null. */
-function linkAt(text, at) {
-  let depth = 0;
-  let end = at;
-  for (; end < text.length && end - at < 1000; end++) {
-    if (text[end] === '\\') end++;
-    else if (text[end] === '[') depth++;
-    else if (text[end] === ']' && --depth === 0) break;
-  }
-  if (text[end] !== ']' || text[end + 1] !== '(') return null;
-  const label = text.slice(at + 1, end);
-  let i = end + 2;
-  if (text[i] === '<') {
-    const close = text.slice(i, i + 2000).search(/>\s*\)/);
-    if (close < 0) return null;
-    return { label, target: text.slice(i + 1, i + close), end: text.indexOf(')', i + close) + 1 };
-  }
-  // File names may contain spaces and matching brackets.
-  for (depth = 1; i < text.length && i - end < 2000 && text[i] !== '\n'; i++) {
-    if (text[i] === '(') depth++;
-    else if (text[i] === ')' && --depth === 0) {
-      return { label, target: text.slice(end + 2, i).trim().replace(/\s+"[^"]*"$/, ''), end: i + 1 };
-    }
-  }
-  return null;
+const webLink = (url, html) => `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${html}</a>`;
+
+let pictures = new Map(); // target as written -> picture from the server, for the text being read
+let linked = []; // pictures behind a link in the current block, shown below it
+
+export function pictureHtml({ id, label, name }) {
+  const text = escapeHtml(label || name);
+  return `<button type="button" class="pic" data-picture="${escapeHtml(id)}" data-label="${text}" data-name="${escapeHtml(name)}">` +
+    `<img src="/api/pictures/${encodeURIComponent(id)}" alt="${text}" loading="lazy" decoding="async"><span>${text}</span></button>`;
 }
 
-const webLink = (url, html) => `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${html}</a>`;
+export const picturesHtml = (list) => (list.length
+  ? `<div class="pics${list.length === 1 ? ' is-one' : ''}">${list.map(pictureHtml).join('')}</div>` : '');
+
+/** The pictures of a line or paragraph that holds nothing else, otherwise null. */
+function onlyPictures(text) {
+  const list = [];
+  let i = 0;
+  while (i < text.length) {
+    if (/\s/.test(text[i])) { i++; continue; }
+    const at = text[i] === '!' ? i + 1 : i;
+    const link = text[at] === '[' && linkAt(text, at);
+    const picture = link && pictures.get(link.target);
+    if (!picture) return null;
+    list.push({ ...picture, label: link.label });
+    i = link.end;
+  }
+  return list.length ? list : null;
+}
+
+function takeLinked() {
+  const list = linked.filter((item, i) => linked.findIndex((other) => other.id === item.id) === i);
+  linked = [];
+  return picturesHtml(list);
+}
 
 const MARKS = [['**', 'strong'], ['__', 'strong'], ['~~', 'del'], ['*', 'em'], ['_', 'em']];
 
-function inline(text, depth = 0, linked = false) {
+function inline(text, depth = 0, inLink = false) {
   if (depth > MAX_DEPTH) return escapeHtml(text);
   let html = '';
   let plain = '';
@@ -217,19 +228,29 @@ function inline(text, depth = 0, linked = false) {
       const link = linkAt(text, isImage ? i + 1 : i);
       if (link) {
         const web = WEB.test(link.target);
+        const picture = !inLink && pictures.get(link.target);
+        if (picture) {
+          if (isImage) add(pictureHtml({ ...picture, label: link.label }));
+          else {
+            linked.push({ ...picture, label: link.label });
+            add(`<button type="button" class="pic-link" data-picture="${escapeHtml(picture.id)}" data-label="${escapeHtml(link.label)}" data-name="${escapeHtml(picture.name)}">${inline(link.label || picture.name, depth + 1, true)}</button>`);
+          }
+          i = link.end;
+          continue;
+        }
         // Nothing is loaded from the internet by itself, so a picture there is a link.
-        if (isImage) add(web && !linked ? webLink(link.target, `${escapeHtml(link.label || link.target)} ↗`) : escapeHtml(text.slice(i, link.end)));
+        if (isImage) add(web && !inLink ? webLink(link.target, `${escapeHtml(link.label || link.target)} ↗`) : escapeHtml(text.slice(i, link.end)));
         else {
           const label = inline(link.label || link.target, depth + 1, true);
           // The page cannot open a file, so its path is shown when pointing at the name.
-          add(linked ? label : web ? webLink(link.target, label) : `<span class="md-file" title="${escapeHtml(link.target)}">${label}</span>`);
+          add(inLink ? label : web ? webLink(link.target, label) : `<span class="md-file" title="${escapeHtml(link.target)}">${label}</span>`);
         }
         i = link.end;
         continue;
       }
     }
 
-    if (char === 'h' && !linked && !WORD.test(before)) {
+    if (char === 'h' && !inLink && !WORD.test(before)) {
       const url = /^https?:\/\/[^\s<>"`|\u3000-\u303f\uac00-\ud7a3\uff00-\uffef]+/.exec(text.slice(i, i + 2000))?.[0]
         .replace(/[.,;:!?'*_~]+$/, '').replace(/^([^(]*)\)+$/, '$1');
       if (url && url.length > 8) { add(webLink(url, escapeHtml(url))); i += url.length; continue; }
@@ -248,7 +269,7 @@ function inline(text, depth = 0, linked = false) {
         end = text.indexOf(mark, end + mark.length);
       }
       if (end < 0) { missing.add(mark); continue; }
-      add(`<${tag}>${inline(text.slice(from, end), depth + 1, linked)}</${tag}>`);
+      add(`<${tag}>${inline(text.slice(from, end), depth + 1, inLink)}</${tag}>`);
       i = end + mark.length;
       continue scan;
     }
@@ -259,8 +280,14 @@ function inline(text, depth = 0, linked = false) {
   return html;
 }
 
-export function markdownHtml(text) {
+/** `list` holds the pictures that the server found in this text: { id, label, name, target }. */
+export function markdownHtml(text, list = []) {
+  pictures = new Map(list.filter((item) => item.target).map((item) => [item.target, item]));
+  linked = [];
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
     .map((line) => line.replace(/^[ \t]+/, (lead) => lead.replace(/\t/g, '    ')));
   return blocks(lines, 0);
 }
+
+/** An answer with the pictures that were handed over next to its text. */
+export const answerHtml = (text, list = []) => markdownHtml(text, list) + picturesHtml(list.filter((item) => !item.target));

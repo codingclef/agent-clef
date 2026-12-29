@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pictureReferences } from '../pictures.mjs';
 
 export const ANTIGRAVITY_HOME = process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
 
@@ -257,8 +258,8 @@ function firstPrompt(ends, messages) {
 /**
  * The latest messages of a transcript in full, for a reader who asked for them. They are too large
  * for the task list, which is sent on every update and keeps its short `recentTurns`.
- * `messages(record)` returns the { role, text } entries of a record. `copies` is how many records
- * can repeat one message. `isKnown` tells an empty session from a format that is not understood.
+ * `messages(record)` returns the { role, text } entries of a record, or { role, sent } for
+ * files handed over. `copies` is how many records can repeat one message. `isKnown` tells an empty session from a format that is not understood.
  * `partial` means that a message among the returned ones was recorded in such a format.
  * With `all`, every message is returned uncut, and of a file too large for that at least the first prompt.
  * `gap` then says that what stands between that one and the rest was not read, and `missed` counts the
@@ -270,7 +271,7 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
   ends = fileEnds(filePath) }) {
   const safely = (obj) => { try { return messages(obj); } catch { return []; } };
   const tail = ends.tail({
-    relevant: (obj) => safely(obj).length > 0, want: all ? Infinity : CONVERSATION_TURNS * copies,
+    relevant: (obj) => safely(obj).some(({ sent }) => !sent), want: all ? Infinity : CONVERSATION_TURNS * copies,
     maxBytes: 32 * 1024 * 1024, hardMaxBytes: CONVERSATION_BYTES, ...(all && { firstBytes: 32 * 1024 * 1024 }),
   });
   if (tail.failed) return { turns: [], failed: tail.failed };
@@ -284,7 +285,15 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
   const gap = all && !tail.complete && (start.length > 0 || !reached);
   for (const obj of [...start, ...tail.records]) {
     if (isBroken(obj)) gapAt = turns.length;
-    for (const { role, text } of safely(obj)) {
+    for (const { role, text, sent } of safely(obj)) {
+      if (sent) {
+        // Pictures handed over next to the text belong to what was said before them.
+        if (all) continue;
+        if (turns.at(-1)?.role !== role) turns.push({ role, text: '', time: formatLogTime(normalizeTimestampMs(obj.timestamp)) });
+        (turns.at(-1).sent ||= []).push(...sent);
+        last = '';
+        continue;
+      }
       const key = `${role}:${stripClefTags(text).replace(/\s+/g, '')}`;
       if (copies > 1 && key === last) continue;
       const turn = fullTurn(role, text, normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at), all ? Infinity : undefined);
@@ -532,11 +541,16 @@ export function stripMarkdown(str) {
 }
 
 /**
- * A message of the short list on the task: { text, tables }. There is no room for a table, whose cells
- * would take the place of the words around it, so tables are only counted.
+ * A message of the short list on the task: { text, tables, pictures }. There is no room for a table, whose
+ * cells would take the place of the words around it, or for pictures, so both are only counted.
  */
 export function previewTurn(raw, maxLen) {
-  const lines = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?```/g, ' ').split('\n');
+  let source = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?```/g, ' ');
+  const shown = pictureReferences(source);
+  const pictures = new Set(shown.map(({ target }) => target)).size;
+  // The name of a linked picture is part of the sentence.
+  for (const { image, start, end } of shown.reverse()) if (image) source = source.slice(0, start) + source.slice(end);
+  const lines = source.split('\n');
   const kept = [];
   let tables = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -547,7 +561,7 @@ export function previewTurn(raw, maxLen) {
       i--;
     } else kept.push(lines[i]);
   }
-  return { text: truncate(stripMarkdown(kept.join('\n')), maxLen), ...(tables && { tables }) };
+  return { text: truncate(stripMarkdown(kept.join('\n')), maxLen), ...(tables && { tables }), ...(pictures && { pictures }) };
 }
 
 export function extractPrLinks(text) {
