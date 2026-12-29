@@ -11,7 +11,8 @@ import { renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
 function usedSettings(task) {
-  if (task.liveRun) return task.liveRun;
+  if (task.liveRun?.permissionMode) return task.liveRun;
+  if (task.liveRun) return { ...task.liveRun, unknown: task.lastSettings?.unknown };
   return task.lastSettings ? { ...task.lastSettings, recorded: true } : {};
 }
 
@@ -23,7 +24,9 @@ export function renderPermissionOptions(value) {
   const used = state.drawerUsed.permissionMode;
   const modes = Object.keys(PERMISSION_LABELS).filter((mode) => mode !== 'auto' || used === 'auto');
   const select = document.getElementById('drawer-permission-mode');
-  select.innerHTML = modes.map((mode) =>
+  // Without a record to tell it, the user says which permission the session goes on with.
+  const ask = state.drawerUsed.unknown ? `<option value="" disabled hidden>${escapeHtml(t('perm_short_choose'))}</option>` : '';
+  select.innerHTML = ask + modes.map((mode) =>
     `<option value="${mode}">${escapeHtml(keptLabel(t(PERMISSION_LABELS[mode]), mode !== 'default' && mode === used))}</option>`).join('');
   select.value = value;
   renderPermissionNote();
@@ -37,6 +40,19 @@ function renderPermissionNote() {
   const note = document.getElementById('drawer-permission-note');
   note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
   note.classList.toggle('hidden', !show);
+  const missing = needsPermission();
+  document.getElementById('drawer-permission-mode').classList.toggle('needs-choice', missing);
+  document.getElementById('drawer-permission-unknown').classList.toggle('hidden', !missing);
+}
+
+const needsPermission = () => Boolean(state.drawerUsed.unknown) && !document.getElementById('drawer-permission-mode').value;
+
+function renderSendButton() {
+  const running = state.tasks.find((item) => item.id === state.selectedTaskId)?.liveRun?.status === 'running';
+  const sending = sendingPrompts.has(state.selectedTaskId);
+  const button = document.getElementById('btn-send-prompt');
+  button.disabled = running || sending || needsPermission();
+  button.textContent = t(running ? 'btn_running' : sending ? 'btn_sending' : 'btn_send');
 }
 
 function renderPromptHint() {
@@ -168,7 +184,6 @@ export function renderDrawerDynamic(task, detailed = false) {
   const liveBox = document.getElementById('drawer-live-run');
   const liveStatus = document.getElementById('drawer-live-status');
   const stopBtn = document.getElementById('btn-stop-run');
-  const sendBtn = document.getElementById('btn-send-prompt');
   const promptInput = document.getElementById('drawer-prompt-input');
 
   formEl.classList.toggle('hidden', !canPrompt);
@@ -196,7 +211,6 @@ export function renderDrawerDynamic(task, detailed = false) {
   renderOpenBlock();
   renderSendBlock();
 
-  const sending = sendingPrompts.has(task.id);
   const run = task.liveRun;
   if (run) {
     liveBox.classList.remove('hidden');
@@ -240,17 +254,14 @@ export function renderDrawerDynamic(task, detailed = false) {
     liveLogsEl.scrollTop = liveLogsEl.scrollHeight;
 
     const isRunning = run.status === 'running';
-    sendBtn.disabled = isRunning || sending;
     promptInput.disabled = isRunning;
-    sendBtn.textContent = t(isRunning ? 'btn_running' : sending ? 'btn_sending' : 'btn_send');
   } else {
     liveBox.classList.add('hidden');
     liveStatus.classList.add('hidden');
     stopBtn.classList.add('hidden');
-    sendBtn.disabled = sending;
     promptInput.disabled = false;
-    sendBtn.textContent = t(sending ? 'btn_sending' : 'btn_send');
   }
+  renderSendButton();
 }
 
 // Both ends of a hand-off are named, so the user sees which session knows about later changes.
@@ -435,8 +446,9 @@ export async function openDrawer(taskId) {
     setSendBlock(null);
     setOpenBlock(null);
     state.drawerUsed = usedSettings(task);
-    renderPermissionOptions(state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
+    renderPermissionOptions(state.drawerUsed.unknown ? '' : state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
+    renderSendButton();
     document.getElementById('drawer-prompt-input').value = '';
     state.drawerImages = [];
     renderImageChips('drawerImages', 'drawer-image-list');
@@ -600,7 +612,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
-  if (!prompt || sendingPrompts.has(taskId)) return;
+  if (!prompt || sendingPrompts.has(taskId) || needsPermission()) return;
 
   const model = readModelControlValue('drawer-model', 'drawer-model-custom');
   const reasoningEffort = document.getElementById('drawer-effort')?.value || '';
@@ -877,6 +889,7 @@ export function initDrawer() {
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
     renderPromptHint();
     renderPermissionNote();
+    renderSendButton();
   });
   document.getElementById('btn-external-cancel').addEventListener('click', () => setSendBlock(null));
   document.getElementById('btn-locked-close').addEventListener('click', () => setSendBlock(null));

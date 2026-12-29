@@ -101,6 +101,31 @@ test('Codex: settings changed after the last turn count', (t) => {
   assert.deepEqual(after({ type: 'disabled' }), settings('gpt-6', 'xhigh', ''));
 });
 
+test('a permission is unknown only when its record could not be read', async (t) => {
+  const none = settings('', '', ''), unknown = { ...none, unknown: true };
+  const odd = Array.from({ length: 12 }, (_, i) => ({ type: 'renamed', i }));
+  assert.deepEqual(codex(t, ...odd), unknown);
+  assert.deepEqual(codex(t, turn('gpt-6', 'high', 'read-only'), ...odd), settings('gpt-6', 'high', 'readonly'));
+  assert.deepEqual(codex(t, turn('gpt-6', 'high', 'workspace-write'), ...odd), settings('gpt-6', 'high', ''));
+  assert.deepEqual(await claude(t, ...odd), unknown);
+  assert.deepEqual(await claude(t, user('a', { permissionMode: 'dontAsk' }), { type: 'renamed', message: { role: 'user', content: 'b' } }), none);
+  assert.deepEqual(extractCodexRolloutSummary(path.join(os.tmpdir(), 'clef-not-there.jsonl')).lastSettings, none);
+  if (process.platform === 'win32' || process.getuid() === 0) return;
+
+  const { file } = write(t, 'r.jsonl', [turn('gpt-6', 'high', 'read-only')]);
+  fs.chmodSync(file, 0);
+  assert.deepEqual(extractCodexRolloutSummary(file).lastSettings, unknown);
+  fs.chmodSync(file, 0o600);
+  assert.deepEqual(extractCodexRolloutSummary(file).lastSettings, settings('gpt-6', 'high', 'readonly'));
+  fs.appendFileSync(file, '\n');
+  fs.chmodSync(file, 0);
+  assert.deepEqual(extractCodexRolloutSummary(file).lastSettings, settings('gpt-6', 'high', 'readonly'), 'what was read before stays');
+
+  const { dir, file: session } = write(t, 'projects/p/s.jsonl', [user('a', { permissionMode: 'plan' })]);
+  fs.chmodSync(session, 0);
+  assert.deepEqual((await fetchClaudeTasks({ homeDir: dir, agents: null })).tasks[0].lastSettings, unknown);
+});
+
 test('auto is a Claude permission; nothing here accepts a mode that skips approvals', () => {
   const send = (agent, permissionMode) => () => startFollowUp({ id: `${agent}:x`, rawId: 'x', agent, cwd: os.tmpdir() }, 'go', { permissionMode });
   for (const args of [['Codex', 'auto'], ['Claude', 'bypassPermissions'], ['Codex', 'danger-full-access']]) {
@@ -203,6 +228,49 @@ test('read-only is continued, unnamed permissions and missing records stay on th
   await page.click('#btn-close-drawer');
   await page.click(card('codex:ro'));
   assert.deepEqual(chosen(page), ['', '', 'readonly']);
+});
+
+test('with an unknown permission nothing is sent until the user picks one', async (t) => {
+  const lost = (id, over) => task(id, { lastSettings: { ...settings('', '', ''), unknown: true }, ...over });
+  const done = { status: 'done', prompt: 'p', logs: [], permissionMode: 'readonly' };
+  const all = [lost('claude:a'), lost('codex:b'), lost('codex:ran', { liveRun: done }), used('codex:ok', '', '', '')];
+  const page = await openPage(t, all);
+  const BOX = '#drawer-permission-unknown';
+  const mode = () => page.$('#drawer-permission-mode');
+  const held = () => [mode().value === '', mode().classList.contains('needs-choice'), page.isVisible(BOX), page.$('#btn-send-prompt').disabled];
+  const HELD = [true, true, true, true], FREE = [false, false, false, false];
+  const sent = () => page.sent('POST', '/prompt').length;
+
+  for (const [id, pick] of [['claude:a', 'readonly'], ['codex:b', 'default']]) {
+    const before = sent();
+    await page.click(card(id));
+    await page.type('#drawer-prompt-input', 'typed');
+    assert.deepEqual(held(), HELD, id);
+    assert.equal(mode().options[0].textContent, '권한: 선택하세요');
+    // Neither a live update nor another language makes the choice or enables the button.
+    await page.push(page.snapshot);
+    await page.choose('#lang-select', 'en');
+    await page.choose('#lang-select', 'ko');
+    assert.deepEqual(held(), HELD, id);
+    page.$('#drawer-prompt-form').requestSubmit(); // what ⌘+Enter does
+    await page.settle();
+    assert.equal(sent(), before, id);
+    assert.equal(page.$('#drawer-prompt-input').value, 'typed');
+
+    await page.choose('#drawer-permission-mode', pick);
+    assert.deepEqual(held(), FREE, id);
+    await page.push(page.snapshot);
+    assert.deepEqual(held(), FREE, id);
+    assert.equal((await send(page))[2], pick);
+    await page.click('#btn-close-drawer');
+  }
+  // A run from here tells the permission, and so does a record that can be read.
+  for (const [id, value] of [['codex:ran', 'readonly'], ['codex:ok', 'default']]) {
+    await page.click(card(id));
+    assert.deepEqual(held(), FREE, id);
+    assert.equal(mode().value, value, id);
+    await page.click('#btn-close-drawer');
+  }
 });
 
 test('the last run from here goes before the record, and its wide permission is only named', async (t) => {
