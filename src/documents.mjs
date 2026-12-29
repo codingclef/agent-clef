@@ -6,8 +6,9 @@ import { fileIds, listPictures, localFile } from './pictures.mjs';
 // Documents that an agent wrote for the user next to its answer. The adapter names them and the folder
 // they have to be in; as with pictures, the page only gets an ID.
 
-const MAX_BYTES = 1024 * 1024;
+const MAX_BYTES = 512 * 1024;
 const ids = fileIds();
+const folders = new Map(); // file -> the folder it has to be in
 
 /** The real path of a file in `folder`, { missing } when it is gone, or null when it is somewhere else. */
 export function insideFolder(file, folder) {
@@ -21,13 +22,12 @@ export function insideFolder(file, folder) {
   }
 }
 
-const HEADING = /^#[ \t]+(.{1,300}?)[ \t#]*$/;
-
 /** The title of a document and its text without it. */
 function splitTitle(text) {
   const lines = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim().split('\n');
-  const title = HEADING.exec(lines[0])?.[1];
-  return title ? { title: title.replace(/[*_`]/g, ''), text: lines.slice(1).join('\n').trim() } : { title: '', text: lines.join('\n') };
+  let title = /^#[ \t]/.test(lines[0]) ? lines[0].slice(1).trim() : '';
+  while (/[ \t#]$/.test(title)) title = title.slice(0, -1);
+  return title && title.length <= 300 ? { title: title.replace(/[*_`]/g, ''), text: lines.slice(1).join('\n').trim() } : { title: '', text: lines.join('\n') };
 }
 
 function titleOf(file) {
@@ -55,6 +55,7 @@ export function withDocuments(turns) {
       const place = insideFolder(file, folder);
       if (!place) continue;
       const kind = place.missing ? 'missing' : /\.html?$/i.test(place.file) ? 'html' : 'text';
+      if (kind === 'text') folders.set(place.file, folder);
       all.set(path.resolve(file), { name: path.basename(file), summary, asks, kind,
         title: (kind === 'text' && titleOf(place.file)) || '', ...(kind === 'text' && { id: ids.idOf(place.file) }) });
     }
@@ -80,9 +81,12 @@ export async function readDocument(id) {
   if (!file) return { status: 404 };
   let handle;
   try {
-    // The path was free of links when it was listed. A link that took its place is not followed.
     handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
     const stat = await handle.stat();
+    // A link may have taken the place of a folder on the way since the document was listed.
+    const place = insideFolder(file, folders.get(file));
+    const now = place && !place.missing && fs.statSync(place.file);
+    if (!now || now.ino !== stat.ino || now.dev !== stat.dev) return { status: 403 };
     if (!stat.isFile()) return { status: 415 };
     if (stat.size > MAX_BYTES) return { status: 413 };
     const { title, text } = splitTitle(await handle.readFile('utf8'));

@@ -1269,7 +1269,7 @@ test('answers are formatted in the conversation and the summary, and what the us
 
 test('pictures of an answer are shown, enlarged on a click and explained when they are missing', async (t) => {
   const id = 'claude:a';
-  const pictures = [{ id: 'P1', label: '전', name: 'a.png', target: '/x/a.png' }, { id: 'P2', label: '보낸 시안', name: 'b.png' }];
+  const pictures = [{ id: 'P1', version: '7', label: '전', name: 'a.png', target: '/x/a.png' }, { id: 'P2', label: '보낸 시안', name: 'b.png' }];
   const page = await openPage(t, { snapshot: snap([talk(id, { fullSummary: '글\n\n![전](/x/a.png)', pictures, recentTurns: [turn('assistant', '글', { pictures: 2 })] })]),
     routes: { 'GET /api/pictures/P2': new Error('gone') } });
   await page.click(card(id));
@@ -1277,7 +1277,7 @@ test('pictures of an answer are shown, enlarged on a click and explained when th
   assert.match(page.text('#drawer-timeline .turn-chip'), /2/);
   await page.click('#drawer-summary .pic');
   assert.equal(page.$('#picture-viewer').hasAttribute('open'), true);
-  assert.match(page.$('#picture-large').getAttribute('src') || page.$('#picture-large').src, /\/api\/pictures\/P1$/);
+  assert.match(page.$('#picture-large').src, /\/api\/pictures\/P1\?v=7$/);
   assert.equal(page.text('#picture-name'), '전 · a.png');
   await page.click('#btn-close-picture');
   assert.equal(page.$('#picture-viewer').hasAttribute('open'), false);

@@ -1,3 +1,4 @@
+import { insideFolder } from '../documents.mjs';
 import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -220,10 +221,12 @@ function looksChanged(records) {
 
 /** Documents the agent wrote for the user, which are kept in the folder of the conversation. */
 function writtenDocuments(obj, folder) {
-  return (Array.isArray(obj.tool_calls) ? obj.tool_calls : []).flatMap(({ args } = {}) => {
+  return (Array.isArray(obj.tool_calls) ? obj.tool_calls : []).flatMap((call) => {
+    const args = call?.args;
     const about = safeJsonParse(args?.ArtifactMetadata);
     const file = safeJsonParse(args?.Path || args?.TargetFile);
     if (!about || typeof about !== 'object' || typeof file !== 'string' || !path.isAbsolute(file)) return [];
+    if (!insideFolder(file, folder)) return [];
     if (String(about.UserFacing) === 'false' || !/\.(?:md|markdown|html?)$/i.test(file)) return [];
     return [{ path: file, folder, asks: String(about.RequestFeedback) === 'true',
       summary: typeof about.Summary === 'string' ? truncate(about.Summary, 300) : '' }];

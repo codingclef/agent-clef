@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { listPictures, pictureFile, readPicture } from '../src/pictures.mjs';
-import { readClaudeConversation } from '../src/adapters/claude.mjs';
+import { fetchClaudeTasks, readClaudeConversation } from '../src/adapters/claude.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PNG = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('rest of the picture')]);
@@ -70,6 +70,32 @@ test('files Claude hands over belong to the answer before them and stay out of a
     ['user', '보여줘', undefined], ['assistant', '만들었습니다', [['a.png', '시안']]],
     ['user', '다시', undefined], ['assistant', '', [['/x/b.png', ''], ['/x/c.png', '']]], ['assistant', '끝', undefined]]);
   assert.deepEqual(readClaudeConversation(file, { all: true }).turns.map((turn) => turn.text), ['보여줘', '만들었습니다', '다시', '끝']);
+});
+
+test('a picture made anew gets another version, and one answer lists a limited number', (t) => {
+  const file = path.join(folder(t), 'a.png');
+  const list = () => listPictures(`![a](<${file}>)`)[0];
+  const gone = list();
+  fs.writeFileSync(file, PNG);
+  const first = list();
+  fs.writeFileSync(file, Buffer.concat([PNG, PNG]));
+  assert.equal(new Set([gone.version, first.version, list().version]).size, 3);
+  assert.equal(first.id, list().id);
+  assert.equal(listPictures(Array.from({ length: 6000 }, (_, i) => `![a](/x/${i}.png)`).join(' ')).length, 200);
+});
+
+test('the summary keeps the pictures of its own answer until there is a new one', async (t) => {
+  const home = folder(t);
+  const dir = path.join(home, 'projects/p');
+  fs.mkdirSync(dir, { recursive: true });
+  const read = async (...lines) => {
+    fs.writeFileSync(path.join(dir, 's.jsonl'), lines.join('\n') + '\n');
+    const { tasks: [task] } = await fetchClaudeTasks({ homeDir: home });
+    return [task.fullSummary, task[Symbol.for('clef.sent')].map((item) => item.path)];
+  };
+  const old = [say('user', '하나', { cwd: home }), say('assistant', [text('옛 답')]), say('assistant', [send(['/x/old.png'])]), say('user', '둘')];
+  assert.deepEqual(await read(...old, say('assistant', [send(['/x/new.png'])])), ['옛 답', ['/x/old.png']]);
+  assert.deepEqual(await read(...old, say('assistant', [send(['/x/new.png'])]), say('assistant', [text('새 답')])), ['새 답', ['/x/new.png']]);
 });
 
 test('the server gives pictures to its own page only', async (t) => {

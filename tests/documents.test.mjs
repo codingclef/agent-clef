@@ -63,12 +63,31 @@ test('only documents in the folder of the conversation are opened', async (t) =>
   const found = await readDocument(id);
   assert.deepEqual([found.title, found.name, found.text, found.pictures.map((p) => p.name)], ['제목', 'ok.md', '![그림](shot.png)', ['shot.png']]);
   for (const other of ['x', secret, '__proto__']) assert.deepEqual(await readDocument(other), { status: 404 });
-  fs.truncateSync(ok, 1024 * 1024 + 1);
+  fs.truncateSync(ok, 512 * 1024 + 1);
   assert.deepEqual(await readDocument(id), { status: 413 });
   fs.rmSync(ok);
   assert.deepEqual(await readDocument(id), { status: 410 });
   fs.symlinkSync(secret, ok);
+  const sub = path.join(folder, 'sub');
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(sub, 'secret.md'), '# in');
+  const [inner] = withDocuments([{ role: 'assistant', text: '', docs: [{ path: path.join(sub, 'secret.md'), folder }] }])[0].documents;
+  assert.equal((await readDocument(inner.id)).title, 'in');
+  fs.rmSync(sub, { recursive: true });
+  fs.symlinkSync(home, sub);
+  assert.deepEqual(await readDocument(inner.id), { status: 403 }, 'nor is one in place of its folder');
   assert.deepEqual(await readDocument(id), { status: 403 }, 'a link that took its place is not followed');
+});
+
+test('a broken call loses no answer, a document from elsewhere leaves no empty one, and a long title is quick', async (t) => {
+  const { file, folder } = conversation(temp(t), () => [ask('?'), { ...say('답'), tool_calls: [null, {}] }, ask('또'), write('/elsewhere/plan.md')]);
+  assert.deepEqual(withDocuments(readAntigravityConversation(file).turns).map((turn) => turn.text), ['?', '답', '또']);
+  const long = path.join(folder, 'long.md');
+  fs.writeFileSync(long, `#${' '.repeat(100000)}${'x'.repeat(340)} #`);
+  const [doc] = withDocuments([{ role: 'assistant', text: '', docs: [{ path: long, folder }] }])[0].documents;
+  const start = performance.now();
+  await readDocument(doc.id);
+  assert.ok(performance.now() - start < 500);
 });
 
 test('the server hands a document and its pictures to its own page', async (t) => {

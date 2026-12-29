@@ -1,11 +1,12 @@
 import { api, escapeHtml, t } from './common.js';
 import { answerHtml } from './markdown.js';
+import { closeOnClickBeside, keepFocus } from './pictures.js';
 
 // The window with a document that an agent wrote for the user. It only shows it.
 
 let request = 0;
 
-async function openDocument(id) {
+async function openDocument({ document: id, title: known }) {
   const viewer = document.getElementById('document-viewer');
   const body = document.getElementById('document-body');
   const current = ++request;
@@ -14,7 +15,7 @@ async function openDocument(id) {
     document.getElementById('document-title').textContent = title;
     document.getElementById('document-subtitle').textContent = name ? t('document_subtitle', { name }) : '';
   };
-  head('', '');
+  head(known, '');
   say('document_loading');
   if (!viewer.open) viewer.showModal();
   try {
@@ -32,9 +33,10 @@ export function initDocuments() {
   const viewer = document.getElementById('document-viewer');
   document.body.addEventListener('click', (e) => {
     const button = e.target.closest?.('[data-document]');
-    if (button) openDocument(button.dataset.document);
+    if (button) openDocument(button.dataset);
   });
   document.getElementById('btn-close-document').addEventListener('click', () => viewer.close());
-  viewer.addEventListener('click', (e) => { if (e.target === viewer) viewer.close(); });
+  closeOnClickBeside(viewer);
+  keepFocus(viewer);
   viewer.addEventListener('close', () => { request++; });
 }

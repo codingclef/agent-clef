@@ -566,13 +566,20 @@ export function previewTurn(raw, maxLen) {
   const shown = pictureReferences(source);
   const pictures = new Set(shown.map(({ target }) => target)).size;
   // The name of a linked picture is part of the sentence.
-  for (const { image, start, end } of shown.reverse()) if (image) source = source.slice(0, start) + source.slice(end);
+  let at = 0;
+  const pieces = [];
+  for (const { image, start, end } of shown) {
+    if (!image || start < at) continue;
+    pieces.push(source.slice(at, start));
+    at = end;
+  }
+  source = pieces.join('') + source.slice(at);
   const lines = source.split('\n');
   const kept = [];
   let tables = 0;
   for (let i = 0; i < lines.length; i++) {
     const rule = (lines[i + 1] || '').trim();
-    if (lines[i].includes('|') && /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(rule) && rule.includes('|')) {
+    if (lines[i].includes('|') && rule.includes('|') && rule.replace(/^\||\|$/g, '').split('|').every((mark) => /^:?-+:?$/.test(mark.trim()))) {
       tables++;
       for (i += 2; i < lines.length && lines[i].includes('|'); i++);
       i--;

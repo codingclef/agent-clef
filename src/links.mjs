@@ -1,6 +1,11 @@
 // src/links.mjs and public/app/links.js are the same file: the page and the server must find the same
 // links, and neither can load the other's. A test compares them, so change both.
 
+function withoutTitle(target) {
+  const start = target.endsWith('"') ? target.lastIndexOf('"', target.length - 2) : -1;
+  return start > 0 && !target[start - 1].trim() ? target.slice(0, start).trimEnd() : target;
+}
+
 /** The label and target of the link whose "[" is at `at`, or null. */
 export function linkAt(text, at) {
   let depth = 0;
@@ -22,7 +27,7 @@ export function linkAt(text, at) {
   for (depth = 1; i < text.length && i - end < 2000 && text[i] !== '\n'; i++) {
     if (text[i] === '(') depth++;
     else if (text[i] === ')' && --depth === 0) {
-      return { label, target: text.slice(end + 2, i).trim().replace(/\s+"[^"]*"$/, ''), end: i + 1 };
+      return { label, target: withoutTitle(text.slice(end + 2, i).trim()), end: i + 1 };
     }
   }
   return null;
