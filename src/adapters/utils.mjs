@@ -106,6 +106,15 @@ function remember(name, key, value) {
   return value;
 }
 
+/**
+ * `unknown` is set when the permission was not found in a transcript that could not be read, or not far
+ * enough back. That differs from one that names a permission the dashboard does not offer.
+ */
+export function finishSettings({ permissionMode, ...settings }, unreadable) {
+  const unknown = Boolean(unreadable) && permissionMode === undefined;
+  return { ...settings, permissionMode: permissionMode || '', ...(unknown && { unknown }) };
+}
+
 const dbCache = new Map(); // database path -> { key, value } of its last successful query
 // SQLite writes a commit to the file shortly before other processes can read it.
 const DB_SETTLE_MS = 2000;
@@ -169,11 +178,12 @@ export function readTailRecords(filePath, options) {
   }
 }
 
+export const MAX_TAIL_BYTES = 4 * 1024 * 1024;
 const NO_RECORDS = { records: [], lines: 0, broken: 0, found: 0, complete: true, capped: false, failed: null };
 
 /** The same for a transcript of `size` bytes whose last `length` bytes `readEnd(length)` returns. */
 export function tailRecords(size, readEnd, { relevant, isPrompt = () => true, isBoundary, want = 30,
-  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
+  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = MAX_TAIL_BYTES, hardMaxBytes = maxBytes * 8 } = {}) {
   let result = NO_RECORDS;
   for (let bytes = firstBytes; size > 0; bytes *= 2) {
     const length = Math.min(size, bytes);
@@ -401,6 +411,8 @@ export function truncate(str, maxLen = 140) {
 }
 
 const CLEF_TAG_RE = /<!--\s*clef:([\s\S]*?)-->/gi;
+// The suggestion is a whole message, so unlike the other fields it may contain "|". It is the last field.
+const NEXT_RE = /(?:^|\|)\s*next\s*=([\s\S]*)$/i;
 
 export function parseClefTag(rawText) {
   if (!rawText || typeof rawText !== 'string') return null;
@@ -413,7 +425,8 @@ export function parseClefTag(rawText) {
   if (!lastBody) return null;
 
   const fields = {};
-  for (const part of lastBody.split('|')) {
+  // What the suggested message mentions is not a field.
+  for (const part of lastBody.replace(NEXT_RE, '').split('|')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim().toLowerCase();
@@ -443,8 +456,7 @@ export function parseClefTag(rawText) {
   };
 }
 
-// The suggestion is a whole message, so unlike the other fields it may contain "|".
-const NEXT_RE = /\|\s*next\s*=([\s\S]*?)(?=\|\s*(?:status|action|question|reason|summary)\s*=|$)/i;
+const FIELD_RE = /\|\s*(?:status|action|question|reason|summary)\s*=/i;
 const MAX_NEXT = 2000;
 
 /** The reply that the agent suggests in its status tag, or ''. A cut message must not be sent, so a too long one is dropped. */
@@ -452,9 +464,11 @@ export function suggestedMessage(rawText) {
   const raw = String(rawText ?? '');
   const tag = [...raw.matchAll(CLEF_TAG_RE)].at(-1);
   const text = tag?.[1].match(NEXT_RE)?.[1].trim() || '';
-  // A second "-->" means that the message itself contained one and ended the tag early.
-  const cut = text && raw.slice(tag.index + tag[0].length).includes('-->');
-  return cut || text.length > MAX_NEXT ? '' : text;
+  // The message itself contained "-->" and ended the tag early, when it goes on behind it or a second one follows.
+  const rest = tag ? raw.slice(tag.index + tag[0].length) : '';
+  const cut = /^[^\S\n]*\S/.test(rest) || rest.includes('-->');
+  // Nothing tells whether another field follows or the message mentions one, so where it ends is unknown.
+  return cut || FIELD_RE.test(text) || text.length > MAX_NEXT ? '' : text;
 }
 
 const MAX_ASKED = 10;

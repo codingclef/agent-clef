@@ -1486,6 +1486,25 @@ test('a scheduled task never claims to have no preview while its details are on 
   page.routes[route] = new Error('no');
   await page.push(listed({ updatedAt: T0 + 2 }));
   shows('second');
+
+  // With an unreadable store.json the server gives out no content, and what it gave out before goes away too.
+  page.routes[route] = () => new Promise((resolve) => { answer = resolve; });
+  await page.push(listed({ updatedAt: T0 + 3 }));
+  await page.push({ ...listed(), settings: { readOnly: true } });
+  answer(full('third'));
+  await page.settle();
+  assert.doesNotMatch(page.text('#drawer-timeline'), /second|third/);
+  await page.click('#btn-close-drawer');
+  await page.click(card(id));
+  assert.equal(page.isVisible('#detail-drawer'), true, 'opens like any other task in this mode');
+
+  await page.click('#btn-close-drawer');
+  await page.push(listed());
+  await page.click(card(id));
+  await page.push({ ...listed(), settings: { readOnly: true } });
+  answer(full('fourth'));
+  await page.settle();
+  assert.doesNotMatch(page.text('#drawer-timeline'), /fourth/, 'the settings became unreadable while it opened');
 });
 
 const asked = [{ question: 'Where <b>to</b>?', header: 'Scope', multiSelect: false,
@@ -1505,6 +1524,16 @@ test('questions from an app are shown on the card and in the details, without an
   for (const text of ['Codex', 'Scope', 'Where <b>to</b>?', 'Only <i>there</i>', 'Back', 'Name?']) assert.ok(page.text('#question-panel').includes(text), text);
   assert.equal(page.$$('#question-panel input, #question-panel button').length, 0);
 
+  for (const [lang, own, elsewhere] of [['ko', /AgentClef에서 시작.*아래 입력창/, /시작한 앱이나 터미널/],
+    ['ja', /AgentClef で開始.*下の入力欄/, /開始したアプリまたはターミナル/], ['en', /started in AgentClef.*box below/, /app or terminal where this task was started/]]) {
+    await page.push(open({ startedHere: true }));
+    await page.choose('#lang-select', lang);
+    assert.match(page.text('#question-panel'), own);
+    await page.push(open());
+    assert.match(page.text('#question-panel'), elsewhere);
+    assert.doesNotMatch(page.text('#question-panel'), own);
+  }
+
   await page.push(open({ status: 'running', actionType: null, actionHighlight: 'Working on it' }));
   assert.match(page.text(card(id)), /Working on it[\s\S]*Where/, 'Codex works on after asking');
   assert.equal(page.isVisible('#question-panel'), true);
@@ -1516,6 +1545,13 @@ test('questions from an app are shown on the card and in the details, without an
     await page.push(open({ updatedAt: T0, liveRun: { status: 'done', startedAt, endedAt, logs: [] } }));
     assert.equal(page.isVisible('#question-panel'), true, 'asked elsewhere, after or before our own run');
   }
+  // The run failed without answering, so the task is as new as its end, but the first question is not from it.
+  const run = { status: 'error', startedAt: T0 - 5000, endedAt: T0, logs: [] };
+  await page.push(open({ actionType: 'blocked', actionHighlight: 'exit 1', liveRun: run, questions: [{ ...asked[0], askedAt: T0 - 60_000 }, { ...asked[1], askedAt: T0 - 2000 }] }));
+  assert.equal(page.$$('#question-panel .question-item').length, 1, 'only what the run did not ask itself');
+  assert.match(page.text('#question-panel'), /Where/);
+  await page.push(open({ liveRun: run, questions: [{ ...asked[1], askedAt: T0 + 60_000 }] }));
+  assert.match(page.text('#question-panel'), /Name\?/, 'asked in a terminal after the run');
   await page.push(open({ actionHighlight: '실행 승인 대기 중: rm' }));
   assert.deepEqual(choices(), [], 'an approval comes first on the card');
 });
