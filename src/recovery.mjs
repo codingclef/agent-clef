@@ -1,3 +1,4 @@
+import { codexOperations } from './recovery-commands.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +66,7 @@ function evidence(task, row) {
   if (!(at >= row.sent) || typeof text !== 'string') return 'history';
   if (hash(text.trim()) !== row.digest) return 'history';
   if (row.receipt && row.receipt !== hash(JSON.stringify(prompt))) return 'later';
+  const commands = codexOperations();
   const pending = new Set();
   let unsafe = false;
   for (const o of entries.slice(index + 1)) {
@@ -93,13 +95,10 @@ function evidence(task, row) {
       if (o.type === 'event_msg' && (p.type==='task_complete' ||
           (p.type==='turn_aborted' && p.reason==='interrupted'))) return 'complete';
       if (o.type==='event_msg' && p.type==='error' && disconnected(p.message)) continue;
-      if (o.type==='event_msg' && !['token_count','agent_reasoning','agent_message'].includes(p.type)) unsafe=true;
-      if (o.type==='response_item' && !['reasoning','message'].includes(p.type)) unsafe=true;
-      if (!['event_msg','response_item','turn_context'].includes(o.type)) unsafe=true;
-      if (p.phase === 'final_answer' || p.role === 'user') unsafe = true;
+      if (!commands.accept(o.type,p)) unsafe=true;
     }
   }
-  if (unsafe || pending.size || row.pending || row.images) return 'tools';
+  if (unsafe || commands.pending() || pending.size || row.pending || row.images) return 'tools';
   return { stamp:before, receipt:hash(JSON.stringify(prompt)) };
 }
 

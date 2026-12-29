@@ -108,6 +108,8 @@ Restart after changing CLI paths or settings. For login startup, rerun `npm run 
 
 AgentClef tracks tasks started here and follow-ups sent here to existing conversations. After a disconnect or restart it checks delivery, completion and running processes. It never sends automatically. **Resume** sends a new instruction in the same conversation to verify changes and continue remaining work. Read-only stays read-only. Broader permissions and prior approvals are not restored automatically.
 
+Codex matches commands to their results after the last instruction. Completed reads, searches, recognized tests and file additions or updates can resume when no calls remain open. No search matches and differences from `git diff --quiet` are normal outcomes. Check deletions, deployments, external writes, opaque scripts and missing or conflicting results manually. Verify any external effects of project test scripts before resuming.
+
 For **Check outcome**, inspect the conversation, files and external results. Close other sessions and check again, or send instructions manually. **Dismiss** only clears the notice. Claude needs live session listing and Codex needs lsof when checking a lock. External actions and sessions started in other apps can still overlap. Scheduled runs retain their own checks.
 
 Local `data/recovery/runs.json` records IDs, directories, process and delivery state and prompt hashes without another copy of messages. Resolved entries expire on the next write after 30 days. An unreadable journal can prevent sending. Preserve both files and verify results before any repair. Restoring an older backup may reopen a spent request.

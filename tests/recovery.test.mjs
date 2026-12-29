@@ -360,3 +360,188 @@ test('a subsession offers recovery in its own drawer, never on an internal subag
   await page.click('#drawer-recovery [data-recover="resume"]');
   assert.equal(page.sent('POST','/recover')[0].body.id,'child-run');
 });
+
+const eventRow = (type,fields={}) => ({type:'event_msg',payload:{type,...fields}});
+const cmdRow = (command,fields={},type='item_completed') => eventRow(type,{item:{type:'CommandExecution',command,...fields}});
+const responseRow=(type,call_id,fields)=>({type:'response_item',payload:{type,call_id,...fields}});
+const execRow=(id,cmd)=>responseRow('function_call',id,{name:'exec_command',arguments:JSON.stringify({cmd})});
+const outputRow=(id,output)=>responseRow('function_call_output',id,{output});
+const exitText='Chunk ID: a0\nWall time: 0.1 seconds\nProcess exited with code 0\nOriginal token count: 12\nOutput:\nok';
+
+function recoverRows(t,rows) {
+  const s=sample(t,'Codex');
+  for (const row of rows) s.append(row);
+  s.attempt.finish(s.run);
+  return s;
+}
+
+test('completed CLI commands allow recovery, including a no-match search and shell argv',t=>{
+  const rows=[
+    eventRow('item_completed',{item:{type:'AgentMessage',phase:'commentary'}}),
+    eventRow('raw_response_completed'),eventRow('item_completed',{item:{type:'Reasoning'}}),
+    cmdRow('git status',{exit_code:0}),
+    cmdRow(['/bin/zsh','-lc','git status -sb && git diff --stat | head -20'],{status:'completed',exit_code:0,id:'exec-1',process_id:'22'}),
+    cmdRow(['git','diff','--','file name'],{exitCode:0}),
+    cmdRow('rg -n "a|b" src',{status:'failed',exit_code:1}),
+    cmdRow('npm test',{exit_code:0}),
+    cmdRow('node --test tests/*.mjs',{exit_code:0}),
+    cmdRow("sed -n '1,20p' file",{exit_code:0}),
+    cmdRow('ls -la',{id:'l'},'item_started'),cmdRow('ls -la',{id:'l',exit_code:0}),
+    eventRow('exec_command_begin',{call_id:'c',command:['cat','file']}),
+    eventRow('exec_command_end',{call_id:'c',exit_code:0}),
+  ];
+  const s=recoverRows(t,rows);
+  assert.ok(s.read().recovery.ready);
+  assert.equal(s.request().prompt,continuation);
+  const options=s.request();
+  s.append(cmdRow('git push',{exit_code:0}));
+  assert.throws(()=>s.journal.begin(s.run,options.prompt,s.task,options.recovery,[]));
+  assert.equal(s.read().recovery.ready,false);
+});
+
+test('calls require matching output, parallel commands can finish in reverse order',t=>{
+  const s=recoverRows(t,[execRow('a','git diff'),execRow('b','npm test'),outputRow('b',exitText)]);
+  assert.equal(s.read().recovery.ready,false);
+  s.append(outputRow('a',JSON.stringify({metadata:{exit_code:0},output:'ok'})));
+  assert.equal(s.read().recovery.ready,true);
+  s.append(outputRow('a',exitText));
+  assert.equal(s.read().recovery.ready,false);
+});
+
+test('a completed native patch, file read and literal exec wrapper can all resume',t=>{
+  const rows=[
+    responseRow('custom_tool_call','p',{name:'apply_patch',input:'*** Begin Patch\n*** Update File: src/a\n@@\n-old\n+new\n*** End Patch'}),
+    responseRow('custom_tool_call_output','p',{output:'Success. Updated the following files:\nM src/a'}),
+    responseRow('function_call','r',{name:'read_file',arguments:'{"path":"src/a"}'}),
+    outputRow('r','contents'),
+    responseRow('custom_tool_call','e',{name:'exec',input:'text(await tools.exec_command({cmd:"git status"}))'}),
+    cmdRow(['/bin/bash','-lc','git status'],{id:'exec-2',exit_code:0}),
+    responseRow('custom_tool_call_output','e',{output:[{type:'input_text',text:'Script completed\nWall time: 1'}]}),
+  ];
+  assert.equal(recoverRows(t,rows).read().recovery.ready,true);
+});
+
+test('no command completion can settle a different, dangerous or ambiguous operation',async()=>{
+  const {codexOperations}=await import('../src/recovery-commands.mjs');
+  const ready=rows=>{
+    const ops=codexOperations();
+    return rows.every(o=>ops.accept(o.type,o.payload)) && !ops.pending();
+  };
+  for(const cmd of [
+    'git status; git push','git status && rm file','cat file > out','cat $(deploy)','rg --pre=touch hi',
+    'git diff --output=out','git branch new','git checkout main','git -c alias.x=foo x','git clean -f',
+    'git reset --hard','git commit','git push','npm publish','npm run deploy','curl https://example.org',
+    'npm test &','npm test || deploy','ls\nrm file','find . -delete','find . -exec touch {} +','sed -i s/a/b/ src/a',
+    'bash -c "deploy"','source .env','eval cmd','cat <(cmd)','ls | tee a','git status | xargs rm',
+    'node -e "fetch()"','python deploy.py','gh pr merge','aws s3 sync','stripe charges create',
+    'git status `danger`','git status #','npm test -- --exec=deploy','cat a |','cat "unfinished',
+    ['bash','-lc','git status','unexpected'],['git','push'],[],null,
+  ]) assert.equal(ready([cmdRow(cmd,{exit_code:0})]),false,JSON.stringify(cmd));
+  for(const fields of [{},{status:'completed'},{exit_code:'0'},{exit_code:0,status:'running'},
+    {exit_code:0,status:'failed'},{exit_code:0,signal:9},{exit_code:0,exitCode:1},{exit_code:1},{exit_code:0,timed_out:true}]) {
+    assert.equal(ready([cmdRow('git status',fields)]),false,JSON.stringify(fields));
+  }
+  const wrapper=responseRow('custom_tool_call','e',{name:'exec',input:'await tools.exec_command({cmd:"ls"})'});
+  const closed=responseRow('custom_tool_call_output','e',{output:'Script completed\n'});
+  for(const rows of [
+    [cmdRow('rg a',{exit_code:2})],[cmdRow('npm test',{exit_code:1})],
+    [cmdRow('git status',{id:'a'},'item_started'),cmdRow('git status',{id:'b',exit_code:0})],
+    [cmdRow('ls',{id:'a'},'item_started'),cmdRow('pwd',{id:'a',exit_code:0})],
+    [execRow('x','ls'),outputRow('y',exitText)],[outputRow('z',exitText)],
+    [execRow('x','ls'),outputRow('x','Process running with session ID 15\nOutput:\n'+exitText)],
+    [execRow('x','ls'),outputRow('x','user output\n'+exitText)],
+    [execRow('x','ls'),outputRow('x',{session_id:'x',exit_code:0})],
+    [execRow('x','ls'),execRow('x','ls'),outputRow('x',exitText)],
+    [wrapper,closed],[wrapper,cmdRow('pwd',{exit_code:0}),closed],
+    [wrapper,cmdRow('ls',{exit_code:0}),responseRow('custom_tool_call_output','e',{output:'Script running with cell ID 2'})],
+    [responseRow('custom_tool_call','e',{name:'exec',input:'await tools.exec_command({cmd:"ls"});await tools.deploy()'}),cmdRow('ls',{exit_code:0}),closed],
+    [responseRow('custom_tool_call','p',{name:'apply_patch',input:'*** Begin Patch\n*** Delete File: data\n*** End Patch'}),
+      responseRow('custom_tool_call_output','p',{output:'Done!'})],
+    [eventRow('item_completed',{item:{type:'AgentMessage',phase:'final_answer'}})],
+    [eventRow('item_completed',{item:{type:'SubAgentActivity'}})],
+  ]) assert.equal(ready(rows),false,JSON.stringify(rows));
+});
+
+test('only a matching empty poll and terminal output settle a long test session',t=>{
+  const poll=(id,session_id,chars='')=>responseRow('function_call',id,{name:'write_stdin',arguments:JSON.stringify({session_id,chars})});
+  const running='Chunk ID: f00\nWall time: 1 seconds\nProcess running with session ID 14\nOutput:\n';
+  const start=[execRow('a','git status && npm test'),outputRow('a',running)];
+  const s=recoverRows(t,start);
+  assert.equal(s.read().recovery.ready,false);
+  s.append(poll('poll1',14));
+  s.append(outputRow('poll1',running));
+  assert.equal(s.read().recovery.ready,false);
+  s.append(poll('poll2',14));
+  s.append(outputRow('poll2',exitText));
+  assert.equal(s.read().recovery.ready,true);
+  for (const entry of [poll('b',15),poll('b',14,'yes')]) {
+    assert.equal(recoverRows(t,[...start,entry,outputRow('b',exitText)]).read().recovery.ready,false);
+  }
+});
+
+test('Codex app event sequence with usage records and split output reaches the resume button',t=>{
+  const s=recoverRows(t,[
+    {type:'world_state',payload:{state:{}}},
+    responseRow('custom_tool_call','a',{name:'exec',status:'completed',input:'text(await tools.exec_command({cmd:"git status -sb"}))'}),
+    {type:'token_usage_record',payload:{turn_id:'turn',usage:{}}},
+    cmdRow(['/bin/zsh','-lc','git status -sb'],{id:'exec-42',process_id:'900',status:'completed',exit_code:0}),
+    responseRow('custom_tool_call_output','a',{output:[
+      {type:'input_text',text:'Script completed\nWall time 0.1 seconds\nOutput:\n'},
+      {type:'input_text',text:'{"session_id":null,"exit_code":0,"output":"## main"}'},
+    ]}),
+    eventRow('token_count'),
+    responseRow('custom_tool_call','b',{name:'exec',input:"text((await tools.exec_command({cmd:'ls'})).output)"}),
+    cmdRow('ls',{id:'exec-43',exit_code:0}),
+    responseRow('custom_tool_call_output','b',{output:'Script completed\n'}),
+    cmdRow("node --test '한 글.mjs'",{exit_code:0}),
+    cmdRow('git diff --quiet',{exit_code:1}),
+    cmdRow('git diff --no-index a b',{exit_code:1}),
+  ]);
+  assert.equal(s.read().recovery.ready,true);
+});
+
+test('command receipts cannot leak between scripts or override contradictory results',async()=>{
+  const {codexOperations}=await import('../src/recovery-commands.mjs');
+  const wrapper=responseRow('custom_tool_call','x',{name:'exec',input:'await tools.exec_command({cmd:"ls"})'});
+  const end=responseRow('custom_tool_call_output','x',{output:'Script completed\n'});
+  const command=cmdRow('ls',{id:'y',exit_code:0});
+  const blocked=rows=>{
+    const ops=codexOperations();
+    assert.ok(!rows.every(o=>ops.accept(o.type,o.payload)) || ops.pending(),JSON.stringify(rows));
+  };
+  blocked([wrapper,execRow('y','ls'),command,outputRow('y',exitText),end]);
+  blocked([eventRow('exec_command_begin',{call_id:'old',command:'ls'}),wrapper,
+    eventRow('exec_command_end',{call_id:'old',exit_code:0}),end]);
+  blocked([wrapper,command,responseRow('custom_tool_call_output','x',{output:'Script completed\nProcess running with session ID 42'})]);
+  for(const fields of [{status:'failed'},{timed_out:true},{exit_code:1},{success:false},{signal:'SIGKILL'},{session_id:5}]) {
+    const result=JSON.stringify({...fields,metadata:{exit_code:0}});
+    blocked([execRow('a','ls'),outputRow('a',result)]);
+    blocked([responseRow('custom_tool_call','p',{name:'apply_patch',input:'*** Begin Patch\n*** Add File: a\n+hello\n*** End Patch'}),
+      responseRow('custom_tool_call_output','p',{output:result})]);
+  }
+  for (const cmd of ['npm run "test deploy"',['npm','run','test deploy'],'npm test -- --deploy',
+    'cat x | uniq - out','uniq input output','uniq *.txt','uniq [ab].txt','find . -del*','file -C -m magic']) blocked([cmdRow(cmd,{exit_code:0})]);
+});
+
+test('only confirmed local additions and updates settle Codex file edits',async()=>{
+  const {codexOperations}=await import('../src/recovery-commands.mjs');
+  const edit=(kind,status='completed')=>eventRow('item_completed',{item:{type:'FileChange',id:'patch',status,
+    changes:[{path:'src/app.js',kind}]}});
+  const ready=(...rows)=>{
+    const ops=codexOperations();
+    return rows.every(o=>ops.accept(o.type,o.payload)) && !ops.pending();
+  };
+  assert.ok(ready(edit({type:'update',move_path:null})));
+  assert.ok(ready(edit('add')));
+  assert.ok(!ready(edit('delete')));
+  assert.ok(!ready(edit({type:'update',movePath:'new'})));
+  assert.ok(!ready(edit('update','failed')));
+  assert.ok(!ready(edit('add','in_progress')));
+  const start=eventRow('patch_apply_begin',{call_id:'a',changes:{'src/a':{type:'update'}}});
+  const end=fields=>eventRow('patch_apply_end',{call_id:'a',success:true,...fields});
+  assert.ok(ready(start,end()));
+  assert.ok(!ready(start));
+  assert.ok(!ready(start,end({success:false})));
+  assert.ok(!ready(start,end({call_id:'b'})));
+  assert.ok(!ready(start,end({changes:{'src/a':{type:'delete'}}})));
+});
