@@ -3,6 +3,48 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.13.0',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'add',
+        ko: '앱이나 터미널에서 시작한 Claude·Codex 작업의 질문과 선택지를 카드와 상세 화면에 표시. 답은 그 앱이나 터미널에서',
+        ja: 'アプリやターミナルで開始したClaude・Codexタスクの質問と選択肢を、カードと詳細画面に表示。回答はそのアプリやターミナルで',
+        en: 'Cards and details show the questions and options of Claude and Codex tasks started in an app or terminal. Answer them there',
+      },
+      {
+        type: 'add',
+        ko: '에이전트가 추천한 다음 메시지를 누르면 입력창에 넣기. 자동으로 보내지 않음. 전에 전역 규칙을 설치했다면 setup:remove와 setup을 한 번 다시 실행',
+        ja: 'エージェントのおすすめの次のメッセージを、クリックで入力欄に追加。自動送信はなし。以前にグローバルルールを導入した場合は、setup:removeとsetupの再実行が一度必要',
+        en: 'Click the next message an agent suggests to put it into the box. It is never sent for you. If you installed the global rules before, run setup:remove and setup once more',
+      },
+      {
+        type: 'improve',
+        ko: '전에 쓰던 권한을 알 수 없는 Codex·Claude 세션은 기본 권한으로 보내지 않고 먼저 고르도록 안내',
+        ja: '以前の権限が分からないCodex・Claudeセッションでは、既定の権限で送らず、先に選ぶよう案内',
+        en: 'If the permission a Codex or Claude session used is unknown, you are asked to choose one instead of it being sent with the default',
+      },
+      {
+        type: 'fix',
+        ko: '같은 Claude 세션이 카드 두 장으로 나오고 알림이 반복되던 문제 수정',
+        ja: '同じClaudeセッションがカード2枚で表示され、通知が繰り返される問題を修正',
+        en: 'A Claude session that moved to another folder no longer shows two cards and repeats its notification',
+      },
+      {
+        type: 'fix',
+        ko: 'Codex가 압축한 오래된 세션의 내용이 사라지던 문제 수정 (Node.js 22.15 이상)',
+        ja: 'Codexが圧縮した古いセッションの内容が消える問題を修正 (Node.js 22.15以上)',
+        en: 'Older sessions that Codex compressed no longer lose their content (Node.js 22.15 or later)',
+      },
+      {
+        type: 'fix',
+        ko: 'Claude의 스킬·명령 지시가 태그로 보이거나 빠지던 문제 수정. 입력한 모습 그대로 표시',
+        ja: 'Claudeのスキル・コマンドの指示がタグで表示されたり抜けたりする問題を修正。入力したとおりに表示',
+        en: 'Skills and commands sent to Claude no longer show as tags or go missing. They appear as you typed them',
+      },
+    ],
+  },
+  {
     version: '0.12.0',
     date: '2026-12-29',
     changes: [
