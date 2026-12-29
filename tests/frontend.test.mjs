@@ -1516,6 +1516,16 @@ test('questions from an app are shown on the card and in the details, without an
   for (const text of ['Codex', 'Scope', 'Where <b>to</b>?', 'Only <i>there</i>', 'Back', 'Name?']) assert.ok(page.text('#question-panel').includes(text), text);
   assert.equal(page.$$('#question-panel input, #question-panel button').length, 0);
 
+  for (const [lang, own, elsewhere] of [['ko', /AgentClef에서 시작.*아래 입력창/, /시작한 앱이나 터미널/],
+    ['ja', /AgentClef で開始.*下の入力欄/, /開始したアプリまたはターミナル/], ['en', /started in AgentClef.*box below/, /app or terminal where this task was started/]]) {
+    await page.push(open({ interactive: true }));
+    await page.choose('#lang-select', lang);
+    assert.match(page.text('#question-panel'), own);
+    await page.push(open());
+    assert.match(page.text('#question-panel'), elsewhere);
+    assert.doesNotMatch(page.text('#question-panel'), own);
+  }
+
   await page.push(open({ status: 'running', actionType: null, actionHighlight: 'Working on it' }));
   assert.match(page.text(card(id)), /Working on it[\s\S]*Where/, 'Codex works on after asking');
   assert.equal(page.isVisible('#question-panel'), true);

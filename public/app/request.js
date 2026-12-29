@@ -103,17 +103,20 @@ export function renderRequest(task) {
   else renderRequestForm(panel, entry);
 }
 
-/** Questions of a session that runs elsewhere. AgentClef cannot pass on an answer, so nothing here can be chosen. */
+/**
+ * Questions that AgentClef cannot pass an answer on to, so nothing here can be chosen. A task that was started here may
+ * have asked before the server was restarted, or in a terminal since; nothing tells which, so the text names both.
+ */
 export function renderQuestions(task) {
   const panel = document.getElementById('question-panel');
   const busy = !document.getElementById('request-panel').classList.contains('hidden');
   const questions = busy ? [] : openQuestions(task);
   panel.classList.toggle('hidden', questions.length === 0);
   // Rebuilt only when it changes, so a live update does not undo a text selection.
-  const key = questions.length ? JSON.stringify([state.lang, task.agent, questions]) : '';
+  const key = questions.length ? JSON.stringify([state.lang, task.agent, task.interactive, questions]) : '';
   if (panel.dataset.key === key) return;
   panel.dataset.key = key;
-  panel.innerHTML = !key ? '' : `<div><h3 id="question-title">${t('question_title', { agent: escapeHtml(task.agent) })}</h3><p>${t('question_desc')}</p></div>
+  panel.innerHTML = !key ? '' : `<div><h3 id="question-title">${t('question_title', { agent: escapeHtml(task.agent) })}</h3><p>${t(task.interactive ? 'question_desc_own' : 'question_desc')}</p></div>
     ${questions.map((q) => {
       const kind = [q.header, q.multiSelect ? t('rq_multi') : ''].filter(Boolean).join(' · ');
       return `<div class="question-item"><div>${kind ? `<span class="request-kind">${escapeHtml(kind)}</span>` : ''}<strong>${escapeHtml(q.question)}</strong></div>
