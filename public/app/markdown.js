@@ -228,7 +228,7 @@ function linkAt(text, at) {
 
 // Words in brackets behind other words are no link: "[note](cannot be undone)", "list[0](x, y)".
 // Nor are "[unit](km/h)" and "[version](2.0)".
-const PATH = /^(?:file:|[~.]{0,2}\/|#)|^\S+\/(?:\S+\/\S*)?$|^(?!.*, ).*\.(?=\d*[a-z])[a-z\d]{1,10}(?:[:#][\w-]+)?$/i;
+const PATH = /^(?:file:|[~.]{0,2}\/|#)|^[^\s/]+\/(?:[^\s/]+\/\S*)?$|^(?!.*, ).*\.(?=\d*[a-z])[a-z\d]{1,10}(?:[:#][\w-]+)?$/i;
 
 /** The link or image that starts at `at`, or null: { image, web, label, target, end }. */
 function targetAt(text, at) {
@@ -324,8 +324,8 @@ function inline(text, depth = 0, inLink = false) {
       const from = i + mark.length;
       // snake_case and 2 * 3 are not emphasis.
       if (/^\s|^$/.test(text.slice(from, from + 1)) || missing.has(mark) || (mark[0] === '_' && WORD.test(before))) continue;
-      // Nor is the asterisk of a footnote: "price*, amount*".
-      if (mark === '*' && WORD.test(before) && PUNCTUATION.test(text[from]) && text[from] !== '*') continue;
+      // Nor is the asterisk of a footnote or a folder: "price*, amount*", "apps/*, lib/*".
+      if (mark === '*' && (before === '/' || WORD.test(before)) && PUNCTUATION.test(text[from]) && text[from] !== '*') continue;
       marks ??= onlyMarks(text);
       let end = marks.indexOf(mark, from + 1);
       while (end >= 0) {
