@@ -140,6 +140,15 @@
   .conversation-list .timeline-turn.is-assistant { margin-right:20px; }
 }
 
+/* A document from an agent, over the conversation */
+/* The browser centers a dialog with margins, .modal with a transform. */
+.document-viewer { right:auto; bottom:auto; max-width:none; max-height:none; margin:0; padding:0; color:inherit; }
+.document-viewer:not([open]) { display:none; }
+.document-viewer::backdrop { background:rgba(0, 0, 0, .45); }
+.document-body { flex:1; min-height:0; overflow-y:auto; padding:20px 24px; font-size:14px; line-height:1.65; background:var(--bg); }
+.document-body :is(h3, h4) { margin:20px 0 8px; font-size:16px; line-height:inherit; }
+.document-body > :first-child { margin-top:0; }
+
 /* Enlarged picture. A native dialog is always above the windows it was opened from. */
 .picture-viewer { width:100vw; max-width:none; height:100dvh; max-height:none; margin:0; padding:0; border:0; background:rgba(0, 0, 0, .86); }
 .picture-viewer[open] { display:flex; flex-direction:column; }

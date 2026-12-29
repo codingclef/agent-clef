@@ -1,3 +1,4 @@
+import { insideFolder } from '../documents.mjs';
 import { instruction, resumesTurn, sessionTitle, attachWorkers, workerState } from './family.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -218,14 +219,30 @@ function looksChanged(records) {
   return odd || rounds >= 2;
 }
 
-function antigravityMessages(obj) {
+/** Documents the agent wrote for the user, which are kept in the folder of the conversation. */
+function writtenDocuments(obj, folder) {
+  return (Array.isArray(obj.tool_calls) ? obj.tool_calls : []).flatMap((call) => {
+    const args = call?.args;
+    const about = safeJsonParse(args?.ArtifactMetadata);
+    const file = safeJsonParse(args?.Path || args?.TargetFile);
+    if (!about || typeof about !== 'object' || typeof file !== 'string' || !path.isAbsolute(file)) return [];
+    if (!insideFolder(file, folder)) return [];
+    if (String(about.UserFacing) === 'false' || !/\.(?:md|markdown|html?)$/i.test(file)) return [];
+    return [{ path: file, folder, asks: String(about.RequestFeedback) === 'true',
+      summary: typeof about.Summary === 'string' ? truncate(about.Summary, 300) : '' }];
+  });
+}
+
+function antigravityMessages(obj, folder) {
   const raw = extractTextFromEntry(obj);
   if (isUserEntry(obj)) {
     const text = instruction(requestText(raw));
     return text ? [{ role: 'user', text }] : [];
   }
   const isReply = (obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') && obj.type !== 'GENERIC';
-  return isReply && raw.trim() ? [{ role: 'assistant', text: raw }] : [];
+  if (!isReply) return [];
+  const docs = writtenDocuments(obj, folder);
+  return [...(raw.trim() ? [{ role: 'assistant', text: raw }] : []), ...(docs.length ? [{ role: 'assistant', docs }] : [])];
 }
 
 const isAttachment = (part) => Boolean(part && (part.inlineData || part.inline_data || part.fileData || part.file_data || part.media ||
@@ -248,7 +265,8 @@ function isMissed(obj) {
 }
 
 export function readAntigravityConversation(filePath, { all } = {}) {
-  const read = (file) => readFullTurns(file, { all, messages: antigravityMessages, isKnown: isKnownStep,
+  const folder = path.resolve(path.dirname(filePath), '..', '..'); // brain/<id>/.system_generated/logs
+  const read = (file) => readFullTurns(file, { all, messages: (obj) => antigravityMessages(obj, folder), isKnown: isKnownStep,
     missed: (records) => records.filter(isMissed).length });
   if (!all) return read(filePath);
   // The CLI cuts long messages in transcript.jsonl and keeps them whole in a file next to it.

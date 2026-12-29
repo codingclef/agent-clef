@@ -1,4 +1,4 @@
-import { escapeHtml } from './common.js';
+import { escapeHtml, t } from './common.js';
 import { linkAt, linksIn } from './links.js';
 
 // Turns the Markdown of an agent's answer into HTML. Every piece of the text goes through escapeHtml,
@@ -208,7 +208,7 @@ function targetAt(text, at) {
   if (text[image ? at + 1 : at] !== '[') return null;
   const link = linkAt(text, image ? at + 1 : at);
   const web = Boolean(link) && WEB.test(link.target);
-  return web || (link && (pictures.has(link.target) || PATH.test(link.target))) ? { ...link, image, web } : null;
+  return web || (link && (pictures.has(link.target) || documents.has(link.target) || PATH.test(link.target))) ? { ...link, image, web } : null;
 }
 
 /** The text with code, links and escaped characters blanked out, as no mark in them ends an emphasis. */
@@ -238,6 +238,7 @@ function onlyMarks(text) {
 const webLink = (url, html) => `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${html}</a>`;
 
 let pictures = new Map(); // target as written -> picture from the server, for the text being read
+let documents = new Map(); // the same for documents that the page can open
 let linked = []; // pictures behind a link in the current block, shown below it
 
 /** The words of a label without the marks around them. */
@@ -320,12 +321,14 @@ function inline(text, depth = 0, inLink = false) {
       const { image, web, target } = link;
       const label = image ? escapeHtml(link.label || target) : inline(link.label || target, depth + 1, true);
       const picture = !inLink && pictures.get(target);
+      const doc = !inLink && !image && documents.get(target);
       if (inLink) add(label);
       else if (picture && image) add(pictureHtml({ ...picture, label: link.label }));
       else if (picture) {
         linked.push({ ...picture, label: link.label });
         add(`<button type="button" class="pic-link" ${pictureData({ ...picture, label: link.label })}>${label}</button>`);
       }
+      else if (doc) add(`<button type="button" class="doc-link" ${documentData(doc)}>${label}</button>`);
       // Nothing is loaded from the internet by itself, so a picture there is a link.
       else if (web) add(webLink(target, image ? `${label} ↗` : label));
       else if (image) add(escapeHtml(text.slice(i, link.end)));
@@ -370,8 +373,10 @@ function inline(text, depth = 0, inLink = false) {
 
 const ANY_FENCE = /^\s*(?:(?:[-*+]|\d{1,9}[.)]) +)?(`{3,}|~{3,})/;
 
-/** `list` holds the pictures that the server found in this text: { id, version, label, name, target }. */
-export function markdownHtml(text, list = []) {
+/** `list` holds the pictures that the server found in this text: { id, version, label, name, target }.
+ * `docs` are the documents its links lead to: { id, title, targets }. */
+export function markdownHtml(text, list = [], docs = []) {
+  documents = new Map(docs.filter((doc) => doc.id).flatMap((doc) => doc.targets.map((target) => [target, doc])));
   pictures = new Map(list.filter((item) => item.target).map((item) => [item.target, item]));
   linked = [];
   let fence = '';
@@ -387,5 +392,16 @@ export function markdownHtml(text, list = []) {
   return blocks(lines, 0);
 }
 
-/** An answer with the pictures that were handed over next to its text. */
-export const answerHtml = (text, list = []) => markdownHtml(text, list) + picturesHtml(list.filter((item) => !item.target));
+const documentData = ({ id, title }) => `data-document="${escapeHtml(id)}" data-title="${escapeHtml(title)}"`;
+
+function documentHtml(doc) {
+  const { id, title, name, summary, asks, kind } = doc;
+  const note = kind === 'html' ? `${name} · ${t('document_html')}` : kind === 'missing' ? `${name} · ${t('picture_gone')}` : summary || name;
+  return `<div class="doc"><span class="doc-icon" aria-hidden="true">📄</span><div><b>${escapeHtml(title)}</b>` +
+    `${asks ? `<span class="doc-asks">${escapeHtml(t('document_asks'))}</span>` : ''}<small>${escapeHtml(note)}</small></div>` +
+    `${id ? `<button type="button" class="btn btn-ghost" ${documentData(doc)}>${escapeHtml(t('btn_document_open'))}</button>` : ''}</div>`;
+}
+
+/** An answer with the pictures and documents that were handed over next to its text. */
+export const answerHtml = (text, list = [], docs = []) => markdownHtml(text, list, docs) +
+  picturesHtml(list.filter((item) => !item.target)) + docs.filter((doc) => doc.card).map(documentHtml).join('');
