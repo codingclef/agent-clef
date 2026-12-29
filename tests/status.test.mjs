@@ -152,9 +152,19 @@ test('new bookkeeping kinds and empty sessions raise no warning', async (t) => {
 const sentCommand = (name, args) => user(`<command-message>${name}</command-message>\n<command-name>/${name}</command-name>` +
   (args ? `\n<command-args>${args}</command-args>` : ''));
 const expanded = (text) => user([{ type: 'text', text }], { isMeta: true, turnCompanion: true });
-const localCommand = (name, args = '') => [
-  user('<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>', { isMeta: true }),
-  user(`<command-name>/${name}</command-name>\n            <command-message>${name}</command-message>\n            <command-args>${args}</command-args>`)];
+const ownCommand = (name, args = '', extra = {}) =>
+  user(`<command-name>/${name}</command-name>\n            <command-message>${name}</command-message>\n            <command-args>${args}</command-args>`, extra);
+const STDOUT = '<local-command-stdout>done</local-command-stdout>';
+const printed = (extra) => user(STDOUT, extra);
+const caveat = (extra) => user('<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>', { isMeta: true, ...extra });
+// Only run by the CLI: a note comes before it.
+const localCommand = (name, args, promptId = `p${++seq}`) => {
+  const note = caveat({ promptId });
+  return [note, ownCommand(name, args, { promptId, parentUuid: note.uuid }), printed({ promptId })];
+};
+// Sent to the model: no note, and its output is marked as the start of a turn.
+const goalCommand = (name, args, promptId = `p${++seq}`) =>
+  [ownCommand(name, args, { promptId }), printed({ promptId, turnPromptId: promptId })];
 
 test('a command that was sent to the model shows as it was typed', async (t) => {
   const { task } = await claude(t, [sentCommand('fix-it', 'first\nask'), expanded('BODY')]);
@@ -170,23 +180,81 @@ test('a command that was sent to the model shows as it was typed', async (t) => 
   };
   const args = 'see <b>this</b> </command-args> and\n<command-name>/x</command-name>';
   const odd = '<command-message>a</command-message>\n<command-name>/a</command-name>\n<new-tag>DEC</new-tag>';
-  const records = [sentCommand('fix-it', 'first\nask'), expanded('BODY'), reply('ok'), sentCommand('plug:in'), expanded('BODY'),
+  const other = '<command-message>DEC</command-message>\n<command-name>/a</command-name>';
+  const records = [user(other), sentCommand('fix-it', 'first\nask'), expanded('BODY'), reply('ok'), sentCommand('plug:in'), expanded('BODY'),
     reply('ok'), sentCommand('fix-it', args), user(odd), user('why does <command-message>a</command-message> show?')];
-  const texts = ['/fix-it first\nask', '/plug:in', `/fix-it ${args}`, odd, 'why does <command-message>a</command-message> show?'];
+  const texts = [other, '/fix-it first\nask', '/plug:in', `/fix-it ${args}`, odd, 'why does <command-message>a</command-message> show?'];
   assert.deepEqual(shown(records, true), [texts, 0]);
   assert.deepEqual(shown(records)[0], texts);
 });
 
 test('a command that the CLI ran by itself is no prompt and leaves the state alone', async (t) => {
-  const stdout = '<local-command-stdout>done</local-command-stdout>';
-  for (const output of [user(stdout), { type: 'system', subtype: 'local_command', uuid: 's', content: stdout }]) {
-    for (const command of [localCommand('model', 'sonnet'), localCommand('compact', 'keep the plan'), localCommand('clear'), localCommand('not-known-yet', 'words')]) {
-      const { task } = await claude(t, [user('시작'), reply('끝났습니다'), ...command, output]);
-      assert.deepEqual([task.status, task.actionType, task.title, task.lastUserPrompt], ['attention', 'review', '시작', '시작']);
-      assert.deepEqual(task.recentTurns.map((x) => x.text), ['시작', '끝났습니다']);
-      const { turns, missed } = readClaudeConversation(task[Symbol.for('clef.transcript')], { all: true });
-      assert.deepEqual([turns.map((x) => x.text), missed], [['시작', '끝났습니다'], 0]);
-    }
+  const done = [user('시작'), reply('끝났습니다')];
+  const system = { type: 'system', subtype: 'local_command', uuid: 's', content: STDOUT };
+  const [note, command] = localCommand('model', 'sonnet', 'p-far');
+  for (const [what, records] of Object.entries({
+    model: localCommand('model', 'sonnet'), compact: localCommand('compact', 'keep the plan'), clear: localCommand('clear'),
+    'a command without a text': localCommand('plan'), 'a command that is not known yet': localCommand('new-one', 'words'),
+    'output in a system record': [...localCommand('model', 'sonnet').slice(0, 2), system],
+    'a record between the note and the command': [note, { type: 'attachment', uuid: 'x', parentUuid: note.uuid }, { ...command, parentUuid: 'x' }, printed({ promptId: 'p-far' })],
+    'a block of another shape': [user([{ type: 'text', text: { new: 1 } }], { isMeta: true }), ...localCommand('model', 'sonnet')],
+    'no prompt ID': [{ ...caveat(), uuid: 'n' }, ownCommand('clear', '', { parentUuid: 'n' }), system],
+  })) {
+    const { task } = await claude(t, [...done, ...records]);
+    assert.deepEqual([task.status, task.actionType, task.title, task.lastUserPrompt], ['attention', 'review', '시작', '시작'], what);
+    assert.deepEqual(task.recentTurns.map((x) => x.text), ['시작', '끝났습니다'], what);
+    const { turns, missed } = readClaudeConversation(task[Symbol.for('clef.transcript')], { all: true });
+    assert.deepEqual([turns.map((x) => x.text), missed], [['시작', '끝났습니다'], 0], what);
+    const busy = await claude(t, [user('시작'), ...records]);
+    assert.deepEqual([busy.task.status, busy.task.lastUserPrompt], ['running', '시작'], what);
+  }
+  // Seen in a real record: the prompt after a command shares its ID and starts a turn.
+  const { task } = await claude(t, [...done, ...localCommand('model', 'sonnet', 'p1'), user('다음', { promptId: 'p1', turnPromptId: 'p1' })]);
+  assert.deepEqual(task.recentTurns.map((x) => x.text), ['시작', '끝났습니다', '다음']);
+});
+
+test('a command of the CLI that gives the model work is a prompt', async (t) => {
+  const own = ownCommand('goal', 'finish it', { promptId: 'g', turnPromptId: 'g' });
+  for (const [what, records] of Object.entries({
+    'marked on the output': goalCommand('goal', 'finish it'),
+    'marked on the command': [own, { type: 'system', subtype: 'local_command', uuid: 's', content: STDOUT }],
+    'after a command that was only run': [...localCommand('model', 'sonnet'), ...goalCommand('goal', 'finish it')],
+  })) {
+    const { task } = await claude(t, [user('시작'), reply('끝났습니다'), ...records, expanded('BODY')]);
+    assert.deepEqual([task.status, task.lastUserPrompt], ['running', '/goal finish it'], what);
+    const answered = await claude(t, [...records, expanded('BODY'), reply('했습니다')]);
+    assert.deepEqual([answered.task.status, answered.task.title], ['attention', '/goal finish it'], what);
+    const { turns, missed } = readClaudeConversation(answered.task[Symbol.for('clef.transcript')], { all: true });
+    assert.deepEqual([turns.map((x) => x.text), missed], [['/goal finish it', '했습니다'], 0], what);
+  }
+});
+
+test('a command is not guessed to be a prompt, but a hand-off says that it may be missing', async (t) => {
+  const file = path.join(tempDir(t), 'c.jsonl');
+  const whole = (records) => { write(file, records); return readClaudeConversation(file, { all: true }); };
+  for (const [args, missed] of [['write the plan', 1], ['<b>x</b>', 1], ['', 0]]) {
+    const records = [user('시작'), reply('네'), ownCommand('plan', args), printed(), reply('했습니다')];
+    const read = whole(records);
+    assert.deepEqual([read.turns.map((x) => x.text), read.missed], [['시작', '네', '했습니다'], missed], args);
+    assert.equal((await claude(t, records)).task.lastUserPrompt, '시작');
+  }
+  // The first prompt of a file too large to be read as a whole is looked for on its own.
+  const filler = Array.from({ length: 70 }, () => ({ type: 'attachment', uuid: 'x', data: 'x'.repeat(1024 * 1024) }));
+  const large = whole([...localCommand('model', 'sonnet'), ...goalCommand('goal', 'finish it'), reply('네'), ...filler, user('다음'), reply('끝')]);
+  assert.deepEqual([large.turns.map((x) => x.text), large.gap, large.missed], [['/goal finish it', '다음', '끝'], true, 0]);
+});
+
+test('long and unusual command texts are read at once', async (t) => {
+  const gap = ' '.repeat(80_000);
+  const texts = [`<command-message>a</command-message><command-name>/a${gap}x`, `<command-message>a</command-message>${gap}<command-name>/a`,
+    `<command-name>/a${gap}</command-name>${gap}x`, `<command-message>a</command-message><command-name>/a</command-name><command-args>${gap}x`,
+    `<command-message>a</command-message><command-name>/a</command-name><command-args>${'</command-args>'.repeat(5000)}x`];
+  const file = path.join(tempDir(t), 'c.jsonl');
+  for (const text of texts) {
+    write(file, [user(text), reply('ok')]);
+    const start = performance.now();
+    readClaudeConversation(file, { all: true });
+    assert.ok(performance.now() - start < 1000, `${text.slice(0, 60).trim()}: ${Math.round(performance.now() - start)} ms`);
   }
 });
 
@@ -556,6 +624,22 @@ test('one failed CLI call neither flips the card nor repeats the notification', 
   s.advance(10_000);
   await s.hook('Stop');
   assert.equal(s.notes(), before);
+});
+
+test('only a command that gives the model work changes the card and notifies', async (t) => {
+  const s = await serve(t, { records: [user('시작'), reply('끝')] });
+  const add = async (...records) => {
+    fs.appendFileSync(s.transcript, records.map((r) => JSON.stringify(r) + '\n').join(''));
+    await s.hook('Stop');
+    return [(await s.task()).status, s.notes().split('\n').length - 1];
+  };
+  assert.deepEqual(await add(), ['attention', 0]);
+  assert.deepEqual(await add(...localCommand('model', 'sonnet')), ['attention', 0]);
+  assert.deepEqual(await add(...localCommand('compact', 'keep the plan')), ['attention', 0]);
+  assert.deepEqual(await add(...goalCommand('goal', 'finish it')), ['running', 0]);
+  assert.deepEqual(await add(...localCommand('model', 'opus')), ['running', 0]);
+  assert.deepEqual(await add(reply('했습니다')), ['attention', 1]);
+  assert.deepEqual(await add(...localCommand('effort', 'high')), ['attention', 1]);
 });
 
 test('an approval hook ends with the session, else lasts hours', async (t) => {
