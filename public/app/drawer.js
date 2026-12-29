@@ -34,12 +34,14 @@ export function renderPermissionOptions(value) {
 // Wider permissions are never continued silently: the note names them and the user picks.
 function renderPermissionNote() {
   const used = state.drawerUsed.permissionMode;
-  const show = ['auto', 'workspace_auto'].includes(used) &&
+  const missing = Boolean(missingFolderOf(state.selectedTaskId)); // then no permission makes it possible to send
+  const show = !missing && ['auto', 'workspace_auto'].includes(used) &&
     document.getElementById('drawer-permission-mode').value === 'default';
   const note = document.getElementById('drawer-permission-note');
-  note.textContent = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  const text = show ? t('perm_kept_note', { mode: t(PERMISSION_LABELS[used]).replace(/^[^:]*:\s*/, '') }) : '';
+  if (note.textContent !== text) note.textContent = text; // live updates would have it read out again
   note.classList.toggle('hidden', !show);
-  markMissingPermission(document.getElementById('drawer-permission-mode'), document.getElementById('drawer-permission-unknown'), needsPermission());
+  markMissingPermission(document.getElementById('drawer-permission-mode'), document.getElementById('drawer-permission-unknown'), !missing && needsPermission());
 }
 
 const needsPermission = () => Boolean(state.drawerUsed.unknown) && !document.getElementById('drawer-permission-mode').value;
@@ -214,6 +216,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   unsupportedEl.classList.toggle('hidden', canPrompt);
   renderSuggestion(task, canPrompt);
   renderPromptHint();
+  renderPermissionNote();
 
   document.querySelector('#drawer-prompt-form .prompt-options-row').classList.toggle('hidden', agy);
   document.getElementById('btn-drawer-attach-image').classList.toggle('hidden', agy);
@@ -603,9 +606,11 @@ function setSendBlock(block) {
 }
 
 function renderSendBlock() {
+  // Written only when it changes: the notices are read out, and live updates would repeat them.
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   const missing = missingFolderOf(state.selectedTaskId);
   document.getElementById('drawer-missing').classList.toggle('hidden', !missing);
-  document.getElementById('drawer-missing-path').textContent = missing;
+  setText(document.getElementById('drawer-missing-path'), missing);
   // The other reasons no longer matter once the folder is gone.
   const { code = null, checkedAt } = !missing && state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
   const sending = sendingPrompts.get(state.selectedTaskId);
@@ -619,8 +624,6 @@ function renderSendBlock() {
   const sendAnyway = document.getElementById('btn-unchecked-send');
   retry.disabled = sendAnyway.disabled = Boolean(sending);
   sendAnyway.classList.toggle('hidden', !unchecked);
-  // Written only when it changes: the notice is an alert, and live updates would have it read out again.
-  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   for (const [id, key] of [['drawer-locked-title', unchecked ? 'unchecked_title' : 'locked_title'],
     ['drawer-locked-desc', unchecked ? 'unchecked_desc' : 'locked_desc']]) {
     const el = document.getElementById(id);

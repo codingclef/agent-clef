@@ -719,6 +719,8 @@ const server = http.createServer(async (req, res) => {
       );
       const task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
+      // Asked whenever the details open. While idle the next collection may be half a minute away.
+      if (missingFolder(task.cwd) !== task.missingCwd) refreshState({ notifyTransitions: false }).catch(() => {});
       const git = await getTaskGitSummary(task.cwd);
       return sendJson(res, 200, git);
     }

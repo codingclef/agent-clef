@@ -46,7 +46,8 @@ test('a folder that cannot be looked at is not called missing', { skip: process.
   }
 });
 
-test('the server reports the missing folder and still refuses to send', { skip: process.platform === 'win32' }, async (t) => {
+/** A server of its own with one Claude session that worked in `work`. */
+async function serve(t, pollMs) {
   const dir = tempDir(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   const work = path.join(dir, 'work');
@@ -63,13 +64,17 @@ test('the server reports the missing folder and still refuses to send', { skip: 
   probe.close();
   await once(probe, 'close');
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off', AGENTCLEF_POLL_MS: '200' } });
+    env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off', AGENTCLEF_POLL_MS: String(pollMs) } });
   t.after(async () => {
     if (child.exitCode != null || child.signalCode) return;
     child.kill('SIGKILL');
     await once(child, 'exit');
   });
-  const url = `http://127.0.0.1:${port}`;
+  return { url: `http://127.0.0.1:${port}`, work, id };
+}
+
+test('the server reports the missing folder and still refuses to send', { skip: process.platform === 'win32' }, async (t) => {
+  const { url, work, id } = await serve(t, 200);
   const reported = async (expected) => {
     let task;
     for (let i = 0; i < 150; i++) {
@@ -87,6 +92,40 @@ test('the server reports the missing folder and still refuses to send', { skip: 
   assert.equal(res.status, 409);
   fs.mkdirSync(work);
   await reported(null);
+});
+
+test('opening the details finds the missing folder without waiting for the next collection', { skip: process.platform === 'win32' }, async (t) => {
+  const { url, work, id } = await serve(t, 600_000);
+  let task;
+  for (let i = 0; i < 150 && !task; i++) {
+    try { task = (await (await fetch(url + '/api/state')).json()).tasks.find((x) => x.rawId === id); } catch { /* starting */ }
+    if (!task) await sleep(100);
+  }
+  assert.equal(task.missingCwd, null);
+  const abort = new AbortController();
+  t.after(() => abort.abort());
+  const stream = await fetch(url + '/api/stream', { signal: abort.signal });
+  let latest; // what an open page was told last
+  (async () => {
+    let text = '';
+    for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
+      const parts = (text + chunk).split('\n\n');
+      text = parts.pop();
+      for (const part of parts) if (part.startsWith('data: ')) latest = JSON.parse(part.slice(6)).tasks.find((x) => x.rawId === id);
+    }
+  })().catch(() => {});
+  const told = async (expected) => {
+    for (let i = 0; i < 100 && latest?.missingCwd !== expected; i++) await sleep(100);
+    assert.equal(latest?.missingCwd, expected);
+  };
+  const open = async () => { await (await fetch(`${url}/api/tasks/${encodeURIComponent(task.id)}/git`)).text(); };
+  await told(null);
+  fs.rmdirSync(work);
+  await open();
+  await told('~/work');
+  fs.mkdirSync(work);
+  await open();
+  await told(null);
 });
 
 const MISSING = '~/.agentclef/worktrees/shop/fix <b>';
@@ -141,4 +180,77 @@ test('the new task takes the text and the agent along, but the user picks the fo
   await page.click('#btn-new-task');
   assert.equal(page.$('#new-task-prompt').value, '');
   assert.equal(page.$('#new-task-repo-select').value, '/work/shop', 'a plain new task is as before');
+});
+
+test('pressing the button again keeps what was changed in the open window', async (t) => {
+  const page = await openPage(t, { snapshot: snapshot([task()]) });
+  await page.click('[data-task-id="claude:a"]');
+  await page.type('#drawer-prompt-input', 'as typed');
+  await page.click('#btn-missing-new-task');
+  await page.type('#new-task-prompt', 'edited');
+  await page.click('#btn-missing-new-task');
+  assert.equal(page.$('#new-task-prompt').value, 'edited');
+  // There is no layout here, so the class that lies above the details stands for it.
+  assert.ok(page.$('#new-task-backdrop').classList.contains('conversation-backdrop'));
+
+  await page.click('#btn-cancel-new-task');
+  assert.equal(page.document.activeElement, page.$('#btn-missing-new-task'), 'the keyboard goes on where it was');
+});
+
+test('an image that is still uploading goes along, unless the user moved on', async (t) => {
+  const image = [{ name: 'a.png', type: 'image/png', content: 'AAAA' }];
+  let finish;
+  const page = await openPage(t, { snapshot: snapshot([task(), task({ id: 'claude:b', rawId: 'b' })]),
+    routes: { 'POST /api/uploads': () => new Promise((resolve) => { finish = resolve; }), 'POST /api/tasks/new': { run: null } } });
+  await page.click('[data-task-id="claude:a"]');
+  await page.attach('#drawer-image-file', image);
+  await page.click('#btn-missing-new-task');
+  await page.click('[data-task-id="claude:b"]');
+  finish({ name: 'a.png', path: '/uploads/a.png' });
+  await page.settle();
+  assert.equal(page.isVisible('#new-task-modal'), false, 'no window opens for a task that was left');
+
+  await page.attach('#drawer-image-file', image);
+  await page.type('#drawer-prompt-input', 'see the image');
+  await page.click('#btn-missing-new-task');
+  finish({ name: 'b.png', path: '/uploads/b.png' });
+  await page.settle();
+  assert.equal(page.isVisible('#new-task-modal'), true);
+  await page.choose('#new-task-repo-select', '/work/shop');
+  await page.click('#btn-submit-new-task');
+  assert.deepEqual(page.sent('POST', '/api/tasks/new').at(-1).body.images, ['/uploads/b.png']);
+});
+
+test('read-only carries over, wider permissions do not, and a plain new task is not affected', async (t) => {
+  const used = (permissionMode) => ({ lastSettings: { model: '', reasoningEffort: '', permissionMode } });
+  const page = await openPage(t, { snapshot: snapshot([task(used('readonly')), task({ id: 'claude:b', rawId: 'b', ...used('workspace_auto') })]) });
+  const agent = () => page.$$('[data-new-agent]').filter((b) => b.classList.contains('active')).map((b) => b.dataset.newAgent);
+  await page.click('[data-task-id="claude:a"]');
+  await page.click('#btn-missing-new-task');
+  assert.deepEqual([page.$('#new-task-permission').value, agent()], ['readonly', ['Claude']]);
+  await page.click('[data-new-agent="Codex"]');
+  assert.equal(page.$('#new-task-permission').value, 'readonly', 'another agent stays limited as well');
+  await page.click('#btn-close-new-task');
+  await page.click('#btn-new-task');
+  assert.deepEqual([page.$('#new-task-permission').value, agent()], ['default', ['Codex']]);
+  await page.click('#btn-close-new-task');
+  await page.click('[data-task-id="claude:b"]');
+  await page.click('#btn-missing-new-task');
+  assert.equal(page.$('#new-task-permission').value, 'default');
+});
+
+test('the permission question waits while the folder is missing, and nothing is written twice', async (t) => {
+  const unknown = { lastSettings: { unknown: true } };
+  const page = await openPage(t, { snapshot: snapshot([task(unknown)]) });
+  await page.click('[data-task-id="claude:a"]');
+  const asked = () => page.isVisible('#drawer-permission-unknown');
+  assert.equal(asked(), false);
+  const written = page.$('#drawer-missing-path').childNodes[0];
+  await page.push(snapshot([task(unknown)]));
+  assert.equal(page.$('#drawer-missing-path').childNodes[0], written, 'an update does not have the path read out again');
+  await page.push(snapshot([task({ ...unknown, missingCwd: null })]));
+  assert.equal(asked(), true);
+  assert.equal(page.$('#btn-send-prompt').disabled, true, 'sending still needs the choice');
+  await page.push(snapshot([task(unknown)]));
+  assert.equal(asked(), false);
 });
