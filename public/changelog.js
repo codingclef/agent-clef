@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.14.1',
+    date: '2026-12-29',
+    changes: [
+      {
+        type: 'improve',
+        ko: '카드에서 하위 세션과 하위 에이전트를 구분해 개수, 종류와 필요한 결정을 표시. 열 수 있는 세션에는 › 표시',
+        ja: 'カードで子セッションとサブエージェントを区別し、件数、種類、必要な判断を表示。開けるセッションには › を表示',
+        en: 'Cards tell subsessions and subagents apart in their counts, labels and needed decisions. A › marks the sessions you can open',
+      },
+      {
+        type: 'fix',
+        ko: '펼친 목록에서 하위 에이전트의 확인 버튼이 일반 글자처럼 보이던 문제 수정',
+        ja: '展開した一覧で、サブエージェントの確認ボタンが通常の文字のように見える問題を修正',
+        en: 'The acknowledge button of a subagent in the open list looks like a button again',
+      },
+    ],
+  },
+  {
     version: '0.14.0',
     date: '2026-12-29',
     changes: [

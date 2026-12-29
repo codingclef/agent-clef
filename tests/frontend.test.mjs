@@ -1064,6 +1064,31 @@ test('internal agents stay under their parent and do not expose resume controls'
   assert.equal(page.$$('.family-child').length, 2);
 });
 
+test('subsessions and subagents are counted and labelled apart, and only a subsession offers to open', async t => {
+  const agent = (id, extra) => ({ id, parentId: 'claude:root', title: id, updatedAt: T0, status: 'done', ...extra });
+  const asks = { status: 'attention', actionType: 'decision', actionHighlight: 'Which?' };
+  const root = workers => task('claude:root', { status: 'running', workers });
+  const child = extra => task('claude:child', { parentId: 'claude:root', title: 'child', status: 'running', ...extra });
+  const badges = () => page.$$('.badge-row .badge-decision').map(el => el.textContent);
+  const heading = () => page.text('.family-toggle').trim().split('\n')[0];
+  const page = await openPage(t, { snapshot: snap([root([agent('a', asks), agent('b')]), child(asks)]) });
+  assert.equal(heading(), '하위 세션 1 · 하위 에이전트 2');
+  assert.deepEqual(badges(), ['💬 하위 세션 결정 필요 1건', '💬 하위 에이전트 결정 필요 1건']);
+  await page.click('.family-toggle');
+  for (const row of page.$$('.family-child')) {
+    const session = row.dataset.childId === 'claude:child';
+    assert.equal(row.querySelector('.family-kind').textContent, session ? '세션' : '에이전트');
+    assert.equal(row.querySelector('.family-open').textContent, session ? '›' : '');
+  }
+  // A kind that is absent is left out instead of being counted as 0.
+  await page.push(snap([root([agent('a', asks)])]));
+  assert.equal(heading(), '하위 에이전트 1');
+  assert.deepEqual(badges(), ['💬 하위 에이전트 결정 필요 1건']);
+  await page.push(snap([root([]), child()]));
+  assert.equal(heading(), '하위 세션 1');
+  assert.deepEqual(badges(), []);
+});
+
 test('a decision moves its branch with it and internal results can be acknowledged', async t => {
   const parent = task('claude:root', { status: 'running' });
   const nested = task('claude:branch', { parentId: parent.id, workers: [

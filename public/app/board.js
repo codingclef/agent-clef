@@ -24,6 +24,12 @@ function familyOpen(task) {
   return state.search.trim() ? !foldedSearchResults.has(task.id) : expandedFamilies.has(task.id);
 }
 
+// A subsession is a session of its own that can be opened. A subagent works only inside its parent.
+const kindOf = child => (child.selectable ? 'session' : 'agent');
+const countKinds = children => ['session', 'agent']
+  .map(kind => ({ kind, n: children.filter(child => kindOf(child) === kind).length }))
+  .filter(({ n }) => n);
+
 function familyMarkup(task) {
   if (!task.children?.length) return '';
   const open = familyOpen(task);
@@ -35,10 +41,11 @@ function familyMarkup(task) {
     const detail = child.actionHighlight || child.summary || '';
     const prompt = child.lastUserPrompt;
     const steps = child.progress;
+    const kind = kindOf(child);
     const tag = child.selectable ? 'button' : 'div';
     const target = child.selectable ? `type="button" data-child-id="${escapeHtml(child.id)}"` : '';
     return `<${tag} ${target} class="family-child child-${escapeHtml(key)}" style="--level:${Math.min(child.depth - 1, 4)}">
-      <span class="family-copy"><strong>${escapeHtml(child.title)}</strong>
+      <span class="family-copy"><span class="family-kind is-${kind}">${t('child_kind_' + kind)}</span><strong>${escapeHtml(child.title)}</strong>
         ${detail ? `<span class="muted">${escapeHtml(detail)}</span>` : ''}
         ${prompt && prompt !== child.title && prompt !== detail ? `<span class="muted">${t('recent_prompt_prefix')} ${escapeHtml(prompt)}</span>` : ''}
       </span>
@@ -46,11 +53,12 @@ function familyMarkup(task) {
       <span class="family-state">● ${escapeHtml(label)}</span>
       ${!child.selectable && child.status === 'attention' && child.updatedAt
         ? `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(child.id)}">${t('btn_ack')}</button>` : ''}
+      <span class="family-open" aria-hidden="true">${child.selectable ? '›' : ''}</span>
     </${tag}>`;
   }).join('');
   return `<section class="family">
     <button type="button" class="family-toggle" aria-expanded="${open}">
-      ${t('child_count', { n: task.children.length })}
+      ${countKinds(task.children).map(({ kind, n }) => t('child_count_' + kind, { n })).join(' · ')}
       <span>${escapeHtml([...counts].map(([label, n]) => label + ' ' + n).join('　·　'))}</span>
     </button>
     ${open ? rows : ''}
@@ -331,7 +339,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
       <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
         <div class="card-top">
           <div class="badge-row">
-            ${decisions.length ? `<span class="badge badge-decision">${t('child_alert', { n: decisions.length })}</span>` : ''}
+            ${countKinds(decisions).map(({ kind, n }) => `<span class="badge badge-decision">${t('child_alert_' + kind, { n })}</span>`).join('')}
             <span class="badge badge-${task.status}">
               <span class="status-dot dot-${task.status}"></span>
               ${st.label}
