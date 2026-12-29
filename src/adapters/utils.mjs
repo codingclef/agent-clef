@@ -106,6 +106,15 @@ function remember(name, key, value) {
   return value;
 }
 
+/**
+ * `unknown` is set when the permission was not found in a transcript that could not be read, or not far
+ * enough back. That differs from one that names a permission the dashboard does not offer.
+ */
+export function finishSettings({ permissionMode, ...settings }, unreadable) {
+  const unknown = Boolean(unreadable) && permissionMode === undefined;
+  return { ...settings, permissionMode: permissionMode || '', ...(unknown && { unknown }) };
+}
+
 const dbCache = new Map(); // database path -> { key, value } of its last successful query
 // SQLite writes a commit to the file shortly before other processes can read it.
 const DB_SETTLE_MS = 2000;

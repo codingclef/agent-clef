@@ -164,6 +164,14 @@ export function handleModelChange(modelSelectId) {
   renderModelNote(modelSelectId, warning);
 }
 
+// Shows that a permission has to be chosen. A hidden notice would still be read out as the description of its field.
+export function markMissingPermission(select, notice, missing) {
+  select.classList.toggle('needs-choice', missing);
+  notice.classList.toggle('hidden', !missing);
+  if (missing) select.setAttribute('aria-describedby', notice.id);
+  else select.removeAttribute('aria-describedby');
+}
+
 export function populateAgentModelControls({
   agent,
   modelSelectId,
@@ -181,7 +189,7 @@ export function populateAgentModelControls({
   if (!compact) {
     const perm = document.getElementById(modelSelectId.replace('model', 'permission'));
     if (!preserveValue || agy) perm.value = 'default';
-    perm.options[0].textContent = t(agy ? 'agy_permission' : 'perm_default');
+    perm.querySelector('[value=default]').textContent = t(agy ? 'agy_permission' : 'perm_default');
     modelSelect.disabled = effortSelect.disabled = perm.disabled = agy;
   }
   if (modelSelectId === 'new-task-model') {
