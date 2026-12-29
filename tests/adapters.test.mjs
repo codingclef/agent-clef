@@ -24,6 +24,7 @@ import {
   isAllowedLocalRequest,
   isManagedWorktree,
   parseGitPorcelain,
+  pickFolder,
 } from '../src/system.mjs';
 import { applyGlobalRules, getSetupStatus, RULE_MARKER } from '../src/setup.mjs';
 import { buildLaunchAgentPlist } from '../scripts/autostart.mjs';
@@ -1019,6 +1020,29 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
   assert.match(titles.files, /^Fix it now/);
   assert.doesNotMatch(titles.only, /AGENTS|INSTRUCTIONS|rule/);
   assert.equal(tasks.find(item => item.rawId === 'rules').workers.length, 300);
+
+  // Sorting that much must not go through a temporary file, which a busy disk can hold up.
+  // This stands in for a disk that refuses: a query that sorts ends unless sorting stays in memory.
+  fs.writeFileSync(path.join(homeDir, 'sitecustomize.py'), `
+import sqlite3, sys
+class Cursor(sqlite3.Cursor):
+  def execute(self, sql, *args):
+    if 'ORDER BY' in sql:
+      open(${JSON.stringify(path.join(homeDir, 'sorted'))}, 'a').close()
+      if tuple(super().execute('PRAGMA temp_store').fetchone())[0] != 2: sys.exit('sorting may use a file')
+    return super().execute(sql, *args)
+class Connection(sqlite3.Connection):
+  def cursor(self, factory=Cursor): return super().cursor(factory)
+connect = sqlite3.connect
+sqlite3.connect = lambda *args, **options: connect(*args, factory=Connection, **options)
+`);
+  const { PYTHONPATH } = process.env;
+  t.after(() => { if (PYTHONPATH === undefined) delete process.env.PYTHONPATH; else process.env.PYTHONPATH = PYTHONPATH; });
+  process.env.PYTHONPATH = homeDir;
+  const limited = await fetchCodexTasks({ homeDir });
+  assert.equal(limited.state, 'ok', JSON.stringify(limited.reasonCode));
+  assert.equal(limited.tasks.length, tasks.length);
+  assert.ok(fs.existsSync(path.join(homeDir, 'sorted')), 'the stand-in was used');
 });
 
 // How each source records a prompt and a reply.
@@ -1180,4 +1204,32 @@ db.commit()`, path.join(homeDir, 'state_5.sqlite'), rollout]);
   writeJsonl(path.join(homeDir, 'projects', 'demo', 'a.jsonl'), [{ type: 'custom-title', customTitle: 'T' }]);
   const { tasks: [task] } = await fetchClaudeTasks({ homeDir });
   assert.deepEqual(readConversation({ ...task, liveRun: { prompt: 'just sent' } }).turns.map((x) => x.text), ['just sent']);
+});
+
+test('the folder picker returns the exact path, opens once at a time and tells cancel from failure', async () => {
+  const calls = [];
+  const pick = () => pickFolder({ platform: 'darwin', run: (cmd, args, done) => { calls.push({ cmd, args, done }); } });
+  const both = [pick(), pick()];
+  assert.equal(calls.length, 1, 'a second request shares the open dialog');
+  assert.equal(calls[0].cmd, 'osascript');
+  assert.deepEqual(calls[0].args, ['-e', 'activate', '-e', 'POSIX path of (choose folder)']);
+  calls[0].done(null, '/Users/me/내 프로젝트/my repo /\n', '');
+  assert.deepEqual(await Promise.all(both), Array(2).fill('/Users/me/내 프로젝트/my repo '));
+
+  const root = pick();
+  calls[1].done(null, '/\n', '');
+  assert.equal(await root, '/');
+  const cancelled = pick();
+  calls[2].done(new Error('exit 1'), '', 'execution error: 사용자가 취소함. (-128)\n');
+  assert.equal(await cancelled, null);
+  const failed = pick();
+  calls[3].done(new Error('no display'), '', '');
+  await assert.rejects(failed, /no display/);
+  // The path box holds one line, so this would turn into the path of another folder.
+  for (const name of ['a\nb', 'a\rb', 'a\n']) {
+    const broken = pick();
+    calls.at(-1).done(null, `/Users/me/${name}/\n`, '');
+    await assert.rejects(broken, /line break/, JSON.stringify(name));
+  }
+  await assert.rejects(pickFolder({ platform: 'linux', run: () => assert.fail('no dialog') }), /macOS/);
 });

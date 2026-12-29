@@ -102,7 +102,7 @@ else require('node:readline').createInterface({input:process.stdin}).on('line', 
     const probe = `
       import assert from 'node:assert/strict';
       import fs from 'node:fs';
-      import {startNewTask,startFollowUp,handOff,withWorktreeLock,requireAgy,shutdown} from './src/runner.mjs';
+      import {assertAgyTask,startNewTask,startFollowUp,handOff,withWorktreeLock,requireAgy,shutdown} from './src/runner.mjs';
       import {bindLocalTask,updateTaskMeta,loadStore} from './src/store.mjs';
       const cwd = process.cwd();
       const task = {id:'agy:abc',rawId:'abc',agent:'Gemini',source:'agy',cwd};
@@ -128,6 +128,15 @@ else require('node:readline').createInterface({input:process.stdin}).on('line', 
         updateTaskMeta(task.id,{agy:{handed:false}});
         assert.throws(()=>startFollowUp(task,'blocked',{agy}),{statusCode:409});
         await assert.rejects(withWorktreeLock(cwd,()=>{}));
+        // Looking at a folder or removing it does not need the right to enter it.
+        const locked = cwd+'/locked';
+        fs.mkdirSync(locked);
+        bindLocalTask('agy:locked',{agy:{cwd:locked,state:'done'}});
+        fs.chmodSync(locked,0);
+        try {
+          assert.equal(assertAgyTask({...task,id:'agy:locked',rawId:'locked',cwd:locked}).cwd,locked);
+          assert.equal(await withWorktreeLock(locked,()=>'removed'),'removed');
+        } finally { fs.chmodSync(locked,0o700); }
       } finally { await shutdown(); }
     `;
     await promisify(execFile)(process.execPath,['--input-type=module','-e',probe],{

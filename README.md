@@ -30,7 +30,7 @@ PORT=4200 npm start
 
 ## One-Command Install (macOS)
 
-Clone, register global agent rules, enable macOS login autostart, and open the dashboard in one command:
+Clone AgentClef, then choose whether to add the global agent rule and macOS login autostart:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
@@ -38,15 +38,51 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 *(Or clone manually: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
+To read the script before running it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh -o agentclef-install.sh
+less agentclef-install.sh
+bash agentclef-install.sh
+```
+
+### What the installer changes
+
+| Change | Where | Asks first |
+| --- | --- | --- |
+| App and its data | `~/.agentclef/app` (or `AGENTCLEF_DIR`) | No |
+| [Status tag rule](#1-global-agent-rules-inline-hidden-status-tag) | `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, for installed agents only | Yes |
+| Login autostart | `~/Library/LaunchAgents/com.agentclef.dashboard.plist`, log in `~/Library/Logs/agentclef.log` | Yes |
+
+- For the last two, the installer shows the files and the exact text, then asks about each. Only `y` or `yes` agrees. The installation finishes either way and tells you how to start the dashboard or add the rest later.
+- Without a terminal to ask on, both are skipped. For automation, answer in advance: `curl -fsSL … | AGENTCLEF_RULES=yes AGENTCLEF_AUTOSTART=no bash`.
+- Running it again updates the app. Items that are already set up are left as they are without asking, and a registered dashboard restarts.
+
+### Undoing the changes
+
+Run these in the app folder (`cd ~/.agentclef/app`):
+
+```bash
+npm run setup:remove         # Removes only the status tag rule
+npm run autostart:uninstall  # Removes only login autostart, and stops that server
+npm run teardown             # Both
+```
+
+- Only text that is exactly what AgentClef added (English, Korean or Japanese, including earlier versions) is removed. If you edited it, or it may be quoted in a code block, it stays, and the file and line are shown. If the file held nothing else, an empty file is left.
+- If you use `CODEX_HOME`, `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR` or `ANTIGRAVITY_HOME`, set the same values when removing.
+- The rule is shared by every copy of AgentClef on this Mac. Login autostart of another copy is left alone by `teardown`; `autostart:uninstall` removes it whichever folder it belongs to.
+- Your app folder and `data/` are never deleted. Delete them yourself when you no longer need your notes and schedules.
+
 ## Manual Setup (macOS)
 
 1. Clone this repository to your Mac.
 2. Run the optional setup and login autostart scripts:
    ```bash
+   npm run setup:preview      # Shows what setup would change, without changing it
    npm run setup              # Adds AgentClef status tag rule (supports --lang=en|ko|ja)
    npm run autostart:install  # Registers macOS launchd background autostart (optional)
    ```
-   *(To check or remove autostart: `npm run autostart:status`, `npm run autostart:uninstall`)*
+   *(To check autostart: `npm run autostart:status`. To undo either one, see [Undoing the changes](#undoing-the-changes))*
 3. If you skip `npm run setup` and run `npm start` directly, the dashboard automatically displays a **1-Click Setup** banner when any installed agent is missing the status tag rule.
 
 ### Optional Environment Variables
@@ -59,7 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 ### Running on another Mac
 
-Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer configures both on macOS. Terminal shortcuts, desktop notifications and login startup target macOS.
+Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer asks before each of them. Terminal shortcuts, the Finder folder picker, desktop notifications and login startup target macOS.
 
 New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. Claude sessions started here also let you answer questions and review plans in the dashboard. A read-only plan stays read-only unless you approve it and pick a write permission; that permission then applies to the run, and a later read-only prompt starts a new process. Sessions that resume per request can't relay questions or plans. Read-only Codex tasks start a new process for each prompt so that saved "always allow" rules are ignored; this needs a Codex version with `codex exec --ignore-rules`. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
 
@@ -109,7 +145,9 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
 - **Codex**: The approval settings in the transcript show whether a command needs your approval. Whether you already answered comes from Codex's internal log (`logs_*.sqlite`), a few seconds late. That log is undocumented, so if it cannot be read the card stays on waiting for approval. A script that can still ask shows as waiting, even while an earlier command in it runs. If one of its commands was approved and is still running, the card says the approval is unconfirmed, because another command may be waiting beside it. The same applies to a script left in the background by an earlier turn, unless Codex is waiting for it, and to a script that runs functions stored by an earlier one, whose content cannot be seen.
 - **Approval unconfirmed**: When a quiet tool could be either a long command or an approval prompt, the card stays in `Running` with this badge and sends no notification. Gemini gives no signal to confirm, so it always works this way.
 - **Read failed / Unreadable record**: These are shown separately from "not installed". A banner gives the cause and the last cards that were read stay visible. Sessions with a changed record format appear in `Your Turn`.
-- **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app.
+- **Status uncertain**: Some records still open but no longer hold what the status is judged by, for example after a CLI update. The status, position and notifications stay as they are, and a badge and a banner say that the status may be wrong. Not every format change can be noticed.
+- **Hand off to agent**: The details start a new session in the same folder that carries on the work. It gets the first instruction, your messages in between, the latest turns and the Git status, within about 40,000 characters, without tool output and with a note where messages were left out. You can preview the text, and nothing is sent if the conversation changed in the meantime. The conversation goes to the model provider set up in the receiving CLI. Both sessions are linked, and you are asked first when you prompt one, or open it in Terminal, while the other works. A session you open in a terminal yourself cannot be held back.
+- **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app. While the Codex app or a terminal keeps a conversation open, Codex refuses other senders even between turns, so nothing is sent and you are told why. Quit the app completely, or exit Codex in the terminal, to send. This check uses `lsof`; without it, prompts are sent unchecked. If it takes over 10 seconds, nothing is sent and you choose whether to try again or send anyway.
 - **Total tokens**: Input, cache and output for the whole session. Claude subagent usage is not included.
 
 ## Local scheduled tasks

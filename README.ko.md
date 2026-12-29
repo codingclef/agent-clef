@@ -30,7 +30,7 @@ PORT=4200 npm start
 
 ## 한 줄 자동 설치 (macOS)
 
-클론 + 글로벌 규칙 자동 등록 + macOS 로그인 시 자동 실행 + 브라우저 오픈을 명령어 1줄로 끝냅니다:
+AgentClef를 내려받은 뒤, 글로벌 에이전트 규칙과 macOS 로그인 자동 실행을 추가할지 각각 고릅니다:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh | bash
@@ -38,15 +38,51 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 *(수동 클론 후 실행: `git clone https://github.com/codingclef/agent-clef.git ~/.agentclef/app && bash ~/.agentclef/app/scripts/install.sh`)*
 
+스크립트를 먼저 읽어보고 설치하려면:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/install.sh -o agentclef-install.sh
+less agentclef-install.sh
+bash agentclef-install.sh
+```
+
+### 설치할 때 바뀌는 것
+
+| 바뀌는 것 | 위치 | 먼저 묻기 |
+| --- | --- | --- |
+| 앱과 데이터 | `~/.agentclef/app` (또는 `AGENTCLEF_DIR`) | 아니요 |
+| [상태 태그 규칙](#1-글로벌-에이전트-규칙-인라인-숨김-상태-태그) | 설치된 에이전트의 `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` | 예 |
+| 로그인 자동 실행 | `~/Library/LaunchAgents/com.agentclef.dashboard.plist`, 로그는 `~/Library/Logs/agentclef.log` | 예 |
+
+- 아래 두 가지는 바뀔 파일과 들어갈 내용을 그대로 보여준 뒤 각각 묻습니다. `y` 또는 `yes`만 동의로 봅니다. 거절해도 설치는 끝나며, 대시보드 시작 방법과 나중에 추가하는 명령을 안내합니다.
+- 물어볼 터미널이 없으면 둘 다 건너뜁니다. 자동화할 때는 미리 답할 수 있습니다: `curl -fsSL … | AGENTCLEF_RULES=yes AGENTCLEF_AUTOSTART=no bash`
+- 다시 실행하면 앱을 업데이트합니다. 이미 설정된 항목은 묻지 않고 그대로 두며, 자동 실행이 등록된 대시보드는 재시작합니다.
+
+### 되돌리기
+
+앱 폴더(`cd ~/.agentclef/app`)에서 실행합니다:
+
+```bash
+npm run setup:remove         # 상태 태그 규칙만 제거
+npm run autostart:uninstall  # 로그인 자동 실행만 해제하고 그 서버를 종료
+npm run teardown             # 둘 다
+```
+
+- AgentClef가 추가한 내용과 정확히 같은 부분만 지웁니다(영어·한국어·일본어, 이전 버전 포함). 직접 고쳤거나 코드 블록에 인용한 것으로 보이면 지우지 않고 파일과 줄 번호를 알려줍니다. 다른 내용이 없던 파일은 빈 파일로 남깁니다.
+- `CODEX_HOME`, `CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `ANTIGRAVITY_HOME`을 쓴다면 제거할 때도 같은 값을 지정하세요.
+- 규칙은 이 Mac의 모든 AgentClef 복제본이 함께 씁니다. `teardown`은 다른 복제본의 자동 실행을 건드리지 않고, `autostart:uninstall`은 어느 폴더의 등록이든 해제합니다.
+- 앱 폴더와 `data/`는 지우지 않습니다. 메모와 예약이 더 필요 없을 때 직접 삭제하세요.
+
 ## 수동 설치 (macOS)
 
 1. Mac 환경에 이 리포지토리를 `git clone`합니다.
 2. 필요에 따라 초기 설정과 로그인 시 자동 실행을 등록합니다:
    ```bash
+   npm run setup:preview -- --lang=ko  # 바뀔 내용만 보기 (파일은 그대로)
    npm run setup -- --lang=ko  # 설치된 에이전트 글로벌 규칙에 상태 태그 자동 등록 (기본값: en)
    npm run autostart:install   # macOS 로그인 시 백그라운드 자동 실행 등록 (선택)
    ```
-   *(상태 확인: `npm run autostart:status`, 해제: `npm run autostart:uninstall`)*
+   *(자동 실행 상태 확인: `npm run autostart:status`, 해제와 규칙 제거: [되돌리기](#되돌리기))*
 3. `npm run setup`을 잊고 바로 `npm start`를 실행해도, 대시보드 상단에 **1클릭 자동 등록** 배너가 자동으로 뜹니다.
 
 ### 선택 환경변수
@@ -59,7 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/codingclef/agent-clef/main/scripts/
 
 ### 다른 Mac에서 실행하기
 
-Node.js 18 이상과 Git, 사용할 CLI를 설치하고 해당 CLI에 로그인하세요. Codex 기록과 Antigravity 요약 조회에는 SQLite를 지원하는 Python 3가 필요합니다. 회사 기기에서 전역 규칙 변경이나 로그인 자동 실행을 원하지 않으면 저장소를 복제한 뒤 `node src/server.mjs`로 실행하세요. 기존 원클릭 설치는 전역 규칙을 등록하고 macOS 로그인 자동 실행을 설정합니다. 터미널 열기, 알림과 로그인 자동 실행은 macOS용입니다.
+Node.js 18 이상과 Git, 사용할 CLI를 설치하고 해당 CLI에 로그인하세요. Codex 기록과 Antigravity 요약 조회에는 SQLite를 지원하는 Python 3가 필요합니다. 회사 기기에서 전역 규칙 변경이나 로그인 자동 실행을 원하지 않으면 저장소를 복제한 뒤 `node src/server.mjs`로 실행하세요. 한 줄 설치는 두 가지를 각각 물어본 뒤 설정합니다. 터미널 열기, Finder 폴더 선택, 알림과 로그인 자동 실행은 macOS용입니다.
 
 AgentClef에서 직접 시작한 Claude·Codex 작업은 프로세스를 재사용합니다. 외부 세션과 출처가 없는 세션은 기존처럼 요청마다 재개합니다. 로컬 CLI와 표준 입출력으로 통신하며 프롬프트와 CLI가 읽은 자료는 기존 모델 제공자에게 전달될 수 있습니다. 추가 중계 서버는 없습니다. 명령을 검토한 후 이번 요청만 승인하거나 거절하세요. 여기서 시작한 Claude 세션은 질문 답변과 계획 확인도 대시보드에서 할 수 있습니다. 읽기 전용 계획은 승인하면서 쓰기 권한을 선택할 때만 권한이 바뀌며, 이후 읽기 전용 지시는 새 프로세스에서 실행합니다. 요청마다 재개하는 세션은 질문과 계획을 전달할 수 없습니다. Codex 읽기 전용 작업은 저장된 '항상 허용' 규칙을 무시하도록 요청마다 새 프로세스로 실행하며, `codex exec --ignore-rules`를 지원하는 버전이 필요합니다. 연결이 끊기면 다음 입력에서 같은 세션을 재개합니다. 결과가 불명확할 때는 변경 사항을 확인한 뒤 다시 지시하세요.
 
@@ -109,7 +145,9 @@ CLI 경로나 환경변수를 바꿨다면 서버를 재시작하세요. 로그�
 - **Codex**: 기록에 남은 승인 설정으로 사용자 승인이 필요한 명령인지 구분합니다. 이미 승인했는지는 Codex 내부 로그(`logs_*.sqlite`)에서 확인하며 몇 초 늦을 수 있습니다. 공식 형식이 아니어서 읽지 못하면 승인 대기로 표시합니다. 승인을 요청할 수 있는 스크립트는 앞선 명령이 실행 중이어도 승인 대기로 표시합니다. 그중 승인한 명령이 아직 실행 중이면 다른 명령이 승인을 기다리는지 가릴 수 없어 「승인 여부 미확인」으로 표시합니다. 이전 턴에서 백그라운드로 넘어간 스크립트도 Codex가 기다리는 중이 아니면 이렇게 표시합니다. 앞서 저장해 둔 함수를 불러와 실행하는 스크립트도 내용을 알 수 없어 마찬가지입니다.
 - **승인 여부 미확인**: 도구가 조용한 이유가 긴 명령인지 승인 대기인지 알 수 없으면 `진행 중`에 두고 이 배지를 붙입니다. 알림은 보내지 않습니다. Gemini는 확인할 신호가 없어 항상 이 방식입니다.
 - **읽기 실패 / 기록 해석 불가**: 미설치와 구분해 원인을 배너에 표시하고, 마지막으로 읽은 카드를 유지합니다. 기록 형식이 바뀐 세션은 `내 차례`에 표시합니다.
-- **후속 지시**: 다른 터미널이나 앱에서 실행 중인 세션이면 보내기 전에 한 번 확인합니다.
+- **상태 불확실**: CLI 업데이트 등으로 기록은 읽히지만 상태 판단에 쓰는 내용을 찾을 수 없는 경우입니다. 상태·위치·알림은 그대로 두고, 실제와 다를 수 있다고 배지와 배너로 알립니다. 모든 형식 변경을 알아챌 수 있는 것은 아닙니다.
+- **다른 에이전트에게 넘기기**: 상세 창에서 같은 폴더에 새 세션을 시작해 작업을 이어갑니다. 처음 지시, 중간의 사용자 메시지, 최근 대화와 Git 상태를 약 4만 자 안에서 보내며, 도구 출력은 빼고 넘친 메시지는 생략했다고 표시합니다. 보낼 내용은 미리 볼 수 있고, 그 사이 대화가 바뀌면 보내지 않습니다. 대화는 넘겨받는 CLI에 설정된 모델 제공자에게 전송됩니다. 두 세션은 서로 연결되며, 한쪽이 작업 중일 때 다른 쪽에 지시하거나 터미널로 열면 먼저 묻습니다. 터미널에서 직접 연 세션은 막을 수 없습니다.
+- **후속 지시**: 다른 터미널이나 앱에서 실행 중인 세션이면 보내기 전에 한 번 확인합니다. Codex 앱이나 터미널이 대화를 열어 두고 있으면 작업이 끝났어도 Codex가 전송을 거부하므로, 보내지 않고 이유를 안내합니다. 앱을 완전히 종료하거나 터미널의 Codex를 종료하면 보낼 수 있습니다. 확인에는 `lsof`를 사용하며, 없으면 확인 없이 보냅니다. 10초 안에 끝나지 않으면 보내지 않고, 다시 시도할지 그래도 전송할지 묻습니다.
 - **누적 토큰**: 세션 전체의 입력·캐시·출력 합계입니다. Claude 하위 에이전트 사용량은 포함하지 않습니다.
 
 ## 로컬 예약 봇

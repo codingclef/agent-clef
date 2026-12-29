@@ -328,7 +328,7 @@ const log = (type, content) => {
   const dir = process.env.HOME + '/.claude/projects/p';
   fs.mkdirSync(dir, { recursive: true });
   fs.appendFileSync(dir + '/s1.jsonl', JSON.stringify({ type, uuid: String(Math.random()), timestamp: new Date().toISOString(),
-    cwd: process.cwd(), message: { role: type, content } }) + '\\n');
+    cwd: process.cwd(), message: { role: type, content, ...(type === 'assistant' && JSON.parse(process.env.FAKE_MESSAGE || '{}')) } }) + '\\n');
 };
 (await import('node:readline')).createInterface({ input: process.stdin }).on('line', l => {
   const m = JSON.parse(l);
@@ -361,7 +361,7 @@ async function startApp(t, env = {}, files = {}) {
   let child;
   const serve = () => {
     child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-      env: { HOME: dir, PORT: String(port), PATH: path.join(dir, 'bin') + ':/usr/bin:/bin', ...env } });
+      env: { HOME: dir, PORT: String(port), PATH: path.join(dir, 'bin') + ':/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off', ...env } });
   };
   const quit = async () => {
     if (child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
@@ -450,6 +450,31 @@ test('a waiting plan outranks hooks, and a kept plan stays in view after a resta
   assert.deepEqual(shown(task), expected);
   // Nothing else is using the session, so the next prompt needs no confirmation.
   assert.equal(await post('/api/tasks/claude%3As1/prompt', { prompt: 'again', permissionMode: 'readonly' }), 202);
+});
+
+// The transcript alone would say that the session is settled, or that it still runs.
+for (const [stop, alone] of [['end_turn', 'done'], ['tool_use', 'running']]) test(`a request and the end of a run from here are certain, although the transcript looks changed (${alone})`, async t => {
+  const odd = { id: 'm', stop_reason: stop, content: [{ type: 'brand_new' }] };
+  const { url, post, until, create, restart } = await startApp(t, { FAKE_TRANSCRIPT: '1', FAKE_MESSAGE: JSON.stringify(odd) });
+  await create();
+  const listed = x => x?.id === 'claude:s1';
+  let task = await until(x => listed(x) && x.liveRun?.approval && 'statusBasis' in x);
+  assert.deepEqual([task.status, task.actionType, task.statusBasis], ['attention', 'decision', null]);
+  assert.equal(await post('/api/tasks/claude%3As1/approval', { token: task.liveRun.approval.token, answer: { step: 'approve', permissionMode: 'default' } }), 200);
+  task = await until(x => x?.liveRun?.status === 'done' && 'statusBasis' in x);
+  assert.deepEqual([task.status, task.actionType, task.statusBasis], ['attention', 'review', null]);
+  const patch = body => fetch(`${url}/api/tasks/claude%3As1`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const shown = async () => { const x = await until(x => x?.id === 'claude:s1'); return [x.status, x.statusBasis]; };
+  await patch({ acknowledgedAt: task.updatedAt });
+  assert.deepEqual(await shown(), ['done', null], 'confirmed');
+  await patch({ acknowledgedAt: null });
+  assert.deepEqual(await shown(), ['attention', null], 'taken back');
+  // The run is forgotten, so only the transcript is left to judge by.
+  await restart();
+  assert.deepEqual(await shown(), [alone, 'suspect']);
+  if (alone === 'running') return;
+  await patch({ acknowledgedAt: task.updatedAt });
+  assert.deepEqual(await shown(), ['done', null], 'confirmed');
 });
 
 // Once "arm" exists, the first refresh is held until the new task has its real ID, and every

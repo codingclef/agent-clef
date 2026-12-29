@@ -4,12 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import {
+  ANTIGRAVITY_HOME,
   getGitInfo,
   normalizeTimestampMs,
   readHeadLines,
   cachedByFile,
+  cachedByDb,
   DAY_MS,
   describeQueryError,
+  isFormatSuspect,
   readTailRecords,
   readFullTurns,
   truncate,
@@ -20,9 +23,6 @@ import {
   formatLogTime,
 } from './utils.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
-
-const ANTIGRAVITY_HOME =
-  process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
 
 const HOME_DIR = os.homedir();
 const ESCAPED_HOME = HOME_DIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -144,7 +144,7 @@ const lastSummaries = new Map(); // home folder -> titles and parents of its con
 function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
   const dbPath = path.join(homeDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return Promise.resolve({ map: {} });
-  return new Promise((resolve) => {
+  return cachedByDb(dbPath, [], () => new Promise((resolve) => {
     execFile(
       'python3',
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
@@ -161,7 +161,7 @@ function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
         }
       }
     );
-  });
+  }));
 }
 
 function workspaceFromUris(rawUris) {
@@ -183,6 +183,40 @@ function workspaceFromUris(rawUris) {
 const isKnownStep = (obj) => ['USER_EXPLICIT', 'MODEL', 'SYSTEM'].includes(obj.source) ||
   ['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC'].includes(obj.type);
 
+const PLANNER_FIELDS = new Set(['cache_read_tokens', 'content', 'text', 'message', 'parts', 'created_at', 'timestamp', 'ts',
+  'error', 'error_code', 'input_tokens', 'model', 'output_tokens', 'source', 'role', 'status', 'step_index', 'thinking', 'tool_calls',
+  'truncated_fields', 'type', 'media']);
+
+/**
+ * Steps can keep a shape we know while the part that decides the state was renamed. Look only for
+ * what cannot happen as long as the current turn is understood.
+ */
+function looksChanged(records) {
+  let rounds = 0; // times the model went on although none of its calls had a result
+  let odd = false; // the last step of the model was taken for something it is not
+  for (const obj of records) {
+    if (isUserEntry(obj)) {
+      const request = requestText(extractTextFromEntry(obj));
+      if (instruction(request) || resumesTurn(request)) {
+        rounds = 0;
+        odd = false;
+      }
+    } else if (obj.type === 'GENERIC' || obj.error || obj.status === 'ERROR' || /error/i.test(obj.type)) {
+      rounds = 0; // a result, or the error that came instead of one
+      odd = false;
+    } else if (obj.type === 'PLANNER_RESPONSE') {
+      const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+      if (hasTools) rounds++;
+      // The model may answer nothing at all. An answer under an unknown name is something else.
+      odd = obj.status === 'DONE' && !hasTools && !extractTextFromEntry(obj).trim() &&
+        Object.keys(obj).some((key) => !PLANNER_FIELDS.has(key));
+    } else if (obj.source === 'MODEL' && obj.type) {
+      odd = true; // would be read as an answer
+    }
+  }
+  return odd || rounds >= 2;
+}
+
 function antigravityMessages(obj) {
   const raw = extractTextFromEntry(obj);
   if (isUserEntry(obj)) {
@@ -193,8 +227,32 @@ function antigravityMessages(obj) {
   return isReply && raw.trim() ? [{ role: 'assistant', text: raw }] : [];
 }
 
-export function readAntigravityConversation(filePath) {
-  return readFullTurns(filePath, { messages: antigravityMessages, isKnown: isKnownStep });
+const isAttachment = (part) => Boolean(part && (part.inlineData || part.inline_data || part.fileData || part.file_data || part.media ||
+  /image|file|audio|video/i.test(part.type || '')));
+
+/** Was something said here whose text cannot be found, or not in full? */
+function isMissed(obj) {
+  const isUser = isUserEntry(obj);
+  if (!isUser && obj.type !== 'PLANNER_RESPONSE') return false;
+  if ([].concat(obj.truncated_fields || []).some((field) => ['content', 'text', 'message', 'parts'].includes(field))) return true;
+  if (extractTextFromEntry(obj)) return false;
+  // The model may say nothing, with or without a call. Text under an unknown name is something else.
+  if (!isUser) {
+    return obj.status === 'DONE' && !obj.tool_calls?.length && !obj.error &&
+      Object.keys(obj).some((key) => !PLANNER_FIELDS.has(key));
+  }
+  if ([obj.content, obj.text, obj.message].some((value) => typeof value === 'string') || obj.media) return false;
+  const parts = [obj.parts, obj.content].filter(Array.isArray).flat();
+  return !parts.length || parts.some((part) => typeof part !== 'string' && typeof part?.text !== 'string' && !isAttachment(part));
+}
+
+export function readAntigravityConversation(filePath, { all } = {}) {
+  const read = (file) => readFullTurns(file, { all, messages: antigravityMessages, isKnown: isKnownStep,
+    missed: (records) => records.filter(isMissed).length });
+  if (!all) return read(filePath);
+  // The CLI cuts long messages in transcript.jsonl and keeps them whole in a file next to it.
+  const whole = read(path.join(path.dirname(filePath), 'transcript_full.jsonl'));
+  return whole.turns.length ? whole : read(filePath);
 }
 
 export function extractAntigravityUsage(obj) {
@@ -320,7 +378,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       const prompt = [...records].reverse().find(isPrompt);
       const recent = records.slice(-120);
       if (prompt && !recent.includes(prompt)) recent.unshift(prompt);
-      return { head: readHead(file), failed, records: recent, unreadable: capped || (complete && lines >= 10 && found === 0) };
+      const unreadable = capped || (complete && lines >= 10 && found === 0);
+      return { head: readHead(file), failed, records: recent, unreadable, suspect: !unreadable && isFormatSuspect(looksChanged, records) };
     });
 
     // A file that cannot be read still gets its card; an empty one, or one just deleted, does not.
@@ -553,6 +612,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       }
       continue;
     }
+    const isSuspect = tail.suspect && !tail.failed && ageMs < DAY_MS;
     const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
@@ -583,7 +643,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       recentTurns: recentTurns.slice(-6),
       status,
       readFailed: Boolean(isUnreadable && tail.failed),
-      statusBasis: status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
+      statusBasis: isSuspect ? 'suspect' : status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
       repo: gitInfo.repo,
       branch: gitInfo.branch,
       cwd,

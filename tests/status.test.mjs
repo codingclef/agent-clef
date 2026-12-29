@@ -299,7 +299,7 @@ export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringif
   fs.writeFileSync(path.join(bin, 'clock.js'), `const fs = require('fs'), now = Date.now;
     Date.now = () => { try { return now() + Number(fs.readFileSync(${JSON.stringify(clock)}, 'utf8')); } catch { return now(); } };`);
   const child = spawn(process.execPath, ['--require', path.join(bin, 'clock.js'), 'src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { HOME: dir, PORT: String(port), PATH: [bin, '/usr/bin', '/bin'].join(':'), AGENTCLEF_POLL_MS: '600000' } });
+    env: { HOME: dir, PORT: String(port), PATH: [bin, '/usr/bin', '/bin'].join(':'), AGENTCLEF_POLL_MS: '600000', AGENTCLEF_NOTIFY: 'off' } });
   servers.set(dir, child);
   const url = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {

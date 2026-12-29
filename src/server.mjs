@@ -14,26 +14,32 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation } from './adapters/index.mjs';
-import { DAY_MS } from './adapters/utils.mjs';
+import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
+import { DAY_MS, truncate } from './adapters/utils.mjs';
+import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
 import {
   getPendingNewTasks,
+  resolveFolder,
   getRunState,
   startFollowUp,
   startNewTask,
   stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
 } from './runner.mjs';
 import {
+  closePicker,
   getSystemMetrics,
   getTaskGitFileDiff,
   getTaskGitSummary,
   isAllowedLocalRequest,
   isManagedWorktree,
+  pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
+import { PollPace } from './poll-pace.mjs';
 import { modelCatalog } from './models.mjs';
+import { agentName, attachHandoffs, buildHandoff, conversationDigest, HANDOFF_PROMPT_CHARS, isBusy } from './handoff.mjs';
 import { applyGlobalRules, getSetupStatus } from './setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -41,6 +47,8 @@ const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const UPLOADS_DIR = path.resolve(__dirname, '../data/uploads');
 const PORT = Number(process.env.PORT || 4173);
 const POLL_INTERVAL_MS = Number(process.env.AGENTCLEF_POLL_MS || 4000);
+// An interval the user chose is kept as it is. Otherwise nothing is collected for up to this long while idle.
+const IDLE_POLL_MS = process.env.AGENTCLEF_POLL_MS ? POLL_INTERVAL_MS : 30 * 1000;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -65,6 +73,9 @@ let latestSnapshot = {
 
 const prevStatuses = new Map();
 const sseClients = new Set();
+const sockets = new Set();
+const openResponses = new Set();
+let closing = false;
 const hookSignals = new Map(); // taskId -> { status, actionType, actionHighlight, receivedAt }
 
 function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }) {
@@ -180,8 +191,13 @@ const scheduler = new Scheduler({
 });
 // If the metadata store is damaged, even apparently external sessions may be scheduled.
 const publicSnapshot = snap => ({
-  ...snap, schedules:true, tasks:snap.tasks.map(task => publicTask(task, snap.settings?.readOnly)),
+  ...snap, schedules:true, tasks:snap.tasks.map(task => shortPrompt(publicTask(task, snap.settings?.readOnly))),
 });
+// Every update repeats the prompt of a run, and one that hands over a conversation is long.
+function shortPrompt(task) {
+  if (!(task.liveRun?.prompt?.length > 2000)) return task;
+  return { ...task, liveRun: { ...task.liveRun, prompt: truncate(task.liveRun.prompt, 2000) } };
+}
 let refreshNumber = 0;
 let lastApplied = 0;
 function dashboardStore() {
@@ -208,11 +224,11 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const store = dashboardStore();
   const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
   const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
-    const task = applyTaskMeta(collected, store);
-    observeTranscript(task);
-    const liveRun = getRunState(task.id);
+    const liveRun = getRunState(collected.id);
     // A finished schedule gives up its run details; how it ended still decides what the card says.
-    const run = liveRun || scheduler.ended(task.id);
+    const run = liveRun || scheduler.ended(collected.id);
+    const task = applyTaskMeta(run ? settleSuspect(collected, run) : collected, store);
+    observeTranscript(task);
     const hook = hookSignals.get(task.id);
     let next = task;
     const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
@@ -248,7 +264,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
     if (run.approval) {
-      next = { ...next, status: 'attention', actionType: 'decision',
+      next = { ...next, status: 'attention', statusBasis: null, actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + run.approval.detail.slice(0, 120) };
     } else if (run.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };
@@ -284,6 +300,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   });
   const tasks = [...pendingNew, ...mergedCollected];
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
+  attachHandoffs(tasks, store);
   // After the schedules: they add cards and live runs that decide what counts as a result.
   markResults(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
@@ -336,6 +353,74 @@ async function refreshState({ notifyTransitions = false } = {}) {
 
   broadcastSse(latestSnapshot);
   return latestSnapshot;
+}
+
+// Starts a new session and keeps its card up to date.
+async function launchNewTask(options, { agy, handoffFrom }) {
+  const run = await startNewTask(options, {
+    agy,
+    handoffFrom,
+    onSessionBound: (realTaskId, record) => {
+      const patch = {};
+      if (record.customTitle) patch.customTitle = record.customTitle;
+      if (record.epicId) patch.epicId = record.epicId;
+      if (record.handoffFrom) patch.handoffFrom = record.handoffFrom;
+      if (record.agy) {
+        patch.agy = {cwd:record.cwd, repo:record.repo, branch:record.branch,
+          createdAt:record.startedAt, time:record.startedAt, state:'running', handed:false};
+      }
+      bindLocalTask(realTaskId, patch);
+      prevStatuses.set(realTaskId, 'running');
+      refreshState({ notifyTransitions: false }).catch(() => {});
+    },
+    onUpdate: run => {
+      const current = latestSnapshot.tasks.find(t => t.id === run.taskId);
+      if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
+        current.liveRun = run;
+        broadcastSse(latestSnapshot);
+      } else refreshState({ notifyTransitions: true }).catch(() => {});
+    },
+    onComplete: () => {
+      refreshState({ notifyTransitions: true }).catch(() => {});
+    },
+  });
+
+  await refreshState({ notifyTransitions: false });
+  return run;
+}
+
+/** Shows (no `body`) or sends what another agent is told about a task: { status, data }. */
+async function handOver(id, { body, lang }) {
+  const refuse = (status, error, code) => ({ status, data: { error, code } });
+  if (latestSnapshot.settings?.readOnly) return refuse(503, 'store.json 읽기 실패 · 읽기 전용 관제');
+  // Asked first: it may wait for the CLI, and nothing may change after the checks below.
+  const agy = body?.agent === 'Antigravity' ? await requireAgy() : undefined;
+  await claudeAgents({ fresh: true });
+  const { tasks } = await refreshState();
+  const task = tasks.find((t) => t.id === id);
+  if (!task) return refuse(404, 'Task not found');
+  // A temporary ID leads nowhere once the session has its own.
+  if (id.startsWith('new:')) return refuse(409, '아직 시작 중인 세션입니다. 잠시 뒤 다시 시도해 주세요.');
+  if (isBusy(task)) return refuse(409, '실행 중에는 넘길 수 없습니다. 작업이 끝나거나 중단한 뒤 넘겨 주세요.', 'handoff_running');
+  if (task.handoff?.busy) return refuse(409, '연결된 세션이 같은 폴더에서 작업 중입니다. 끝난 뒤 넘겨 주세요.', 'handoff_running');
+  if (!task.cwd || !fs.existsSync(task.cwd)) return refuse(409, '유효한 작업 폴더 경로가 없습니다.');
+  if (scheduler.protectedTask(task) || scheduler.protectedTask({ id: '', cwd: fs.realpathSync(task.cwd) })) {
+    return refuse(409, '예약 실행 중');
+  }
+  const git = body ? null : await getTaskGitSummary(task.cwd);
+  const { turns, failed, gap, missed } = readConversation(task, { all: true });
+  if (failed) return refuse(500, '대화 기록을 읽지 못했습니다.', 'unreadable');
+  if (!turns.length) return refuse(409, '넘길 대화가 없습니다.');
+  if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap, missed, received: Boolean(task.handoff?.from) }) };
+
+  // The user approved the text on the screen, so an outdated one is not replaced silently.
+  if (body.digest !== conversationDigest(turns, { gap, missed })) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
+  if (String(body.prompt || '').length > HANDOFF_PROMPT_CHARS) return refuse(413, '보낼 내용이 너무 깁니다. 추가 지시를 줄여 주세요.');
+  const run = await launchNewTask({
+    agent: body.agent, prompt: body.prompt, permissionMode: body.permissionMode, model: body.model,
+    reasoningEffort: body.reasoningEffort, cwd: task.cwd, exactCwd: true, title: task.title, epicId: task.epicId,
+  }, { agy, handoffFrom: { id: task.id, agent: agentName(task), to: agy ? 'Antigravity CLI' : body.agent, at: Date.now() } });
+  return { status: 202, data: { run } };
 }
 
 function broadcastSse(payload) {
@@ -505,6 +590,9 @@ function parseRequestUrl(raw) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (closing) return; // it follows a request still being answered, whose connection then closes
+  openResponses.add(res);
+  res.once('close', () => openResponses.delete(res));
   if (
     !isAllowedLocalRequest({
       method: req.method,
@@ -565,6 +653,9 @@ const server = http.createServer(async (req, res) => {
       res.write(`data: ${JSON.stringify(publicSnapshot(latestSnapshot))}\n\n`);
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
+      // A page that reconnects does not ask for the state first.
+      // One collection under way is enough: its result goes to every page.
+      if (!polling && Date.now() - latestSnapshot.updatedAt >= 4000) poll().catch(() => {});
       return;
     }
 
@@ -640,6 +731,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await modelCatalog.get(url.searchParams.get('agent'), { refresh: req.method === 'POST' }));
     }
 
+    if (req.method === 'POST' && pathname === '/api/pick-folder') {
+      return sendJson(res, 200, { path: await pickFolder() });
+    }
+
     if (req.method === 'POST' && pathname === '/api/uploads') {
       const body = await readJsonBody(req, 25 * 1024 * 1024);
       const saved = saveUploadedImage(body);
@@ -649,36 +744,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/tasks/new') {
       const body = await readJsonBody(req);
       const agy = body.agent === 'Antigravity' ? await requireAgy() : undefined; // may wait, so before the check
-      if (typeof body.cwd==='string' && fs.existsSync(body.cwd) &&
-          scheduler.protectedTask({id:'',cwd:fs.realpathSync(body.cwd)})) return sendJson(res,409,{error:'예약 실행 중'});
-      const run = await startNewTask(body, {
-        agy,
-        onSessionBound: (realTaskId, record) => {
-          const patch = {};
-          if (record.customTitle) patch.customTitle = record.customTitle;
-          if (record.epicId) patch.epicId = record.epicId;
-          if (record.agy) {
-            patch.agy = {cwd:record.cwd, repo:record.repo, branch:record.branch,
-              createdAt:record.startedAt, time:record.startedAt, state:'running', handed:false};
-          }
-          bindLocalTask(realTaskId, patch);
-          prevStatuses.set(realTaskId, 'running');
-          refreshState({ notifyTransitions: false }).catch(() => {});
-        },
-        onUpdate: run => {
-          const current = latestSnapshot.tasks.find(t => t.id === run.taskId);
-          if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
-            current.liveRun = run;
-            broadcastSse(latestSnapshot);
-          } else refreshState({ notifyTransitions: true }).catch(() => {});
-        },
-        onComplete: () => {
-          refreshState({ notifyTransitions: true }).catch(() => {});
-        },
-      });
-
-      await refreshState({ notifyTransitions: false });
+      const folder = resolveFolder(body.cwd, { exact: body.exactCwd === true }); // the one the task would run in
+      if (folder && scheduler.protectedTask({id:'',cwd:folder})) return sendJson(res,409,{error:'예약 실행 중'});
+      const run = await launchNewTask(body, { agy });
       return sendJson(res, 202, { run });
+    }
+
+    if (pathname.startsWith('/api/tasks/') && pathname.endsWith('/handoff') && ['GET', 'POST'].includes(req.method)) {
+      const id = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/handoff'.length));
+      const body = req.method === 'POST' ? await readJsonBody(req) : null;
+      const answer = await handOver(id, { body, lang: url.searchParams.get('lang') });
+      return sendJson(res, answer.status, answer.data);
     }
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/prompt')) {
@@ -689,15 +765,30 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
 
+      if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
+        // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
+        const holders = await codexThreadHolders(task.rawId);
+        // A conversation loaded in this dashboard's own process can be held by nobody else.
+        if (!holders && !hasResident(task.id)) {
+          return sendJson(res, 409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
+        }
+        if (holders?.length > 0 && !ownsProcesses(task.id, holders)) {
+          return sendJson(res, 409, { code: 'codex_locked', error: '다른 곳의 Codex가 이 대화를 열어 두고 있어 보낼 수 없습니다.' });
+        }
+      }
+
       // Asked first: it may wait for the CLI, and nothing may change after the checks below.
       const agy = task.source === 'agy' ? await requireAgy() : null;
-      if (!body.force && getRunState(task.id)?.status !== 'running') {
+      if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
         // Decide on the state right now, not on a snapshot that may be several seconds old.
-        if (task.agent === 'Claude') await claudeAgents({ fresh: true });
+        if (task.agent === 'Claude' || task.handoff) await claudeAgents({ fresh: true });
         const snapshot = await refreshState({ notifyTransitions: false });
         task = snapshot.tasks.find((t) => t.id === taskId) || task;
-        if (task.externalActive) {
+        if (!body.force && task.externalActive) {
           return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
+        }
+        if (!body.skipHandoffCheck && task.handoff?.busy) {
+          return sendJson(res, 409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
         }
       }
 
@@ -754,9 +845,17 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, -'/open'.length)
       );
-      const task = latestSnapshot.tasks.find((t) => t.id === taskId);
+      let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+      if (body.target === 'resume' && task.handoff && !body.skipHandoffCheck) {
+        await claudeAgents({ fresh: true });
+        const { tasks } = await refreshState();
+        task = tasks.find((t) => t.id === taskId) || task;
+        if (task.handoff?.busy) {
+          return sendJson(res, 409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
+        }
+      }
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       if (body.target === 'reclaim') {
         if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
@@ -829,11 +928,39 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('connection', (socket) => {
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
+});
+
 await refreshState({ notifyTransitions: false });
 
-const pollTimer = setInterval(() => {
-  refreshState({ notifyTransitions: true }).catch(() => {});
-}, POLL_INTERVAL_MS);
+const pace = new PollPace({ base: POLL_INTERVAL_MS, idle: IDLE_POLL_MS });
+let polling = 0;
+// Reading the store also holds the schedules back at once when it cannot be read.
+const currentStamp = () => JSON.stringify(dashboardStore()) + sourceStamp(latestSnapshot.tasks);
+
+async function poll() {
+  polling++;
+  try {
+    // Taken first: what changes while collecting must count as a change at the next tick.
+    pace.started(currentStamp());
+    pace.finished(await refreshState({ notifyTransitions: true }));
+  } finally {
+    polling--;
+  }
+}
+
+async function tick() {
+  if (pace.isDue(latestSnapshot, currentStamp)) return poll();
+  if (!sseClients.size) return;
+  // Nothing to collect, but an open page shows the load of this Mac live.
+  const system = await getSystemMetrics();
+  latestSnapshot.system = system; // read again: a refresh may have replaced it meanwhile
+  broadcastSse(latestSnapshot);
+}
+
+const pollTimer = setInterval(() => tick().catch(() => {}), POLL_INTERVAL_MS);
 
 server.listen(PORT, '127.0.0.1', async () => {
   if (dashboardStore().settings.readOnly) console.warn('store.json 읽기 실패 · 읽기 전용 관제');
@@ -847,12 +974,56 @@ server.listen(PORT, '127.0.0.1', async () => {
   console.log(`  Press Ctrl+C to stop.\n`);
 });
 
+// A client that stopped sending its body or reading its answer would keep the server forever.
+// Local clients need milliseconds, stopping the CLIs takes about 3 seconds and launchd kills after 20.
+// The timeout of a socket starts over while a body arrives or an answer that was already written drains.
+const STALL_LIMIT_MS = 5000;
+function cutStalled(socket) {
+  const { bytesRead } = socket;
+  setImmediate(() => { // a busy server first takes in what has arrived meanwhile
+    const working = [...openResponses].some((res) => res.req.socket === socket && res.req.complete && !res.headersSent);
+    if (working || socket.bytesRead !== bytesRead) socket.setTimeout(STALL_LIMIT_MS);
+    else socket.destroy();
+  });
+}
+
 function closeServer() {
+  closing = true;
   clearInterval(pollTimer);
   server.close();
-  for (const client of sseClients) client.end();
+  // close() leaves kept connections open, and a page would reconnect to this server through them.
+  // Ending a stream would also keep its connection, so it is cut. Other answers are finished first.
+  for (const client of sseClients) {
+    openResponses.delete(client);
+    client.destroy();
+  }
+  const answering = new Set();
+  for (const res of openResponses) {
+    answering.add(res.req.socket);
+    if (!res.headersSent) res.setHeader('Connection', 'close');
+    res.once('finish', () => { const { socket } = res.req; socket.end(() => socket.destroy()); });
+  }
+  server.on('timeout', cutStalled); // without a listener Node would also cut a request still being worked on
+  for (const socket of sockets) {
+    if (answering.has(socket)) socket.setTimeout(STALL_LIMIT_MS);
+    else socket.destroy();
+  }
   modelCatalog.shutdown();
+  closePicker();
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
-process.once('SIGTERM', closeServer);
-process.once('SIGINT', closeServer);
+
+// Ctrl+C under `npm start` arrives twice: from the terminal and, moments later, passed on by npm.
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
+const REPEAT_SIGNAL_MS = 1000;
+function onStopSignal() {
+  if (closing) return;
+  console.log('\n  Stopping AgentClef. Press Ctrl+C again to stop right away.');
+  closeServer();
+  // Without a listener the system itself ends the server at the next signal, even if it hangs by then.
+  // A busy server handles signals late. Those that waited are handled before the immediate runs.
+  setTimeout(() => setImmediate(() => {
+    for (const signal of STOP_SIGNALS) process.removeListener(signal, onStopSignal);
+  }), REPEAT_SIGNAL_MS).unref();
+}
+for (const signal of STOP_SIGNALS) process.on(signal, onStopSignal);
