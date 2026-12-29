@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -163,6 +164,26 @@ const WITHOUT_CARD = {
         arguments: JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' }) } });
     },
   },
+  ...(zlib.zstdCompressSync && { 'a Codex thread whose record was compressed': {
+    id: 'codex:x',
+    setup({ dir, append }) {
+      let rollout;
+      for (const payload of [{ type: 'user_message', message: '시작' }, { type: 'error', message: 'usage limit' }]) rollout = append('.codex/r.jsonl', { type: 'event_msg', payload });
+      const old = Math.floor((Date.now() - 20 * DAYS) / 1000);
+      fs.writeFileSync(`${rollout}.zst`, zlib.zstdCompressSync(fs.readFileSync(rollout)));
+      fs.utimesSync(`${rollout}.zst`, old, old);
+      fs.rmSync(rollout);
+      python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title);
+        insert into threads values('x','${rollout}',${old},${old},'t')`);
+    },
+    resume(s) {
+      const rollout = path.join(s.dir, '.codex', 'r.jsonl');
+      fs.writeFileSync(rollout, zlib.zstdDecompressSync(fs.readFileSync(`${rollout}.zst`)));
+      fs.rmSync(`${rollout}.zst`);
+      WITHOUT_CARD['a Codex thread older than the period shown'].resume(s);
+    },
+    ask: (s) => WITHOUT_CARD['a Codex thread older than the period shown'].ask(s),
+  } }),
 };
 
 /** Backdates files, so that the server finds nothing recent. */

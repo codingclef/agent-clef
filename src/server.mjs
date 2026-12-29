@@ -14,7 +14,7 @@ import {
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
-import { applyTaskMeta, collectAllTasks, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
+import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
 import { DAY_MS, truncate } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
@@ -395,9 +395,13 @@ async function handOver(id, { body, lang }) {
   if (latestSnapshot.settings?.readOnly) return refuse(503, 'store.json 읽기 실패 · 읽기 전용 관제');
   // Asked first: it may wait for the CLI, and nothing may change after the checks below.
   const agy = body?.agent === 'Antigravity' ? await requireAgy() : undefined;
+  // Reading may take a moment too, and the session can go on meanwhile.
+  const seen = (await refreshState()).tasks.find((t) => t.id === id);
+  const stamp = seen && conversationStamp(seen);
+  const conversation = seen && await readConversation(seen, { all: true });
   await claudeAgents({ fresh: true });
   const { tasks } = await refreshState();
-  const task = tasks.find((t) => t.id === id);
+  const task = seen && tasks.find((t) => t.id === id);
   if (!task) return refuse(404, 'Task not found');
   // A temporary ID leads nowhere once the session has its own.
   if (id.startsWith('new:')) return refuse(409, '아직 시작 중인 세션입니다. 잠시 뒤 다시 시도해 주세요.');
@@ -408,13 +412,13 @@ async function handOver(id, { body, lang }) {
     return refuse(409, '예약 실행 중');
   }
   const git = body ? null : await getTaskGitSummary(task.cwd);
-  const { turns, failed, gap, missed } = readConversation(task, { all: true });
+  const { turns, failed, gap, missed } = conversation;
   if (failed) return refuse(500, '대화 기록을 읽지 못했습니다.', 'unreadable');
   if (!turns.length) return refuse(409, '넘길 대화가 없습니다.');
   if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap, missed, received: Boolean(task.handoff?.from) }) };
 
   // The user approved the text on the screen, so an outdated one is not replaced silently.
-  if (body.digest !== conversationDigest(turns, { gap, missed })) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
+  if (body.digest !== conversationDigest(turns, { gap, missed }) || conversationStamp(task) !== stamp) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
   if (String(body.prompt || '').length > HANDOFF_PROMPT_CHARS) return refuse(413, '보낼 내용이 너무 깁니다. 추가 지시를 줄여 주세요.');
   const run = await launchNewTask({
     agent: body.agent, prompt: body.prompt, permissionMode: body.permissionMode, model: body.model,
@@ -635,7 +639,7 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       // The dashboard hides session content in this mode, so it is not handed out here either.
       if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
-      const { turns, failed, partial } = readConversation(task);
+      const { turns, failed, partial } = await readConversation(task);
       if (failed) return sendJson(res, 500, { error: '대화 기록을 읽지 못했습니다.', code: 'unreadable' });
       return sendJson(res, 200, { turns, partial: Boolean(partial) });
     }
