@@ -208,7 +208,7 @@ function targetAt(text, at) {
   if (text[image ? at + 1 : at] !== '[') return null;
   const link = linkAt(text, image ? at + 1 : at);
   const web = Boolean(link) && WEB.test(link.target);
-  return web || (link && (pictures.has(link.target) || PATH.test(link.target))) ? { ...link, image, web } : null;
+  return web || (link && (pictures.has(link.target) || documents.has(link.target) || PATH.test(link.target))) ? { ...link, image, web } : null;
 }
 
 /** The text with code, links and escaped characters blanked out, as no mark in them ends an emphasis. */
