@@ -633,6 +633,8 @@ const server = http.createServer(async (req, res) => {
       const id=decodeURIComponent(pathname.slice('/api/tasks/'.length,-'/detail'.length));
       const task=latestSnapshot.tasks.find(t=>t.id===id);
       if (!task?.scheduleRunId) return sendJson(res,404,{error:'Task not found'});
+      // The dashboard hides session content in this mode, so it is not handed out here either.
+      if (latestSnapshot.settings?.readOnly) return sendJson(res,503,{error:'store.json 읽기 실패 · 읽기 전용 관제'});
       return sendJson(res,200,{...task,liveRun:getRunState(id)||task.liveRun});
     }
     if (req.method === 'GET' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/conversation')) {
@@ -641,7 +643,6 @@ const server = http.createServer(async (req, res) => {
       const task = latestSnapshot.tasks.find((t) => t.id === id)
         || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
-      // The dashboard hides session content in this mode, so it is not handed out here either.
       if (latestSnapshot.settings?.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
       const { turns, failed, partial } = await readConversation(task);
       if (failed) return sendJson(res, 500, { error: '대화 기록을 읽지 못했습니다.', code: 'unreadable' });

@@ -119,7 +119,8 @@ test('parseClefTag and analyzeAssistantMessage prioritize explicit inline clef t
 test('the suggested next message is read whole, or not at all', () => {
   const next = (fields) => suggestedMessage(`done\n<!-- clef:status=decision | ${fields} -->`);
   assert.equal(next('action=A | next=Run a | b, then go on.'), 'Run a | b, then go on.');
-  assert.equal(next('next=Go on | action=A'), 'Go on');
+  assert.equal(next('action=A | next=Filter by a | status=open, then b'), '', 'a message that mentions a field is not cut there');
+  assert.equal(next('next=Go on | action=A'), '', 'nor shown together with a field that follows it');
   assert.equal(next('action=A'), '');
   assert.equal(next('action=A | next='), '');
   assert.equal(next(`action=A | next=${'x'.repeat(2001)}`), '', 'half a message must not be sent');

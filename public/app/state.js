@@ -50,10 +50,11 @@ export function awaitsApproval(task) {
 /** The questions to show read-only: asked in an app or a terminal, where they also have to be answered. */
 export function openQuestions(task) {
   const run = task.liveRun;
-  // What our own run asked has its own form, and nobody can answer it any more once that run has ended.
-  const own = run && (run.status === 'running' || (task.updatedAt >= run.startedAt && task.updatedAt <= run.endedAt + 1000));
-  const shown = !task.archived && task.status !== 'done' && !own;
-  return (shown && task.questions) || [];
+  if (task.archived || task.status === 'done' || run?.status === 'running') return [];
+  // What our own run asked has its own form, and nobody can answer it any more once that run has ended. The task
+  // itself may be newer than the question: the run can fail, or write its record, without answering it.
+  const own = (at) => run && at >= run.startedAt && at <= run.endedAt + 1000;
+  return (task.questions || []).filter((q) => !own(q.askedAt || task.updatedAt));
 }
 
 // Group only within the current archive partition. A missing parent must never

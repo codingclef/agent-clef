@@ -169,11 +169,12 @@ export function readTailRecords(filePath, options) {
   }
 }
 
+export const MAX_TAIL_BYTES = 4 * 1024 * 1024;
 const NO_RECORDS = { records: [], lines: 0, broken: 0, found: 0, complete: true, capped: false, failed: null };
 
 /** The same for a transcript of `size` bytes whose last `length` bytes `readEnd(length)` returns. */
 export function tailRecords(size, readEnd, { relevant, isPrompt = () => true, isBoundary, want = 30,
-  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
+  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = MAX_TAIL_BYTES, hardMaxBytes = maxBytes * 8 } = {}) {
   let result = NO_RECORDS;
   for (let bytes = firstBytes; size > 0; bytes *= 2) {
     const length = Math.min(size, bytes);
@@ -443,8 +444,9 @@ export function parseClefTag(rawText) {
   };
 }
 
-// The suggestion is a whole message, so unlike the other fields it may contain "|".
-const NEXT_RE = /\|\s*next\s*=([\s\S]*?)(?=\|\s*(?:status|action|question|reason|summary)\s*=|$)/i;
+// The suggestion is a whole message, so unlike the other fields it may contain "|". It is the last field.
+const NEXT_RE = /\|\s*next\s*=([\s\S]*)$/i;
+const FIELD_RE = /\|\s*(?:status|action|question|reason|summary)\s*=/i;
 const MAX_NEXT = 2000;
 
 /** The reply that the agent suggests in its status tag, or ''. A cut message must not be sent, so a too long one is dropped. */
@@ -454,7 +456,8 @@ export function suggestedMessage(rawText) {
   const text = tag?.[1].match(NEXT_RE)?.[1].trim() || '';
   // A second "-->" means that the message itself contained one and ended the tag early.
   const cut = text && raw.slice(tag.index + tag[0].length).includes('-->');
-  return cut || text.length > MAX_NEXT ? '' : text;
+  // Nothing tells whether another field follows or the message mentions one, so where it ends is unknown.
+  return cut || FIELD_RE.test(text) || text.length > MAX_NEXT ? '' : text;
 }
 
 const MAX_ASKED = 10;

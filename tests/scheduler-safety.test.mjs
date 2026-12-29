@@ -543,6 +543,15 @@ test('the server guards schedule requests and scheduled approvals',{skip:process
   assert.equal((await until(async()=>(await history()).find(r=>r.id===body.id && r.end))).status,'stopped');
   const after=(await call('GET','/api/schedules')).body.jobs[0];
   assert.deepEqual([after.enabled,after.nextAt],[saved.enabled,saved.nextAt]);
+
+  // Without the settings the dashboard hides content, and so do the details.
+  assert.equal((await call('GET',task+'/detail')).status,200);
+  const store=path.join(app,'data/store.json');
+  if (process.getuid()===0) return; // root can read every file
+  fs.chmodSync(store,0);
+  assert.equal((await call('GET','/api/state')).body.settings.readOnly,true);
+  assert.equal((await call('GET',task+'/detail')).status,503);
+  fs.chmodSync(store,0o600);
 });
 
 test('a waiting server never revives schedules from a file that disappeared',async t=>{
