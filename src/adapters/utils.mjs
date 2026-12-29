@@ -25,9 +25,7 @@ export function readHeadLines(filePath, maxBytes = 24576, maxLines = 20) {
     const fd = fs.openSync(filePath, 'r');
     try {
       const buf = Buffer.alloc(maxBytes);
-      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
-      const text = buf.subarray(0, bytesRead).toString('utf8');
-      return text.split(/\r?\n/).filter((l) => l.trim()).slice(0, maxLines);
+      return headLines(buf.subarray(0, fs.readSync(fd, buf, 0, maxBytes, 0)), maxLines);
     } finally {
       fs.closeSync(fd);
     }
@@ -36,7 +34,28 @@ export function readHeadLines(filePath, maxBytes = 24576, maxLines = 20) {
   }
 }
 
-const fileCache = new Map(); // path -> { key, value, usedAt }, least recently used first
+/** When a transcript was last written, whether or not it was compressed since. 0 if there is none. */
+export function writtenAt(filePath) {
+  for (const file of [filePath, `${filePath}.zst`]) {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat) return Math.floor(stat.mtimeMs);
+  }
+  return 0;
+}
+
+export const headLines = (buf, maxLines) => buf.toString('utf8').split(/\r?\n/).filter((l) => l.trim()).slice(0, maxLines);
+
+/**
+ * How to read both ends of a transcript: `tail(options)` like readTailRecords, and
+ * `head(maxBytes, maxLines)` like readHeadLines.
+ */
+export const fileEnds = (filePath) => ({
+  tail: (options) => readTailRecords(filePath, options),
+  head: (maxBytes, maxLines) => readHeadLines(filePath, maxBytes, maxLines),
+});
+
+const loading = new Map(); // name -> { key, value }, value is the promise that a `compute` returned
+const fileCache = new Map(); // name -> { key, value, usedAt }, least recently used first
 const CACHE_SIZE = 400;
 const CACHE_KEEP_MS = 5 * 60 * 1000;
 
@@ -44,21 +63,40 @@ const CACHE_KEEP_MS = 5 * 60 * 1000;
  * Reuse `compute(filePath)` until the file changes. Only small summaries belong here.
  * A result with `failed` set (the file could not be read) is never kept: reading may work again
  * without the file changing. It is returned over the last good summary, if there is one.
+ * With `lasting` set as well, only a changed file can help, so that is kept until then.
+ * `compute` may return a promise. Then this does too, unless the result is already known.
+ * Files with the same `name` hold the same content, one at a time.
  */
-export function cachedByFile(filePath, compute) {
+export function cachedByFile(filePath, compute, name = filePath) {
   let key;
   try {
-    const { ino, size, mtimeMs } = fs.statSync(filePath);
-    key = [ino, size, mtimeMs].join(':');
-  } catch {
-    return compute(filePath);
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    key = stat && [stat.ino, stat.size, stat.mtimeMs].join(':');
+  } catch { /* compute finds out why */ }
+  if (!key) return compute(filePath);
+  const hit = fileCache.get(name);
+  if (hit?.key === key) return remember(name, key, hit.value);
+  const running = loading.get(name);
+  if (running?.key === key) return running.value;
+  const value = compute(filePath);
+  if (!(value instanceof Promise)) return remember(name, key, value);
+  const entry = { key, value: value.then((result) => remember(name, key, result)).finally(() => {
+    if (loading.get(name) === entry) loading.delete(name);
+  }) };
+  loading.set(name, entry);
+  return entry.value;
+}
+
+function remember(name, key, value) {
+  if (value.missing) return value;
+  if (value.failed) {
+    const { failed, lasting = false } = value;
+    value = { ...(fileCache.get(name)?.value || value), failed, lasting };
+    if (!lasting) return value;
   }
-  const hit = fileCache.get(filePath);
-  const value = hit?.key === key ? hit.value : compute(filePath);
-  if (value.failed) return hit ? { ...hit.value, failed: value.failed } : value;
-  fileCache.delete(filePath);
+  fileCache.delete(name);
   const now = Date.now();
-  fileCache.set(filePath, { key, value, usedAt: now });
+  fileCache.set(name, { key, value, usedAt: now });
   // Every refresh reads the same files in the same order. Dropping one that is still in use would
   // make each refresh parse all of them again, so above the limit only unused ones go.
   for (const [oldest, { usedAt }] of fileCache) {
@@ -114,49 +152,58 @@ export async function cachedByDb(dbPath, args, query) {
  * holds the error code when the file could not be read. `broken` counts lines that are no JSON, but
  * not a last one without its end, which may still be being written.
  */
-export function readTailRecords(filePath, { relevant, isPrompt = () => true, isBoundary, want = 30,
-  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
-  const empty = { records: [], lines: 0, broken: 0, found: 0, complete: true, capped: false, failed: null };
+export function readTailRecords(filePath, options) {
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
     const { size } = fs.fstatSync(fd);
-    let result = empty;
-    for (let bytes = firstBytes; size > 0; bytes *= 2) {
-      const length = Math.min(size, bytes);
+    return tailRecords(size, (length) => {
       const buf = Buffer.alloc(length);
       fs.readSync(fd, buf, 0, length, size - length);
-      const complete = length === size;
-      // Started mid-file: everything before the first newline is a truncated line.
-      const start = complete ? 0 : buf.indexOf(10) + 1;
-      const lines = !complete && start === 0 ? [] :
-        buf.toString('utf8', start).split(/\r?\n/).filter((l) => l.trim());
-      const records = [];
-      const unfinished = length > 0 && buf[length - 1] !== 10 ? lines.length - 1 : -1;
-      let broken = 0;
-      lines.forEach((line, i) => {
-        try {
-          const obj = JSON.parse(line);
-          if (obj && typeof obj === 'object') records.push(obj);
-        } catch {
-          if (i !== unfinished) broken++;
-        }
-      });
-      const hits = records.filter(relevant);
-      // A few huge lines are ordinary tool output, so look further before calling the format unknown.
-      const limit = hits.length === 0 && records.length < 20 ? hardMaxBytes : maxBytes;
-      const capped = !complete && length >= limit;
-      result = { records, lines: lines.length, broken, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
-      if (complete || capped) break;
-      if (isBoundary && !hits.some(isBoundary)) continue;
-      if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
-    }
-    return result;
+      return buf;
+    }, options);
   } catch (err) {
-    return { ...empty, failed: err.code || 'EIO' };
+    return { ...NO_RECORDS, failed: err.code || 'EIO' };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+const NO_RECORDS = { records: [], lines: 0, broken: 0, found: 0, complete: true, capped: false, failed: null };
+
+/** The same for a transcript of `size` bytes whose last `length` bytes `readEnd(length)` returns. */
+export function tailRecords(size, readEnd, { relevant, isPrompt = () => true, isBoundary, want = 30,
+  firstBytes = 65536, promptBytes = 1024 * 1024, maxBytes = 4 * 1024 * 1024, hardMaxBytes = maxBytes * 8 } = {}) {
+  let result = NO_RECORDS;
+  for (let bytes = firstBytes; size > 0; bytes *= 2) {
+    const length = Math.min(size, bytes);
+    const buf = readEnd(length);
+    const complete = length === size;
+    // Started mid-file: everything before the first newline is a truncated line.
+    const start = complete ? 0 : buf.indexOf(10) + 1;
+    const lines = !complete && start === 0 ? [] :
+      buf.toString('utf8', start).split(/\r?\n/).filter((l) => l.trim());
+    const records = [];
+    const unfinished = length > 0 && buf[length - 1] !== 10 ? lines.length - 1 : -1;
+    let broken = 0;
+    lines.forEach((line, i) => {
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object') records.push(obj);
+      } catch {
+        if (i !== unfinished) broken++;
+      }
+    });
+    const hits = records.filter(relevant);
+    // A few huge lines are ordinary tool output, so look further before calling the format unknown.
+    const limit = hits.length === 0 && records.length < 20 ? hardMaxBytes : maxBytes;
+    const capped = !complete && length >= limit;
+    result = { records, lines: lines.length, broken, found: hits.length, complete, capped: capped && hits.length === 0, failed: null };
+    if (complete || capped) break;
+    if (isBoundary && !hits.some(isBoundary)) continue;
+    if (hits.length >= want && (length >= promptBytes || hits.some(isPrompt))) break;
+  }
+  return result;
 }
 
 /**
@@ -167,6 +214,9 @@ export function isFormatSuspect(check, records) {
   try { return check(records); } catch { return true; }
 }
 
+/** How much of the start and the end of a transcript its conversation can need. */
+export const CONVERSATION_HEAD_BYTES = 4 * 1024 * 1024;
+export const CONVERSATION_BYTES = 64 * 1024 * 1024;
 const CONVERSATION_TURNS = 50;
 const TURN_CHARS = 20000;
 
@@ -182,8 +232,8 @@ export function fullTurn(role, raw, ts, max = TURN_CHARS) {
 }
 
 // The record with the first prompt, from the start of a transcript that is not read as a whole.
-function firstPrompt(filePath, messages) {
-  for (const line of readHeadLines(filePath, 4 * 1024 * 1024, Infinity)) {
+function firstPrompt(ends, messages) {
+  for (const line of ends.head(CONVERSATION_HEAD_BYTES, Infinity)) {
     try {
       const obj = JSON.parse(line);
       if (messages(obj).some(({ role }) => role === 'user')) return [obj];
@@ -204,18 +254,20 @@ function firstPrompt(filePath, messages) {
  * `gap` then says that what stands between that one and the rest was not read, and `missed` counts the
  * messages that were found but not understood. The adapter's `missed(records)` finds those that `isBroken`
  * does not know; the shorter view is left as it is.
+ * `ends` reads a transcript that is not a plain file.
  */
-export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, missed = () => 0, copies = 1, all = false }) {
+export function readFullTurns(filePath, { messages, isKnown, isBroken = () => false, missed = () => 0, copies = 1, all = false,
+  ends = fileEnds(filePath) }) {
   const safely = (obj) => { try { return messages(obj); } catch { return []; } };
-  const tail = readTailRecords(filePath, {
+  const tail = ends.tail({
     relevant: (obj) => safely(obj).length > 0, want: all ? Infinity : CONVERSATION_TURNS * copies,
-    maxBytes: 32 * 1024 * 1024, hardMaxBytes: 64 * 1024 * 1024, ...(all && { firstBytes: 32 * 1024 * 1024 }),
+    maxBytes: 32 * 1024 * 1024, hardMaxBytes: CONVERSATION_BYTES, ...(all && { firstBytes: 32 * 1024 * 1024 }),
   });
   if (tail.failed) return { turns: [], failed: tail.failed };
   const turns = [];
   let last = '';
   let gapAt = -1;
-  let start = all && !tail.complete ? firstPrompt(filePath, safely) : [];
+  let start = all && !tail.complete ? firstPrompt(ends, safely) : [];
   // The part that was read may reach back to the first prompt.
   const reached = start.length > 0 && tail.records.find((obj) => safely(obj).some(({ role }) => role === 'user'));
   if (reached && JSON.stringify(reached) === JSON.stringify(start[0])) start = [];
@@ -328,10 +380,13 @@ export function getGitInfo(cwd) {
   };
 }
 
+// An impossible number stays as written; decoding it would throw.
+const fromCode = (raw, code) => (code <= 0x10ffff ? String.fromCodePoint(code) : raw);
+
 function decodeBasicEntities(str) {
   return str
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (raw, hex) => fromCode(raw, parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (raw, dec) => fromCode(raw, parseInt(dec, 10)))
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -386,6 +441,38 @@ export function parseClefTag(rawText) {
     actionType: actionType || 'review',
     actionHighlight: highlight ? truncate(highlight, 220) : '',
   };
+}
+
+// The suggestion is a whole message, so unlike the other fields it may contain "|".
+const NEXT_RE = /\|\s*next\s*=([\s\S]*?)(?=\|\s*(?:status|action|question|reason|summary)\s*=|$)/i;
+const MAX_NEXT = 2000;
+
+/** The reply that the agent suggests in its status tag, or ''. A cut message must not be sent, so a too long one is dropped. */
+export function suggestedMessage(rawText) {
+  const raw = String(rawText ?? '');
+  const tag = [...raw.matchAll(CLEF_TAG_RE)].at(-1);
+  const text = tag?.[1].match(NEXT_RE)?.[1].trim() || '';
+  // A second "-->" means that the message itself contained one and ended the tag early.
+  const cut = text && raw.slice(tag.index + tag[0].length).includes('-->');
+  return cut || text.length > MAX_NEXT ? '' : text;
+}
+
+const MAX_ASKED = 10;
+const label = (value, max) => (typeof value === 'string' ? truncate(value, max) : '');
+
+/**
+ * Questions as an agent wrote them into its transcript, for display only. Claude and Codex name the
+ * fields differently, and Codex may list plain strings or no choices at all.
+ */
+export function askedQuestions(list) {
+  return (Array.isArray(list) ? list : []).slice(0, MAX_ASKED).map((q) => ({
+    question: label(q?.question || q?.title, 1000),
+    header: label(q?.header, 100),
+    multiSelect: q?.multiSelect === true,
+    options: (Array.isArray(q?.options) ? q.options : []).slice(0, MAX_ASKED)
+      .map((o) => ({ label: label(typeof o === 'string' ? o : o?.label, 300), description: label(o?.description, 600) }))
+      .filter((o) => o.label),
+  })).filter((q) => q.question);
 }
 
 export function stripClefTags(str) {

@@ -8,20 +8,25 @@ import {
   normalizeTimestampMs,
   cachedByFile,
   cachedByDb,
+  CONVERSATION_BYTES,
+  CONVERSATION_HEAD_BYTES,
   DAY_MS,
   describeQueryError,
+  fileEnds,
   isFormatSuspect,
   openTurnStatus,
-  readHeadLines,
-  readTailRecords,
   readFullTurns,
   truncate,
   truncatePreserveLines,
   stripMarkdown,
   analyzeAssistantMessage,
+  askedQuestions,
+  suggestedMessage,
   pickRunningDetail,
   formatLogTime,
+  writtenAt,
 } from './utils.mjs';
+import { isLasting, unpackEnds } from './zstd.mjs';
 import { isEffort, isSafeModelId } from '../models.mjs';
 import {
   answeredApprovals, callClosed, callStarted, commandEnded, commandFromInput, commandLedger, describeEscalations,
@@ -39,6 +44,8 @@ const CODEX_NON_APPROVAL_TOOLS = new Set([
   'read_file',
   'list_dir',
   'grep_files',
+  'request_user_input',
+  'request_user_input_async',
 ]);
 
 export function findLatestStateDb(codexHome) {
@@ -180,17 +187,70 @@ const isCall = (p) => p.type === 'function_call' || (/_call$/.test(p.type || '')
 const isCallOutput = (p) => /_call_output$/.test(p.type || '');
 const isTurnBoundary = (obj) => obj.type === 'event_msg' &&
   ['task_started', 'task_complete', 'turn_aborted'].includes(obj.payload?.type);
-const isCodexPrompt = (obj) => obj.type === 'event_msg' &&
-  (obj.payload?.type === 'user_message' || obj.payload?.item?.type === 'UserMessage') &&
-  Boolean(instruction(obj.payload.item ? itemText(obj.payload.item) : obj.payload.message));
+const QUESTION_REPLY_RE = /<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>/i;
+
+// An answer does not end the search for the instruction: the same turn may have asked more than was answered.
+const isCodexPrompt = (obj) => {
+  if (obj.type !== 'event_msg' || (obj.payload?.type !== 'user_message' && obj.payload?.item?.type !== 'UserMessage')) return false;
+  const raw = obj.payload.item ? itemText(obj.payload.item) : obj.payload.message;
+  return Boolean(instruction(raw)) && !QUESTION_REPLY_RE.test(raw);
+};
 
 function itemText(item) {
   return (Array.isArray(item?.content) ? item.content : [])
     .map((part) => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
 }
 
+// `request_user_input` holds the turn until it is answered. The asynchronous one returns at once and
+// Codex works on; the answer comes later as a user message that names the question.
+const ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async']);
+
+/** The questions of `asked` that are still open after the user wrote `raw`. */
+function unanswered(asked, raw) {
+  const reply = String(raw || '').match(QUESTION_REPLY_RE);
+  // Any other instruction moves on from the questions, also one that is only an image. Machine notes do not.
+  if (!reply) return instruction(raw) || !raw?.trim() ? [] : asked;
+  try {
+    const ids = JSON.parse(reply[1]).map((item) => JSON.parse(item.questionItemId));
+    return asked.filter((q) => !ids.some(([, callId, index]) => callId === q.callId && index === q.index));
+  } catch {
+    return [];
+  }
+}
+
 export function extractCodexRolloutSummary(rolloutPath) {
   return rolloutPath ? cachedByFile(rolloutPath, parseCodexRollout) : parseCodexRollout('');
+}
+
+const SUMMARY_BYTES = 32 * 1024 * 1024;
+const FIRST_LINE_BYTES = 512 * 1024; // it also holds the instructions, which can be long
+
+/**
+ * Codex compresses a rollout to .jsonl.zst a week after it was last written, and unpacks it before
+ * the thread goes on. The database keeps naming the .jsonl. The new file always appears before the
+ * old one goes, so when neither is found the plain one has just come back, or both were deleted.
+ */
+async function readEitherForm(rolloutPath, readPlain, readPacked) {
+  const isGone = (result) => result.missing || result.failed === 'ENOENT';
+  const plain = readPlain(rolloutPath);
+  if (!rolloutPath || !isGone(plain)) return plain;
+  const packed = await readPacked(`${rolloutPath}.zst`);
+  return isGone(packed) ? readPlain(rolloutPath) : packed;
+}
+
+const summarizeRollout = (rolloutPath) => readEitherForm(rolloutPath, extractCodexRolloutSummary,
+  (packed) => cachedByFile(packed, parsePackedRollout, rolloutPath));
+
+async function parsePackedRollout(packed) {
+  const result = emptyRollout();
+  try {
+    // The compressed file keeps the time of the original.
+    result.lastActivityMs = fs.statSync(packed).mtimeMs;
+    return parseRecords(result, await unpackEnds(packed, { head: FIRST_LINE_BYTES, tail: SUMMARY_BYTES }));
+  } catch (err) {
+    const failed = err.code || 'EIO';
+    return { ...result, failed, lasting: isLasting(failed) };
+  }
 }
 
 // Thread settings carry a permission profile instead of the sandbox policy that turns have.
@@ -203,11 +263,11 @@ function isReadOnly({ sandbox_policy: sandbox, permission_profile: profile }) {
 
 const threadSettings = (obj) => (obj.type === 'turn_context' ? obj.payload : obj.payload?.thread_settings);
 
-function readSettings(rolloutPath, tail) {
+function readSettings(ends, tail) {
   let { records } = tail;
   // Settings are written when a turn starts, so a long turn can leave them outside of what was read.
   if (!tail.complete && !records.some(threadSettings)) {
-    records = readTailRecords(rolloutPath, { relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
+    records = ends.tail({ relevant: (obj) => Boolean(threadSettings(obj)), want: 1 }).records;
   }
   const last = { model: '', reasoningEffort: '', permissionMode: '' };
   for (const settings of records.map(threadSettings)) if (settings) noteSettings(last, settings);
@@ -224,8 +284,8 @@ function noteSettings(last, settings) {
   if (settings.sandbox_policy || settings.permission_profile) last.permissionMode = isReadOnly(settings) ? 'readonly' : '';
 }
 
-function parseCodexRollout(rolloutPath) {
-  const result = {
+function emptyRollout() {
+  return {
     logs: [],
     recentTurns: [],
     lastActivityMs: 0,
@@ -249,22 +309,33 @@ function parseCodexRollout(rolloutPath) {
     asksUser: false,
     unreadable: false,
     suspect: false,
+    asked: [], // { callId, index, blocking, ...question } without an answer
     version: '',
     cachedShare: 0,
     lastSettings: { model: '', reasoningEffort: '', permissionMode: '' },
   };
+}
+
+function parseCodexRollout(rolloutPath) {
+  const result = emptyRollout();
   if (!rolloutPath) return result;
 
   try {
-    const stat = fs.statSync(rolloutPath);
+    const stat = fs.statSync(rolloutPath, { throwIfNoEntry: false });
+    // A deleted rollout has nothing to say; one that cannot be read must not look finished.
+    if (!stat) return { ...result, missing: true };
     result.lastActivityMs = stat.mtimeMs;
   } catch (err) {
-    // A deleted rollout has nothing to say; one that cannot be read must not look finished.
-    if (err.code !== 'ENOENT') result.failed = err.code;
-    return result;
+    return { ...result, failed: err.code };
   }
+  return parseRecords(result, fileEnds(rolloutPath));
+}
 
-  const tail = readTailRecords(rolloutPath, { relevant: isCodexTurn, isPrompt: isCodexPrompt, isBoundary: isTurnBoundary, want: 30 });
+/** Fills `result` with what the records at the end of a rollout say. */
+function parseRecords(result, ends) {
+  const tail = ends.tail({ relevant: isCodexTurn, isPrompt: isCodexPrompt, want: 30,
+    // Up to the start of the turn, also when it has ended: it may have asked something early on.
+    isBoundary: (obj) => isTurnBoundary(obj) && obj.payload.type === 'task_started' });
   if (tail.failed) return { ...result, failed: tail.failed };
   // Without a boundary in a partly read file, the current turn is longer than what was read.
   const longTurn = !tail.complete && !tail.records.some(isTurnBoundary);
@@ -330,6 +401,7 @@ function parseCodexRollout(rolloutPath) {
         if (p.type === 'turn_aborted' && p.reason === 'interrupted') {
           // The user pressed Escape: the turn is over, not failed.
           result.turnCompleted = true;
+          result.asked = [];
           openTools.clear();
           result.commands = commandLedger(); // this also stops scripts in the background
           parsedLogs.push(`${timeTag} ⏹ 중단됨`.trim());
@@ -362,7 +434,9 @@ function parseCodexRollout(rolloutPath) {
             say('assistant', text, ts, timeTag);
           }
         } else if (p.type === 'user_message' || (p.type === 'item_completed' && p.item?.type === 'UserMessage')) {
-          const text = instruction(p.item ? itemText(p.item) : p.message);
+          const raw = p.item ? itemText(p.item) : p.message;
+          const text = instruction(raw);
+          result.asked = unanswered(result.asked, raw);
           if (text) {
             beginUserTurn();
             say('user', text, ts, timeTag);
@@ -386,6 +460,9 @@ function parseCodexRollout(rolloutPath) {
         } else if (isCallOutput(p)) {
           if (p.call_id) {
             const closed = openTools.get(p.call_id);
+            // The result is the answer, unless it only confirms that the user is being asked.
+            const waits = /accepted\W+true/.test(JSON.stringify(p.output) || '');
+            result.asked = result.asked.filter((q) => q.callId !== p.call_id || (!q.blocking && waits));
             openTools.delete(p.call_id);
             callClosed(result.commands, closed, p.output, ts);
           }
@@ -401,6 +478,13 @@ function parseCodexRollout(rolloutPath) {
           result.lastToolDetail = '';
           let args = input;
           try { if (typeof input === 'string') args = JSON.parse(input); } catch { args = { cmd: commandFromInput(input) }; }
+          if (ASK_TOOLS.has(name)) {
+            const blocking = name === 'request_user_input';
+            // The position in the call is what an answer refers to.
+            const list = Array.isArray(args?.questions) ? args.questions : [];
+            result.asked.push(...list.flatMap((q, index) =>
+              askedQuestions([q]).map((question) => ({ ...question, callId: p.call_id, index, blocking }))));
+          }
           if (name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
             const doneCount = args.plan.filter((s) => s.status === 'completed').length;
             const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
@@ -424,7 +508,7 @@ function parseCodexRollout(rolloutPath) {
     }
   }
 
-  result.lastSettings = readSettings(rolloutPath, tail);
+  result.lastSettings = readSettings(ends, tail);
   result.asksUser = reviewer === 'user' && Boolean(policy) && policy !== 'never';
   for (const tool of openTools.values()) {
     // Only a call that must leave the sandbox, reviewed by the user, stops for an approval.
@@ -441,7 +525,7 @@ function parseCodexRollout(rolloutPath) {
   // New event kinds are routine; a transcript in which no turn can be found at all is not.
   result.unreadable = tail.capped || (tail.complete && tail.lines >= 10 && tail.found === 0);
   result.suspect = !result.unreadable && isFormatSuspect(looksChanged, tail.records);
-  if (result.suspect) result.version = readVersion(rolloutPath);
+  if (result.suspect) result.version = readVersion(ends);
   result.logs = parsedLogs.slice(-8);
   result.recentTurns = result.recentTurns.slice(-6);
   return result;
@@ -527,9 +611,8 @@ function looksChanged(records) {
 
 const hasText = (value) => typeof value === 'string' && Boolean(value.trim());
 
-function readVersion(rolloutPath) {
-  // The first line also holds the instructions, which can be long.
-  for (const line of readHeadLines(rolloutPath, 512 * 1024, 1)) {
+function readVersion(ends) {
+  for (const line of ends.head(FIRST_LINE_BYTES, 1)) {
     try {
       const version = JSON.parse(line).payload?.cli_version;
       if (typeof version === 'string') return version;
@@ -585,20 +668,38 @@ function codexMissed(records) {
 
 export function readCodexConversation(rolloutPath, { all } = {}) {
   // The same message can be recorded as an event, as an item and as a response.
-  return readFullTurns(rolloutPath, { all, messages: codexMessages, isKnown: isCodexTurn, missed: codexMissed, copies: 3 });
+  const options = { all, messages: codexMessages, isKnown: isCodexTurn, missed: codexMissed, copies: 3 };
+  return readEitherForm(rolloutPath, (file) => {
+    const read = readFullTurns(file, options);
+    // Both ends are read one after the other. If it was compressed in between, the start is missing.
+    return fs.existsSync(file) ? read : { turns: [], failed: 'ENOENT' };
+  }, async (packed) => {
+    try {
+      const ends = await unpackEnds(packed, { head: CONVERSATION_HEAD_BYTES, tail: CONVERSATION_BYTES });
+      return readFullTurns(packed, { ...options, ends });
+    } catch (err) {
+      return { turns: [], failed: err.code || 'EIO' };
+    }
+  });
 }
 
 const ASK_AFTER_MS = 15 * 1000;
+const waitingFor = (question) => `답변 대기 중: ${question.question}`;
 
 const plainAsks = (rollout) => rollout.openTools.filter((tool) => tool.approval === 'user' && !tool.script);
 
 function classifyCodex(rollout, ageMs, hasUnread, answered = new Map()) {
-  if (rollout.unreadable || rollout.failed) return ageMs < DAY_MS ? { status: 'attention', unreadable: true } : { status: 'done' };
+  if (rollout.unreadable || rollout.failed) {
+    if (ageMs < DAY_MS) return { status: 'attention', unreadable: true };
+    return { status: hasUnread ? 'attention' : 'done' }; // unread is what the database says
+  }
   const finished = () => ({ status: rollout.hasError || hasUnread ||
     (rollout.lastRole === 'assistant' && ageMs < DAY_MS) ? 'attention' : 'done' });
   if (rollout.turnCompleted || rollout.hasError) return finished();
 
   const hasOpenTool = rollout.openTools.length > 0;
+  const blocking = rollout.asked.find((q) => q.blocking);
+  if (blocking && ageMs < DAY_MS) return { status: 'attention', turnActive: true, question: waitingFor(blocking) };
   if (ageMs >= ASK_AFTER_MS && ageMs < DAY_MS) {
     const { waiting, unknown } = rollout.asksUser ? judgeApprovals(plainAsks(rollout), rollout.commands, answered) : {};
     if (waiting) return { status: 'attention', turnActive: true, question: `실행 승인 대기 중: ${truncate(waiting, 100)}` };
@@ -660,19 +761,22 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const cutoffMs = now - lookbackDays * DAY_MS;
   // Apply the same window before both approval lookup and transcript reads.
   // A live rollout can be newer than the thread index.
-  const threads = rows.filter(row => {
+  const isShown = async (row) => {
     const updated = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
     if (!updated || updated >= cutoffMs) return true;
     if (!row.parent_thread_id) return Boolean(row.archived);
     if (row.archived || !row.rollout_path) return false;
     try {
-      if (fs.statSync(row.rollout_path).mtimeMs < cutoffMs) return false;
-      const live = extractCodexRolloutSummary(row.rollout_path);
+      if (writtenAt(row.rollout_path) < cutoffMs) return false;
+      const live = await summarizeRollout(row.rollout_path);
       return !live.turnCompleted && !live.hasError && (live.turnStarted || live.openTools.length > 0 || live.lastRole === 'user');
     } catch {
       return false;
     }
-  }).map(row => ({ ...row })); // parents are changed below, and the query result is shared
+  };
+  const threads = [];
+  // Parents are changed below, and the query result is shared.
+  for (const row of rows) if (await isShown(row)) threads.push({ ...row });
   // An expired session in between is not shown, but its live descendants move up to the nearest one that is.
   const kept = new Set(threads.map(row => row.id));
   const parentOf = new Map(rows.map(row => [row.id, row.parent_thread_id]));
@@ -689,13 +793,14 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const workers = [];
   let unreadable = 0;
   const readErrors = [];
+  let lasting = 0;
 
   // Answers are looked up and kept for as long as the call is open, also while the session is busy.
   const waiting = new Map();
   for (const row of threads) {
     if (row.archived) continue;
     const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
-    const rollout = extractCodexRolloutSummary(row.rollout_path);
+    const rollout = await summarizeRollout(row.rollout_path);
     const { turnCompleted, lastActivityMs } = rollout;
     const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
     const asked = (rollout.asksUser ? [...plainAsks(rollout), ...rollout.commands.scripts.filter(mayStillAsk)] : [])
@@ -709,7 +814,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     const createdAt = normalizeTimestampMs(row.created_at);
     const updatedAt = normalizeTimestampMs(row.updated_at) || createdAt;
 
-    const rollout = extractCodexRolloutSummary(row.rollout_path);
+    const rollout = await summarizeRollout(row.rollout_path);
     const effectiveUpdatedAt = Math.max(updatedAt, rollout.lastActivityMs || 0);
     const ageMs = now - effectiveUpdatedAt;
 
@@ -725,11 +830,15 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
     const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
     let { status } = state;
-    if (rollout.failed) readErrors.push(rollout.failed);
-    else if (state.unreadable) unreadable++;
+    if (rollout.failed) {
+      readErrors.push(rollout.failed);
+      if (rollout.lasting) lasting++;
+    } else if (state.unreadable) unreadable++;
 
+    // An open question outlives the turn that asked it.
+    const asked = rollout.hasError || state.unreadable ? [] : rollout.asked;
     const analysis = analyzeAssistantMessage(rollout.rawLastAssistant, {
-      forcedQuestion: state.question || '',
+      forcedQuestion: state.question || (status === 'attention' && asked.length ? waitingFor(asked[0]) : ''),
     });
     if (status === 'attention' && !rollout.hasError && !state.unreadable && analysis.actionType === 'waiting') {
       status = 'waiting';
@@ -769,6 +878,9 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
         rollout.fullSummary ||
         rollout.summary ||
         (hasUnread ? '새 응답이 도착해 확인을 기다리고 있습니다.' : `작업 폴더: ${row.cwd || '-'}`),
+      questions: status === 'done' ? [] : asked.map(({ callId, index, blocking, ...question }) => question),
+      nextMessage: status !== 'running' && rollout.currentTurnSummary && !state.question && !rollout.hasError
+        ? suggestedMessage(rollout.rawLastAssistant) : '',
       actionType:
         status === 'attention'
           ? state.unreadable
@@ -809,5 +921,5 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
   attachWorkers(tasks, workers);
   return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
-    readFailed: readErrors.length, readError: readErrors[0], source: path.basename(dbPath), tasks };
+    readFailed: readErrors.length, lasting, readError: readErrors[0], source: path.basename(dbPath), tasks };
 }

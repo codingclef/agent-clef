@@ -28,8 +28,15 @@ function home(t, files = {}) {
 
 test('released blocks are unchanged, or their old text is still known to removal', () => {
   const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 12);
-  assert.deepEqual(Object.values(RULE_BLOCKS).map(hash), ['6bd2267038a9', 'd38d94e53cfd', 'a6fa76890ab9'],
+  assert.deepEqual(Object.values(RULE_BLOCKS).map(hash), ['721c0093eb8a', 'fa9f6df03a8b', 'a74ad5d38041'],
     'A rule changed: add the previous text to KNOWN_BLOCKS in src/setup.mjs, then update this list.');
+});
+
+test('the blocks up to 0.12.0, without the "next" line, are still removed', () => {
+  const old = Object.values(RULE_BLOCKS).map((block) => block.split('\n').filter((line) => !line.includes('| next=')).join('\n'));
+  const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 12);
+  assert.deepEqual(old.map(hash), ['6bd2267038a9', 'd38d94e53cfd', 'a6fa76890ab9'], 'this is the released text');
+  for (const block of old) assert.equal(stripRuleBlocks(`# A\n\n${block}`).content, '# A\n');
 });
 
 test('adding and then removing the rule restores the file in every language', (t) => {

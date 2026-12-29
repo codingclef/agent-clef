@@ -18,6 +18,7 @@ export const RULE_BLOCKS = {
   - When user decision, choice, approval, or reply is required: \`<!-- clef:status=decision | action=One-line action or question for the user -->\`
   - When waiting on external CI/CD, review, deploy, or another task: \`<!-- clef:status=waiting | reason=One-line waiting reason -->\`
   - When reporting completed work or general info: \`<!-- clef:status=review | summary=One-line summary of the completed result -->\`
+  - If there is an obvious next message for the user to send, add it as the last field: \`| next=The full message, ready to send as written\`. Otherwise leave it out.
 `,
   ko: `## AgentClef 상태 보고
 
@@ -26,6 +27,7 @@ export const RULE_BLOCKS = {
   - 사용자의 결정·선택·승인·답변이 필요할 때: \`<!-- clef:status=decision | action=사용자가 결정/확인할 핵심 1줄 -->\`
   - CI/CD·리뷰·배포·다른 작업 완료를 기다릴 때: \`<!-- clef:status=waiting | reason=대기 중인 사유 1줄 -->\`
   - 작업 완료 보고나 단순 안내일 때: \`<!-- clef:status=review | summary=완료된 핵심 결과 1줄 -->\`
+  - 사용자가 이어서 보낼 만한 메시지가 분명하면 태그의 마지막 항목으로 덧붙인다: \`| next=그대로 보낼 수 있는 완성된 메시지\`. 없으면 생략한다.
 `,
   ja: `## AgentClef ステータス報告
 
@@ -34,15 +36,17 @@ export const RULE_BLOCKS = {
   - ユーザーの判断・選択・承認・返信が必要なとき: \`<!-- clef:status=decision | action=ユーザーが判断・確認すべき要点1行 -->\`
   - CI/CD・レビュー・デプロイ・他タスク待ちのとき: \`<!-- clef:status=waiting | reason=待機理由1行 -->\`
   - 作業完了報告や一般案内のとき: \`<!-- clef:status=review | summary=完了した要点1行 -->\`
+  - ユーザーが次に送るメッセージが明確なときは、タグの最後の項目として追加する: \`| next=そのまま送信できる完成したメッセージ\`。なければ省略する。
 `,
 };
 
 // Every block a released version has written. The first version (Korean only) and the
-// EN/KO/JA one after it had no "waiting" line. When RULE_BLOCKS changes, keep the old
+// EN/KO/JA one after it had no "waiting" line, and none up to 0.12.0 had the "next" line. When RULE_BLOCKS changes, keep the old
 // text here so that removal still recognizes it.
 const KNOWN_BLOCKS = Object.values(RULE_BLOCKS).flatMap((block) => {
   const lines = block.trimEnd().split('\n');
-  return [lines, lines.filter((line) => !line.includes('clef:status=waiting'))];
+  const before = lines.filter((line) => !line.includes('| next='));
+  return [lines, before, before.filter((line) => !line.includes('clef:status=waiting'))];
 });
 
 export function getRuleBlock(lang = 'en') {

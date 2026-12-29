@@ -95,7 +95,7 @@ npm run teardown             # Both
 
 ### Running on another Mac
 
-Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer asks before each of them. Terminal shortcuts, the Finder folder picker, desktop notifications and login startup target macOS.
+Install Node.js 18+, Git and the CLI you use, then sign in to that CLI. Codex history and Antigravity summaries use Python 3 with SQLite. Codex compresses sessions after a week without activity; reading those takes Node.js 22.15+. On managed devices, clone the repo and run `node src/server.mjs` to skip global rule registration and login startup. The one-line installer asks before each of them. Terminal shortcuts, the Finder folder picker, desktop notifications and login startup target macOS.
 
 New Claude and Codex tasks reuse a local process over stdio. External and unmarked sessions still resume per request. Prompts and files read by the CLI may go to your configured model provider. There is no additional relay. Review each approval before allowing it once or declining. Claude sessions started here also let you answer questions and review plans in the dashboard. A read-only plan stays read-only unless you approve it and pick a write permission; that permission then applies to the run, and a later read-only prompt starts a new process. Sessions that resume per request can't relay questions or plans. Read-only Codex tasks start a new process for each prompt so that saved "always allow" rules are ignored; this needs a Codex version with `codex exec --ignore-rules`. After a disconnect, the next prompt resumes the saved session. Check for partial changes before retrying a command.
 
@@ -126,7 +126,10 @@ Running `npm run setup` (or clicking the **1-Click Setup** banner) appends the f
   - When user decision, choice, approval, or reply is required: `<!-- clef:status=decision | action=One-line action or question for the user -->`
   - When waiting on external CI/CD, review, deploy, or another task: `<!-- clef:status=waiting | reason=One-line waiting reason -->`
   - When reporting completed work or general info: `<!-- clef:status=review | summary=One-line summary of the completed result -->`
+  - If there is an obvious next message for the user to send, add it as the last field: `| next=The full message, ready to send as written`. Otherwise leave it out.
 ```
+
+If you installed the rule with version 0.12.0 or earlier, run `npm run setup:remove` and then `npm run setup` (with `-- --lang=ko` or `-- --lang=ja` for those languages) once to get suggested next messages (the `next` line).
 
 ### 2. Claude Code / Codex Native Hooks (Instant Updates)
 
