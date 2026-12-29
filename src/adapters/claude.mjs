@@ -286,6 +286,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   const logs = [];
   const recentTurns = [];
   let sent = []; // pictures handed over since the last instruction
+  let errorSummary = null; // the summary while it is an error, which has no pictures
   let sentBefore = []; // those of the last turn with an answer
   let lastRole = null;
   // Parallel calls finish one by one, so each call is tracked until its own result arrives.
@@ -336,8 +337,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
         logs.push(`${timeTag} ❌ ${msg}`.trim());
         summary = msg;
         fullSummary = truncatePreserveLines(rawErr, 2000);
-        sent = [];
-        sentBefore = [];
+        errorSummary = fullSummary;
       } else if (obj.type === 'assistant') {
         lastRole = 'assistant';
         hasError = false;
@@ -472,7 +472,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, lastTurnAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole,
     // The summary stays that of the last answer until there is a new one, and so do its pictures.
-    sent: currentTurnSummary ? sent : sentBefore, openTools: [...openTools.values()], turnEnded,
+    sent: fullSummary === errorSummary ? [] : currentTurnSummary ? sent : sentBefore, openTools: [...openTools.values()], turnEnded,
     failed: tail.failed, unreadable, unreadableLast, hasError, summary, currentTurnSummary, fullSummary, rawLastAssistant,
     lastUserPrompt, lastToolName, lastToolDetail, progress,
     lastSettings: worker ? null : readSettings(filePath, tail, unreadableLast) };

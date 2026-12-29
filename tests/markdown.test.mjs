@@ -69,7 +69,8 @@ test('emphasis may end in a slash, and a pattern does not end it', () => {
 });
 
 test('an asterisk that marks a footnote or a pattern stays', () => {
-  for (const text of ['가격*, 수량*', '(*필수) 이름 (*선택)', '*.js/*.ts']) assert.equal(md(text), `<p>${text}</p>`);
+  for (const text of ['가격*, 수량*', '(*필수) 이름 (*선택)', '*.js/*.ts', 'apps/*, packages/*', '(apps/*) (packages/*)']) assert.equal(md(text), `<p>${text}</p>`);
+  assert.equal(md('1/*2*/3'), '<p>1/<em>2</em>/3</p>');
   assert.equal(md('값은*중요*합니다'), '<p>값은<em>중요</em>합니다</p>');
 });
 
@@ -143,12 +144,14 @@ test('a picture the server found is shown where it stands, and any other path st
   assert.match(md('[![t](/x/a (1).png)](/x/a (1).png)', list), /<span>t<\/span>/);
   assert.match(md('[**굵게** `a`](/x/a (1).png)', list), /^<div class="pics is-one">.*alt="굵게 a".*<span>굵게 a<\/span>/);
   assert.match(md('![x](/x/a (1).png)', [{ ...list[0], version: 'v&1' }]), /src="\/api\/pictures\/A\?v=v%261"/);
+  assert.deepEqual(ids(md('본문 ![x](a, b.png) 끝', [{ id: 'C', label: '', name: 'a, b.png', target: 'a, b.png' }])), ['C']);
   const evil = md('![x](/x/a (1).png)', [{ ...list[0], id: '"><b>', name: '"><b>' }]);
   assert.doesNotMatch(evil, /<b>/);
 });
 
 test('long and broken answers are read quickly', () => {
-  for (const piece of ['*a ', '**', '_a_', '[', '![a](', '`', '``a', '> ', '- ', '  - a\n', '|', '| a | b |\n|---|---|\n', '# ', ' ', '#', '\\', 'http://', '~~a', '<!--', '(', '- - x', '**`a` ', '*[a](/b) ', `${'[a]('.repeat(20)}${' '.repeat(80)}x${')'.repeat(20)}`, `a|b\n-${' '.repeat(9000)}x\n`]) {
+  for (const piece of ['*a ', '**', '_a_', '[', '![a](', '`', '``a', '> ', '- ', '  - a\n', '|', '| a | b |\n|---|---|\n', '# ', ' ', '#', '\\', 'http://', '~~a', '<!--', '(', '- - x', '**`a` ', '*[a](/b) ', `${'[a]('.repeat(20)}${' '.repeat(80)}x${')'.repeat(20)}`, `a|b\n-${' '.repeat(9000)}x\n`,
+    `x [a](${'a/'.repeat(980)} b)`, `[a](${'a.'.repeat(980)} b)`, `[a](${'a, '.repeat(600)}b)`]) {
     for (const text of [piece.repeat(20000 / piece.length), `# ${piece.repeat(20000 / piece.length)}x`]) {
       const start = performance.now();
       md(text);
