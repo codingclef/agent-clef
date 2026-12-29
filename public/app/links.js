@@ -3,7 +3,6 @@
 
 /** The label and target of the link whose "[" is at `at`, or null. */
 export function linkAt(text, at) {
-  if (text.indexOf('](', at) < 0) return null;
   let depth = 0;
   let end = at;
   for (; end < text.length && end - at < 300; end++) {
