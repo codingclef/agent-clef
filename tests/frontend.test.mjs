@@ -1279,8 +1279,10 @@ test('pictures of an answer are shown, enlarged on a click and explained when th
   assert.equal(page.$('#picture-viewer').hasAttribute('open'), true);
   assert.match(page.$('#picture-large').src, /\/api\/pictures\/P1\?v=7$/);
   assert.equal(page.text('#picture-name'), '전 · a.png');
+  page.$('#btn-close-picture').focus();
   await page.click('#btn-close-picture');
   assert.equal(page.$('#picture-viewer').hasAttribute('open'), false);
+  assert.equal(page.document.activeElement.id, 'btn-close-drawer', 'the focus is not left in the closed window');
 
   page.$$('#drawer-summary .pic img')[1].dispatchEvent({ type: 'error', bubbles: true });
   await page.settle();

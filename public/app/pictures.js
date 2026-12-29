@@ -34,7 +34,9 @@ export function closeOnClickBeside(dialog) {
 /** The browser gives the focus back to what opened a dialog. After a refresh that is gone. */
 export function keepFocus(dialog) {
   dialog.addEventListener('close', () => {
-    if (document.activeElement && document.activeElement !== document.body) return;
+    // At this moment the focus may still be reported on a button of the closed dialog.
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && !focused.closest(`#${dialog.id}`)) return;
     const inDocument = document.getElementById('document-viewer')?.open && document.getElementById('btn-close-document');
     const conversation = document.getElementById('conversation-modal');
     (inDocument || document.getElementById(conversation.classList.contains('hidden') ? 'btn-close-drawer' : 'btn-close-conversation'))?.focus();
