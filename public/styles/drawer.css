@@ -358,6 +358,16 @@
 :root[data-theme="light"] .request-panel { --muted:#526075; }
 #drawer-tokens small { display:block; font-size:10.5px; font-weight:400; color:var(--muted); font-family:-apple-system,sans-serif; }
 .external-box { display:grid; gap:6px; padding:10px 12px; border-radius:10px; font-size:12px; background: color-mix(in srgb, var(--attention) 12%, var(--bg)); border:1px solid color-mix(in srgb, var(--attention) 50%, var(--border)); }
+/* Messages that wait for the run in progress */
+.queue-box { display:grid; gap:8px; padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--bg); font-size:12px; }
+.queue-box.is-held { border-color:color-mix(in srgb, var(--attention) 50%, var(--border)); background:color-mix(in srgb, var(--attention) 12%, var(--bg)); }
+.queue-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.queue-head strong { font-size:12.5px; white-space:nowrap; }
+.queue-reason { overflow-wrap:anywhere; }
+.queue-list { list-style:none; margin:0; padding:0; display:grid; gap:6px; }
+.queue-list li { display:flex; align-items:center; gap:8px; padding:7px 8px 7px 10px; border:1px solid var(--border); border-radius:8px; background:var(--surface); }
+.queue-number { color:var(--muted); font-weight:600; }
+.queue-text { flex:1; min-width:0; line-height:1.45; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
 .external-actions { display:flex; justify-content:flex-end; align-items:center; gap:6px; }
 .external-note { margin-right:auto; }
 .handoff-notes { display:grid; gap:6px; margin-bottom:2px; }

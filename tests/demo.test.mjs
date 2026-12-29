@@ -83,6 +83,15 @@ test('demo entry handles state, stream, conversations, models, reviews and sched
   const again = await api('tasks/' + encodeURIComponent(run.taskId) + '/handoff');
   assert.equal(again.context.split('[처음 지시]').length, 2);
   assert.ok(again.context.includes('사용자: EXTRA') && again.context.includes('Claude: '));
+  const queue = 'tasks/' + encodeURIComponent(run.taskId) + '/queue';
+  await api(queue, { prompt: 'one' });
+  await api(queue, { prompt: 'two' });
+  const waiting = () => snapshot.tasks.find(t => t.id === run.taskId).queue;
+  assert.equal((await api(queue + '/' + waiting().items[0].id, undefined, 'DELETE')).item.prompt, 'one');
+  await api('tasks/' + encodeURIComponent(run.taskId) + '/stop', {});
+  assert.equal(waiting().held, 'stopped');
+  await api(queue + '/resume', {});
+  assert.equal(snapshot.tasks.find(t => t.id === run.taskId).liveRun.prompt, 'two');
   stream.close();
   await api('schedules', { name: 'sample', zone: 'UTC', repeat: 'daily', time: '09:00', enabled: true });
   const [job] = (await api('schedules')).jobs;

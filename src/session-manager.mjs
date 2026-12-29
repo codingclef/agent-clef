@@ -112,6 +112,7 @@ export class SessionManager {
           if (!s.turn || s.turn.stopped()) throw conflict('stopped');
           spec.schedule.beforeSend();
         }
+        if (msg.type === 'user' || ['turn/start', 'session/prompt'].includes(msg.method)) s.turn?.delivered?.();
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
       started: () => clearTimeout(s.initTimer),

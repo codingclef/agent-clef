@@ -274,7 +274,7 @@ export function renderImageChips(listKey, containerId) {
     .map(
       (img, idx) => `
       <div class="image-chip">
-        <img class="image-chip-thumb" src="${escapeHtml(img.previewUrl)}" alt="${escapeHtml(img.name)}" />
+        ${img.previewUrl ? `<img class="image-chip-thumb" src="${escapeHtml(img.previewUrl)}" alt="${escapeHtml(img.name)}" />` : '📎'}
         <span class="image-chip-name" title="${escapeHtml(img.name)}">${escapeHtml(img.name)}</span>
         <button type="button" class="image-chip-remove" data-img-list="${listKey}" data-img-idx="${idx}" title="${t('btn_remove_image')}">×</button>
       </div>
