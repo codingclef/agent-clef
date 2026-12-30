@@ -113,7 +113,8 @@ export class SessionManager {
           spec.schedule.beforeSend();
         }
         if (msg.type === 'user' || msg.method === 'turn/start' || msg.method === 'session/prompt') {
-          s.turn.beforeSend?.(child.pid);
+          s.turn.beforeSend?.(child.pid); // may refuse
+          s.turn.delivered?.();
         }
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
