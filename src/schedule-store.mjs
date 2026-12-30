@@ -11,9 +11,15 @@ const read = file => JSON.parse(fs.readFileSync(file,'utf8'));
 export function atomic(file, value) {
   const tmp = file+'.'+randomUUID()+'.tmp';
   const fd = fs.openSync(tmp,'wx',0o600);
-  try { fs.writeFileSync(fd,JSON.stringify(value)); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  fs.renameSync(tmp,file);
+  try {
+    try { fs.writeFileSync(fd,JSON.stringify(value)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp,file);
+  } catch (e) {
+    // A full disk must not fill up further with every retry.
+    fs.rmSync(tmp,{force:true});
+    throw e;
+  }
   const dir = fs.openSync(path.dirname(file),'r');
   try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
 }

@@ -12,7 +12,7 @@ export const continuation = '직전 작업의 완료 여부를 먼저 확인해 
 const disconnected = error => /ECONNRESET|ENETUNREACH|EAI_AGAIN|ETIMEDOUT|connection (?:error|lost|reset)|stream disconnected|network (?:error|unreachable)|fetch failed/i.test(String(error));
 const hash = value => createHash('sha256').update(value).digest('hex');
 const transcript = Symbol.for('clef.transcript');
-const conflict = () => Object.assign(new Error('복구 상태가 바뀌었습니다. 다시 확인해 주세요.'), { statusCode:409 });
+const conflict = (message='복구 상태가 바뀌었습니다. 다시 확인해 주세요.') => Object.assign(new Error(message), { statusCode:409 });
 const owner = newOwner();
 function active(row) {
   if (row.closed || row.ended || earlierBoot(row)) return false;
@@ -163,6 +163,9 @@ function inspect(task,row) {
 const directory = fileURLToPath(new URL('../data/recovery/', import.meta.url));
 export class Recovery {
   writers = new Map();
+  // Changes that must not be lost when the disk refuses them. Every read applies them again and the
+  // next successful write saves them, so each must be harmless on rows that already have it.
+  unsaved = [];
   constructor(dir = directory) {
     this.dir = dir;
     this.file = path.join(dir,'runs.json');
@@ -182,6 +185,7 @@ export class Recovery {
     if (db?.version!==1 || !Array.isArray(db.rows) || db.check !== hash(JSON.stringify(db.rows)) ||
         db.rows.some(r=>!r?.id || typeof r.task!=='string' || typeof r.cwd!=='string' ||
           !Number.isSafeInteger(r.owner?.pid) || r.owner.pid<=0)) throw conflict();
+    for (const change of this.unsaved) change(db.rows);
     return db.rows;
   }
   // One commit replaces the old attempt AND claims its successor. A backup is for
@@ -200,8 +204,21 @@ export class Recovery {
         this.failed=true;
         throw err;
       }
+      this.unsaved=[];
       return value;
     });
+  }
+  settle(change) {
+    try { this.edit(change); }
+    catch { this.failed=true; this.unsaved.push(change); }
+  }
+  // For a new row: the write may fail after the file was already replaced.
+  claim(fn, undo) {
+    try { this.edit(fn); }
+    catch (err) {
+      if (!err.statusCode) this.unsaved.push(undo);
+      throw err;
+    }
   }
   update(id, patch) {
     this.edit(rows=>{
@@ -218,9 +235,19 @@ export class Recovery {
       owner, boot:boot.id, start:run.startedAt, mode:run.permissionMode, model:run.model, effort:run.reasoningEffort,
       digest:hash(text.trim()), images:Boolean(images.length), source:run.isNewTask?'new':'followup',
     };
-    this.edit(rows=>{
+    const withdraw = rows=>{
+      const current=rows.find(r=>r.id===row.id);
+      if (!current || current.closed) return;
+      current.closed=Date.now();
+      delete current.sent;
+      delete current.pid;
+      const old=rows.find(r=>r.id===row.replaces);
+      if (old) delete old.closed;
+    };
+    this.claim(rows=>{
       const prior = rows.find(r=>r.task===row.task && !r.closed);
-      if (prior && occupied(prior)) throw conflict();
+      // A resume found its button outdated instead: another click may have started this run.
+      if (prior && occupied(prior)) throw request ? conflict() : conflict('이전 실행이 아직 끝나지 않아 보내지 않았습니다. 끝난 뒤 다시 보내 주세요.');
       for (const other of rows) {
         if (other.closed) continue;
         const same = other.cwd===row.cwd;
@@ -245,14 +272,14 @@ export class Recovery {
         row.replaces=prior.id;
       }
       rows.push(row);
-    });
+    },withdraw);
     const writer = protectTranscript(run.agent,task);
     this.writers.set(row.id,{writer});
     const update = patch => this.update(row.id,patch);
-    const safe = patch => {
-      try { update(patch); }
-      catch { this.failed = true; }
-    };
+    const safe = patch => this.settle(rows=>{
+      const current=rows.find(r=>r.id===row.id && !r.closed);
+      if (current) Object.assign(current,patch);
+    });
     const validate=()=>{
       if (!request) return;
       if ((request.check && !request.check()) || folder(run.cwd)!==row.folder ||
@@ -280,21 +307,8 @@ export class Recovery {
         if (row.sent && !writer.located) this.writers.set(row.id,{writer,until:ended+60000});
         else this.writers.delete(row.id);
         const reason = run.shutdown ? 'shutdown' : run.status;
-        if (row.replaces && !row.sent && !run.stoppedByUser) {
-          try {
-            this.edit(rows=>{
-              const old=rows.find(r=>r.id===row.replaces);
-              const current=rows.find(r=>r.id===row.id);
-              if (current && !current.closed && old) {
-                current.closed=ended;
-                delete current.sent;
-                delete current.pid;
-                delete old.closed;
-              }
-            });
-          } catch { this.failed=true; }
-          return;
-        }
+        // A server shutdown also stops the run, but only the user gives up the earlier notice.
+        if (row.replaces && !row.sent && (!run.stoppedByUser || run.shutdown)) return this.settle(withdraw);
         const failedResume = row.previous && terminal && !run.stoppedByUser && !run.declined &&
           (run.status==='stopped' || (run.status==='error' && !disconnected(run.error)));
         const resolved = !row.sent || run.declined || (!run.shutdown && (
@@ -314,21 +328,25 @@ export class Recovery {
   }
   guard(cwd,task) {
     const id=randomUUID();
-    this.edit(rows=>{
+    const release=rows=>{
+      const row=rows.find(r=>r.id===id && !r.closed);
+      if (row) row.closed=Date.now();
+    };
+    this.claim(rows=>{
       for (const r of rows) {
         if (r.closed || !(r.task===task || r.cwd===cwd || r.cwd.startsWith(cwd+path.sep))) continue;
         if (active(r) || groupAlive(r)) throw conflict();
         if (r.task===task) r.pending=true;
       }
       rows.push({id,task:'guard:'+id,cwd,guard:true,from:task,owner,boot:boot.id,start:Date.now()});
-    });
-    return ()=>{
-      try { this.update(id,{closed:Date.now()}); }
-      catch { this.failed=true; }
-    };
+    },release);
+    return ()=>this.settle(release);
   }
   attach(tasks,store,protectedTask=()=>false) {
     let rows;
+    if (this.unsaved.length) {
+      try { this.edit(()=>{}); } catch { this.failed=true; }
+    }
     try { rows=this.read(); } catch { this.failed=true; return; }
     const index=new Map(tasks.map(task=>[task.id,task]));
     for (const [id,entry] of this.writers) {

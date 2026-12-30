@@ -169,7 +169,9 @@ test('SIGKILL between delivery and completion, two servers race, repeated HTTP r
   const busy=await a.card();
   assert.equal(busy.recovery?.ready,false);
   assert.equal((await a.post('recover',{id:busy.recovery.id,dismiss:true})).status,409);
-  assert.equal((await a.post('prompt',{prompt:'duplicate',force:true})).status,409);
+  const refused=await a.post('prompt',{prompt:'duplicate',force:true});
+  assert.equal(refused.status,409);
+  assert.match((await refused.json()).error,/^이전 실행이 아직 끝나지 않아/);
   assert.equal(received().length,1);
   stopCli(cli.pid);
   const ready=await waitFor(async()=>{const c=await a.card();return c.recovery?.ready && c;});
@@ -819,5 +821,129 @@ test('all providers reject abbreviated output and pager options and contradictor
     const a=agyOperations({step_index:0});
     assert.ok(a.accept(agyCall('npm test')));
     assert.equal(a.accept(agyResult(2,patch)),false);
+  }
+});
+
+// The journal stays readable, but nothing can be written until the returned function runs.
+function blockWrites(journal) {
+  const backup=journal.file+'.bak';
+  fs.renameSync(backup,backup+'.kept');
+  fs.mkdirSync(backup);
+  return ()=>{fs.rmdirSync(backup);fs.renameSync(backup+'.kept',backup);};
+}
+for (const agent of ['Claude','Codex','Gemini']) {
+  test(agent+' run whose end could not be saved does not hold its task until a restart',t=>{
+    for (const outcome of ['done','lost']) {
+      const s=sample(t,agent);
+      const allow=blockWrites(s.journal);
+      s.attempt.finish({...s.run,status:outcome==='done'?'done':'error'},outcome==='done');
+      // Without a saved receipt the notice is there, but its button is not.
+      assert.equal(s.read().recovery?.ready,outcome==='lost'?false:undefined);
+      // Nothing may be sent that cannot be recorded.
+      assert.throws(()=>s.journal.begin(s.run,'next',s.task,null,[]));
+      allow();
+      if (outcome==='lost') assert.equal(s.read().recovery.ready,true);
+      const next=s.journal.begin(s.run,'next',s.task,null,[]);
+      next.beforeSend(2147483646);
+      const rows=new Recovery(s.journal.dir).read();
+      assert.equal(rows.length,2);
+      assert.ok(rows[0].ended && rows[0].closed);
+      assert.throws(()=>s.journal.begin(s.run,'twice',s.task,null,[]));
+    }
+  });
+  test(agent+' end is saved by the next refresh, so another server can go on',t=>{
+    const s=sample(t,agent);
+    const allow=blockWrites(s.journal);
+    s.attempt.finish(s.run);
+    s.read();
+    const other=new Recovery(s.journal.dir);
+    assert.equal(other.read()[0].ended,undefined);
+    allow();
+    s.read();
+    assert.ok(other.read()[0].ended);
+    other.begin(s.run,'next',s.task,null,[]);
+    assert.throws(()=>s.journal.begin(s.run,'twice',s.task,null,[]));
+  });
+  test(agent+' resume that could be neither recorded nor withdrawn is offered again and sent once',t=>{
+    const s=sample(t,agent);
+    s.attempt.finish(s.run);
+    const opts=s.request();
+    const next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    const allow=blockWrites(s.journal);
+    assert.throws(()=>next.beforeSend(2147483646));
+    next.finish(s.run);
+    assert.equal(s.read().recovery.id,opts.recovery.id);
+    allow();
+    const retry=s.journal.begin(s.run,opts.prompt,s.task,s.request().recovery,[]);
+    retry.beforeSend(2147483646);
+    assert.throws(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+    assert.equal(s.journal.read().filter(r=>r.previous && r.sent).length,1);
+  });
+  test(agent+' resume notice survives a server shutdown before anything was sent, not a user stop',t=>{
+    for (const kind of ['resume','manual']) for (const shutdown of [true,false]) {
+      const s=sample(t,agent);
+      s.attempt.finish(s.run);
+      const opts=s.request();
+      const next=kind==='resume' ? s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]) :
+        s.journal.begin(s.run,'manual',s.task,null,[]);
+      if (!shutdown) next.stop();
+      next.finish({...s.run,shutdown,stoppedByUser:true,status:'stopped'});
+      assert.equal(s.read().recovery?.id,shutdown?opts.recovery.id:undefined,kind);
+      if (!shutdown) continue;
+      assert.equal(s.read().recovery.ready,true);
+      s.journal.begin(s.run,opts.prompt,s.task,s.request().recovery,[]).beforeSend(2147483646);
+      assert.equal(s.journal.read().filter(r=>r.previous && r.sent).length,1);
+    }
+  });
+}
+test('a folder guard whose release could not be saved does not block later runs',t=>{
+  const s=sample(t);
+  s.attempt.finish({...s.run,status:'done'},true);
+  const release=s.journal.guard(s.task.cwd,s.task.id);
+  const allow=blockWrites(s.journal);
+  release();
+  allow();
+  s.journal.begin(s.run,'next',s.task,null,[]);
+});
+test('a claim that reached the disk before its write failed is withdrawn',t=>{
+  const s=sample(t);
+  s.attempt.finish(s.run);
+  const opts=s.request(), rename=fs.renameSync;
+  t.after(()=>{fs.renameSync=rename;});
+  const failing=(journal,operation)=>{
+    fs.renameSync=(from,to)=>{
+      rename(from,to);
+      if (to===journal.file) throw Object.assign(new Error('late'),{code:'EIO'});
+    };
+    try { assert.throws(operation,/late/); } finally { fs.renameSync=rename; }
+  };
+  failing(s.journal,()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+  assert.equal(s.read().recovery.id,opts.recovery.id);
+  s.journal.begin(s.run,opts.prompt,s.task,s.request().recovery,[]).beforeSend(2147483646);
+  const other=sample(t);
+  other.attempt.finish({...other.run,status:'done'},true);
+  failing(other.journal,()=>other.journal.guard(other.task.cwd,other.task.id));
+  other.journal.begin(other.run,'next',other.task,null,[]);
+});
+
+test('only a follow-up refused by an unfinished earlier run says so',async t=>{
+  const unfinished=/^이전 실행이 아직 끝나지 않아/, changed=/^복구 상태가 바뀌었습니다/;
+  const refused=(operation,message)=>assert.throws(operation,err=>err.statusCode===409 && message.test(err.message));
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const s=sample(t,agent);
+    refused(()=>s.journal.begin(s.run,'next',s.task,null,[]),unfinished);
+    const orphan=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore'});
+    t.after(()=>orphan.kill());
+    await once(orphan,'spawn');
+    s.attempt.finish(s.run);
+    const opts=s.request(), id=s.journal.read()[0].id;
+    s.journal.update(id,{pid:orphan.pid});
+    refused(()=>s.journal.begin(s.run,'next',s.task,null,[]),unfinished);
+    refused(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]),changed);
+    refused(()=>s.journal.dismiss(s.task.id,id),changed);
+    refused(()=>s.journal.guard(s.task.cwd,s.task.id),changed);
+    s.journal.update(id,{pid:2147483646});
+    refused(()=>s.journal.begin(s.run,opts.prompt,s.task,{...opts.recovery,version:'old'},[]),changed);
+    s.journal.begin(s.run,'next',s.task,null,[]);
   }
 });
