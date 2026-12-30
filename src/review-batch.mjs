@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mutateStore } from './store.mjs';
 
+const resultKey = (task, at) => createHash('sha256').update(JSON.stringify([
+  task.id, at, task.actionHighlight, task.fullSummary || task.summary,
+])).digest('hex');
+
 // Unlike the single-session acknowledgement, a bulk action must never cover
 // another outcome recorded at the same time (some sources use whole seconds).
 export function markResults(tasks, store) {
@@ -9,10 +13,13 @@ export function markResults(tasks, store) {
     if (task.status !== 'attention' || task.actionType !== 'review' || task.statusOverride ||
         task.liveRun?.approval || task.liveRun?.status === 'running' || task.readFailed ||
         !Number.isFinite(task.updatedAt) || task.updatedAt <= 0) continue;
-    const key = createHash('sha256').update(JSON.stringify([
-      task.id, task.updatedAt, task.actionHighlight, task.fullSummary || task.summary,
-    ])).digest('hex');
-    if (store.taskMeta[task.id]?.reviewAck?.key === key) task.status = 'done';
+    // The time of a file can change without a new result, that of its last record cannot.
+    // Unless a run from here has set another time, the result is the one in the record.
+    const recorded = task[Symbol.for('clef.recorded')];
+    const key = resultKey(task, recorded?.shownAs === task.updatedAt ? recorded.at : task.updatedAt);
+    const seen = store.taskMeta[task.id]?.reviewAck?.key;
+    // Earlier versions stored the key with the time that is shown.
+    if (seen && (seen === key || seen === resultKey(task, task.updatedAt))) task.status = 'done';
     else task.reviewKey = key;
   }
 }
@@ -20,7 +27,7 @@ export function markResults(tasks, store) {
 // Only traverse the active family named by the button, which can be a branch of a larger one when
 // the Epic view shows a child in its own Epic. Internal workers have
 // no independent controls, so they live inside their owner's snapshot.
-function familyMembers(tasks, rootId) {
+export function familyMembers(tasks, rootId) {
   const children = new Map();
   const active = tasks.filter(t => !t.archived);
   const root = active.find(t => t.id === rootId);
@@ -30,11 +37,12 @@ function familyMembers(tasks, rootId) {
     if (!children.has(task.parentId)) children.set(task.parentId, []);
     children.get(task.parentId).push(task);
   }
-  const result = [root];
+  // A set, so that damaged records which name each other as parent do not go round forever.
+  const result = new Set([root]);
   for (const member of result) {
-    result.push(...(children.get(member.id) || []), ...(member.workers || []));
+    for (const child of [...(children.get(member.id) || []), ...(member.workers || [])]) result.add(child);
   }
-  return result;
+  return [...result];
 }
 
 export function acknowledgeResults(tasks, { rootId, keys } = {}) {

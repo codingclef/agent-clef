@@ -3,6 +3,48 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.4',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '코덱스 앱에서 보관한 세션을 여기서 복원하면 답을 기다리는 질문이 있어도 ‘완료’로 나오던 문제 수정',
+        ja: 'Codexアプリでアーカイブしたセッションをここで復元すると、回答待ちの質問があっても完了と表示される問題を修正',
+        en: 'A session archived in the Codex app no longer shows as done when you restore it here while a question is still open',
+      },
+      {
+        type: 'fix',
+        ko: '코덱스 앱에서 보관을 해제하면 지난 질문에 ‘내 차례’ 알림이 울리고, 이미 확인한 결과가 다시 나타나던 문제 수정',
+        ja: 'Codexアプリでアーカイブを解除すると、以前の質問で通知が届き、確認済みの結果が再び表示される問題を修正',
+        en: 'Unarchiving a session in the Codex app no longer notifies you about an old question or brings back results you had confirmed',
+      },
+    ],
+  },
+  {
+    version: '0.15.3',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '코덱스와 클로드에서 열기만 하고 쓰지 않은 사이드 채팅이 하위 세션으로 나오고, 복사된 질문이 ‘결정 필요’로 표시되던 문제 수정',
+        ja: 'CodexとClaudeで、開いただけのサイドチャットが子セッションとして表示され、コピーされた質問が判断待ちになる問題を修正',
+        en: 'Codex and Claude side chats that were only opened no longer appear as subsessions, nor do the questions copied into them ask for a decision',
+      },
+      {
+        type: 'improve',
+        ko: '대화한 사이드 채팅은 코덱스·클로드·안티그래비티 모두 원래 세션의 카드 아래에 표시',
+        ja: '会話したサイドチャットは、Codex・Claude・Antigravityのいずれも元のセッションのカードの下に表示',
+        en: 'Side chats you used appear under the card of their original session, for Codex, Claude and Antigravity',
+      },
+      {
+        type: 'improve',
+        ko: '클로드와 안티그래비티 앱에서 보관하거나 보관을 해제한 세션을 여기에도 반영. 보관 정보를 읽지 못하면 안내',
+        ja: 'ClaudeとAntigravityのアプリでアーカイブまたは解除したセッションを、ここにも反映。アーカイブ情報を読み取れないときは通知',
+        en: 'Sessions you archive or unarchive in the Claude and Antigravity apps follow here. A notice tells you when that state cannot be read',
+      },
+    ],
+  },
+  {
     version: '0.15.2',
     date: '2026-12-30',
     changes: [

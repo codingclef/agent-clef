@@ -26,6 +26,7 @@ import {
 } from './utils.mjs';
 import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
+import { CLAUDE_APP_DIR, archivedInApp } from './claude-app.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
 export const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
@@ -244,14 +245,18 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   let summaryTitle = '';
   let custom = '';
   let generated = '';
-  let parentId;
+  let startedBy = '';
+  let otherLaunch = '';
   function metadata(obj) {
     if (obj.sessionId && obj.sessionId !== path.basename(filePath, '.jsonl')) return;
     if (obj.type === 'custom-title') custom = instruction(obj.customTitle);
     if (obj.type === 'ai-title') generated = instruction(obj.aiTitle);
     if (obj.type === 'derived-from' && Array.isArray(obj.sessions)) {
-      const launch = obj.sessions.find(item => item?.via === 'launch' && item.type === 'claude_code_session');
-      if (typeof launch?.id === 'string' && launch.id) parentId = 'claude:' + launch.id;
+      const launches = obj.sessions.filter(item => item?.via === 'launch' && item.type === 'claude_code_session' &&
+        typeof item.id === 'string' && item.id);
+      // A fork also lists how the session it was copied from had been started.
+      startedBy = launches.find(item => item.started === path.basename(filePath, '.jsonl'))?.id || startedBy;
+      otherLaunch = launches[0]?.id || otherLaunch;
     }
   }
   let createdAt = Infinity;
@@ -261,12 +266,24 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   const headRecords = headLines.flatMap((line) => {
     try { return [JSON.parse(line)]; } catch { return []; }
   }).filter((obj) => obj && typeof obj === 'object');
+  // A side chat or another fork starts as a copy of the conversation so far. Copied records keep the
+  // ID of their own session. They say nothing about the fork: its questions belong to the original.
+  const isCopied = (obj) => !worker && typeof obj.sessionId === 'string' && obj.sessionId !== '' &&
+    obj.sessionId !== path.basename(filePath, '.jsonl');
+  const isTurnRecord = (obj) => isTurn(obj) || isUnknownTurn(obj);
+  const copiedFrom = [...headRecords, ...tail.records].findLast((obj) => isTurnRecord(obj) && isCopied(obj))?.sessionId || '';
+  // New turns always follow the copied ones, so the last turn tells whether there are any.
+  const lastTurn = tail.records.findLast(isTurnRecord);
+  const untouchedCopy = Boolean(lastTurn && isCopied(lastTurn));
+  const records = untouchedCopy ? tail.records : tail.records.filter((obj) => !isCopied(obj));
+
   const commands = commandLog([...headRecords, ...tail.records]);
   for (const obj of headRecords) {
     try {
       metadata(obj);
       if (!cwd && obj.cwd) cwd = obj.cwd;
       if (!gitBranch && obj.gitBranch) gitBranch = obj.gitBranch;
+      if (isCopied(obj) && !untouchedCopy) continue;
       const ts = normalizeTimestampMs(obj.timestamp);
       if (ts && ts < createdAt) createdAt = ts;
       if (obj.type === 'summary' && typeof obj.summary === 'string' && obj.summary.trim()) {
@@ -305,8 +322,8 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   let lastToolDetail = '';
   let progress = null;
 
-  const inlineSubagents = tail.records.some((obj) => isTurn(obj) && !obj.isSidechain);
-  for (const obj of tail.records) {
+  const inlineSubagents = records.some((obj) => isTurn(obj) && !obj.isSidechain);
+  for (const obj of records) {
     if (obj.isSidechain && inlineSubagents) continue;
     try {
       metadata(obj);
@@ -467,9 +484,12 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   }
 
   const suspect = !unreadableLast && !tail.failed &&
-    isFormatSuspect(looksChanged, tail.records.filter((obj) => isTurn(obj) && !(obj.isSidechain && inlineSubagents)));
+    isFormatSuspect(looksChanged, records.filter((obj) => isTurn(obj) && !(obj.isSidechain && inlineSubagents)));
 
-  return { cwd, gitBranch, parentId, suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, lastTurnAt, version, logs: logs.slice(-8),
+  // The record that names the starter follows the copied turns, so in a long fork it is not read.
+  const parent = startedBy || copiedFrom || otherLaunch;
+  return { cwd, gitBranch, parentId: parent ? `claude:${parent}` : undefined, copiedFrom, untouchedCopy,
+    lastTurnIn: lastTurn?.sessionId || '', suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, lastTurnAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole,
     // The summary stays that of the last answer until there is a new one, and so do its pictures.
     sent: fullSummary === errorSummary ? [] : currentTurnSummary ? sent : sentBefore, openTools: [...openTools.values()], turnEnded,
@@ -648,7 +668,8 @@ function latestRecord(files) {
     .sort((a, b) => hasTurns(b) - hasTurns(a) || lastAt(b) - lastAt(a) || b.file.mtimeMs - a.file.mtimeMs)[0];
 }
 
-export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents } = {}) {
+export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents,
+  appDir = homeDir === CLAUDE_HOME ? CLAUDE_APP_DIR : null } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
   let found;
   let folderError = '';
@@ -672,7 +693,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   for (const file of files) {
     const sessionId = path.basename(file.path, '.jsonl');
     if (sessions.has(sessionId)) sessions.get(sessionId).push(file);
-    else if (sessions.size < 40) sessions.set(sessionId, [file]);
+    else sessions.set(sessionId, [file]);
   }
 
   const tasks = [];
@@ -685,11 +706,49 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     agents = homeDir === CLAUDE_HOME && files.some((f) => now - f.mtimeMs < DAY_MS) ? await claudeAgents() : null;
   }
 
+  function subagentFiles(sessionId) {
+    const files = [];
+    for (const copy of recordsOf.get(sessionId) || []) {
+      const workerDir = path.join(path.dirname(copy.path), sessionId, 'subagents');
+      if (!fs.existsSync(workerDir)) continue;
+      // One folder that cannot be read must not take the other sessions down.
+      try {
+        files.push(...collectJsonlFiles(workerDir, [], 0, (code) => { folderError = code; }));
+      } catch (err) {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') folderError = err.code || err.message;
+      }
+    }
+    return files;
+  }
+
+  const archived = appDir ? archivedInApp(appDir, (code) => { folderError ||= code; }) : new Map();
+  const recordsOf = new Map(); // session ID -> all its files, also old ones
+  for (const file of found) {
+    const id = path.basename(file.path, '.jsonl');
+    recordsOf.set(id, [...(recordsOf.get(id) || []), file]);
+  }
+  // Only a conversation that can be read, and goes at least as far, stands in for its copy.
+  const isCoveredBy = (sessionId, copy) => {
+    const s = latestRecord(recordsOf.get(sessionId) || [])?.s;
+    return Boolean(s?.lastRole && !s.failed && !s.unreadableLast && s.lastTurnAt >= copy.lastTurnAt);
+  };
+  const hidden = new Map(); // unused copy -> its parent
+
   for (const [sessionId, copies] of sessions) {
+    if (tasks.length >= 40) break;
     const record = latestRecord(copies);
     if (!record) continue;
     const { file, s } = record;
+    const isLive = ['busy', 'waiting'].includes(agents?.get(sessionId)?.status);
+    // Opening a side chat already writes the copy. Until something is said in it, there is nothing to
+    // show that the card of the original does not show.
+    if (s.untouchedCopy && !isLive && isCoveredBy(s.copiedFrom, s)) {
+      hidden.set(`claude:${sessionId}`, s.parentId);
+      continue;
+    }
     if (s.failed) readErrors.push(s.failed);
+    // A session that goes on after it was put away, here or in a terminal, comes back to the board.
+    const sourceArchived = archived.has(sessionId) && !isLive && s.lastTurnAt <= archived.get(sessionId) + 10 * 1000;
     const { cwd, gitBranch, title, summary, logs, hasError, progress } = s;
 
     const ageMs = now - file.mtimeMs;
@@ -701,12 +760,12 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       ? { checkedAt: agents.checkedAt, closed: listedSessions.has(file.path) } : null;
     const state = classifyClaude(s, ageMs, cli, cliAbsent);
     let { status } = state;
-    if (s.unreadable && ageMs < DAY_MS) {
+    if (s.unreadable && !sourceArchived && ageMs < DAY_MS) {
       unreadable++;
       version ||= s.version;
     }
     // While the CLI itself says what the session does, the state does not come from the transcript.
-    const isSuspect = s.suspect && !s.failed && ageMs < DAY_MS && cli?.status !== 'busy' && cli?.status !== 'waiting';
+    const isSuspect = s.suspect && !s.failed && !sourceArchived && ageMs < DAY_MS && cli?.status !== 'busy' && cli?.status !== 'waiting';
 
     const gitInfo = getGitInfo(cwd);
     const analysis = analyzeAssistantMessage(s.rawLastAssistant, {
@@ -724,25 +783,18 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
 
     // Subagents may still write to the folder that the session has left.
     const children = new Map(); // file name -> its latest record
-    for (const copy of found) {
-      if (path.basename(copy.path, '.jsonl') !== sessionId) continue;
-      const workerDir = path.join(path.dirname(copy.path), sessionId, 'subagents');
-      if (!fs.existsSync(workerDir)) continue;
-      // One folder that cannot be read must not take the other sessions down.
-      let records = [];
-      try {
-        records = collectJsonlFiles(workerDir, [], 0, (code) => { folderError = code; });
-      } catch (err) {
-        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') folderError = err.code || err.message;
-      }
-      for (const child of records) {
-        const name = path.basename(child.path);
-        if (child.mtimeMs < cutoffMs || !name.startsWith('agent-')) continue;
-        if (!(children.get(name)?.mtimeMs >= child.mtimeMs)) children.set(name, child);
-      }
+    for (const child of subagentFiles(sessionId)) {
+      const name = path.basename(child.path);
+      if (child.mtimeMs < cutoffMs || !name.startsWith('agent-')) continue;
+      if (!(children.get(name)?.mtimeMs >= child.mtimeMs)) children.set(name, child);
     }
+    // A fork also gets copies of the subagents so far. They count once, where they worked.
+    const originals = new Set(s.copiedFrom && children.size
+      ? [s.copiedFrom, s.parentId.slice('claude:'.length)].flatMap(subagentFiles).map((file) => path.basename(file.path)) : []);
     for (const child of children.values()) {
       const detail = cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true }));
+      // One that went on in the fork has turns of its own.
+      if (originals.has(path.basename(child.path)) && detail.lastTurnIn !== sessionId && !detail.failed) continue;
       const childAge = now - child.mtimeMs;
       const phase = classifyClaude(detail, childAge, null, null);
       // A parent may finish before its background work. Only discount an
@@ -810,11 +862,18 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       tokensCached: usage?.cached || 0,
       createdAt: Math.min(s.createdAt, file.birthtimeMs || file.mtimeMs),
       updatedAt: file.mtimeMs,
-      sourceArchived: false,
+      sourceArchived,
       logs,
     });
   }
 
+  // What was opened from an unused copy belongs to the session that the copy stands for.
+  for (const task of tasks) {
+    for (const seen = new Set(); hidden.has(task.parentId) && !seen.has(task.parentId);) {
+      seen.add(task.parentId);
+      task.parentId = hidden.get(task.parentId);
+    }
+  }
   attachWorkers(tasks, workers);
   return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
     readFailed: readErrors.length, readError: readErrors[0],

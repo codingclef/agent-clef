@@ -4,12 +4,14 @@ const NEEDS_CHANGE = new Set(['no_python', 'schema']);
 /** Can a card change without anything being written, or is more activity likely right now? */
 export function isBusy({ tasks = [], adapters = {} }, now = Date.now()) {
   // What could not be read is tried again soon, unless only a changed file can help.
-  if (Object.values(adapters).some((a) => a.readFailed > (a.lasting || 0) || (a.reasonCode && !NEEDS_CHANGE.has(a.reasonCode)))) return true;
-  return tasks.some((task) => task.turnActive || task.liveRun?.status === 'running' || task.liveRun?.approval ||
-    // A state the user chose by hand stays until it is changed by hand.
-    (task.status === 'running' && !task.statusOverride) ||
+  if (Object.values(adapters).some((a) => a.readFailed > (a.lasting || 0) || (a.reasonCode && !a.reasonLasts && !NEEDS_CHANGE.has(a.reasonCode)))) return true;
+  return tasks.some((task) => task.liveRun?.status === 'running' || task.liveRun?.approval ||
     now - (task.updatedAt || 0) < RECENT_MS ||
-    hasRunningWorker(task));
+    // Nobody waits for what an archived session does elsewhere.
+    (!task.archived && (task.turnActive ||
+      // A state the user chose by hand stays until it is changed by hand.
+      (task.status === 'running' && !task.statusOverride) ||
+      hasRunningWorker(task))));
 }
 
 const hasRunningWorker = (task) => (task.workers || []).some((w) => w.status === 'running' || hasRunningWorker(w));
