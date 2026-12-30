@@ -54,7 +54,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   }
 });`;
 
-async function startServer(t) {
+async function startServer(t, { listed = true } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-codex-')));
   let child;
   t.after(async () => {
@@ -69,17 +69,21 @@ async function startServer(t) {
   fs.writeFileSync(path.join(bin, 'codex'), FAKE_CODEX, { mode: 0o755 });
   const rollout = path.join(sessions, 'rollout-abc.jsonl');
   fs.writeFileSync(rollout, JSON.stringify({ timestamp: new Date().toISOString(), type: 'session_meta', payload: { id: 'abc', cwd: dir } }) + '\n');
-  execFileSync('python3', ['-c', `
+  // Moves the clock of the server on by a day.
+  fs.writeFileSync(path.join(bin, 'clock.js'), `const now = Date.now;
+Date.now = () => now() + (require('node:fs').existsSync(process.env.HOME + '/tomorrow') ? 25 * 3600_000 : 0);`);
+  const list = () => execFileSync('python3', ['-c', `
 import sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1])
 db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INT, updated_at INT, source TEXT, cwd TEXT, title TEXT, first_user_message TEXT, tokens_used INT, archived INT)")
 db.execute("INSERT INTO threads VALUES ('abc', ?, ?, ?, 'vscode', ?, 'T', 'T', 0, 0)", (sys.argv[2], int(time.time()), int(time.time()), sys.argv[3]))
 db.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, dir]);
+  if (listed) list();
   const probe = net.createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
-  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  child = spawn(process.execPath, ['-r', path.join(bin, 'clock.js'), 'src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { AGENTCLEF_NOTIFY: 'off', HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
   const call = async (target, body, method = 'POST') => {
     const res = await fetch(`http://127.0.0.1:${port}${target}`, body && { method,
@@ -95,7 +99,7 @@ db.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, dir]);
     assert.fail('timed out');
   };
   await until((state) => state.adapters);
-  return { dir, call, until, at: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && x.liveRun && check(x.liveRun, x))) };
+  return { dir, call, until, rollout, list, at: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && x.liveRun && check(x.liveRun, x))) };
 }
 
 test('a Codex request refused by ending the turn leaves the next step, not a finished task',
@@ -130,10 +134,67 @@ test('a Codex request refused by ending the turn leaves the next step, not a fin
     assert.deepEqual([next.actionType, next.summary], ['review', 'earlier answer']);
   });
 
+async function decline(s) {
+  assert.equal((await s.call('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'talk' })).http, 202);
+  const asking = await s.at((run) => run.approval);
+  await s.call('/api/tasks/codex%3Aabc/approval', { token: asking.liveRun.approval.token, allow: false });
+  return s.at((run) => run.endedAt);
+}
+const shown = (task) => [task.status, task.actionType, task.summary, task.fullSummary, task.actionHighlight];
+
+test('a declined Codex run says so before its session is listed, and just as well after',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t, { listed: false });
+    const task = await decline(s);
+    assert.ok(task.liveRun.temporaryId);
+    assert.deepEqual(shown(task), ['attention', 'decision', SAID, SAID, SAID]);
+    assert.equal(task.reviewKey, undefined, 'a decision is not confirmed in bulk');
+    s.list();
+    const listed = await s.at((run, x) => x.originalTitle === 'T');
+    assert.deepEqual(shown(listed), ['attention', 'decision', SAID, SAID, SAID]);
+  });
+
+test('the user, a newer signal, a newer turn and a day later decide over a declined run',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t);
+    await decline(s);
+    const meta = (body) => s.call('/api/tasks/codex%3Aabc', body, 'PATCH');
+    await meta({ statusOverride: 'waiting' });
+    assert.equal((await s.at((run, x) => x.status === 'waiting')).summary, 'I will ask.');
+    await meta({ statusOverride: null, acknowledgedAt: null });
+    await s.at((run, x) => x.summary === SAID);
+
+    fs.writeFileSync(path.join(s.dir, 'tomorrow'), '');
+    assert.equal((await s.at((run, x) => x.summary !== SAID)).status, 'done');
+    fs.rmSync(path.join(s.dir, 'tomorrow'));
+    await s.at((run, x) => x.summary === SAID);
+
+    // The session goes on in a terminal: first its hook, then its record.
+    await s.call('/api/hook', { agent: 'codex', sessionId: 'abc', event: 'PermissionRequest', message: 'rm x' });
+    assert.equal((await s.at(() => true)).actionHighlight, '실행 승인 대기 중: rm x');
+    // A record settles a hook only when it is clearly later.
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    const record = (payload) => fs.appendFileSync(s.rollout,
+      JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload }) + '\n');
+    for (const payload of [{ type: 'task_started' }, { type: 'user_message', message: 'go on' },
+      { type: 'agent_message', message: 'newer answer' }, { type: 'task_complete' }]) record(payload);
+    const newer = await s.at((run, x) => x.summary === 'newer answer');
+    assert.deepEqual([newer.status, newer.actionType, newer.liveRun.declined], ['attention', 'review', true]);
+  });
+
 test('the card of a declined Codex run follows the language of the page', async (t) => {
   const task = { id: 'codex:a', rawId: 'a', agent: 'Codex', title: 'T', status: 'attention', actionType: 'decision', summary: SAID, fullSummary: SAID,
     actionHighlight: SAID, repo: 'r', branch: '-', cwd: '/w', createdAt: 1, updatedAt: Date.now(), logs: [], prLinks: [],
     liveRun: { status: 'done', declined: true, startedAt: 1, endedAt: 2, logs: [] } };
   const page = await openPage(t, { local: { agentclef_lang: 'en' }, snapshot: { tasks: [task], epics: [], adapters: {}, settings: {}, repos: [], updatedAt: 1 } });
   assert.match(page.text('[data-task-id="codex:a"]'), /The declined request was not run/);
+  // As a subsession it is only a line on the card of its parent, folded or not.
+  const parent = { ...task, id: 'codex:p', rawId: 'p', status: 'done', actionType: null, summary: 'P', fullSummary: 'P', actionHighlight: 'P', liveRun: undefined };
+  const family = await openPage(t, { local: { agentclef_lang: 'en' },
+    snapshot: { tasks: [parent, { ...task, parentId: 'codex:p' }], epics: [], adapters: {}, settings: {}, repos: [], updatedAt: 1 } });
+  const card = () => family.text('[data-task-id="codex:p"]');
+  assert.match(card(), /The declined request was not run/);
+  assert.doesNotMatch(card(), /거절한/);
+  if (!family.$$('.family-child').length) await family.click('.family-toggle');
+  assert.match(family.text('.family-child'), /The declined request was not run/);
 });
