@@ -97,8 +97,8 @@ c.executemany('insert into threads values (?,?,?,?,?,?)', json.loads(sys.argv[2]
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:${process.env.PATH}`, AGENTCLEF_NOTIFY: 'off' } });
   servers.set(dir, child);
   const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
+  for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
+    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null) throw err; await sleep(50); }
   }
   const post = async (target, body) => {
     const res = await fetch(url + target, { method: 'POST', body: JSON.stringify(body) });

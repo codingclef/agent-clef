@@ -1213,6 +1213,7 @@ server.on('connection', (socket) => {
 
 await refreshState({ notifyTransitions: false });
 
+const STUCK_POLL_MS = 30 * 1000;
 const pace = new PollPace({ base: POLL_INTERVAL_MS, idle: IDLE_POLL_MS });
 let polling = 0;
 // Reading the store also holds the schedules back at once when it cannot be read.
@@ -1230,6 +1231,9 @@ async function poll() {
 }
 
 async function tick() {
+  // A collection can outlast the interval when this Mac is busy. More of them at once would only slow it
+  // further. One that hangs must not stop the updates for good.
+  if (polling && Date.now() - pace.lastAt < STUCK_POLL_MS) return;
   if (pace.isDue(latestSnapshot, currentStamp)) return poll();
   if (!sseClients.size) return;
   // Nothing to collect, but an open page shows the load of this Mac live.

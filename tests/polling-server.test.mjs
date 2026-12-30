@@ -64,8 +64,8 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
   child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
   const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
+  for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
+    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null) throw err; await sleep(50); }
   }
   const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
   const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -309,6 +309,28 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     await sleep(2500);
     assert.equal(queries() - before, 1);
   });
+
+  for (const [agent, database] of [['Codex', '.codex/state_5.sqlite'], ['Antigravity', '.gemini/antigravity/conversation_summaries.db'],
+    ['Antigravity CLI', '.gemini/antigravity-cli/conversation_summaries.db'], ['Claude', null]]) {
+    test(`a slow collection of ${agent} is not joined by another at the next tick`, async (t) => {
+      const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir, bin }) => {
+        const slow = (answer) => `echo start >> "${dir}/queries"\nsleep 1\necho end >> "${dir}/queries"\necho '${answer}'\n`;
+        if (!database) {
+          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\n${slow('[]')}`, { mode: 0o755 });
+          return;
+        }
+        fs.mkdirSync(path.join(dir, path.dirname(database), 'brain'), { recursive: true });
+        fs.writeFileSync(path.join(dir, database), 'x');
+        fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\n${slow('unreadable, so it is asked every time')}`, { mode: 0o755 });
+      } });
+      const queries = () => s.read('queries').split('\n').filter(Boolean);
+      assert.ok(await until(() => queries().length >= 14, 60_000), 'it goes on collecting');
+      let open = 0;
+      const under = queries().map((line) => { open += line === 'start' ? 1 : -1; return open; });
+      // The refresh that the start itself does can meet the first tick.
+      assert.ok(Math.max(...under.slice(6)) <= 1, under.join(' '));
+    });
+  }
 
   test('an idle server waits, a session that goes on is noticed at the next tick and still notifies', async (t) => {
     const s = await serve(t);
