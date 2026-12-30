@@ -7,12 +7,16 @@ export function codexTransport(io) {
   let seq = 0;
   const requests = new Map();
   let threadId, turnId;
+  let cancelled = false; // the user declined with `cancel`, which also interrupts the turn
+  const asked = new Set(); // approval requests of this turn
   function rpc(method, params, resolve) {
     requests.set(++seq, resolve);
     io.write({ id: seq, method, params });
   }
   function start({ text, images, model, reasoningEffort, permissionMode, schedule }) {
     turnId = null;
+    cancelled = false;
+    asked.clear();
     const input = [{ type: 'text', text }, ...images.map(path => ({ type: 'localImage', path }))];
     const params = { threadId, input };
     if (model) params.model = model;
@@ -62,6 +66,7 @@ export function codexTransport(io) {
     start,
     interrupt() {
       if (!turnId) return false;
+      cancelled = false;
       rpc('turn/interrupt', { threadId, turnId }, () => {});
       return true;
     },
@@ -82,12 +87,21 @@ export function codexTransport(io) {
         const file = method === 'item/fileChange/requestApproval';
         const detail = command ? p.command : file ? io.changes.get(p.itemId) : null;
         const choices = p.availableDecisions;
+        // `decline` lets the agent continue; some requests only offer `cancel`, which ends the turn.
+        const refusal = !choices ? 'decline' : ['decline', 'cancel'].find(choice => choices.includes(choice));
         if (!matches || !detail || p.additionalPermissions || p.networkApprovalContext || p.grantRoot ||
-            (choices && (!choices.includes('accept') || !choices.includes('decline')))) {
+            !refusal || (choices && !choices.includes('accept'))) {
           throw new Error('직접 처리할 수 없는 요청입니다. 터미널에서 이어서 진행해 주세요.');
         }
-        io.ask(id, p.reason, detail, p.cwd || io.cwd, allow =>
-          io.write({ id, result: { decision: allow ? 'accept' : 'decline' } }));
+        asked.add(id);
+        io.ask(id, p.reason, detail, p.cwd || io.cwd, allow => {
+          io.write({ id, result: { decision: allow ? 'accept' : refusal } });
+          if (allow || refusal !== 'cancel') return;
+          // Nobody answers a scheduled run's refusal, so its cut-off turn stays a failure.
+          cancelled = !io.schedule;
+          // The turn is ending, so its other requests can no longer be allowed.
+          for (const other of asked) io.clear(other);
+        });
         return;
       }
       if (!matches) return;
@@ -99,6 +113,7 @@ export function codexTransport(io) {
       if (method === 'item/completed' && item.type === 'agentMessage') io.log(item.text, true);
       if (method === 'turn/completed') {
         turnId = null;
+        if (cancelled && p.turn.status === 'interrupted') return io.finish(null, 'declined');
         io.finish(p.turn.status === 'completed' ? null : p.turn.error?.message || p.turn.status);
       }
     },

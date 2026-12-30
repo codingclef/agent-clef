@@ -333,6 +333,8 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
 
 const MINUTE = 60 * 1000;
 export const DAY_MS = 24 * 60 * MINUTE;
+/** What a card says when the user declined a request and that ended the turn. */
+export const DECLINED_TEXT = '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.';
 
 /**
  * Classify a turn that the transcript shows as unfinished. Elapsed time alone cannot tell a long
