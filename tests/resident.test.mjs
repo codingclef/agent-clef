@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { SessionManager } from '../src/session-manager.mjs';
+import { codexTransport } from '../src/transports.mjs';
 import { startFollowUp, withWorktreeLock } from '../src/runner.mjs';
 
 function fixture(t, max = 1) {
@@ -30,7 +31,7 @@ function fixture(t, max = 1) {
         text: 'hello', images: ['/tmp/example image.png'], options: [], permissionMode },
       attach: s => { record.s = s; record.child = s.child; },
       log() {}, claude() {}, stopped: () => record.stopped,
-      finish: error => record.results.push(error), bind: id => record.id = id,
+      finish: (error, outcome) => { record.results.push(error); record.outcome = outcome; }, bind: id => record.id = id,
       approval: a => record.view = a, once: () => record.fallback = true,
     });
     return record;
@@ -80,6 +81,134 @@ test('Codex binds, correlates approvals, ignores stale events, reuses, then resu
   pool.sweep(Date.now() + 101);
   await d.s.closed;
   assert.equal(pool.sessions.size, 0);
+});
+
+const amendment = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['touch', 'x.txt'] } };
+const codexAsk = (id, availableDecisions, extra) => ({ id, method: 'item/commandExecution/requestApproval',
+  params: { command: 'touch x.txt', turnId: 'one', threadId: 'abc', availableDecisions, ...extra } });
+const interrupted = { method: 'turn/completed', params: { threadId: 'abc', turn: { id: 'one', status: 'interrupted' } } };
+
+test('Codex approvals decline with what the request offers and never widen permissions', async t => {
+  for (const [choices, refusal] of [
+    [undefined, 'decline'], [null, 'decline'],
+    [['accept', 'decline'], 'decline'],
+    [['accept', amendment, 'cancel', 'decline'], 'decline'],
+    [['accept', amendment, 'cancel'], 'cancel'],
+  ]) {
+    for (const allow of [true, false]) {
+      const { pool, run } = fixture(t);
+      const r = await run('Codex');
+      initCodex(r.child);
+      r.child.send(codexAsk(7, choices));
+      assert.equal(r.view.detail, 'touch x.txt');
+      pool.answer(r.s, r.view.token, allow);
+      assert.deepEqual(r.child.sent.at(-1), { id: 7, result: { decision: allow ? 'accept' : refusal } });
+      assert.equal(r.view, null);
+      const ends = !allow && refusal === 'cancel';
+      r.child.send(ends ? interrupted : completed);
+      assert.deepEqual(r.results, [null]);
+      assert.equal(r.outcome, ends ? 'declined' : undefined);
+      // The CLI stays usable, and an earlier refusal does not explain a later interruption.
+      const next = await run('Codex', 'abc');
+      assert.equal(next.child, r.child);
+      r.child.send({ id: 4, result: { turn: { id: 'one' } } });
+      r.child.send(interrupted);
+      assert.deepEqual(next.results, ['interrupted']);
+      assert.equal(next.outcome, undefined);
+    }
+  }
+});
+
+test('only a refusal that ended the turn explains its interruption', async t => {
+  const failed = { method: 'turn/completed', params: { threadId: 'abc',
+    turn: { id: 'one', status: 'failed', error: { message: 'quota' } } } };
+  for (const [choices, allow, end, error] of [
+    [['accept', 'cancel'], false, failed, 'quota'],
+    [['accept', 'cancel'], true, interrupted, 'interrupted'],
+    [['accept', 'decline'], false, interrupted, 'interrupted'],
+  ]) {
+    const { pool, run } = fixture(t);
+    const r = await run('Codex');
+    initCodex(r.child);
+    r.child.send(codexAsk(7, choices));
+    pool.answer(r.s, r.view.token, allow);
+    r.child.send(end);
+    assert.deepEqual(r.results, [error]);
+    assert.equal(r.outcome, undefined);
+  }
+});
+
+test('refusing with cancel withdraws the other Codex requests, decline keeps them', async t => {
+  for (const refusal of ['cancel', 'decline']) {
+    const { pool, run } = fixture(t);
+    const r = await run('Codex');
+    initCodex(r.child);
+    r.child.send(codexAsk(7, ['accept', refusal]));
+    r.child.send(codexAsk(8, ['accept', refusal], { command: 'second' }));
+    pool.answer(r.s, r.view.token, false);
+    assert.equal(r.view?.detail, refusal === 'cancel' ? undefined : 'second');
+    assert.ok(!r.child.sent.some(m => m.id === 8));
+  }
+});
+
+test('a scheduled Codex turn cut off by an automatic refusal is not a success', () => {
+  const sent = [], ends = [];
+  const transport = codexTransport({ schedule: {}, changes: new Map(), write: m => sent.push(m), bind() {}, started() {}, clear() {},
+    ask: (id, reason, detail, cwd, reply) => reply(false), finish: (...end) => ends.push(end) });
+  transport.init({ text: 'hello', images: [] });
+  transport.receive({ id: 1, result: {} });
+  transport.receive({ id: 2, result: { thread: { id: 'abc' } } });
+  transport.receive({ id: 3, result: { turn: { id: 'one' } } });
+  transport.receive(codexAsk(7, ['accept', 'cancel']));
+  assert.equal(sent.at(-1).result.decision, 'cancel');
+  transport.receive(interrupted);
+  assert.deepEqual(ends, [['interrupted']]);
+});
+
+test('Codex requests without a way to allow or refuse them are still rejected', { timeout: 10000 }, async t => {
+  for (const choices of [[], ['accept'], ['accept', amendment], ['decline', 'cancel'], [amendment, 'cancel']]) {
+    const { run } = fixture(t);
+    const r = await run('Codex');
+    initCodex(r.child);
+    r.child.send(codexAsk(7, choices));
+    assert.equal(r.view, undefined);
+    await r.s.closed;
+    assert.match(r.results[0], /직접 처리할 수 없는 요청/);
+    assert.ok(!r.child.sent.some(m => m.id === 7));
+  }
+});
+
+test('Codex file changes are declined without ending the turn', async t => {
+  const { pool, run } = fixture(t);
+  const r = await run('Codex');
+  initCodex(r.child);
+  const params = { itemId: 'f', turnId: 'one', threadId: 'abc' };
+  r.child.send({ method: 'item/started', params: { ...params, item: { id: 'f', type: 'fileChange', changes: [{ path: 'x.txt' }] } } });
+  r.child.send({ id: 7, method: 'item/fileChange/requestApproval', params });
+  assert.match(r.view.detail, /x\.txt/);
+  pool.answer(r.s, r.view.token, false);
+  assert.equal(r.child.sent.at(-1).result.decision, 'decline');
+  r.child.send(completed);
+  assert.deepEqual(r.results, [null]);
+  assert.equal(r.outcome, undefined);
+});
+
+test('stopping a Codex turn is a stop, also right after a refusal that ends it', async t => {
+  for (const refuse of [false, true]) {
+    const { pool, run } = fixture(t);
+    const r = await run('Codex');
+    initCodex(r.child);
+    r.child.send(codexAsk(7, ['accept', 'cancel']));
+    const { token } = r.view;
+    if (refuse) pool.answer(r.s, token, false);
+    r.stopped = true;
+    pool.stop(r.s);
+    assert.equal(r.child.sent.at(-1).method, 'turn/interrupt');
+    assert.throws(() => pool.answer(r.s, token, true));
+    r.child.send(interrupted);
+    assert.equal(r.outcome, undefined);
+    assert.equal(r.results.length, 1);
+  }
 });
 
 function initClaude(c) {

@@ -280,6 +280,14 @@ async function refreshState({ notifyTransitions = false } = {}) {
     } else if (agy && run.status === 'done' && !run.declined && run.lastMessage && next.updatedAt <= run.endedAt) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
     }
+    if (run.declined && !agy && !hookIsCurrent && !next.statusOverride && next.updatedAt <= run.endedAt + 1000
+        && Date.now() - run.endedAt <= DAY_MS) {
+      // The refusal ended the turn, so the transcript only has what was said before it.
+      const text = '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.';
+      const seen = next.acknowledgedAt >= run.endedAt;
+      next = { ...next, status: seen ? 'done' : 'attention', statusBasis: null, actionType: seen ? null : 'decision',
+        summary: text, fullSummary: text, actionHighlight: text, updatedAt: Math.max(next.updatedAt, run.endedAt) };
+    }
     if (run.approval) {
       next = { ...next, status: 'attention', statusBasis: null, actionType: 'decision',
         actionHighlight: '실행 승인 대기 중: ' + run.approval.detail.slice(0, 120) };
