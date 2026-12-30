@@ -1881,3 +1881,27 @@ test('a suggested message goes into the box without being sent or replacing text
     assert.equal(page.isVisible('#drawer-suggestion'), false, JSON.stringify(over));
   }
 });
+
+test('deleted cards show a badge and no prompt, restored cards regain their own controls', async t => {
+  const cards = [
+    task('claude:a'), task('codex:b',{agent:'Codex'}),
+    task('antigravity:c',{agent:'Gemini'}), task('agy:d',{agent:'Gemini',source:'agy'}),
+  ].map(item=>({...item,archived:true}));
+  const snapshot = tasks => snap(tasks,{adapters:{Gemini:{available:true,cli:{available:true,terminal:true}}}});
+  const deleted = snapshot(cards.map(item=>({...item,sourceDeleted:true,sourceUnavailable:true})));
+  const page = await openPage(t,{snapshot:deleted});
+  await page.click('[data-view="archive"]');
+  assert.equal(page.$$('#board-root .badge-deleted').length,4);
+  for (const item of cards) {
+    await page.click(card(item.id));
+    assert.equal(page.isVisible('#drawer-badges .badge-deleted'),true,item.id);
+    assert.equal(page.isVisible('#drawer-prompt-form'),false,item.id);
+    assert.equal(page.isVisible('#drawer-prompt-unsupported'),true,item.id);
+    assert.ok(page.$('#btn-open-resume').disabled,item.id);
+    assert.ok(page.$('#btn-drawer-archive').disabled,item.id);
+    await page.push(snapshot(cards));
+    assert.equal(page.isVisible('#drawer-prompt-form'),item.id!=='antigravity:c',item.id);
+    assert.ok(!page.$('#btn-drawer-archive').disabled,item.id);
+    await page.push(deleted);
+  }
+});

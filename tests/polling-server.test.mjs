@@ -504,3 +504,58 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     assert.equal(notes(), 1);
   });
 });
+
+test('desktop deletion archives observed sessions, keeps their metadata and blocks resume until restoration', async t => {
+  const app = path.join('Library','Application Support','Claude','claude-code-sessions','account','org','local_s.json');
+  const homes = {antigravity:'antigravity', agy:'antigravity-cli'};
+  const db = (dir, home) => path.join(dir,'.gemini',home,'conversation_summaries.db');
+  const insert = "insert into conversation_summaries values ('s','sample',''); insert into conversations_fts values('s',0,0,'')";
+  const record = JSON.stringify({cliSessionId:'s',isArchived:false});
+  let row;
+  const s = await serve(t, {env:{AGENTCLEF_POLL_MS:'500'}, setup({dir,append}) {
+    fs.mkdirSync(path.dirname(path.join(dir,app)),{recursive:true});
+    fs.writeFileSync(path.join(dir,app),record);
+    const at = Math.floor(Date.now()/1000)-3600;
+    const file = append('.codex/s.jsonl',codexTurn('user_message','Go'));
+    append('.codex/s.jsonl',codexTurn('agent_message','Done'));
+    append('.codex/s.jsonl',codexTurn('task_complete'));
+    row = `insert into threads values('s','${file}',${at},${at},'example',0)`;
+    python(codexThread(dir),'create table threads(id,rollout_path,created_at,updated_at,title,archived);'+row);
+    for (const home of Object.values(homes)) {
+      const log = `.gemini/${home}/brain/s/.system_generated/logs/transcript.jsonl`;
+      append(log,{type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',content:'Go'});
+      backdate(3600000,append(log,{type:'PLANNER_RESPONSE',source:'MODEL',status:'DONE',content:'Done'}));
+      python(db(dir,home),'create table conversation_summaries(conversation_id,title,parent_conversation_id); create table conversations_fts(conversation_id,chunk_index,archived,title);'+insert);
+    }
+  }});
+  const page = await watch(t,s);
+  const ids = ['codex:s','claude:s','antigravity:s','agy:s'];
+  const card = id => page.latest.tasks.find(task => task.id === id);
+  assert.ok(await until(()=>ids.every(card),NOTICED));
+  const before = ids.map(id=>card(id).status);
+  const meta = {customTitle:'alias', note:'keep', epicId:'local', archived:false};
+  const patch = (id,body)=>fetch(s.url+'/api/tasks/'+id,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  for (const id of ids) assert.equal((await patch(id,meta)).status,200);
+  python(codexThread(s.dir),'delete from threads');
+  fs.unlinkSync(path.join(s.dir,app));
+  for (const home of Object.values(homes)) python(db(s.dir,home),'delete from conversation_summaries; delete from conversations_fts');
+  assert.ok(await until(()=>ids.every(id=>card(id)?.sourceDeleted),25000),JSON.stringify(ids.map(id=>[id,card(id)?.sourceUnavailable])));
+  assert.deepEqual(ids.map(id=>card(id).status),before);
+  for (const id of ids) {
+    const task=card(id);
+    assert.deepEqual([task.archived,task.note,task.title,task.epicId],[true,'keep','alias','local']);
+    const response = await patch(id,{note:'edited',epicId:'second'});
+    const saved = (await response.json()).meta;
+    assert.deepEqual([saved.note,saved.epicId,saved.sourceRecord],['edited','second',undefined]);
+    for (const [target,body] of [['prompt',{prompt:'blocked',force:true,skipLockCheck:true}],['open',{target:'resume',skipHandoffCheck:true}],['queue/resume',{}]]) {
+      const res=await s.post('/api/tasks/'+id+'/'+target,body);
+      assert.equal(res.status,409);
+      assert.equal((await res.json()).code,'source_unavailable');
+    }
+  }
+  assert.equal(s.notes(),'');
+  python(codexThread(s.dir),row);
+  fs.writeFileSync(path.join(s.dir,app),record);
+  for (const home of Object.values(homes)) python(db(s.dir,home),insert);
+  assert.ok(await until(()=>ids.every(id=>card(id)?.archived===false && !card(id).sourceUnavailable),NOTICED));
+});

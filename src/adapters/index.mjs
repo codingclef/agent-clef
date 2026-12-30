@@ -122,6 +122,8 @@ export async function collectAllTasks({ lookbackDays = 14, inUse } = {}) {
   return {
     tasks: [...codex.tasks, ...claude.tasks, ...antigravity.tasks],
     cliRecords: cliHistory.tasks,
+    inventories: { codex: codex.inventory, claude: claude.inventory,
+      antigravity: antigravity.inventory, agy: cliHistory.inventory },
     adapters: {
       Codex: describeAdapter(codex),
       Claude: describeAdapter(claude),

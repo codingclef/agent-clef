@@ -47,6 +47,7 @@ function familyMarkup(task) {
     const target = child.selectable ? `type="button" data-child-id="${escapeHtml(child.id)}"` : '';
     return `<${tag} ${target} class="family-child child-${escapeHtml(key)}" style="--level:${Math.min(child.depth - 1, 4)}">
       <span class="family-copy"><span class="family-kind is-${kind}">${t('child_kind_' + kind)}</span><strong>${escapeHtml(child.title)}</strong>
+        ${child.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}
         ${detail ? `<span class="muted">${escapeHtml(detail)}</span>` : ''}
         ${prompt && prompt !== child.title && prompt !== detail ? `<span class="muted">${t('recent_prompt_prefix')} ${escapeHtml(prompt)}</span>` : ''}
       </span>
@@ -356,6 +357,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
             <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(agentLabel(task))}</span>
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
+            ${task.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}
           </div>
           <span class="mono muted" style="font-size:11px;flex-shrink:0;">${formatRelativeTime(task.updatedAt)}</span>
         </div>

@@ -84,7 +84,7 @@ function renderPromptHint() {
 let shownQueue = null; // the waiting messages of the task in the details, as the server last reported them
 
 function renderQueue(task) {
-  shownQueue = task.queue || null;
+  shownQueue = task.sourceDeleted ? null : task.queue || null;
   const { items = [], held, error } = shownQueue || {};
   const box = document.getElementById('drawer-queue');
   box.classList.toggle('hidden', !items.length);
@@ -207,7 +207,7 @@ function renderApproval(task) {
   const banner = document.getElementById('drawer-approval-banner');
   const request = task.liveRun?.approval?.kind ? null : task.liveRun?.approval;
   const direct = Boolean(request);
-  const external = !task.source?.startsWith('agy') && task.liveRun?.status !== 'running' && awaitsApproval(task);
+  const external = !task.sourceDeleted && !task.source?.startsWith('agy') && task.liveRun?.status !== 'running' && awaitsApproval(task);
   const jump = document.getElementById('btn-approval-jump');
   document.getElementById('btn-open-resume').disabled = task.liveRun?.status === 'running';
   banner.classList.toggle('hidden', !external && !direct);
@@ -329,6 +329,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     <span class="badge badge-${escapeHtml(task.agent)}">${escapeHtml(agentLabel(task))}</span>
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
     ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
+    ${task.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
@@ -347,6 +348,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   doneBtn.classList.toggle('hidden', !needsAck);
 
   const archiveBtn = document.getElementById('btn-drawer-archive');
+  archiveBtn.disabled = Boolean(task.sourceDeleted);
   archiveBtn.textContent = task.archived ? t('btn_restore') : t('btn_archive');
 
   renderApproval(task);
@@ -360,8 +362,8 @@ export function renderDrawerDynamic(task, detailed = false) {
   const cli = state.adapters?.Gemini?.cli;
   const agy = task.source === 'agy';
   const external = task.source === 'agy-external';
-  const canPrompt = task.agent === 'Codex' || task.agent === 'Claude' ||
-    (agy && cli?.available && !task.handed && task.id.startsWith('agy:'));
+  const canPrompt = !task.sourceDeleted && (task.agent === 'Codex' || task.agent === 'Claude' ||
+    (agy && cli?.available && !task.handed && task.id.startsWith('agy:')));
   const formEl = document.getElementById('drawer-prompt-form');
   const unsupportedEl = document.getElementById('drawer-prompt-unsupported');
   const liveBox = document.getElementById('drawer-live-run');
@@ -385,7 +387,12 @@ export function renderDrawerDynamic(task, detailed = false) {
   if (agy) {
     terminal.disabled = !!task.handed || !cli?.available || task.liveRun?.status === 'running';
   }
-  if (agy && task.handed) {
+  terminal.disabled ||= Boolean(task.sourceDeleted);
+  unsupportedEl.classList.toggle('external-box', Boolean(task.sourceDeleted));
+  unsupportedEl.classList.toggle('muted', !task.sourceDeleted);
+  if (task.sourceDeleted) {
+    unsupportedEl.innerHTML = `<strong>${t('deleted_send')}</strong><div>${t('deleted_meta')}</div>`;
+  } else if (agy && task.handed) {
     unsupportedEl.innerHTML = '<div class="agy-note">' + t('agy_handed') + '</div>' +
       t('agy_wait') + '<div class="agy-note"><button class="btn btn-ghost">' + t('agy_reclaim') + '</button></div>';
     unsupportedEl.querySelector('button').onclick = () => triggerQuickOpen('reclaim');
@@ -453,7 +460,7 @@ export function renderDrawerDynamic(task, detailed = false) {
 function renderHandoffState(task) {
   const { from, to } = task.handoff || {};
   const run = task.liveRun?.status === 'running';
-  const running = run || task.externalActive || (task.status === 'running' && !task.statusOverride && !(task.sourceArchived && task.agent === 'Codex'));
+  const running = run || task.externalActive || (!task.sourceDeleted && task.status === 'running' && !task.statusOverride && !(task.sourceArchived && task.agent === 'Codex'));
   const reason = running ? 'handoff_running' : task.recoveryOnly ? 'recover_history' : task.cwd ? '' : 'handoff_no_cwd';
   document.getElementById('btn-open-handoff').disabled = Boolean(reason);
   const why = document.getElementById('drawer-handoff-why');
@@ -800,6 +807,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const agy = state.tasks.find(item => item.id === state.selectedTaskId)?.source === 'agy';
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
+  if (state.tasks.find(t => t.id === taskId)?.sourceDeleted) return;
   if (!prompt || sendingPrompts.has(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
   if (needsPermission()) return document.getElementById('drawer-permission-mode').focus();
   const queueing = sendMode() === 'queue';

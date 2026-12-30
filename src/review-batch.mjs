@@ -9,6 +9,7 @@ const resultKey = (task, at) => createHash('sha256').update(JSON.stringify([
 // another outcome recorded at the same time (some sources use whole seconds).
 export function markResults(tasks, store) {
   for (const task of tasks) {
+    if (task.sourceUnavailable) continue;
     if (task.workers) markResults(task.workers, store);
     if (task.status !== 'attention' || task.actionType !== 'review' || task.statusOverride ||
         task.liveRun?.approval || task.liveRun?.status === 'running' || task.readFailed ||
@@ -29,7 +30,7 @@ export function markResults(tasks, store) {
 // no independent controls, so they live inside their owner's snapshot.
 export function familyMembers(tasks, rootId) {
   const children = new Map();
-  const active = tasks.filter(t => !t.archived);
+  const active = tasks.filter(t => !t.archived && !t.sourceUnavailable);
   const root = active.find(t => t.id === rootId);
   if (!root) return [];
   for (const task of active) {

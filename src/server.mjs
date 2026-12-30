@@ -1,3 +1,4 @@
+import { reconcileSources } from './source-history.mjs';
 import { Recovery } from './recovery.mjs';
 import { Scheduler, scheduleApi, attachScheduledTasks, publicTask } from './scheduler.mjs';
 import { markResults, acknowledgeResults, undoResults } from './review-batch.mjs';
@@ -264,7 +265,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const { settings, taskMeta } = dashboardStore();
   // Messages still wait under this ID, or it runs from here, so its card has to stay.
   const inUse = (id) => Boolean(taskMeta[id]?.queue) || getRunState(id)?.status === 'running';
-  const [{ tasks: collectedTasks, cliRecords, adapters }, system] = await Promise.all([
+  const [{ tasks: collectedTasks, cliRecords, adapters, inventories }, system] = await Promise.all([
     collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse }),
     getSystemMetrics(),
   ]);
@@ -276,7 +277,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
   // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
   const store = dashboardStore();
   const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
-  const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
+  const originals = new Map([...collectedTasks, ...cliTasks].map(task => [task.id, task]));
+  const mergedCollected = [...originals.values()].map((collected) => {
     const liveRun = getRunState(collected.id);
     // A finished schedule gives up its run details; how it ended still decides what the card says.
     let run = liveRun || declinedRun(store.taskMeta[collected.id]) || scheduler.ended(collected.id);
@@ -365,6 +367,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
   });
   const tasks = [...pendingNew, ...mergedCollected];
+  reconcileSources(tasks, inventories, store, { originals, persist: server.listening });
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
   attachHandoffs(tasks, store);
   // After the schedules: they add cards and live runs that decide what counts as a result.
@@ -385,7 +388,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const alertKey = (task) => (task.actionType === 'unreadable' && task.status === 'attention' ? 'unreadable' : task.status);
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
-      if (task.archived || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
+      if (task.archived || task.sourceUnavailable || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
       const prev = prevStatuses.get(task.id);
       if (prev && prev !== alertKey(task)) {
         if (alertKey(task) === 'attention') {
@@ -403,6 +406,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   }
 
   for (const task of tasks) {
+    if (task.sourceUnavailable) continue;
     if (notifyTransitions || alertKey(task) !== 'attention' || !prevStatuses.has(task.id)) {
       // A card that is unreadable for a moment and then asks again is not a new request.
       if (alertKey(task) === 'unreadable' && prevStatuses.get(task.id) === 'attention') continue;
@@ -549,12 +553,15 @@ const endedAt = (taskId) => {
 };
 const isAdvancing = (taskId) => advancing.has(taskId) || getRunState(taskId)?.status === 'running';
 
+const unavailable = { status: 409, data: { code: 'source_unavailable', error: '원본 세션을 확인할 수 없습니다.' } };
+
 /** Adds (no `itemId`), removes (no `body`) or, with the ID "resume", releases waiting messages: { status, data }. */
 async function changeQueue(id, itemId, body) {
   // A window opened right after the start still asks with the temporary ID.
   const task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
   if (!task) return { status: 404, data: { error: 'Task not found' } };
   const refuse = (error, code) => ({ status: 409, data: { error, code } });
+  if (body && task.sourceUnavailable) return unavailable;
   let data = { ok: true };
   if (!body) {
     if (!itemId) return { status: 405, data: { error: 'Method Not Allowed' } };
@@ -586,6 +593,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
   const answer = (status, data) => ({ status, data });
   let task = latestSnapshot.tasks.find((t) => t.id === taskId);
   if (!task) return answer(404, { error: 'Task not found' });
+  if (task.sourceUnavailable) return unavailable;
   const request = body;
   if (recover) body = {};
   if (task.recoveryOnly) return answer(409, { error: '복구 상태가 바뀌었습니다. 다시 확인해 주세요.' });
@@ -608,9 +616,9 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
 
   // Asked first: it may wait for the CLI, and nothing may change after the checks below.
   const agy = task.source === 'agy' ? await requireAgy() : null;
-  if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
+  if (getRunState(task.id)?.status !== 'running') {
     // Decide on the state right now, not on a snapshot that may be several seconds old.
-    if (task.agent === 'Claude' || task.handoff) {
+    if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && (task.agent === 'Claude' || task.handoff)) {
       const sessions = await claudeAgents({ fresh:true, strict:recover || verify });
       if (task.agent==='Claude') {
         idle = Boolean(sessions && !sessions.has(task.rawId));
@@ -623,6 +631,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
     }
     const snapshot = await refreshState({ notifyTransitions: false });
     task = snapshot.tasks.find((t) => t.id === taskId) || (recover ? null : task);
+    if (task?.sourceUnavailable) return unavailable;
     if (recover) {
       if (!task || snapshot.settings.readOnly || scheduler.protectedTask(task,true) ||
           snapshot.tasks.some(t=>t.id!==task.id && t.cwd===task.cwd && (t.externalActive || t.liveRun?.status==='running'))) {
@@ -1153,11 +1162,16 @@ const server = http.createServer(async (req, res) => {
       let task = latestSnapshot.tasks.find((t) => t.id === taskId);
       if (!task) return sendJson(res, 404, { error: 'Task not found' });
       const body = await readJsonBody(req);
+      if (['resume','reclaim'].includes(body.target)) {
+        task = (await refreshState()).tasks.find(t => t.id === taskId);
+        if (!task || task.sourceUnavailable) return sendJson(res, unavailable.status, unavailable.data);
+      }
       if (body.target === 'resume' && task.recoveryOnly) return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
       if (body.target === 'resume' && task.handoff && !body.skipHandoffCheck) {
         await claudeAgents({ fresh: true });
         const { tasks } = await refreshState();
         task = tasks.find((t) => t.id === taskId) || task;
+        if (task.sourceUnavailable) return sendJson(res, unavailable.status, unavailable.data);
         if (task.handoff?.busy) {
           return sendJson(res, 409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
         }
@@ -1165,8 +1179,7 @@ const server = http.createServer(async (req, res) => {
       if (body.target==='resume' && scheduler.protectedTask(task)) return sendJson(res,409,{error:'예약 실행을 먼저 확인하세요.'});
       if (body.target === 'reclaim') {
         if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
-        const { tasks } = await refreshState(); // what the terminal wrote last decides the state
-        reclaimAgy(tasks.find((t) => t.id === taskId) || task);
+        reclaimAgy(task);
         await refreshState();
         return sendJson(res, 200, {ok:true});
       }
@@ -1201,7 +1214,8 @@ const server = http.createServer(async (req, res) => {
           && meta.acknowledgedAt >= (current?.updatedAt || 0);
       }
       await refreshState({ notifyTransitions: false });
-      return sendJson(res, 200, { meta });
+      const { sourceRecord, ...publicMeta } = meta;
+      return sendJson(res, 200, { meta: publicMeta });
     }
 
     if (req.method === 'PATCH' && pathname === '/api/settings') {

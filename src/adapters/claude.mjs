@@ -775,7 +775,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     return files;
   }
 
-  const { archived, renamed } = appDir ? readClaudeApp(appDir, (code) => { folderError ||= code; }) : { archived: new Map(), renamed: [] };
+  const { archived, renamed, inventory } = appDir ? readClaudeApp(appDir, (code) => { folderError ||= code; }) : { archived: new Map(), renamed: [] };
   const recordsOf = new Map(); // session ID -> all its files, also old ones
   for (const file of found) {
     const id = path.basename(file.path, '.jsonl');
@@ -993,5 +993,5 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   attachWorkers(tasks, workers);
   return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,
     readFailed: readErrors.length, readError: readErrors[0],
-    ...(folderError && { reasonCode: 'permission', reason: folderError }), source: 'projects/*.jsonl', tasks };
+    ...(folderError && { reasonCode: 'permission', reason: folderError }), inventory: !folderError && inventory && { ...inventory, isLive }, source: 'projects/*.jsonl', tasks };
 }
