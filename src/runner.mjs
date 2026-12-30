@@ -230,7 +230,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
   }
   const turn = {
     spec, finish, once,
-    beforeSend: pid => record.journal?.beforeSend(pid),
+    beforeSend: pid => record.journal?.beforeSend(pid, true),
     terminal: () => { record.terminal = true; },
     stopped: () => record.stoppedByUser,
     attach: s => { record.resident = s; },

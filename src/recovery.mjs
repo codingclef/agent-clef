@@ -70,6 +70,8 @@ function claudeStartup(task,baseline) {
 const agyUser=o=>o.type==='USER_INPUT' || o.source==='USER_EXPLICIT' || o.role==='user';
 const claudeUser=o=>o.type==='user' && !o.isSidechain && !o.isMeta &&
   !o.message?.content?.some?.(b=>b.type==='tool_result');
+// Claude writes this as a user message, also when the server shuts it down.
+const claudeCut=o=>claudeUser(o) && /^\[Request interrupted by user(?: for tool use)?\]$/.test(o.message?.content?.[0]?.text);
 const codexUser=o=>o.type==='event_msg' && (o.payload?.type==='user_message' || o.payload?.item?.type==='UserMessage');
 const userRecord=agent=>agent==='Claude'?claudeUser:agent==='Gemini'?agyUser:codexUser;
 
@@ -94,17 +96,20 @@ function evidence(task, row) {
   const before = stamp(file);
   const claude = task.agent === 'Claude', agy = task.source === 'agy';
   const user=userRecord(task.agent);
-  const tail = readTailRecords(file,{relevant:user,want:2});
+  const tail = readTailRecords(file,{relevant:user,want:claude?3:2});
   if (tail.failed || tail.broken || tail.lines !== tail.records.length || before !== stamp(file)) return 'history';
   const entries = tail.records;
   let index = entries.length - 1;
   while (index >= 0 && !user(entries[index])) index--;
+  const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
+  const cut = claude && row.ended && row.reason==='shutdown' && index>0 && claudeCut(entries[index]) &&
+    time(entries[index])<=row.ended ? entries[index--] : null;
+  while (cut && index >= 0 && !user(entries[index])) index--;
   if (index < 0) return 'history';
   const prompt = entries[index];
   let text = claude ? prompt.message?.content : agy ? prompt.content || prompt.text : prompt.payload.message ?? prompt.payload.item?.content;
   if (Array.isArray(text)) text = text.map(b=>b.text).join('');
   if (agy && typeof text === 'string') text = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? text;
-  const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
   const at = time(prompt);
   if (row.ended && at > row.ended) return 'later';
   const previous=entries.slice(0,index).filter(user).at(-1);
@@ -130,7 +135,7 @@ function evidence(task, row) {
   for (const o of entries.slice(index + 1)) {
     const p = o.payload || {};
     if (claude) {
-      if (o.isSidechain) continue;
+      if (o.isSidechain || o===cut) continue;
       if (o.isApiErrorMessage || o.type==='system' && o.subtype==='api_error') {
         if (!disconnected(JSON.stringify(o.message || o.content))) unsafe=true;
         continue;
@@ -142,8 +147,16 @@ function evidence(task, row) {
           !o.error && !commands.pending()) return 'complete';
       if (!commands.accept(o)) unsafe=true;
     } else {
-      if (o.type === 'event_msg' && (p.type==='task_complete' ||
-          (p.type==='turn_aborted' && p.reason==='interrupted'))) return 'complete';
+      if (o.type==='event_msg' && p.type==='task_complete') return 'complete';
+      if (o.type==='event_msg' && p.type==='turn_aborted' && p.reason==='interrupted') {
+        // The same record follows a user stop and a lost server. A dashboard stop is
+        // saved before it is sent, and no other Codex process can open a running
+        // thread, so a server that shut down or lost its resident CLI caused it. A
+        // one-shot CLI outlives a crash: who interrupted that one is unknown.
+        if (row.ended && row.reason!=='shutdown') return 'complete';
+        if (!(row.resident || row.ended) || !p.turn_id || p.turn_id!==prompt.payload.turn_id) return 'history';
+        continue;
+      }
       if (o.type==='event_msg' && p.type==='error' && disconnected(p.message)) continue;
       if (!commands.accept(o.type,p)) unsafe=true;
     }
@@ -260,10 +273,10 @@ export class Recovery {
     };
     return {
       bind: task => safe({task}),
-      beforeSend: pid => {
+      beforeSend: (pid,resident=false) => {
         if (row.sent) throw conflict();
         validate();
-        update({...deliveryAnchor(task,run),pid,sent:Date.now()});
+        update({...deliveryAnchor(task,run),pid,resident,sent:Date.now()});
         // A competing app may append while the lock and fsyncs are pending.
         // Throw before stdin.write. finish() restores the prior claim.
         validate();
