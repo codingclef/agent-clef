@@ -355,12 +355,14 @@ describe('a server that collects less often while idle', { concurrency: true, sk
 
   test('one collection that never ends delays the updates once, not for good', async (t) => {
     const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir }) => patch(dir, 'src/adapters/index.mjs',
-      'export async function collectAllTasks({ lookbackDays = 14 } = {}) {', `export async function collectAllTasks({ lookbackDays = 14 } = {}) {
+      "collect('Codex', fetchCodexTasks,", `collect('Codex', async (options) => {
         fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'x');
         if (fs.existsSync(${JSON.stringify(path.join(dir, 'hang'))})) {
           fs.rmSync(${JSON.stringify(path.join(dir, 'hang'))});
           await new Promise(() => {});
-        }`) });
+        }
+        return fetchCodexTasks(options);
+      },`) });
     const reads = () => s.read('reads').length;
     assert.ok(await until(() => reads() > 5, 30_000));
     fs.writeFileSync(path.join(s.dir, 'hang'), '');

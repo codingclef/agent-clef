@@ -178,12 +178,14 @@ function keepDraft() {
 }
 
 // The message has left the queue, so it must end up in the box even if another task was opened meanwhile.
-function returnToInput(taskId, item) {
+function returnToInput(id, item) {
+  const task = state.tasks.find((entry) => entry.id === id || entry.formerIds?.includes(id));
+  const taskId = task?.id ?? id; // the session may have gone on under another ID
   if (state.selectedTaskId !== taskId) {
     drafts.set(taskId, joinDraft(drafts.get(taskId) || { text: '', images: [] }, item));
     return;
   }
-  showDraft(state.tasks.find((entry) => entry.id === taskId), joinDraft(readDraft(), item));
+  showDraft(task, joinDraft(readDraft(), item));
   document.getElementById('drawer-prompt-input').focus();
 }
 
@@ -636,7 +638,7 @@ export async function openDrawer(taskId) {
     renderPromptHint();
     renderSendButton();
     // A session that was new when the text was written has got its real ID since.
-    const draftId = [taskId, task.liveRun?.temporaryId].find((key) => drafts.has(key));
+    const draftId = [taskId, task.liveRun?.temporaryId, ...(task.formerIds || [])].find((key) => drafts.has(key));
     if (task.agent === 'Codex' || task.agent === 'Claude') {
       showModelChoice(task.agent, state.drawerUsed);
     } else {
@@ -713,9 +715,11 @@ export function carryPendingNotes() {
 // Shows the latest server state in the open details, under the real ID once the session has one.
 export function refreshDrawer() {
   if (state.selectedTaskId) {
-    const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId);
+    const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId ||
+      t.formerIds?.includes(state.selectedTaskId));
     if (bound && bound.id !== state.selectedTaskId) {
       state.selectedTaskId = bound.id;
+      document.getElementById('drawer-status-select').value = bound.statusOverride || '';
       loadDrawerGitSummary(bound.id);
     }
     const current = state.tasks.find((t) => t.id === state.selectedTaskId);

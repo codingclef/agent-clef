@@ -580,3 +580,26 @@ test('pressing both at once sends each at most once and never at the same time',
   assert.equal(app.texts().filter((x) => x === 'two').length, 1);
   assert.ok(app.sent().every((x) => !x.overlap));
 });
+
+test('a session that runs from here stays apart when the Claude app has gone on with it', async (t) => {
+  const app = await startApp(t, { agents: 'none' });
+  const save = (file, data) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, data); };
+  await app.start('HOLD');
+  const records = path.join(app.dir, '.claude/projects/p');
+  save(path.join(app.dir, 'Library/Application Support/Claude/claude-code-sessions/a/o/local_1.json'),
+    JSON.stringify({ cliSessionId: 'src2', priorCliSessionIds: ['src1'], priorCliSessionLeftAt: { src1: Date.now() } }));
+  save(path.join(records, 'src2.jsonl'), fs.readFileSync(path.join(records, 'src1.jsonl'), 'utf8') + JSON.stringify({ type: 'user',
+    uuid: 'new', timestamp: new Date().toISOString(), cwd: path.join(app.dir, 'work'), message: { role: 'user', content: 'on' } }) + '\n');
+  let next;
+  for (let i = 0; i < 400 && !next; i++) {
+    next = (await app.call('/api/state')).data.tasks.find((x) => x.id === 'claude:src2');
+    if (!next) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(next.formerIds, undefined);
+  assert.equal((await app.call(`${API}/stop`, {})).status, 200, 'what is asked of it does not reach the new session');
+  for (let i = 0; i < 400 && !next.formerIds; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    next = (await app.call('/api/state')).data.tasks.find((x) => x.id === 'claude:src2');
+  }
+  assert.deepEqual(next.formerIds, [ID], 'one card once it has ended');
+});

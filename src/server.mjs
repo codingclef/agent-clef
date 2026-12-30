@@ -18,7 +18,7 @@ import {
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
-import { DAY_MS, DECLINED_TEXT, truncate } from './adapters/utils.mjs';
+import { currentIds, DAY_MS, DECLINED_TEXT, truncate } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
@@ -262,8 +262,11 @@ function retryPending() {
 const journal = new Recovery();
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
+  const { settings, taskMeta } = dashboardStore();
+  // Messages still wait under this ID, or it runs from here, so its card has to stay.
+  const inUse = (id) => Boolean(taskMeta[id]?.queue) || getRunState(id)?.status === 'running';
   const [{ tasks: collectedTasks, cliRecords, adapters }, system] = await Promise.all([
-    collectAllTasks({ lookbackDays: dashboardStore().settings.lookbackDays || undefined }),
+    collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse }),
     getSystemMetrics(),
   ]);
 
@@ -727,10 +730,10 @@ async function handOver(id, { body, lang }) {
     return refuse(409, '예약 실행 중');
   }
   const git = body ? null : await getTaskGitSummary(task.cwd);
-  const { turns, failed, gap, missed } = conversation;
+  const { turns, failed, gap, missed, replaced } = conversation;
   if (failed) return refuse(500, '대화 기록을 읽지 못했습니다.', 'unreadable');
   if (!turns.length) return refuse(409, '넘길 대화가 없습니다.');
-  if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap, missed, received: Boolean(task.handoff?.from) }) };
+  if (!body) return { status: 200, data: buildHandoff({ turns, agent: agentName(task), git, lang, gap, missed, replaced, received: Boolean(task.handoff?.from) }) };
 
   // The user approved the text on the screen, so an outdated one is not replaced silently.
   if (body.digest !== conversationDigest(turns, { gap, missed }) || conversationStamp(task) !== stamp) return refuse(409, '미리보기 이후 대화가 바뀌었습니다.', 'handoff_changed');
@@ -925,7 +928,10 @@ const server = http.createServer(async (req, res) => {
 
   const url = parseRequestUrl(req.url);
   if (!url) return sendJson(res, 400, { error: 'Bad Request' });
-  const pathname = url.pathname;
+  // An open window can still ask with the ID that the session had before.
+  const pathname = url.pathname.replace(/^(\/api\/tasks\/)([^/]+)/, (whole, start, id) => {
+    try { return start + encodeURIComponent(currentIds(latestSnapshot?.tasks || [])(decodeURIComponent(id))); } catch { return whole; }
+  });
 
   try {
     if (req.method!=='GET' && latestSnapshot.settings?.readOnly && !pathname.endsWith('/stop')) {
