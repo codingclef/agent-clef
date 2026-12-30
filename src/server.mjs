@@ -478,11 +478,13 @@ async function sendNext(taskId, { ended, force }) {
       let task = await look();
       // The CLI's report is kept for a few seconds. One from before the end may name a request that has been
       // answered since. The first new call may join one that was already on its way, so ask up to twice.
-      for (let i = 0; i < 2 && task?.cli?.status === 'waiting' && task.cli.checkedAt <= endedAt(taskId); i++) {
+      const outdated = () => task?.cli?.status === 'waiting' && task.cli.checkedAt <= endedAt(taskId);
+      for (let i = 0; i < 2 && outdated(); i++) {
         await claudeAgents({ fresh: true });
         task = await look();
       }
-      if (task?.status === 'attention') reason = { decision: 'question', blocked: 'error' }[task.actionType] || '';
+      if (outdated()) reason = 'restart'; // the CLI gives no newer report: how the run ended is not known
+      else if (task?.status === 'attention') reason = { decision: 'question', blocked: 'error' }[task.actionType] || '';
     }
     if (reason) return holdQueue(taskId, reason);
   }

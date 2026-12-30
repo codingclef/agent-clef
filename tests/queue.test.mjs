@@ -22,6 +22,7 @@ if (process.argv.includes('agents')) {
   if (!fs.existsSync(home + '/agents')) process.exit(1);
   if (process.argv.includes('--help')) { console.log('Usage: claude agents --json '); process.exit(); }
   const status = fs.readFileSync(home + '/agents', 'utf8');
+  if (status === 'broken') process.exit(1);
   console.log(JSON.stringify(status === 'none' ? [] : [{ sessionId: 'src1', status, waitingFor: 'permission prompt' }]));
   fs.appendFileSync(home + '/asked', status + '\\n');
   process.exit();
@@ -33,7 +34,7 @@ const log = (type, content) => fs.appendFileSync(home + '/.claude/projects/p/' +
   timestamp: new Date().toISOString(), cwd: process.cwd(), message: { role: type, content, stop_reason: 'end_turn' } }) + '\\n');
 let busy = false;
 async function work(text) {
-  fs.appendFileSync(home + '/prompts.txt', JSON.stringify({ text, overlap: busy, args: process.argv.slice(2) }) + '\\n');
+  fs.appendFileSync(home + '/prompts.txt', JSON.stringify({ text, overlap: busy, args: process.argv.slice(2), pid: process.pid }) + '\\n');
   busy = true;
   log('user', text);
   out({ type: 'system', subtype: 'init', session_id: id });
@@ -112,6 +113,23 @@ async function startApp(t, { resident = true, store = {}, agents } = {}) {
     },
     add: (prompt, over) => call(`${API}/queue`, { prompt, ...over }),
     go: () => fs.writeFileSync(path.join(dir, 'go'), ''),
+    // A CLI that outlived its server keeps the session, so nothing can be sent before it has ended.
+    gone: async () => {
+      const alive = ({ pid }) => { try { return process.kill(pid, 0); } catch { return false; } };
+      for (let i = 0; i < 400 && sent().some(alive); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(!sent().some(alive), 'the old CLI has ended');
+    },
+    // Only when nothing runs and nothing is being checked is a new message refused as "queue_idle".
+    settled: async () => {
+      for (let i = 0; i < 200; i++) {
+        const { data } = await call(`${API}/queue`, { prompt: 'probe' });
+        if (data.code === 'queue_idle') return;
+        const { queue } = (await call('/api/state')).data.tasks.find((x) => x.id === ID);
+        for (const { id, prompt } of queue?.items || []) if (prompt === 'probe') await call(`${API}/queue/${id}`, undefined, 'DELETE');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.fail('never idle');
+    },
     restart: async (signal) => { await quit(signal); serve(); await until(() => true); },
   };
 }
@@ -214,6 +232,7 @@ for (const signal of ['SIGTERM', 'SIGKILL']) {
     const alone = signal === 'SIGKILL';
     if (alone) assert.equal((await app.call(`${API}/prompt`, { prompt: 'hello' })).data.code, 'external_active');
     app.go();
+    await app.gone();
     await app.start('hello', { force: alone });
     await app.until(idle);
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -255,6 +274,7 @@ test('an answer without a question does not hold the messages', async (t) => {
 for (const [after, name, held] of [
   ['idle', 'a request that was answered before the run ended does not hold the messages', undefined],
   ['waiting', 'a session that still waits after the run holds the messages', 'question'],
+  ['broken', 'without a newer report the messages are held, but not as if there was a question', 'restart'],
 ]) {
   test(name, async (t) => {
     const app = await startApp(t, { agents: 'idle' });
@@ -361,6 +381,21 @@ for (const signal of ['SIGTERM', 'SIGKILL']) {
   });
 }
 
+test('a message that the recovery journal refuses at the last moment goes back to the queue', async (t) => {
+  const app = await whileStarting(t);
+  const folder = path.join(app.dir, 'data', 'recovery');
+  fs.chmodSync(folder, 0o500);
+  let task;
+  try {
+    app.ready();
+    task = await app.until((x) => idle(x) && x.queue?.held);
+  } finally {
+    fs.chmodSync(folder, 0o700);
+  }
+  assert.deepEqual(task.queue.items.map((x) => x.prompt), ['next', 'after']);
+  assert.ok(!app.texts().includes('next'));
+});
+
 test('a message that cannot be written back is not lost', async (t) => {
   const app = await whileStarting(t);
   const data = path.join(app.dir, 'data');
@@ -413,6 +448,7 @@ test('messages from before a restart stay on hold when the store could not be wr
   fs.chmodSync(data, 0o555);
   try { await app.restart('SIGKILL'); } finally { fs.chmodSync(data, 0o755); }
   app.go();
+  await app.gone();
   await app.start('hello', { force: true });
   await app.until(idle);
   await new Promise((resolve) => setTimeout(resolve, 500));
@@ -516,11 +552,11 @@ async function cutOff(t) {
 test('going on with a run that was cut off leaves the messages on hold until the user releases them', async (t) => {
   const { app, recover, continued } = await cutOff(t);
   assert.equal((await recover()).status, 202);
-  let task = await app.until((x) => x.liveRun?.status === 'done' && !x.recovery);
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await app.until((x) => x.liveRun?.status === 'done' && !x.recovery);
+  await app.settled();
   assert.equal(continued(), 1);
   assert.ok(!app.texts().includes('two'));
-  task = await app.until((x) => x.queue);
+  const task = await app.until((x) => x.queue);
   assert.deepEqual([task.queue.held, task.queue.items.length], ['restart', 1]);
   assert.equal((await app.resume()).status, 200);
   await app.until((x) => idle(x) && x.liveRun?.prompt === 'two');
