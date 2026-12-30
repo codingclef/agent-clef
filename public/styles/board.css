@@ -411,7 +411,6 @@
   padding: 14px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
   gap: 10px;
   cursor: pointer;
   transition: border-color 0.15s, transform 0.12s;
@@ -637,6 +636,7 @@
 }
 
 .card-footer {
+  margin-top: auto; /* a card stretched by its neighbor keeps its spare height above the footer only */
   padding-top: 8px;
   border-top: 1px solid var(--border);
   display: flex;
