@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.4',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '코덱스 앱에서 보관한 세션을 여기서 복원하면 답을 기다리는 질문이 있어도 ‘완료’로 나오던 문제 수정',
+        ja: 'Codexアプリでアーカイブしたセッションをここで復元すると、回答待ちの質問があっても完了と表示される問題を修正',
+        en: 'A session archived in the Codex app no longer shows as done when you restore it here while a question is still open',
+      },
+      {
+        type: 'fix',
+        ko: '코덱스 앱에서 보관을 해제하면 지난 질문에 ‘내 차례’ 알림이 울리고, 이미 확인한 결과가 다시 나타나던 문제 수정',
+        ja: 'Codexアプリでアーカイブを解除すると、以前の質問で通知が届き、確認済みの結果が再び表示される問題を修正',
+        en: 'Unarchiving a session in the Codex app no longer notifies you about an old question or brings back results you had confirmed',
+      },
+    ],
+  },
+  {
     version: '0.15.3',
     date: '2026-12-30',
     changes: [

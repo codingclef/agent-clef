@@ -451,7 +451,7 @@ export function renderDrawerDynamic(task, detailed = false) {
 function renderHandoffState(task) {
   const { from, to } = task.handoff || {};
   const run = task.liveRun?.status === 'running';
-  const running = run || task.externalActive || (task.status === 'running' && !task.statusOverride);
+  const running = run || task.externalActive || (task.status === 'running' && !task.statusOverride && !(task.sourceArchived && task.agent === 'Codex'));
   const reason = running ? 'handoff_running' : task.recoveryOnly ? 'recover_history' : task.cwd ? '' : 'handoff_no_cwd';
   document.getElementById('btn-open-handoff').disabled = Boolean(reason);
   const why = document.getElementById('drawer-handoff-why');
