@@ -7,6 +7,7 @@ import { capability, installed, project, verifyProject, launchPolicy, worktree, 
 import { startNewTask, scheduleSlots, scheduleLimit, stopFollowUp, getRunState, releaseScheduledRun,
   answerApproval, buildModelAndReasoningArgs } from './runner.mjs';
 import { bindLocalTask } from './store.mjs';
+import { currentIds } from './adapters/utils.mjs';
 
 const minute=60000, day=86400000;
 // Only these codes reach the history: other CLI errors may quote private content.
@@ -441,7 +442,7 @@ export class Scheduler {
     };
     return this.db.runs.some(r=>{
       if (!active(r) && (r.status!=='unknown' || r.checked)) return false;
-      const own=r.taskId===task.id || r.tempId===task.id;
+      const own=[task.id,...(task.formerIds||[])].some(id=>id===r.taskId || id===r.tempId);
       const near=removing ? contains(r.cwd) : Boolean(r.workBranch) && same(r.cwd);
       if (active(r)) return own || near;
       // Continuing the session itself is how an unknown outcome gets checked.
@@ -462,7 +463,7 @@ const publicWorker=(w,agent)=>({...pick(w,['id','parentId','status','actionType'
 export function publicTask(task, hideContent=false) {
   if (hideContent) task={...task,title:task.agent+' · '+task.id};
   else if (!task.scheduleRunId) return task;
-  const safe=pick(task,['id','rawId','parentId','agent','source','handed','title','repo','branch','cwd','createdAt','updatedAt','status',
+  const safe=pick(task,['id','rawId','formerIds','parentId','agent','source','handed','title','repo','branch','cwd','createdAt','updatedAt','status',
     'statusOverride','acknowledgedAt','archived','epicId','actionType','scheduleRunId','isManagedWorktree','missingCwd',
     'startedHere','interactive','externalActive','statusBasis','cliVersion','readFailed','scheduleReason','handoff']);
   // The group on the card and its shared review button need these; the drawer loads the rest.
@@ -478,8 +479,9 @@ export function publicTask(task, hideContent=false) {
 export function attachScheduledTasks(scheduler,tasks,store,managed) {
   const index=new Map(tasks.map(t=>[t.id,t]));
   const runs=new Map();
+  const current=currentIds(tasks);
   for (const r of scheduler.db.runs) {
-    const key=r.taskId||r.tempId;
+    const key=current(r.taskId||r.tempId);
     if (!key) continue;
     runs.set(key,r);
     const cached=scheduler.results.get(r.id);
@@ -499,7 +501,7 @@ export function attachScheduledTasks(scheduler,tasks,store,managed) {
     const id=task.liveRun?.scheduleRunId||meta?.scheduleRunId||r?.id;
     if (!id) continue;
     task.scheduleRunId=id;
-    task.title=meta?.customTitle||r?.name||'Scheduled Task';
+    task.title=task.customTitle||meta?.customTitle||r?.name||'Scheduled Task';
     if (!task.liveRun && r && task.updatedAt<=r.end+3000) task.liveRun=scheduler.results.get(id);
   }
 }
