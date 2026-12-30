@@ -675,6 +675,37 @@ test('Claude counts real calls once, ignores diagnostic copies and matches paral
   assert.equal(s.read().recovery.reason,'tools');
 });
 
+// Record types seen after the prompt when a real Claude 2.1.358 was killed mid-answer.
+const claudeNotices=['environment','model','deferred_tools_delta','agent_listing_delta','skill_listing',
+  'total_tokens_reminder','plan_mode','auto_mode','instructions','session_context','date','credential_org',
+  'remote_session_change','prompt_snapshot'].map(type=>({type:'attachment',attachment:{type}}));
+const claudeAccounting=['data-flow-records','atis-latch','last-prompt','session-owner','api-request-route',
+  'api-request-shape','api-request-blob','api-request','file-history-snapshot','queue-operation','derived-from'].map(type=>({type}));
+
+test('a Claude answer cut off before any tool offers a resume despite notices and accounting',t=>{
+  for(const mode of ['default','readonly']){
+    const s=sample(t,'Claude',mode);
+    for(const o of [...claudeNotices,...claudeAccounting])s.append(o);
+    s.attempt.finish(s.run);
+    assert.equal(s.read().recovery.ready,true);
+    s.append(bashCall('git push'));
+    assert.equal(s.read().recovery.reason,'tools');
+  }
+});
+
+test('Claude records that are unknown or can mean unfinished work still need a manual check',t=>{
+  for(const o of [{type:'call-started',toolUseId:'a',name:'Bash',input:{command:'pwd'}},{type:'brand-new-record'},{},
+    ...['task_status','queued_command','brand_new_notice',undefined].map(type=>({type:'attachment',attachment:{type}})),
+    {type:'attachment'},{type:'total_tokens_reminder'},{type:'attachment',attachment:{type:'derived-from'}}]){
+    const s=sample(t);
+    for(const known of [...claudeNotices,...claudeAccounting])s.append(known);
+    s.append(o);
+    s.attempt.finish(s.run);
+    assert.equal(s.read().recovery.ready,false,JSON.stringify(o));
+    assert.equal(s.read().recovery.reason,'tools',JSON.stringify(o));
+  }
+});
+
 test('Claude rejects dangerous commands, background launches, missing and contradictory results',async()=>{
   const {claudeOperations}=await import('../src/recovery-commands.mjs');
   const ready=(...events)=>{const ops=claudeOperations();return events.every(o=>ops.accept(o))&&!ops.pending()};
@@ -738,15 +769,18 @@ test('Antigravity second-precision delivery needs the exact preceding user step'
 });
 
 test('Claude startup allows a timestamp touch but rejects a new turn, replaced bytes or foreign metadata',t=>{
-  for(const change of ['touch','cost','new','foreign','replace','partial']){
+  for(const change of ['touch','cost','derived','new','foreign','foreignDerived','message','unknown','replace','partial']){
     const s=sample(t);s.attempt.finish(s.run);
     const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
     if(change==='touch')fs.utimesSync(s.file,new Date(),new Date(Date.now()+1000));
     if(change==='cost'||change==='foreign')s.append({type:'cost-state',sessionId:change==='cost'?'s':'other'});
+    if(change==='derived'||change==='foreignDerived')s.append({type:'derived-from',sessionId:change==='derived'?'s':'other',sessions:[]});
+    if(change==='message')s.append({type:'derived-from',sessionId:'s',message:{content:'next'}});
+    if(change==='unknown')s.append({type:'brand-new-record',sessionId:'s'});
     if(change==='new')s.append({type:'user',message:{content:'next'}});
     if(change==='replace')fs.writeFileSync(s.file,fs.readFileSync(s.file,'utf8').replace('private','changed'));
     if(change==='partial')fs.appendFileSync(s.file,'{');
-    if(['touch','cost'].includes(change))next.beforeSend(2147483646);
+    if(['touch','cost','derived'].includes(change))next.beforeSend(2147483646);
     else assert.throws(()=>next.beforeSend(2147483646));
     next.finish(s.run);
   }

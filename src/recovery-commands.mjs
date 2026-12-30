@@ -296,12 +296,16 @@ export function codexOperations() {
 
 // Claude repeats API request bodies as diagnostics. Only top-level assistant
 // calls and user results are receipts, never a copy inside a diagnostic.
+// derived-from only names the session that launched the CLI. Records such as
+// call-started or task_status can mean unfinished work, so they stay unlisted.
 const claudeInfo = new Set(['progress','file-history-snapshot','queue-operation','system','last-prompt',
   'session-owner','api-request-route','api-request-shape','api-request-blob','api-request',
-  'ai-title','tools-used','data-flow-records','atis-latch','cost-state','mode']);
+  'ai-title','tools-used','data-flow-records','atis-latch','cost-state','mode','derived-from']);
 const attachments = new Set(['environment','model','deferred_tools_delta','agent_listing_delta',
   'skill_listing','instructions','session_context','date','credential_org','remote_session_change',
-  'prompt_snapshot','mcp_instructions_delta']);
+  'prompt_snapshot','mcp_instructions_delta',
+  // Notices to the model about its token use and the permission mode it runs in.
+  'total_tokens_reminder','plan_mode','auto_mode']);
 const localTools = new Set(['Read','Glob','Grep','Edit','Write']);
 
 function unresolved(data) {

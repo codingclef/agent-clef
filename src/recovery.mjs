@@ -61,7 +61,7 @@ function claudeStartup(task,baseline) {
       let o;
       try { o=JSON.parse(line); } catch { return false; }
       return o.sessionId===task.rawId && !o.message &&
-        (['api-request-route','cost-state','tools-used'].includes(o.type) ||
+        (['api-request-route','cost-state','tools-used','derived-from'].includes(o.type) ||
           (o.type==='mode' && o.mode==='normal'));
     }) && stamp(file)===current;
   };
