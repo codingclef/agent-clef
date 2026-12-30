@@ -213,11 +213,13 @@ export class Recovery {
     fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
     return withFileLock(this.file+'.lock',()=>{
       const rows = this.read();
+      const first = !fs.existsSync(this.file);
       const pack = rows => ({version:1,rows,check:hash(JSON.stringify(rows))});
       const backup = pack(structuredClone(rows));
       const value = fn(rows);
       try {
-        atomic(this.file+'.bak',backup);
+        // A backup without the journal means that the journal was lost, so the first write leaves none.
+        if (!first) atomic(this.file+'.bak',backup);
         atomic(this.file,pack(rows.filter(r=>!r.closed || r.closed > Date.now()-30*86400000)));
       } catch (err) {
         this.failed=true;
@@ -246,16 +248,28 @@ export class Recovery {
     try { save(); this.unkept.delete(id); }
     catch { this.unkept.set(id,save); }
   }
-  // While another process keeps a lock, one try blocks for a moment. Sending does not wait for this.
-  retry(now=false) {
-    const start=Date.now();
-    if (!this.unsaved.size || (!now && start<this.retryAfter)) return;
-    try { this.edit(()=>{}); }
+  // For writes that no send waits for. While another process keeps a lock, one try blocks the whole
+  // server for a moment, so a failure puts off the next ones by a multiple of the time it took.
+  background(write) {
+    const start=performance.now();
+    if (start<this.retryAfter) return false;
+    try { write(); return true; }
     catch {
-      this.failed=true;
-      for (const [id,save] of this.unkept) this.keep(id,save);
-      this.retryAfter=Date.now()+20*(Date.now()-start);
+      this.retryAfter=performance.now()+20*(performance.now()-start);
+      return false;
     }
+  }
+  retry(now=false) {
+    if (!this.unsaved.size) return;
+    if (now) this.retryAfter=0;
+    this.background(()=>{
+      try { this.edit(()=>{}); }
+      catch (err) {
+        this.failed=true;
+        for (const [id,save] of this.unkept) this.keep(id,save);
+        throw err;
+      }
+    });
   }
   update(id, patch) {
     this.edit(rows=>{
@@ -425,11 +439,11 @@ export class Recovery {
       let proof;
       try { proof=inspect(task,r); } catch { proof='history'; }
       if (proof==='complete' || proof==='later') {
-        try { this.update(r.id,{closed:Date.now(),reason:proof}); } catch { this.failed=true; }
+        if (!this.background(()=>this.update(r.id,{closed:Date.now(),reason:proof}))) this.failed=true;
         continue;
       }
       if (proof.stamp && !r.receipt) {
-        try { this.update(r.id,{receipt:proof.receipt}); } catch { proof='history'; }
+        if (!this.background(()=>this.update(r.id,{receipt:proof.receipt}))) proof='history';
       }
       const ready=Boolean(proof.stamp);
       const reason = ready ? (r.ended && r.reason!=='shutdown' ? 'lost' : 'restart') : proof;

@@ -17,7 +17,7 @@ export function atomic(file, value) {
     fs.renameSync(tmp,file);
   } catch (e) {
     // A full disk must not fill up further with every retry.
-    fs.rmSync(tmp,{force:true});
+    try { fs.rmSync(tmp,{force:true}); } catch { /* the first error says more */ }
     throw e;
   }
   const dir = fs.openSync(path.dirname(file),'r');

@@ -439,6 +439,21 @@ test('a run whose end could not be saved holds the messages, and going on later 
   assert.deepEqual(app.texts(), ['HOLD', 'next']);
 });
 
+test('a server that ends normally first saves the end that the disk had refused', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  const folder = path.join(app.dir, 'data', 'recovery');
+  const last = () => JSON.parse(fs.readFileSync(path.join(folder, 'runs.json'), 'utf8')).rows.at(-1);
+  fs.chmodSync(folder, 0o500);
+  try {
+    app.go();
+    await app.until(idle);
+    assert.ok(!last().ended);
+  } finally { fs.chmodSync(folder, 0o700); }
+  await app.quit();
+  assert.ok(last().ended);
+});
+
 test('a message that cannot be written back is not lost', async (t) => {
   const app = await whileStarting(t);
   const data = path.join(app.dir, 'data');

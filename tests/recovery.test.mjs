@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Recovery, continuation } from '../src/recovery.mjs';
 
+const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 function temporary(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'clef 복구 '));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:4}));
@@ -840,9 +841,10 @@ test('Antigravity second-precision delivery needs the exact preceding user step'
   fs.writeFileSync(file,JSON.stringify(prompt(0))+'\n');
   const next=journal.begin(run,'same',task,null,[]);
   next.beforeSend(2147483646);
+  const delivered=prompt(1); // before the end, which a new second must not come between
   next.finish(run);
   assert.equal(read().recovery.ready,false);
-  fs.appendFileSync(file,JSON.stringify(prompt(1))+'\n');
+  fs.appendFileSync(file,JSON.stringify(delivered)+'\n');
   append(agyCall('cat marker.txt',2));
   assert.equal(read().recovery.reason,'tools');
   append(agyResult(3));
@@ -1147,10 +1149,65 @@ test('refreshes do not try a blocked journal every time, the last chance does',t
   const s=sample(t);
   const allow=blockWrites(s.journal);
   s.attempt.finish({...s.run,status:'done'},true); // nothing else for a refresh to write
-  s.journal.retryAfter=Date.now()+60000;
+  s.journal.retryAfter=performance.now()+60000;
   allow();
   s.journal.attach([{...s.task}],{taskMeta:{}});
   assert.equal(s.journal.unsaved.size,1);
   s.journal.retry(true);
+  assert.equal(s.journal.unsaved.size,0);
+});
+test('a first write that fails does not lock sending for good',t=>{
+  const cwd=temporary(t), rename=fs.renameSync;
+  t.after(()=>{fs.renameSync=rename;});
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const journal=new Recovery(path.join(cwd,agent));
+    const run={taskId:agent+':s',agent,startedAt:Date.now(),cwd,permissionMode:'default'}, task={id:run.taskId,agent};
+    fs.renameSync=(from,to)=>{if(to===journal.file)throw Object.assign(new Error('full'),{code:'ENOSPC'});rename(from,to);};
+    assert.throws(()=>journal.begin(run,'x',task,null,[]),/full/);
+    fs.renameSync=rename;
+    // Nothing is left behind, such as a temporary file for each try on a full disk.
+    assert.deepEqual(fs.readdirSync(journal.dir),[]);
+    const attempt=new Recovery(journal.dir).begin(run,'x',task,null,[]);
+    attempt.beforeSend(2147483646);
+    // From the first send on, a lost journal is noticed.
+    fs.unlinkSync(journal.file);
+    assert.throws(()=>new Recovery(journal.dir).begin(run,'y',task,null,[]));
+  }
+});
+test('replaying a withdrawal that did reach the disk leaves the resume another server sent alone',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const s=sample(t,agent), rename=fs.renameSync;
+    s.attempt.finish(s.run);
+    const opts=s.request(), next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    fs.renameSync=(from,to)=>{rename(from,to);if(to===s.journal.file)throw Object.assign(new Error('late'),{code:'EIO'});};
+    try { next.finish(s.run); } finally { fs.renameSync=rename; }
+    const other=new Recovery(s.journal.dir);
+    other.begin(s.run,opts.prompt,s.task,opts.recovery,[]).beforeSend(2147483646);
+    assert.throws(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+    s.read();
+    const open=other.read().filter(r=>!r.closed);
+    assert.equal(open.length,1);
+    assert.ok(open[0].sent);
+  }
+});
+test('while a lock is held elsewhere, a refresh blocks for one try however many runs have ended',t=>{
+  const s=sample(t), tasks=[s.task], attempts=[s.attempt];
+  for (let i=0;i<4;i++) {
+    const task={...s.task,id:'claude:s'+i}, attempt=s.journal.begin({...s.run,taskId:task.id},'private command',task,null,[]);
+    attempt.beforeSend(2147483646);
+    tasks.push(task);
+    attempts.push(attempt);
+  }
+  const edit=s.journal.edit;
+  let tries=0;
+  s.journal.edit=()=>{tries++;sleepSync(20);throw Error('store busy');};
+  for (const attempt of attempts) attempt.finish(s.run);
+  tries=0;
+  const cards=()=>{const copies=tasks.map(task=>({...task}));s.journal.attach(copies,{taskMeta:{}});return copies;};
+  for (const card of cards()) assert.equal(card.recovery?.ready ?? false,false);
+  assert.equal(tries,1);
+  s.journal.edit=edit;
+  s.journal.retryAfter=0;
+  cards();
   assert.equal(s.journal.unsaved.size,0);
 });
