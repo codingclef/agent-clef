@@ -680,7 +680,9 @@ const claudeNotices=['environment','model','deferred_tools_delta','agent_listing
   'total_tokens_reminder','plan_mode','auto_mode','instructions','session_context','date','credential_org',
   'remote_session_change','prompt_snapshot'].map(type=>({type:'attachment',attachment:{type}}));
 const claudeAccounting=['data-flow-records','atis-latch','last-prompt','session-owner','api-request-route',
-  'api-request-shape','api-request-blob','api-request','file-history-snapshot','queue-operation','derived-from'].map(type=>({type}));
+  'api-request-shape','api-request-blob','api-request','file-history-snapshot','queue-operation'].map(type=>({type}));
+const derived=(...via)=>({type:'derived-from',sessionId:'s',sessions:via.map(via=>({type:'claude_code_session',id:'parent',via}))});
+claudeAccounting.push(derived('launch'),derived('subprocess'));
 
 test('a Claude answer cut off before any tool offers a resume despite notices and accounting',t=>{
   for(const mode of ['default','readonly']){
@@ -695,6 +697,7 @@ test('a Claude answer cut off before any tool offers a resume despite notices an
 
 test('Claude records that are unknown or can mean unfinished work still need a manual check',t=>{
   for(const o of [{type:'call-started',toolUseId:'a',name:'Bash',input:{command:'pwd'}},{type:'brand-new-record'},{},
+    derived('compact'),derived('fork'),derived('clear'),derived('launch','compact'),derived(),{type:'derived-from'},
     ...['task_status','queued_command','brand_new_notice',undefined].map(type=>({type:'attachment',attachment:{type}})),
     {type:'attachment'},{type:'total_tokens_reminder'},{type:'attachment',attachment:{type:'derived-from'}}]){
     const s=sample(t);
@@ -769,13 +772,14 @@ test('Antigravity second-precision delivery needs the exact preceding user step'
 });
 
 test('Claude startup allows a timestamp touch but rejects a new turn, replaced bytes or foreign metadata',t=>{
-  for(const change of ['touch','cost','derived','new','foreign','foreignDerived','message','unknown','replace','partial']){
+  for(const change of ['touch','cost','derived','compacted','new','foreign','foreignDerived','message','unknown','replace','partial']){
     const s=sample(t);s.attempt.finish(s.run);
     const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
     if(change==='touch')fs.utimesSync(s.file,new Date(),new Date(Date.now()+1000));
     if(change==='cost'||change==='foreign')s.append({type:'cost-state',sessionId:change==='cost'?'s':'other'});
-    if(change==='derived'||change==='foreignDerived')s.append({type:'derived-from',sessionId:change==='derived'?'s':'other',sessions:[]});
-    if(change==='message')s.append({type:'derived-from',sessionId:'s',message:{content:'next'}});
+    if(change==='derived'||change==='foreignDerived')s.append({...derived('subprocess'),sessionId:change==='derived'?'s':'other'});
+    if(change==='compacted')s.append(derived('compact'));
+    if(change==='message')s.append({...derived('launch'),message:{content:'next'}});
     if(change==='unknown')s.append({type:'brand-new-record',sessionId:'s'});
     if(change==='new')s.append({type:'user',message:{content:'next'}});
     if(change==='replace')fs.writeFileSync(s.file,fs.readFileSync(s.file,'utf8').replace('private','changed'));

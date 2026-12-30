@@ -296,17 +296,22 @@ export function codexOperations() {
 
 // Claude repeats API request bodies as diagnostics. Only top-level assistant
 // calls and user results are receipts, never a copy inside a diagnostic.
-// derived-from only names the session that launched the CLI. Records such as
-// call-started or task_status can mean unfinished work, so they stay unlisted.
+// Never list call-started: a CLI killed right after a Write had only that record
+// on disk, not the call itself. task_status can mean unfinished work too.
 const claudeInfo = new Set(['progress','file-history-snapshot','queue-operation','system','last-prompt',
   'session-owner','api-request-route','api-request-shape','api-request-blob','api-request',
-  'ai-title','tools-used','data-flow-records','atis-latch','cost-state','mode','derived-from']);
+  'ai-title','tools-used','data-flow-records','atis-latch','cost-state','mode']);
 const attachments = new Set(['environment','model','deferred_tools_delta','agent_listing_delta',
   'skill_listing','instructions','session_context','date','credential_org','remote_session_change',
   'prompt_snapshot','mcp_instructions_delta',
   // Notices to the model about its token use and the permission mode it runs in.
   'total_tokens_reminder','plan_mode','auto_mode']);
 const localTools = new Set(['Read','Glob','Grep','Edit','Write']);
+
+// derived-from is a lineage record. Accept only the session the CLI was started
+// from. It also marks compaction, forks and clears, which need a manual check.
+export const claudeLaunched = o => o.type==='derived-from' && Array.isArray(o.sessions) && o.sessions.length>0 &&
+  o.sessions.every(s=>['launch','subprocess'].includes(s?.via));
 
 function unresolved(data) {
   return data.interrupted || data.backgroundTaskId || data.backgroundOutputPath ||
@@ -334,7 +339,7 @@ export function claudeOperations() {
   return {
     pending:()=>calls.size>0,
     accept(o) {
-      if (claudeInfo.has(o.type)) return true;
+      if (claudeInfo.has(o.type) || claudeLaunched(o)) return true;
       if (o.type==='attachment') return attachments.has(o.attachment?.type);
       const blocks=o.message?.content;
       if (!['assistant','user'].includes(o.type) || !Array.isArray(blocks)) return false;

@@ -1,5 +1,5 @@
 import { boot, earlierBoot, protectTranscript, staleTurn } from './recovery-storage.mjs';
-import { agyOperations, claudeOperations, codexOperations } from './recovery-commands.mjs';
+import { agyOperations, claudeLaunched, claudeOperations, codexOperations } from './recovery-commands.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,7 +61,7 @@ function claudeStartup(task,baseline) {
       let o;
       try { o=JSON.parse(line); } catch { return false; }
       return o.sessionId===task.rawId && !o.message &&
-        (['api-request-route','cost-state','tools-used','derived-from'].includes(o.type) ||
+        (['api-request-route','cost-state','tools-used'].includes(o.type) || claudeLaunched(o) ||
           (o.type==='mode' && o.mode==='normal'));
     }) && stamp(file)===current;
   };
