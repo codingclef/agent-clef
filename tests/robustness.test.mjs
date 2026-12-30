@@ -54,7 +54,7 @@ async function startServer(t, dir, { args = [], bin, reuse = 0, preload } = {}) 
   child.stderr.on('data', (d) => { output += d; });
   servers.set(dir, child);
   // A busy computer takes seconds to start. A server that crashed ends the wait at once.
-  for (const until = Date.now() + 60000; Date.now() < until && !output.includes('running at') && child.exitCode == null;) await sleep(50);
+  for (const until = Date.now() + 60000; Date.now() < until && !output.includes('running at') && child.exitCode == null && !child.signalCode;) await sleep(50);
   assert.match(output, /running at/, output);
 
   // Raw sockets send request targets and chunk boundaries that fetch would normalize.

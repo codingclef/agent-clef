@@ -534,7 +534,7 @@ export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringif
   servers.set(dir, child);
   const url = `http://127.0.0.1:${port}`;
   for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
-    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null) throw err; await sleep(50); }
+    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null || child.signalCode) throw err; await sleep(50); }
   }
   const post = async (target, body) => {
     const res = await fetch(url + target, { method: 'POST', body: JSON.stringify(body) });

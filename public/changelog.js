@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.7',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '컴퓨터가 바쁠 때 코덱스와 안티그래비티가 오류나 미지원으로 표시되거나 클로드의 승인 대기를 놓치던 문제 수정',
+        ja: 'Macの負荷が高いとき、CodexやAntigravityがエラーや未対応と表示されたり、Claudeの承認待ちを見落としたりする問題を修正',
+        en: 'On a busy Mac, Codex and Antigravity no longer show as failed or unsupported, and Claude sessions waiting for approval are no longer missed',
+      },
+      {
+        type: 'fix',
+        ko: '컴퓨터가 바쁠 때 기록 수집이 겹쳐 쌓여 더 느려지던 문제와, 응답하지 않는 클로드 때문에 모든 갱신이 멈추던 문제 수정',
+        ja: 'Macの負荷が高いときに記録の収集が重なってさらに遅くなる問題と、応答しないClaudeのためにすべての更新が止まる問題を修正',
+        en: 'Collecting records no longer piles up and slows a busy Mac further, and a Claude CLI that hangs no longer stops all updates',
+      },
+    ],
+  },
+  {
     version: '0.15.6',
     date: '2026-12-30',
     changes: [

@@ -347,9 +347,10 @@ export function openTurnStatus({ ageMs, hasOpenTool, quietAfter }) {
   return ageMs < quietAfter ? { status: 'running' } : { status: 'running', statusBasis: 'estimate' };
 }
 
-// Stops a database query that hangs. A healthy one can take seconds when the CPU is busy, and each
-// connection already bounds its own wait for a lock.
-export const DB_QUERY_TIMEOUT_MS = 10000;
+// Ends a program that hangs, also one that ignores being asked to stop: the updates of every agent wait
+// for it. A healthy one can take seconds when the CPU is busy. At most two run after each other in one
+// collection, which has to end before the server gives it up (STUCK_MS).
+export const READ_LIMIT = { timeout: 10000, killSignal: 'SIGKILL' };
 
 /** Last meaningful stderr line; execFile's own message embeds the whole script. */
 export function describeQueryError(err, stderr = '') {

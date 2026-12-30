@@ -65,7 +65,7 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
   const url = `http://127.0.0.1:${port}`;
   for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
-    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null) throw err; await sleep(50); }
+    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null || child.signalCode) throw err; await sleep(50); }
   }
   const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
   const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -310,27 +310,67 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     assert.equal(queries() - before, 1);
   });
 
+  // Depth after every line of a log of starts and ends. The refreshes of the start itself can meet the
+  // first ticks, so it counts from the second time that nothing was under way.
+  const steady = (lines) => {
+    let open = 0, idle = 0;
+    return lines.map((line) => {
+      open += line === 'start' ? 1 : -1;
+      if (idle >= 2) return open;
+      if (open === 0) idle++;
+      return null;
+    }).filter((depth) => depth !== null);
+  };
+  const patch = (dir, file, from, to) => {
+    const at = path.join(dir, file);
+    const text = fs.readFileSync(at, 'utf8');
+    assert.ok(text.includes(from), `${file} still has: ${from}`);
+    fs.writeFileSync(at, text.replace(from, () => to));
+  };
+
   for (const [agent, database] of [['Codex', '.codex/state_5.sqlite'], ['Antigravity', '.gemini/antigravity/conversation_summaries.db'],
     ['Antigravity CLI', '.gemini/antigravity-cli/conversation_summaries.db'], ['Claude', null]]) {
-    test(`a slow collection of ${agent} is not joined by another at the next tick`, async (t) => {
+    test(`a slow read of ${agent} is not joined by another collection at the next tick`, async (t) => {
       const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir, bin }) => {
-        const slow = (answer) => `echo start >> "${dir}/queries"\nsleep 1\necho end >> "${dir}/queries"\necho '${answer}'\n`;
         if (!database) {
-          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\n${slow('[]')}`, { mode: 0o755 });
+          // Collections share one call of the CLI, so the reads themselves are counted.
+          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\necho x >> "${dir}/calls"\nsleep 1\necho '[]'\n`, { mode: 0o755 });
+          patch(dir, 'src/adapters/index.mjs', "collect('Claude', fetchClaudeTasks,", `collect('Claude', async (options) => {
+            fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'start\\n');
+            try { return await fetchClaudeTasks(options); } finally { fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'end\\n'); }
+          },`);
           return;
         }
         fs.mkdirSync(path.join(dir, path.dirname(database), 'brain'), { recursive: true });
         fs.writeFileSync(path.join(dir, database), 'x');
-        fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\n${slow('unreadable, so it is asked every time')}`, { mode: 0o755 });
+        fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho start >> "${dir}/reads"\nsleep 1\necho end >> "${dir}/reads"\necho 'unreadable, so it is asked every time'\n`, { mode: 0o755 });
       } });
-      const queries = () => s.read('queries').split('\n').filter(Boolean);
-      assert.ok(await until(() => queries().length >= 14, 60_000), 'it goes on collecting');
-      let open = 0;
-      const under = queries().map((line) => { open += line === 'start' ? 1 : -1; return open; });
-      // The refresh that the start itself does can meet the first tick.
-      assert.ok(Math.max(...under.slice(6)) <= 1, under.join(' '));
+      const depths = () => steady(s.read('reads').split('\n').filter(Boolean));
+      // Claude is asked at most every 3 seconds, and only then a read is slow.
+      const seen = () => depths().length >= 8 && (database || s.calls() >= 4);
+      assert.ok(await until(seen, 60_000), 'the reads end, and it goes on collecting');
+      assert.ok(Math.max(...depths()) <= 1, depths().join(' '));
     });
   }
+
+  test('one collection that never ends delays the updates once, not for good', async (t) => {
+    const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir }) => patch(dir, 'src/adapters/index.mjs',
+      'export async function collectAllTasks({ lookbackDays = 14 } = {}) {', `export async function collectAllTasks({ lookbackDays = 14 } = {}) {
+        fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'x');
+        if (fs.existsSync(${JSON.stringify(path.join(dir, 'hang'))})) {
+          fs.rmSync(${JSON.stringify(path.join(dir, 'hang'))});
+          await new Promise(() => {});
+        }`) });
+    const reads = () => s.read('reads').length;
+    assert.ok(await until(() => reads() > 5, 30_000));
+    fs.writeFileSync(path.join(s.dir, 'hang'), '');
+    assert.ok(await until(() => !fs.existsSync(path.join(s.dir, 'hang')), NOTICED));
+    const stuck = reads();
+    await sleep(3000);
+    assert.equal(reads(), stuck, 'the next ticks wait for it');
+    assert.ok(await until(() => reads() > stuck, 45_000), 'but not forever');
+    assert.ok(await until(() => reads() > stuck + 5, 20_000), 'and then the updates are as frequent as before');
+  });
 
   test('an idle server waits, a session that goes on is noticed at the next tick and still notifies', async (t) => {
     const s = await serve(t);

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { stripCutTags } from './adapters/utils.mjs';
+import { READ_LIMIT, stripCutTags } from './adapters/utils.mjs';
 
 const exec = promisify(execFile);
 let cached;
@@ -22,7 +22,7 @@ export async function detectAgy() {
       key = [file,st.ino,st.size,st.mtimeMs].join(':');
     } catch { continue; }
     if (cached?.key === key && cached.until > Date.now()) return cached.result;
-    const opts = { timeout: 4000, maxBuffer: 65536, cwd: os.homedir(), killSignal: 'SIGKILL' };
+    const opts = { ...READ_LIMIT, maxBuffer: 65536, cwd: os.homedir() };
     const result = Promise.all([exec(file, ['--version'], opts), exec(file, ['acp','--help'], opts)])
       .then(([v,h]) => {
         const version = v.stdout.match(/\d+\.\d+\.\d+/)?.[0];
