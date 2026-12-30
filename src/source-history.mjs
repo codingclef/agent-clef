@@ -40,9 +40,11 @@ function snapshot(task, original, store) {
 // the same full inventory that once contained this particular session.
 function observe(index, previous, task, rawId, cache) {
   if (index && index.ids.has(rawId)) return 'present';
-  if (previous && (index?.isLive?.(rawId) || task?.[Symbol.for('clef.liveHook')] ||
-      (!task?.readFailed && task?.updatedAt > previous.card.updatedAt))) {
-    return 'resumed';
+  if (previous && !task?.readFailed && task?.updatedAt > previous.card.updatedAt) return 'resumed';
+  // Activity can outlive the session in the CLI cache. Wait for a fresh
+  // observation without dropping the last known source or reviving a missing card.
+  if (previous && (index?.isLive?.(rawId) || task?.[Symbol.for('clef.liveHook')])) {
+    return task ? 'retained' : 'unknown';
   }
   if (!index) return 'unknown';
   try {

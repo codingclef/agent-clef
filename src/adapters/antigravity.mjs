@@ -160,6 +160,9 @@ for r in rows:
     cid = d.get("conversation_id")
     if cid:
         out[cid] = d
+# An unfamiliar or incomplete ID column cannot establish absence.
+if "conversation_id" not in cols or len(out) != len(rows):
+    indexed = None
 print(json.dumps({"map": out, "indexed": indexed, "origins": origins, "archived": archived, "index_error": index_error}, default=str))
 `;
 
