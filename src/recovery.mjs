@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomic, newOwner, running, withFileLock } from './schedule-store.mjs';
-import { getGitInfo, normalizeTimestampMs, readTailRecords } from './adapters/utils.mjs';
+import { currentIds, getGitInfo, normalizeTimestampMs, readTailRecords } from './adapters/utils.mjs';
 
 export const continuation = '직전 작업의 완료 여부를 먼저 확인해 주세요. 마지막 사용자 요청과 이후 대화, 현재 파일과 변경 내역, 실행 중인 명령 및 확인 가능한 외부 결과를 대조하세요. 이미 끝났으면 결과만 알려 주세요. 남은 범위가 명확한 작업만 이어가고 기존 변경은 보존하세요. 배포·결제·메시지 발송·삭제 등 중복되거나 되돌리기 어려운 행동은 다시 실행하지 말고 결과가 불확실하면 먼저 물어보세요. 이전 승인이나 질문에 대한 답을 추정하지 마세요.';
 // A model connection can be dropped even when the CLI reports a formal failed turn.
@@ -356,6 +356,7 @@ export class Recovery {
     const index=new Map(tasks.map(task=>[task.id,task]));
     // By run: a new task may have got its real ID after the stop was kept.
     const stopped=new Set(Object.values(store.taskMeta).map(meta=>meta?.stoppedRun));
+    const current=currentIds(tasks);
     for (const [id,entry] of this.writers) {
       if (entry.until<Date.now()) this.writers.delete(id);
     }
@@ -374,6 +375,8 @@ export class Recovery {
       if (r.guard || r.userStop || stopped.has(r.id) || r.closed || active(r)) continue;
       let task=index.get(r.task);
       if (task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
+      // The app has gone on with the session under another ID, so nothing is left to resume.
+      if (!task && current(r.task)!==r.task) continue;
       if (!task) {
         task={id:r.task,agent:r.agent,title:r.agent+' · '+r.task,repo:path.basename(r.cwd),cwd:r.cwd,branch:'-',
           createdAt:r.start,updatedAt:r.ended||r.start,logs:[],recentTurns:[],prLinks:[],summary:'',recoveryOnly:true};
