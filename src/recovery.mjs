@@ -71,7 +71,8 @@ const agyUser=o=>o.type==='USER_INPUT' || o.source==='USER_EXPLICIT' || o.role==
 const claudeUser=o=>o.type==='user' && !o.isSidechain && !o.isMeta &&
   !o.message?.content?.some?.(b=>b.type==='tool_result');
 // Claude writes this as a user message, also when the server shuts it down.
-const claudeCut=o=>claudeUser(o) && /^\[Request interrupted by user(?: for tool use)?\]$/.test(o.message?.content?.[0]?.text);
+const claudeCut=o=>claudeUser(o) && o.message?.content?.length===1 &&
+  /^\[Request interrupted by user(?: for tool use)?\]$/.test(o.message.content[0]?.text);
 const codexUser=o=>o.type==='event_msg' && (o.payload?.type==='user_message' || o.payload?.item?.type==='UserMessage');
 const userRecord=agent=>agent==='Claude'?claudeUser:agent==='Gemini'?agyUser:codexUser;
 
@@ -131,7 +132,7 @@ function evidence(task, row) {
   if (row.failedResume) return 'history';
   if (row.receipt && row.receipt !== hash(JSON.stringify(prompt))) return 'later';
   const commands = claude ? claudeOperations() : agy ? agyOperations(prompt) : codexOperations();
-  let unsafe = false;
+  let unsafe = Boolean(cut?.message.content[0].text.endsWith('for tool use]'));
   for (const o of entries.slice(index + 1)) {
     const p = o.payload || {};
     if (claude) {
@@ -150,9 +151,11 @@ function evidence(task, row) {
       if (o.type==='event_msg' && p.type==='task_complete') return 'complete';
       if (o.type==='event_msg' && p.type==='turn_aborted' && p.reason==='interrupted') {
         // The same record follows a user stop and a lost server. A dashboard stop is
-        // saved before it is sent, and no other Codex process can open a running
-        // thread, so a server that shut down or lost its resident CLI caused it. A
-        // one-shot CLI outlives a crash: who interrupted that one is unknown.
+        // saved before it is sent, and attach() skips it. Another Codex process cannot
+        // interrupt this turn: the thread is locked within one CODEX_HOME, and from
+        // another home it only gets turns with an ID of their own. So the server shut
+        // down or took its resident CLI with it. A one-shot CLI outlives a crash: who
+        // interrupted that one is unknown.
         if (row.ended && row.reason!=='shutdown') return 'complete';
         if (!(row.resident || row.ended) || !p.turn_id || p.turn_id!==prompt.payload.turn_id) return 'history';
         continue;
@@ -284,7 +287,14 @@ export class Recovery {
       },
       pending: pending=>safe({pending}),
       permission: mode=>safe({mode}),
-      stop: ()=>safe({userStop:true}),
+      stop: ()=>{
+        try { update({userStop:true}); }
+        catch {
+          this.failed=true;
+          // Unsaved, this stop would look like a lost server after a restart.
+          try { this.keepStop?.(run.boundTaskId || run.taskId,row.id); } catch {}
+        }
+      },
       finish: (run,terminal)=>{
         writer.finish();
         const ended=Date.now();
@@ -359,7 +369,7 @@ export class Recovery {
       if (r.reason==='dismissed' && index.has(r.task) && !(index.get(r.task).updatedAt>r.closed)) {
         index.get(r.task).recoveryDismissed=true;
       }
-      if (r.guard || r.userStop || r.closed || active(r)) continue;
+      if (r.guard || r.userStop || store.taskMeta[r.task]?.stoppedRun===r.id || r.closed || active(r)) continue;
       let task=index.get(r.task);
       if (task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
       if (!task) {

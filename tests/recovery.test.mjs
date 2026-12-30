@@ -355,13 +355,39 @@ test('Codex interruption: lost server resumes, unknown origin needs review, user
     assert.equal(Boolean(recovery?.ready),expected==='restart',why);
   }
 });
+test('a stop that recovery could not save is kept elsewhere and never resumed',t=>{
+  for (const kept of [true,false]) {
+    const {journal,attempt,run,task,append}=sample(t,'Codex');
+    attempt.finish(run,true);
+    const taskMeta={};
+    if(kept) journal.keepStop=(id,stoppedRun)=>{taskMeta[id]={stoppedRun};};
+    const next=journal.begin(run,'write',task,null,[]);
+    next.beforeSend(2147483646,true);
+    const {edit}=journal;
+    journal.edit=()=>{throw Error('disk full');};
+    next.stop();
+    next.finish({...run,status:'stopped',stoppedByUser:true},true);
+    journal.edit=edit;
+    append({type:'event_msg',payload:{type:'item_completed',turn_id:'t1',item:{type:'UserMessage',content:[{type:'text',text:'write'}]}}});
+    append({type:'event_msg',payload:{type:'turn_aborted',reason:'interrupted',turn_id:'t1'}});
+    const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+    db.rows.at(-1).owner={pid:2147483646,token:'dead',started:'x'};
+    db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+    fs.writeFileSync(journal.file,JSON.stringify(db));
+    const card={...task};
+    new Recovery(journal.dir).attach([card],{taskMeta});
+    // The second case shows that only the kept stop tells it from a lost server.
+    assert.equal(card.recovery?.ready,kept?undefined:true);
+  }
+});
 test('Claude interruption written during a server shutdown is not a new user message',t=>{
-  for (const [why,expected] of Object.entries({shutdown:'restart',tool:'tools',error:null,late:null,prompt:null,stop:null})) {
+  for (const [why,expected] of Object.entries({shutdown:'restart',tool:'tools',toolUnseen:'tools',text:null,error:null,late:null,prompt:null,stop:null})) {
     const {attempt,run,read,append}=sample(t);
     if(why==='tool') append({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id:'x',input:{command:'npm test'}}]}});
     if(why==='prompt') append({type:'user',message:{content:'typed elsewhere'}});
     append({type:'user',...(why==='late' && {timestamp:new Date(Date.now()+60000).toISOString()}),
-      message:{content:[{type:'text',text:'[Request interrupted by user'+(why==='tool'?' for tool use]':']')}]}});
+      message:{content:[{type:'text',text:'[Request interrupted by user'+(why.startsWith('tool')?' for tool use]':']')},
+        ...(why==='text'?[{type:'text',text:'do this instead'}]:[])]}});
     if(why==='stop') attempt.stop();
     attempt.finish({...run,status:'stopped',...(!['error','stop'].includes(why) && {shutdown:true})});
     const {recovery}=read();

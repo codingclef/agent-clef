@@ -15,6 +15,7 @@ import {
   markDeclined,
   markStarted,
   updateTaskMeta,
+  markStopped,
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
@@ -257,6 +258,7 @@ function retryPending() {
 }
 
 const journal = new Recovery();
+journal.keepStop = markStopped;
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
   const [{ tasks: collectedTasks, cliRecords, adapters }, system] = await Promise.all([
@@ -1130,9 +1132,10 @@ const server = http.createServer(async (req, res) => {
         pathname.slice('/api/tasks/'.length, -'/stop'.length)
       );
       if (getRunState(taskId)?.scheduleRunId) return sendJson(res,409,{error:'runId required'});
-      // Held first: whatever this run still answers, the next message must not follow a stop.
-      try { holdQueue(taskId, 'stopped'); } catch { /* stopping works without the store, and the hold counts anyway */ }
-      const result = stopFollowUp(taskId);
+      // Held before the CLI hears of it: whatever this run still answers, the next message must not follow a stop.
+      const result = stopFollowUp(taskId, null, () => {
+        try { holdQueue(taskId, 'stopped'); } catch { /* stopping works without the store, and the hold counts anyway */ }
+      });
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
     }

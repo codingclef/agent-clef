@@ -1017,13 +1017,16 @@ export async function startNewTask(
   });
 }
 
-export function stopFollowUp(taskId, runId) {
+/** `hold` marks a stop by the user. It runs once the stop is saved and before the CLI hears of it. */
+export function stopFollowUp(taskId, runId, hold) {
   const record = runs.get(taskId) || [...runs.values()].find(r => r.taskId === taskId);
   if (!record || record.status !== 'running' || (runId && record.schedule?.id !== runId)) {
+    hold?.();
     return { stopped: false, reason: '실행 중인 작업이 없습니다.' };
   }
 
-  if (!record.shutdown) record.journal?.stop();
+  if (hold || !record.shutdown) record.journal?.stop();
+  hold?.();
   record.stoppedByUser = true;
   if (record.resident) pool.stop(record.resident);
   if (!record.child) return { stopped: true };
