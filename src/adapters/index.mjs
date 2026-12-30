@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validAgyId, detectAgy } from '../agy.mjs';
-import { ANTIGRAVITY_HOME, DAY_MS, dbStamp, fullTurn, writtenAt } from './utils.mjs';
+import { ANTIGRAVITY_HOME, DAY_MS, DECLINED_TEXT, dbStamp, fullTurn, writtenAt } from './utils.mjs';
 import { CODEX_HOME, codexRollouts, fetchCodexTasks, findLatestStateDb, readCodexConversation } from './codex.mjs';
 import { CLAUDE_HOME, collectJsonlFiles, fetchClaudeTasks, readClaudeConversation } from './claude.mjs';
 import { fetchAntigravityTasks, readAntigravityConversation } from './antigravity.mjs';
@@ -40,7 +40,7 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
     const failed = a.state === 'running' || a.state === 'error';
     const localMessage = a.state === 'running' ? '결과 미확인 · 이전 실행을 확인해 주세요.' :
       a.state === 'error' ? 'Antigravity CLI 실행 오류' :
-      a.state === 'declined' ? '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.' :
+      a.state === 'declined' ? DECLINED_TEXT :
       a.state === 'stopped' ? '중단됨' : null;
     const useLocalMessage = !newer && localMessage != null;
     const summary = useLocalMessage ? localMessage : record?.summary || 'Antigravity CLI';

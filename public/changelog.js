@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.5',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '최신 코덱스가 명령 실행 승인을 요청하면 승인 창 없이 오류로 끝나던 문제 수정',
+        ja: '最新のCodexがコマンドの実行承認を求めると、承認画面が出ずにエラーで終わる問題を修正',
+        en: 'Command approval requests from the latest Codex now appear for you to answer instead of ending the run with an error',
+      },
+      {
+        type: 'improve',
+        ko: '승인 요청을 거절해 끝난 코덱스 작업을 안티그래비티처럼 ‘내 차례’에 남기고 거절했다고 표시',
+        ja: '承認を拒否して終わったCodexのタスクを、Antigravityと同じく「自分の番」に残し、拒否したことを表示',
+        en: 'A Codex task that ended because you declined its request stays in your turn and says so, as Antigravity tasks do',
+      },
+    ],
+  },
+  {
     version: '0.15.4',
     date: '2026-12-30',
     changes: [

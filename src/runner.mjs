@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { isSafeModelId, modelCatalog } from './models.mjs';
-import { analyzeAssistantMessage, formatLogTime, getGitInfo, stripClefTags, stripCutTags, stripMarkdown, truncate } from './adapters/utils.mjs';
+import { DECLINED_TEXT, analyzeAssistantMessage, formatLogTime, getGitInfo, stripClefTags, stripCutTags, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
 export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
@@ -617,7 +617,7 @@ export function getPendingNewTasks(existingTaskIds) {
           ? 'attention'
           : 'done';
 
-    const answer = shownAnswer(record);
+    const answer = record.declined ? DECLINED_TEXT : shownAnswer(record);
     const summary = answer
       ? truncate(stripMarkdown(answer), 160)
       : record.error || '새 세션을 시작하고 있습니다...';
@@ -632,7 +632,7 @@ export function getPendingNewTasks(existingTaskIds) {
       customTitle: null,
       summary,
       fullSummary: answer || summary,
-      actionType: record.approval ? 'decision' : record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
+      actionType: record.approval || record.declined ? 'decision' : record.status === 'error' ? 'blocked' : status === 'attention' ? 'review' : null,
       actionHighlight: record.approval ? '실행 승인 대기 중: ' + record.approval.detail.slice(0, 120) :
         status === 'running'
           ? record.logs[record.logs.length - 1]?.replace(/^\[[^\]]+\]\s*/, '') || '새 세션 실행 중...'

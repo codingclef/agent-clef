@@ -12,7 +12,7 @@ export const foldedSearchResults = new Set();
 
 // The reason a parent is listed under "your turn" when only a child waits for an answer.
 function childQuestionMarkup(task, child) {
-  const question = child.actionHighlight || child.summary;
+  const question = agyText(child, child.actionHighlight || child.summary);
   return `<div class="family"><div class="family-alert">
     <div class="family-question"><b>${escapeHtml(child.title)}</b>
       ${question ? `<span>${escapeHtml(question)}</span>` : ''}</div>
@@ -39,7 +39,7 @@ function familyMarkup(task) {
     const key = childState(child);
     const label = recoveryView(child)?.badge || t('child_' + key);
     counts.set(label, (counts.get(label) || 0) + 1);
-    const detail = child.actionHighlight || child.summary || '';
+    const detail = agyText(child, child.actionHighlight || child.summary || '');
     const prompt = child.lastUserPrompt;
     const steps = child.progress;
     const kind = kindOf(child);
