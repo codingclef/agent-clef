@@ -12,7 +12,7 @@ export const continuation = '직전 작업의 완료 여부를 먼저 확인해 
 const disconnected = error => /ECONNRESET|ENETUNREACH|EAI_AGAIN|ETIMEDOUT|connection (?:error|lost|reset)|stream disconnected|network (?:error|unreachable)|fetch failed/i.test(String(error));
 const hash = value => createHash('sha256').update(value).digest('hex');
 const transcript = Symbol.for('clef.transcript');
-const conflict = () => Object.assign(new Error('복구 상태가 바뀌었습니다. 다시 확인해 주세요.'), { statusCode:409 });
+const conflict = (message='복구 상태가 바뀌었습니다. 다시 확인해 주세요.') => Object.assign(new Error(message), { statusCode:409 });
 const owner = newOwner();
 function active(row) {
   if (row.closed || row.ended || earlierBoot(row)) return false;
@@ -70,6 +70,9 @@ function claudeStartup(task,baseline) {
 const agyUser=o=>o.type==='USER_INPUT' || o.source==='USER_EXPLICIT' || o.role==='user';
 const claudeUser=o=>o.type==='user' && !o.isSidechain && !o.isMeta &&
   !o.message?.content?.some?.(b=>b.type==='tool_result');
+// Claude writes this as a user message, also when the server shuts it down.
+const claudeCut=o=>claudeUser(o) && o.message?.content?.length===1 &&
+  /^\[Request interrupted by user(?: for tool use)?\]$/.test(o.message.content[0]?.text);
 const codexUser=o=>o.type==='event_msg' && (o.payload?.type==='user_message' || o.payload?.item?.type==='UserMessage');
 const userRecord=agent=>agent==='Claude'?claudeUser:agent==='Gemini'?agyUser:codexUser;
 
@@ -94,17 +97,20 @@ function evidence(task, row) {
   const before = stamp(file);
   const claude = task.agent === 'Claude', agy = task.source === 'agy';
   const user=userRecord(task.agent);
-  const tail = readTailRecords(file,{relevant:user,want:2});
+  const tail = readTailRecords(file,{relevant:user,want:claude?3:2});
   if (tail.failed || tail.broken || tail.lines !== tail.records.length || before !== stamp(file)) return 'history';
   const entries = tail.records;
   let index = entries.length - 1;
   while (index >= 0 && !user(entries[index])) index--;
+  const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
+  const cut = claude && row.ended && row.reason==='shutdown' && index>0 && claudeCut(entries[index]) &&
+    time(entries[index])<=row.ended ? entries[index--] : null;
+  while (cut && index >= 0 && !user(entries[index])) index--;
   if (index < 0) return 'history';
   const prompt = entries[index];
   let text = claude ? prompt.message?.content : agy ? prompt.content || prompt.text : prompt.payload.message ?? prompt.payload.item?.content;
   if (Array.isArray(text)) text = text.map(b=>b.text).join('');
   if (agy && typeof text === 'string') text = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? text;
-  const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
   const at = time(prompt);
   if (row.ended && at > row.ended) return 'later';
   const previous=entries.slice(0,index).filter(user).at(-1);
@@ -126,11 +132,11 @@ function evidence(task, row) {
   if (row.failedResume) return 'history';
   if (row.receipt && row.receipt !== hash(JSON.stringify(prompt))) return 'later';
   const commands = claude ? claudeOperations() : agy ? agyOperations(prompt) : codexOperations();
-  let unsafe = false;
+  let unsafe = Boolean(cut?.message.content[0].text.endsWith('for tool use]'));
   for (const o of entries.slice(index + 1)) {
     const p = o.payload || {};
     if (claude) {
-      if (o.isSidechain) continue;
+      if (o.isSidechain || o===cut) continue;
       if (o.isApiErrorMessage || o.type==='system' && o.subtype==='api_error') {
         if (!disconnected(JSON.stringify(o.message || o.content))) unsafe=true;
         continue;
@@ -142,8 +148,18 @@ function evidence(task, row) {
           !o.error && !commands.pending()) return 'complete';
       if (!commands.accept(o)) unsafe=true;
     } else {
-      if (o.type === 'event_msg' && (p.type==='task_complete' ||
-          (p.type==='turn_aborted' && p.reason==='interrupted'))) return 'complete';
+      if (o.type==='event_msg' && p.type==='task_complete') return 'complete';
+      if (o.type==='event_msg' && p.type==='turn_aborted' && p.reason==='interrupted') {
+        // The same record follows a user stop and a lost server. A dashboard stop is
+        // saved before it is sent, and attach() skips it. Another Codex process cannot
+        // interrupt this turn: the thread is locked within one CODEX_HOME, and from
+        // another home it only gets turns with an ID of their own. So the server shut
+        // down or took its resident CLI with it. A one-shot CLI outlives a crash: who
+        // interrupted that one is unknown.
+        if (row.ended && row.reason!=='shutdown') return 'complete';
+        if (!(row.resident || row.ended) || !p.turn_id || p.turn_id!==prompt.payload.turn_id) return 'history';
+        continue;
+      }
       if (o.type==='event_msg' && p.type==='error' && disconnected(p.message)) continue;
       if (!commands.accept(o.type,p)) unsafe=true;
     }
@@ -163,6 +179,12 @@ function inspect(task,row) {
 const directory = fileURLToPath(new URL('../data/recovery/', import.meta.url));
 export class Recovery {
   writers = new Map();
+  // Changes that must not be lost when the disk refuses them, one for each run or guard. Every read
+  // applies them again and the next successful write saves them, so each must be harmless on rows
+  // that already have it.
+  unsaved = new Map();
+  unkept = new Map(); // row ID -> keeps its user stop elsewhere, until that or the journal is saved
+  retryAfter = 0;
   constructor(dir = directory) {
     this.dir = dir;
     this.file = path.join(dir,'runs.json');
@@ -182,6 +204,7 @@ export class Recovery {
     if (db?.version!==1 || !Array.isArray(db.rows) || db.check !== hash(JSON.stringify(db.rows)) ||
         db.rows.some(r=>!r?.id || typeof r.task!=='string' || typeof r.cwd!=='string' ||
           !Number.isSafeInteger(r.owner?.pid) || r.owner.pid<=0)) throw conflict();
+    for (const change of this.unsaved.values()) change(db.rows);
     return db.rows;
   }
   // One commit replaces the old attempt AND claims its successor. A backup is for
@@ -190,23 +213,68 @@ export class Recovery {
     fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
     return withFileLock(this.file+'.lock',()=>{
       const rows = this.read();
+      const first = !fs.existsSync(this.file);
       const pack = rows => ({version:1,rows,check:hash(JSON.stringify(rows))});
       const backup = pack(structuredClone(rows));
       const value = fn(rows);
       try {
-        atomic(this.file+'.bak',backup);
+        // A backup without the journal means that the journal was lost, so the first write leaves none.
+        if (!first) atomic(this.file+'.bak',backup);
         atomic(this.file,pack(rows.filter(r=>!r.closed || r.closed > Date.now()-30*86400000)));
       } catch (err) {
         this.failed=true;
         throw err;
       }
+      this.unsaved.clear();
+      this.unkept.clear();
       return value;
+    });
+  }
+  settle(id, change) {
+    try { this.edit(change); }
+    catch { this.failed=true; this.unsaved.set(id,change); }
+  }
+  // For a new row: the write may fail after the file was already replaced.
+  claim(id, fn, undo) {
+    try { this.edit(fn); }
+    catch (err) {
+      let written=!err.statusCode;
+      try { written&&=this.read().some(r=>r.id===id); } catch { /* it may be there */ }
+      if (written) this.unsaved.set(id,undo);
+      throw err;
+    }
+  }
+  keep(id, save) {
+    try { save(); this.unkept.delete(id); }
+    catch { this.unkept.set(id,save); }
+  }
+  // For writes that no send waits for. While another process keeps a lock, one try blocks the whole
+  // server for a moment, so a failure puts off the next ones by a multiple of the time it took.
+  background(write) {
+    const start=performance.now();
+    if (start<this.retryAfter) return false;
+    try { write(); return true; }
+    catch (err) {
+      if (!err.gone) this.retryAfter=performance.now()+20*(performance.now()-start);
+      return false;
+    }
+  }
+  retry(now=false) {
+    if (!this.unsaved.size) return;
+    if (now) this.retryAfter=0;
+    this.background(()=>{
+      try { this.edit(()=>{}); }
+      catch (err) {
+        this.failed=true;
+        for (const [id,save] of this.unkept) this.keep(id,save);
+        throw err;
+      }
     });
   }
   update(id, patch) {
     this.edit(rows=>{
       const row = rows.find(r=>r.id===id && !r.closed);
-      if (!row) throw conflict();
+      if (!row) throw Object.assign(conflict(),{gone:true}); // closed by another server; writing still works
       Object.assign(row,patch);
     });
   }
@@ -218,9 +286,19 @@ export class Recovery {
       owner, boot:boot.id, start:run.startedAt, mode:run.permissionMode, model:run.model, effort:run.reasoningEffort,
       digest:hash(text.trim()), images:Boolean(images.length), source:run.isNewTask?'new':'followup',
     };
-    this.edit(rows=>{
+    const withdraw = rows=>{
+      const current=rows.find(r=>r.id===row.id);
+      if (!current || current.closed) return;
+      current.closed=Date.now();
+      delete current.sent;
+      delete current.pid;
+      const old=rows.find(r=>r.id===row.replaces);
+      if (old) delete old.closed;
+    };
+    this.claim(row.id,rows=>{
       const prior = rows.find(r=>r.task===row.task && !r.closed);
-      if (prior && occupied(prior)) throw conflict();
+      // A resume found its button outdated instead: another click may have started this run.
+      if (prior && occupied(prior)) throw request ? conflict() : conflict('이전 실행이 아직 끝나지 않아 보내지 않았습니다. 끝난 뒤 다시 보내 주세요.');
       for (const other of rows) {
         if (other.closed) continue;
         const same = other.cwd===row.cwd;
@@ -245,13 +323,18 @@ export class Recovery {
         row.replaces=prior.id;
       }
       rows.push(row);
-    });
+    },withdraw);
     const writer = protectTranscript(run.agent,task);
     this.writers.set(row.id,{writer});
     const update = patch => this.update(row.id,patch);
+    const known={};
     const safe = patch => {
-      try { update(patch); }
-      catch { this.failed = true; }
+      Object.assign(known,patch);
+      this.settle(row.id,rows=>{
+        const current=rows.find(r=>r.id===row.id && !r.closed);
+        // Its end may have reached the disk after all, and others may have changed the row since.
+        if (current && !current.ended) Object.assign(current,known);
+      });
     };
     const validate=()=>{
       if (!request) return;
@@ -260,10 +343,10 @@ export class Recovery {
     };
     return {
       bind: task => safe({task}),
-      beforeSend: pid => {
+      beforeSend: (pid,resident=false) => {
         if (row.sent) throw conflict();
         validate();
-        update({...deliveryAnchor(task,run),pid,sent:Date.now()});
+        update({...deliveryAnchor(task,run),pid,resident,sent:Date.now()});
         // A competing app may append while the lock and fsyncs are pending.
         // Throw before stdin.write. finish() restores the prior claim.
         validate();
@@ -271,7 +354,12 @@ export class Recovery {
       },
       pending: pending=>safe({pending}),
       permission: mode=>safe({mode}),
-      stop: ()=>safe({userStop:true}),
+      stop: ()=>{
+        row.userStop=true;
+        safe({userStop:true});
+        // Unsaved, this stop would look like a lost server after a restart.
+        if (this.unsaved.has(row.id)) this.keep(row.id,()=>this.keepStop?.(run.boundTaskId || run.taskId,row.id));
+      },
       finish: (run,terminal)=>{
         writer.finish();
         const ended=Date.now();
@@ -280,26 +368,13 @@ export class Recovery {
         if (row.sent && !writer.located) this.writers.set(row.id,{writer,until:ended+60000});
         else this.writers.delete(row.id);
         const reason = run.shutdown ? 'shutdown' : run.status;
-        if (row.replaces && !row.sent && !run.stoppedByUser) {
-          try {
-            this.edit(rows=>{
-              const old=rows.find(r=>r.id===row.replaces);
-              const current=rows.find(r=>r.id===row.id);
-              if (current && !current.closed && old) {
-                current.closed=ended;
-                delete current.sent;
-                delete current.pid;
-                delete old.closed;
-              }
-            });
-          } catch { this.failed=true; }
-          return;
-        }
+        // A server shutdown also stops the run, but only the user gives up the work. Both can happen.
+        const userStop = row.userStop || (run.stoppedByUser && !run.shutdown);
+        if (row.replaces && !row.sent && !userStop) return this.settle(row.id,withdraw);
         const failedResume = row.previous && terminal && !run.stoppedByUser && !run.declined &&
           (run.status==='stopped' || (run.status==='error' && !disconnected(run.error)));
-        const resolved = !row.sent || run.declined || (!run.shutdown && (
-          (terminal && !failedResume && !disconnected(run.error)) || run.stoppedByUser
-        ));
+        const resolved = !row.sent || run.declined || userStop ||
+          (!run.shutdown && terminal && !failedResume && !disconnected(run.error));
         safe({ended,reason,...(failedResume && {failedResume:true}),...(resolved && {closed:ended})});
       },
     };
@@ -314,23 +389,27 @@ export class Recovery {
   }
   guard(cwd,task) {
     const id=randomUUID();
-    this.edit(rows=>{
+    const release=rows=>{
+      const row=rows.find(r=>r.id===id && !r.closed);
+      if (row) row.closed=Date.now();
+    };
+    this.claim(id,rows=>{
       for (const r of rows) {
         if (r.closed || !(r.task===task || r.cwd===cwd || r.cwd.startsWith(cwd+path.sep))) continue;
         if (active(r) || groupAlive(r)) throw conflict();
         if (r.task===task) r.pending=true;
       }
       rows.push({id,task:'guard:'+id,cwd,guard:true,from:task,owner,boot:boot.id,start:Date.now()});
-    });
-    return ()=>{
-      try { this.update(id,{closed:Date.now()}); }
-      catch { this.failed=true; }
-    };
+    },release);
+    return ()=>this.settle(id,release);
   }
   attach(tasks,store,protectedTask=()=>false) {
     let rows;
+    this.retry();
     try { rows=this.read(); } catch { this.failed=true; return; }
     const index=new Map(tasks.map(task=>[task.id,task]));
+    // By run: a new task may have got its real ID after the stop was kept.
+    const stopped=new Set(Object.values(store.taskMeta).map(meta=>meta?.stoppedRun));
     const current=currentIds(tasks);
     for (const [id,entry] of this.writers) {
       if (entry.until<Date.now()) this.writers.delete(id);
@@ -347,7 +426,7 @@ export class Recovery {
       if (r.reason==='dismissed' && index.has(r.task) && !(index.get(r.task).updatedAt>r.closed)) {
         index.get(r.task).recoveryDismissed=true;
       }
-      if (r.guard || r.userStop || r.closed || active(r)) continue;
+      if (r.guard || r.userStop || stopped.has(r.id) || r.closed || active(r)) continue;
       let task=index.get(r.task);
       if (task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
       // The app has gone on with the session under another ID, so nothing is left to resume.
@@ -360,11 +439,11 @@ export class Recovery {
       let proof;
       try { proof=inspect(task,r); } catch { proof='history'; }
       if (proof==='complete' || proof==='later') {
-        try { this.update(r.id,{closed:Date.now(),reason:proof}); } catch { this.failed=true; }
+        if (!this.background(()=>this.update(r.id,{closed:Date.now(),reason:proof}))) this.failed=true;
         continue;
       }
       if (proof.stamp && !r.receipt) {
-        try { this.update(r.id,{receipt:proof.receipt}); } catch { proof='history'; }
+        if (!this.background(()=>this.update(r.id,{receipt:proof.receipt}))) proof='history';
       }
       const ready=Boolean(proof.stamp);
       const reason = ready ? (r.ended && r.reason!=='shutdown' ? 'lost' : 'restart') : proof;

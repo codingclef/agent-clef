@@ -15,6 +15,7 @@ import {
   markDeclined,
   markStarted,
   updateTaskMeta,
+  markStopped,
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
@@ -260,6 +261,7 @@ function retryPending() {
 }
 
 const journal = new Recovery();
+journal.keepStop = markStopped;
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
   const { settings, taskMeta } = dashboardStore();
@@ -1155,9 +1157,10 @@ const server = http.createServer(async (req, res) => {
         pathname.slice('/api/tasks/'.length, -'/stop'.length)
       );
       if (getRunState(taskId)?.scheduleRunId) return sendJson(res,409,{error:'runId required'});
-      // Held first: whatever this run still answers, the next message must not follow a stop.
-      try { holdQueue(taskId, 'stopped'); } catch { /* stopping works without the store, and the hold counts anyway */ }
-      const result = stopFollowUp(taskId);
+      // Held before the CLI hears of it: whatever this run still answers, the next message must not follow a stop.
+      const result = stopFollowUp(taskId, null, () => {
+        try { holdQueue(taskId, 'stopped'); } catch { /* stopping works without the store, and the hold counts anyway */ }
+      });
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
     }
@@ -1277,6 +1280,7 @@ async function poll() {
 }
 
 async function tick() {
+  journal.retry(); // also while nothing else would be collected
   // A collection can outlast the interval when this Mac is busy. More of them at once would only slow it
   // further. One that hangs must not stop the updates for good.
   if (underway(polling)) return;
@@ -1339,6 +1343,7 @@ function closeServer() {
   }
   modelCatalog.shutdown();
   closePicker();
+  journal.retry(true); // the last chance to save what the disk refused; runs that end now save their own
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
 
