@@ -29,6 +29,7 @@ function sample(t,agent='Claude',mode='readonly') {
     {type:'event_msg',payload:{type:'user_message',message:prompt}});
   const read=()=>{
     const copy={...task};
+    journal.retryAfter=0;
     journal.attach([copy],{taskMeta:{}});
     return copy;
   };
@@ -1061,4 +1062,95 @@ test('only a follow-up refused by an unfinished earlier run says so',async t=>{
     refused(()=>s.journal.begin(s.run,opts.prompt,s.task,{...opts.recovery,version:'old'},[]),changed);
     s.journal.begin(s.run,'next',s.task,null,[]);
   }
+});
+
+// What another process would find after this server was killed: its rows without a living owner.
+function crashed(journal) {
+  const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+  for (const row of db.rows) row.owner={pid:2147483646,token:'dead',started:'x'};
+  db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+  fs.writeFileSync(journal.file,JSON.stringify(db));
+  return new Recovery(journal.dir);
+}
+test('a user stop that no file took is saved once either file can be written again',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) for (const back of ['journal','store','none']) for (const ended of [true,false]) {
+    const s=sample(t,agent), taskMeta={};
+    let full=true, tries=0;
+    s.journal.keepStop=(id,stoppedRun)=>{tries++;if(full)throw Error('disk full');taskMeta[id]={stoppedRun};};
+    const allow=blockWrites(s.journal);
+    s.attempt.stop();
+    assert.equal(tries,1);
+    if(ended) s.attempt.finish({...s.run,status:'stopped',stoppedByUser:true},true);
+    assert.equal(s.read().recovery,undefined);
+    assert.equal(tries,2);
+    if(back==='store') full=false;
+    if(back==='journal') allow();
+    s.read();
+    s.read();
+    // Once kept there, the store is left alone. The journal still waits for its own turn.
+    if(back!=='none') assert.equal(tries,back==='store'?3:2);
+    assert.equal(s.journal.unsaved.size,back==='journal'?0:1);
+    if(back!=='journal') allow();
+    const card={...s.task};
+    crashed(s.journal).attach([card],{taskMeta});
+    // Only a server that dies while neither can be written forgets the stop.
+    assert.equal(card.recovery?.ready,back==='none'?true:undefined,[agent,back,ended].join());
+  }
+});
+test('a user stop during a server shutdown gives up the work, sent or not',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) for (const sent of [true,false]) for (const stop of [true,false]) {
+    const s=sample(t,agent);
+    s.attempt.finish(s.run);
+    const opts=s.request();
+    const next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    if(sent) next.beforeSend(2147483646);
+    if(stop) next.stop();
+    next.finish({...s.run,shutdown:true,stoppedByUser:true,status:'stopped'});
+    assert.equal(Boolean(s.read().recovery),!stop,[agent,sent,stop].join());
+  }
+});
+test('replaying an end that did reach the disk undoes nothing another server did since',t=>{
+  const s=sample(t), rename=fs.renameSync;
+  t.after(()=>{fs.renameSync=rename;});
+  s.attempt.pending(true);
+  s.attempt.pending(false);
+  fs.renameSync=(from,to)=>{rename(from,to);if(to===s.journal.file)throw Object.assign(new Error('late'),{code:'EIO'});};
+  s.attempt.finish(s.run);
+  fs.renameSync=rename;
+  assert.equal(s.journal.unsaved.size,1);
+  const other=new Recovery(s.journal.dir);
+  other.guard(s.task.cwd,s.task.id)();
+  assert.equal(s.journal.read()[0].pending,true);
+  const next=other.begin(s.run,'next',s.task,null,[]);
+  next.beforeSend(2147483646);
+  s.read();
+  const rows=other.read().filter(r=>!r.guard);
+  assert.ok(rows[0].closed);
+  assert.ok(rows[1].sent && !rows[1].closed && !rows[1].ended);
+});
+test('a long blocked journal keeps one change for each run and refuses every send',t=>{
+  const s=sample(t);
+  const allow=blockWrites(s.journal);
+  for(let i=0;i<20;i++) { s.attempt.pending(true); s.attempt.pending(false); }
+  s.attempt.finish({...s.run,status:'done'},true);
+  for(let i=0;i<20;i++) {
+    assert.throws(()=>s.journal.begin(s.run,'next',s.task,null,[]));
+    assert.throws(()=>s.journal.guard(s.task.cwd,s.task.id));
+  }
+  assert.equal(s.journal.unsaved.size,1);
+  allow();
+  s.journal.begin(s.run,'next',s.task,null,[]).beforeSend(2147483646);
+  assert.equal(s.journal.unsaved.size,0);
+  assert.equal(new Recovery(s.journal.dir).read().length,2);
+});
+test('refreshes do not try a blocked journal every time, the last chance does',t=>{
+  const s=sample(t);
+  const allow=blockWrites(s.journal);
+  s.attempt.finish({...s.run,status:'done'},true); // nothing else for a refresh to write
+  s.journal.retryAfter=Date.now()+60000;
+  allow();
+  s.journal.attach([{...s.task}],{taskMeta:{}});
+  assert.equal(s.journal.unsaved.size,1);
+  s.journal.retry(true);
+  assert.equal(s.journal.unsaved.size,0);
 });

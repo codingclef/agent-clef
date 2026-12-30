@@ -1259,6 +1259,7 @@ async function poll() {
 }
 
 async function tick() {
+  journal.retry(); // also while nothing else would be collected
   if (pace.isDue(latestSnapshot, currentStamp)) return poll();
   if (!sseClients.size) return;
   // Nothing to collect, but an open page shows the load of this Mac live.
@@ -1318,6 +1319,7 @@ function closeServer() {
   }
   modelCatalog.shutdown();
   closePicker();
+  journal.retry(true); // the last chance to save what the disk refused; runs that end now save their own
   Promise.all([scheduler.close(),shutdown()]).catch(console.error);
 }
 

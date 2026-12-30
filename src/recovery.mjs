@@ -179,9 +179,12 @@ function inspect(task,row) {
 const directory = fileURLToPath(new URL('../data/recovery/', import.meta.url));
 export class Recovery {
   writers = new Map();
-  // Changes that must not be lost when the disk refuses them. Every read applies them again and the
-  // next successful write saves them, so each must be harmless on rows that already have it.
-  unsaved = [];
+  // Changes that must not be lost when the disk refuses them, one for each run or guard. Every read
+  // applies them again and the next successful write saves them, so each must be harmless on rows
+  // that already have it.
+  unsaved = new Map();
+  unkept = new Map(); // row ID -> keeps its user stop elsewhere, until that or the journal is saved
+  retryAfter = 0;
   constructor(dir = directory) {
     this.dir = dir;
     this.file = path.join(dir,'runs.json');
@@ -201,7 +204,7 @@ export class Recovery {
     if (db?.version!==1 || !Array.isArray(db.rows) || db.check !== hash(JSON.stringify(db.rows)) ||
         db.rows.some(r=>!r?.id || typeof r.task!=='string' || typeof r.cwd!=='string' ||
           !Number.isSafeInteger(r.owner?.pid) || r.owner.pid<=0)) throw conflict();
-    for (const change of this.unsaved) change(db.rows);
+    for (const change of this.unsaved.values()) change(db.rows);
     return db.rows;
   }
   // One commit replaces the old attempt AND claims its successor. A backup is for
@@ -220,20 +223,38 @@ export class Recovery {
         this.failed=true;
         throw err;
       }
-      this.unsaved=[];
+      this.unsaved.clear();
+      this.unkept.clear();
       return value;
     });
   }
-  settle(change) {
+  settle(id, change) {
     try { this.edit(change); }
-    catch { this.failed=true; this.unsaved.push(change); }
+    catch { this.failed=true; this.unsaved.set(id,change); }
   }
   // For a new row: the write may fail after the file was already replaced.
-  claim(fn, undo) {
+  claim(id, fn, undo) {
     try { this.edit(fn); }
     catch (err) {
-      if (!err.statusCode) this.unsaved.push(undo);
+      let written=!err.statusCode;
+      try { written&&=this.read().some(r=>r.id===id); } catch { /* it may be there */ }
+      if (written) this.unsaved.set(id,undo);
       throw err;
+    }
+  }
+  keep(id, save) {
+    try { save(); this.unkept.delete(id); }
+    catch { this.unkept.set(id,save); }
+  }
+  // While another process keeps a lock, one try blocks for a moment. Sending does not wait for this.
+  retry(now=false) {
+    const start=Date.now();
+    if (!this.unsaved.size || (!now && start<this.retryAfter)) return;
+    try { this.edit(()=>{}); }
+    catch {
+      this.failed=true;
+      for (const [id,save] of this.unkept) this.keep(id,save);
+      this.retryAfter=Date.now()+20*(Date.now()-start);
     }
   }
   update(id, patch) {
@@ -260,7 +281,7 @@ export class Recovery {
       const old=rows.find(r=>r.id===row.replaces);
       if (old) delete old.closed;
     };
-    this.claim(rows=>{
+    this.claim(row.id,rows=>{
       const prior = rows.find(r=>r.task===row.task && !r.closed);
       // A resume found its button outdated instead: another click may have started this run.
       if (prior && occupied(prior)) throw request ? conflict() : conflict('이전 실행이 아직 끝나지 않아 보내지 않았습니다. 끝난 뒤 다시 보내 주세요.');
@@ -292,10 +313,15 @@ export class Recovery {
     const writer = protectTranscript(run.agent,task);
     this.writers.set(row.id,{writer});
     const update = patch => this.update(row.id,patch);
-    const safe = patch => this.settle(rows=>{
-      const current=rows.find(r=>r.id===row.id && !r.closed);
-      if (current) Object.assign(current,patch);
-    });
+    const known={};
+    const safe = patch => {
+      Object.assign(known,patch);
+      this.settle(row.id,rows=>{
+        const current=rows.find(r=>r.id===row.id && !r.closed);
+        // Its end may have reached the disk after all, and others may have changed the row since.
+        if (current && !current.ended) Object.assign(current,known);
+      });
+    };
     const validate=()=>{
       if (!request) return;
       if ((request.check && !request.check()) || folder(run.cwd)!==row.folder ||
@@ -315,12 +341,10 @@ export class Recovery {
       pending: pending=>safe({pending}),
       permission: mode=>safe({mode}),
       stop: ()=>{
-        try { update({userStop:true}); }
-        catch {
-          this.failed=true;
-          // Unsaved, this stop would look like a lost server after a restart.
-          try { this.keepStop?.(run.boundTaskId || run.taskId,row.id); } catch {}
-        }
+        row.userStop=true;
+        safe({userStop:true});
+        // Unsaved, this stop would look like a lost server after a restart.
+        if (this.unsaved.has(row.id)) this.keep(row.id,()=>this.keepStop?.(run.boundTaskId || run.taskId,row.id));
       },
       finish: (run,terminal)=>{
         writer.finish();
@@ -330,13 +354,13 @@ export class Recovery {
         if (row.sent && !writer.located) this.writers.set(row.id,{writer,until:ended+60000});
         else this.writers.delete(row.id);
         const reason = run.shutdown ? 'shutdown' : run.status;
-        // A server shutdown also stops the run, but only the user gives up the earlier notice.
-        if (row.replaces && !row.sent && (!run.stoppedByUser || run.shutdown)) return this.settle(withdraw);
+        // A server shutdown also stops the run, but only the user gives up the work. Both can happen.
+        const userStop = row.userStop || (run.stoppedByUser && !run.shutdown);
+        if (row.replaces && !row.sent && !userStop) return this.settle(row.id,withdraw);
         const failedResume = row.previous && terminal && !run.stoppedByUser && !run.declined &&
           (run.status==='stopped' || (run.status==='error' && !disconnected(run.error)));
-        const resolved = !row.sent || run.declined || (!run.shutdown && (
-          (terminal && !failedResume && !disconnected(run.error)) || run.stoppedByUser
-        ));
+        const resolved = !row.sent || run.declined || userStop ||
+          (!run.shutdown && terminal && !failedResume && !disconnected(run.error));
         safe({ended,reason,...(failedResume && {failedResume:true}),...(resolved && {closed:ended})});
       },
     };
@@ -355,7 +379,7 @@ export class Recovery {
       const row=rows.find(r=>r.id===id && !r.closed);
       if (row) row.closed=Date.now();
     };
-    this.claim(rows=>{
+    this.claim(id,rows=>{
       for (const r of rows) {
         if (r.closed || !(r.task===task || r.cwd===cwd || r.cwd.startsWith(cwd+path.sep))) continue;
         if (active(r) || groupAlive(r)) throw conflict();
@@ -363,13 +387,11 @@ export class Recovery {
       }
       rows.push({id,task:'guard:'+id,cwd,guard:true,from:task,owner,boot:boot.id,start:Date.now()});
     },release);
-    return ()=>this.settle(release);
+    return ()=>this.settle(id,release);
   }
   attach(tasks,store,protectedTask=()=>false) {
     let rows;
-    if (this.unsaved.length) {
-      try { this.edit(()=>{}); } catch { this.failed=true; }
-    }
+    this.retry();
     try { rows=this.read(); } catch { this.failed=true; return; }
     const index=new Map(tasks.map(task=>[task.id,task]));
     // By run: a new task may have got its real ID after the stop was kept.
