@@ -356,11 +356,11 @@ test('Codex interruption: lost server resumes, unknown origin needs review, user
   }
 });
 test('a stop that recovery could not save is kept elsewhere and never resumed',t=>{
-  for (const kept of [true,false]) {
+  for (const kept of ['same ID','temporary ID',false]) {
     const {journal,attempt,run,task,append}=sample(t,'Codex');
     attempt.finish(run,true);
     const taskMeta={};
-    if(kept) journal.keepStop=(id,stoppedRun)=>{taskMeta[id]={stoppedRun};};
+    if(kept) journal.keepStop=(id,stoppedRun)=>{taskMeta[kept==='temporary ID'?'new:temp':id]={stoppedRun};};
     const next=journal.begin(run,'write',task,null,[]);
     next.beforeSend(2147483646,true);
     const {edit}=journal;

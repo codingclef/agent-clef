@@ -354,6 +354,8 @@ export class Recovery {
     let rows;
     try { rows=this.read(); } catch { this.failed=true; return; }
     const index=new Map(tasks.map(task=>[task.id,task]));
+    // By run: a new task may have got its real ID after the stop was kept.
+    const stopped=new Set(Object.values(store.taskMeta).map(meta=>meta?.stoppedRun));
     for (const [id,entry] of this.writers) {
       if (entry.until<Date.now()) this.writers.delete(id);
     }
@@ -369,7 +371,7 @@ export class Recovery {
       if (r.reason==='dismissed' && index.has(r.task) && !(index.get(r.task).updatedAt>r.closed)) {
         index.get(r.task).recoveryDismissed=true;
       }
-      if (r.guard || r.userStop || store.taskMeta[r.task]?.stoppedRun===r.id || r.closed || active(r)) continue;
+      if (r.guard || r.userStop || stopped.has(r.id) || r.closed || active(r)) continue;
       let task=index.get(r.task);
       if (task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
       if (!task) {
