@@ -345,6 +345,10 @@ export function openTurnStatus({ ageMs, hasOpenTool, quietAfter }) {
   return ageMs < quietAfter ? { status: 'running' } : { status: 'running', statusBasis: 'estimate' };
 }
 
+// Stops a database query that hangs. A healthy one can take seconds when the CPU is busy, and each
+// connection already bounds its own wait for a lock.
+export const DB_QUERY_TIMEOUT_MS = 10000;
+
 /** Last meaningful stderr line; execFile's own message embeds the whole script. */
 export function describeQueryError(err, stderr = '') {
   if (err?.code === 'ENOENT') return { reasonCode: 'no_python', reason: 'python3 not found' };

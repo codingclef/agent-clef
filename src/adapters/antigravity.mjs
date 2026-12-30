@@ -13,6 +13,7 @@ import {
   cachedByDb,
   DAY_MS,
   describeQueryError,
+  DB_QUERY_TIMEOUT_MS,
   isFormatSuspect,
   readTailRecords,
   readFullTurns,
@@ -169,7 +170,7 @@ function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
     execFile(
       'python3',
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
-      { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: DB_QUERY_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const failed = (error) => resolve({ map: {}, ...lastSummaries.get(homeDir), error });
         if (err || !stdout) return failed(describeQueryError(err, stderr));

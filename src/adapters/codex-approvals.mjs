@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { cachedByDb } from './utils.mjs';
+import { DB_QUERY_TIMEOUT_MS, cachedByDb } from './utils.mjs';
 
 // Codex can run several commands from one JavaScript tool call. The order in which they run is not
 // guessed: a script that can still ask counts as waiting unless an answer in Codex's log says otherwise.
@@ -223,7 +223,7 @@ export async function answeredApprovals(codexHome, waiting) {
   if (!db) return answers;
   const asked = JSON.stringify(Object.fromEntries(waiting));
   const { found } = await cachedByDb(db, [asked], () => new Promise((resolve) => {
-    execFile('python3', ['-c', PY_APPROVALS, db, asked], { timeout: 3000 }, (err, stdout) => {
+    execFile('python3', ['-c', PY_APPROVALS, db, asked], { timeout: DB_QUERY_TIMEOUT_MS }, (err, stdout) => {
       try { resolve(err ? { error: err } : { found: JSON.parse(stdout) }); } catch (error) { resolve({ error }); }
     });
   }));

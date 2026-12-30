@@ -136,7 +136,8 @@ test('SIGKILL between delivery and completion, two servers race, repeated HTTP r
     });
   `,{mode:0o755});
   const servers=[];
-  const received=()=>fs.existsSync(path.join(dir,'received'))?fs.readFileSync(path.join(dir,'received'),'utf8').trim().split('\n').map(JSON.parse):[];
+  // Only whole lines: the CLI double may still be writing, and the file is empty right after it appears.
+  const received=()=>fs.existsSync(path.join(dir,'received'))?fs.readFileSync(path.join(dir,'received'),'utf8').split('\n').slice(0,-1).map(JSON.parse):[];
   const kill=async child=>{if(child.exitCode===null&&!child.signalCode){child.kill('SIGKILL');await once(child,'exit');}};
   const stopCli=pid=>{try{process.kill(pid,'SIGKILL');}catch{}};
   t.after(async()=>{
@@ -726,9 +727,12 @@ test('Antigravity second-precision delivery needs the exact preceding user step'
   fs.writeFileSync(file,JSON.stringify(prompt(0))+'\n');
   const next=journal.begin(run,'same',task,null,[]);
   next.beforeSend(2147483646);
+  // Delivered during the run, though the transcript gets it later. A time taken after the end would
+  // be a later request once the second has changed.
+  const delivered=prompt(1);
   next.finish(run);
   assert.equal(read().recovery.ready,false);
-  fs.appendFileSync(file,JSON.stringify(prompt(1))+'\n');
+  fs.appendFileSync(file,JSON.stringify(delivered)+'\n');
   append(agyCall('cat marker.txt',2));
   assert.equal(read().recovery.reason,'tools');
   append(agyResult(3));
