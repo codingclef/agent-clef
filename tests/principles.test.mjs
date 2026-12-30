@@ -37,3 +37,11 @@ test('all agent instructions point to the owner-controlled principles', () => {
     if (!file.startsWith('docs/')) assert.ok(contents.includes('docs/PRINCIPLES.md'), file);
   }
 });
+
+test('every task covers all three agents and is verified for real', () => {
+  const rules = read('AGENTS.md');
+  for (const heading of ['## 대상은 언제나 코덱스·클로드·안티그래비티 전부', '## 검증은 실제로 한다']) {
+    assert.ok(rules.includes(heading), heading);
+  }
+  assert.ok(read('docs/PRINCIPLES.md').includes('## 세 에이전트와 실제 검증'));
+});

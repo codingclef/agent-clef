@@ -112,6 +112,9 @@ export class SessionManager {
           if (!s.turn || s.turn.stopped()) throw conflict('stopped');
           spec.schedule.beforeSend();
         }
+        if (msg.type === 'user' || msg.method === 'turn/start' || msg.method === 'session/prompt') {
+          s.turn.beforeSend?.(child.pid);
+        }
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
       started: () => clearTimeout(s.initTimer),
@@ -127,6 +130,7 @@ export class SessionManager {
       claude: msg => s.turn.claude(msg),
       chunk: text => s.turn.chunk(text),
       finish: (error, status) => {
+        s.turn.terminal?.();
         if (spec.schedule) spec.schedule.terminal=true;
         this.complete(s,error,status);
       },
