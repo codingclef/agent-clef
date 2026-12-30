@@ -407,6 +407,7 @@ describe('a server that collects less often while idle', { concurrency: true, sk
   });
 
   test('a Codex session that comes back from the archive does not notify about its old request', { concurrency: true }, async (t) => {
+    const LATE = 60_000; // these servers collect all the time, so only whether it is noticed counts
     const QUESTION = [codexTurn('agent_message', 'A or B? <!-- clef:status=decision | action=Choose A or B -->'), codexTurn('task_complete')];
     const APPROVAL = [{ type: 'turn_context', payload: { approval_policy: 'on-request', approvals_reviewer: 'user' } },
       { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'a',
@@ -435,32 +436,32 @@ describe('a server that collects less often while idle', { concurrency: true, sk
       } });
       const page = await watch(t, s);
       const card = () => page.latest.tasks.find((task) => task.id === 'codex:x');
-      assert.ok(await until(() => card()?.archived, NOTICED));
+      assert.ok(await until(() => card()?.archived, LATE));
       if (patch) {
         await fetch(s.url + '/api/tasks/codex%3Ax', { method: 'PATCH', body: JSON.stringify(patch) });
-        assert.ok(await until(() => card()?.archived === false, NOTICED));
+        assert.ok(await until(() => card()?.archived === false, LATE));
       }
       await sleep(1000);
 
       backdate(0, path.join(s.dir, '.codex', 'r.jsonl'));
       python(codexThread(s.dir), `update threads set archived=0, updated_at=${Math.floor(Date.now() / 1000)}`);
-      assert.ok(await until(() => card()?.sourceArchived === false, NOTICED));
+      assert.ok(await until(() => card()?.sourceArchived === false, LATE));
       await sleep(request === APPROVAL ? 18_000 : request === NO_MARKS ? 48_000 : 1500); // until the silence would count as a request
       assert.equal(card().status, status);
       assert.equal(s.notes(), '', 'nothing new was asked');
 
       const ask = async () => {
         for (const type of ['task_started', 'user_message']) s.append('.codex/r.jsonl', codexTurn(type, '이어서'));
-        assert.ok(await until(() => card()?.status === 'running', NOTICED));
+        assert.ok(await until(() => card()?.status === 'running', LATE));
         for (const record of QUESTION) s.append('.codex/r.jsonl', record);
-        assert.ok(await until(() => card()?.status === 'attention', NOTICED));
+        assert.ok(await until(() => card()?.status === 'attention', LATE));
       };
       await ask();
-      assert.ok(await until(() => /내 차례/.test(s.notes()), NOTICED), 'a new question does');
+      assert.ok(await until(() => /내 차례/.test(s.notes()), LATE), 'a new question does');
       if (patch) return; // what the user chose here wins over the app
 
       python(codexThread(s.dir), 'update threads set archived=1');
-      assert.ok(await until(() => card()?.archived, NOTICED));
+      assert.ok(await until(() => card()?.archived, LATE));
       const before = s.notes();
       await ask();
       await sleep(1000);

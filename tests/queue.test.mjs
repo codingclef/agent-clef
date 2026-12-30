@@ -90,17 +90,17 @@ async function startApp(t, { resident = true, store = {}, agents } = {}) {
     const res = await fetch(origin + target, { method, headers: { 'content-type': 'application/json', origin }, body: body && JSON.stringify(body) });
     return { status: res.status, data: await res.json() };
   };
-  const until = async (check) => {
+  const until = async (check, ms = 10_000) => {
     let task;
-    for (let i = 0; i < 200; i++) {
+    for (const end = Date.now() + ms; Date.now() < end && child.exitCode == null && !child.signalCode;) {
       task = await call('/api/state').then((r) => r.data.tasks?.find((x) => x.id === ID), () => null);
       if (task && check(task)) return task;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return assert.fail(`timed out: ${JSON.stringify({ queue: task?.queue, run: task?.liveRun })}`);
   };
-  serve();
-  await until(() => true);
+  const start = async () => { serve(); await until(() => true, 60_000); }; // a busy computer takes seconds to start
+  await start();
   const sent = () => (fs.existsSync(path.join(dir, 'prompts.txt')) ? fs.readFileSync(path.join(dir, 'prompts.txt'), 'utf8').trim().split('\n').filter(Boolean).map((x) => JSON.parse(x)) : []);
   return {
     dir, call, until, sent, quit,
@@ -130,7 +130,7 @@ async function startApp(t, { resident = true, store = {}, agents } = {}) {
       }
       assert.fail('never idle');
     },
-    restart: async (signal) => { await quit(signal); serve(); await until(() => true); },
+    restart: async (signal) => { await quit(signal); await start(); },
   };
 }
 const idle = (x) => x.liveRun?.status !== 'running';
