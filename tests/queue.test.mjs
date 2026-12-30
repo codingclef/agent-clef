@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -394,6 +395,48 @@ test('a message that the recovery journal refuses at the last moment goes back t
   }
   assert.deepEqual(task.queue.items.map((x) => x.prompt), ['next', 'after']);
   assert.ok(!app.texts().includes('next'));
+});
+
+test('a message waits with the reason while the CLI of the ended run lives on, then goes out once', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('next');
+  const orphan = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' });
+  t.after(() => orphan.kill());
+  await once(orphan, 'spawn');
+  const file = path.join(app.dir, 'data', 'recovery', 'runs.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  db.rows.at(-1).pid = orphan.pid;
+  db.check = createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+  fs.writeFileSync(file, JSON.stringify(db));
+  process.kill(app.sent()[0].pid, 'SIGKILL');
+  await app.resume(await app.until((x) => idle(x) && x.queue?.held === 'error'));
+  const { queue } = await app.until((x) => x.queue?.held === 'refused');
+  assert.equal(queue.error, '이전 실행이 아직 끝나지 않아 보내지 않았습니다. 끝난 뒤 다시 보내 주세요.');
+  const exited = once(orphan, 'exit');
+  orphan.kill();
+  await exited;
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next' && !x.queue);
+  assert.deepEqual(app.texts(), ['HOLD', 'next']);
+});
+
+test('a run whose end could not be saved holds the messages, and going on later sends each once', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('next');
+  const folder = path.join(app.dir, 'data', 'recovery');
+  fs.chmodSync(folder, 0o500);
+  try {
+    app.go();
+    await app.until((x) => idle(x) && x.queue?.held === 'refused');
+    await app.resume();
+    await app.until((x) => idle(x) && x.queue?.held === 'refused');
+    assert.deepEqual(app.texts(), ['HOLD']);
+  } finally { fs.chmodSync(folder, 0o700); }
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next' && !x.queue);
+  assert.deepEqual(app.texts(), ['HOLD', 'next']);
 });
 
 test('a message that cannot be written back is not lost', async (t) => {
