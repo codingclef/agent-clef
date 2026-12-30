@@ -428,7 +428,7 @@ export class Recovery {
       }
       if (r.guard || r.userStop || stopped.has(r.id) || r.closed || active(r)) continue;
       let task=index.get(r.task);
-      if (task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
+      if (task?.sourceUnavailable || (!task && store.taskMeta[r.task]?.sourceRecord?.deleted) || task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
       // The app has gone on with the session under another ID, so nothing is left to resume.
       if (!task && current(r.task)!==r.task) continue;
       if (!task) {

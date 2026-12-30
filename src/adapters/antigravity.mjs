@@ -123,6 +123,7 @@ if "conversation_summaries" not in tables:
     print('{"map": {}}')
     sys.exit(0)
 
+cur.execute("BEGIN")
 cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
 wanted = [
     "conversation_id", "title", "workspace_uris", "status",
@@ -138,11 +139,13 @@ if {"conversation_id", "parent_id"} <= {r[1] for r in cur.execute("PRAGMA table_
 
 # The app marks only one of the entries that a conversation has in its search index.
 # The index can be in a form that this Python does not read. Then nothing counts as archived, and the titles stay.
+indexed = None
 archived = []
 index_error = None
 if "conversations_fts" in tables:
     try:
         if "archived" in {r[1] for r in cur.execute("PRAGMA table_info(conversations_fts)")}:
+            indexed = [r[0] for r in cur.execute("SELECT DISTINCT conversation_id FROM conversations_fts")]
             archived = [r[0] for r in cur.execute("SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1")]
     except sqlite3.Error as e:
         if "locked" in str(e):
@@ -157,7 +160,10 @@ for r in rows:
     cid = d.get("conversation_id")
     if cid:
         out[cid] = d
-print(json.dumps({"map": out, "origins": origins, "archived": archived, "index_error": index_error}, default=str))
+# An unfamiliar or incomplete ID column cannot establish absence.
+if "conversation_id" not in cols or len(out) != len(rows):
+    indexed = None
+print(json.dumps({"map": out, "indexed": indexed, "origins": origins, "archived": archived, "index_error": index_error}, default=str))
 `;
 
 const lastSummaries = new Map(); // home folder -> what is known about its conversations
@@ -340,8 +346,21 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     return { available: false, state: 'missing', reason: `~/.gemini/${path.basename(homeDir)}/brain not found`, tasks: [] };
   }
 
-  const { map: summariesMap, origins = {}, archived = [], indexError,
+  const { map: summariesMap, indexed, origins = {}, archived = [], indexError,
     error: summariesError = indexError ? { reasonCode: 'db', reason: indexError } : undefined } = await loadConversationSummaries(homeDir);
+  // The app may be rebuilding its search index while the conversation itself
+  // is still available. A per-session database always vetoes removal.
+  const retained = new Set([...(indexed || []), ...Object.keys(origins)]);
+  let canCheck = Boolean(indexed && !summariesError);
+  let conversations = path.join(homeDir, 'conversations');
+  try {
+    for (const name of fs.readdirSync(conversations)) {
+      if (name.endsWith('.db')) retained.add(name.slice(0, -3));
+    }
+  } catch (err) {
+    conversations = null;
+    if (err.code !== 'ENOENT') canCheck = false;
+  }
   const archivedIds = new Set(archived);
   // The app reaches an unlisted side question only through its origin, so both are put away together.
   const isArchived = (id) => {
@@ -722,6 +741,10 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
     readFailed: readErrors.length, readError: readErrors[0],
     reasonCode: summariesError?.reasonCode, reason: summariesError?.reason, reasonLasts: Boolean(indexError),
+    inventory: canCheck && {
+      dbPath: path.join(homeDir, 'conversation_summaries.db'),
+      ids: new Set(Object.keys(summariesMap)), retained, conversations,
+    },
     source: 'brain/*/transcript.jsonl', tasks,
   };
 }

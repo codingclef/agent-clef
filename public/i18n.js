@@ -101,6 +101,9 @@ window.AGENTCLEF_I18N = {
     badge_decision: '💬 답변 · 결정 필요',
     badge_review: '✅ 결과 확인',
     badge_web_running: '⚡ 웹 실행 중',
+    source_deleted: '원본 삭제됨',
+    deleted_send: '원본 세션이 삭제되어 메시지를 보낼 수 없습니다.',
+    deleted_meta: '메모와 에픽은 계속 수정할 수 있습니다.',
     badge_archived: '아카이브됨',
     callout_decision: '필요한 액션',
     callout_review: '완료 보고',
@@ -554,6 +557,9 @@ window.AGENTCLEF_I18N = {
     badge_decision: '💬 回答・判断が必要',
     badge_review: '✅ 結果確認',
     badge_web_running: '⚡ Web実行中',
+    source_deleted: '元のセッションは削除済み',
+    deleted_send: '元のセッションが削除されたため、メッセージを送信できません。',
+    deleted_meta: 'メモとエピックは引き続き編集できます。',
     badge_archived: 'アーカイブ済',
     callout_decision: '必要なアクション',
     callout_review: '完了報告',
@@ -1005,6 +1011,9 @@ window.AGENTCLEF_I18N = {
     badge_decision: '💬 Decision Needed',
     badge_review: '✅ Review Result',
     badge_web_running: '⚡ Web Running',
+    source_deleted: 'Original deleted',
+    deleted_send: 'The original session was deleted. You can no longer send messages.',
+    deleted_meta: 'You can still edit notes and epics.',
     badge_archived: 'Archived',
     callout_decision: 'Action Needed',
     callout_review: 'Report',
@@ -1360,6 +1369,10 @@ window.AGENTCLEF_I18N = {
 // tests/translations.test.mjs fails when the server gains a message that is missing here.
 window.AGENTCLEF_SERVER_TEXT = {
   '이전 실행이 아직 끝나지 않아 보내지 않았습니다. 끝난 뒤 다시 보내 주세요.': {ja:'前の実行がまだ終わっていません。終わってからもう一度送信してください。', en:'The previous run has not finished yet. Send it again once it ends.'},
+  '원본 세션을 확인할 수 없습니다.': {
+    ja: '元のセッションを確認できません。',
+    en: 'The original session could not be verified.',
+  },
   '대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.': {
     ja: '待機列がいっぱいです。送信または削除してから追加してください。',
     en: 'The queue is full. Send or delete a message first.',

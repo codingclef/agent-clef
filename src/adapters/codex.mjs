@@ -84,6 +84,7 @@ if "threads" not in tables:
     print(json.dumps({"schema": sorted(tables)[:5]}))
     sys.exit(0)
 
+cur.execute("BEGIN")
 cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}
 wanted = [
     "id", "rollout_path", "created_at", "updated_at", "source",
@@ -150,8 +151,11 @@ for row in threads:
                 row[col] = row[col][:1000]
             budget -= len(row[col])
 
+# Presence must not depend on the card limit or the lookback window.
+ids = [r[0] for r in cur.execute("SELECT id FROM threads")]
 conn.close()
 print(json.dumps({
+    "ids": ids,
     "threads": threads,
     "receipts": receipts
 }, default=str))
@@ -781,7 +785,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     return { available: false, state: 'missing', reason: '~/.codex/state_*.sqlite not found', tasks: [] };
   }
 
-  const { threads: rows, receipts, error } = await cachedByDb(dbPath, [lookbackDays, 80],
+  const { threads: rows, receipts, ids, error } = await cachedByDb(dbPath, [lookbackDays, 80],
     () => queryCodexDb(dbPath, lookbackDays, 80));
   if (error) {
     return failed(error);
@@ -968,5 +972,5 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
   attachWorkers(tasks, workers);
   return { available: true, state: unreadable || readErrors.length ? 'partial' : 'ok', unreadable,
-    readFailed: readErrors.length, lasting, readError: readErrors[0], source: path.basename(dbPath), tasks };
+    readFailed: readErrors.length, lasting, readError: readErrors[0], inventory: { dbPath, ids: new Set(ids) }, source: path.basename(dbPath), tasks };
 }

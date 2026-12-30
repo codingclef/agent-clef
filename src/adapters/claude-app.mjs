@@ -9,7 +9,7 @@ export const CLAUDE_APP_DIR = path.join(os.homedir(), 'Library', 'Application Su
 function readRecord(file) {
   try {
     const { cliSessionId, isArchived, archiveSetAtMs, priorCliSessionIds, priorCliSessionLeftAt, rewindEdges } = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { id: typeof cliSessionId === 'string' ? cliSessionId : '', archived: isArchived === true,
+    return { file, id: typeof cliSessionId === 'string' ? cliSessionId : '', archived: isArchived === true,
       at: Number.isFinite(archiveSetAtMs) ? archiveSetAtMs : fs.statSync(file).mtimeMs,
       former: Array.isArray(priorCliSessionIds) ? priorCliSessionIds.filter((id) => id && typeof id === 'string') : [],
       leftAt: Object.fromEntries(Object.entries(priorCliSessionLeftAt || {}).filter(([, at]) => Number.isFinite(at))),
@@ -64,5 +64,12 @@ export function readClaudeApp(dir = CLAUDE_APP_DIR, onError = () => {}) {
       // The latest entry counts. Without a string the ID has changed and nothing was edited.
       return { ids, leftAt, keptUntil: Object.fromEntries(edits.filter((edit) => ids.includes(edit.child)).map((edit) => [edit.parent, typeof edit.forkPoint === 'string' ? edit.forkPoint : ''])) };
     });
-  return { archived, renamed };
+  // Only a previously identified desktop record can establish removal. An unreadable
+  // record might contain the same session under a different filename.
+  const files = new Map();
+  for (const { id, file } of records) if (id && file) files.set(id, file);
+  const inventory = records.some(r => r.failed || !r.id) ? null : {
+    files, ids: new Set(files.keys()), retained: new Set(renamed.flatMap(r => r.ids)),
+  };
+  return { archived, renamed, inventory };
 }
