@@ -6,6 +6,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Recovery, continuation } from '../src/recovery.mjs';
 
@@ -317,6 +318,82 @@ test('a failed write before sending leaves the original attempt available, dupli
   const retry=journal.begin(run,opts.prompt,task,request().recovery,[]);
   retry.beforeSend(2147483646);
   assert.throws(()=>retry.beforeSend(2147483646));
+});
+test('Codex interruption: lost server resumes, unknown origin needs review, user stop stays closed',t=>{
+  for (const [why,expected] of Object.entries({
+    crash:'restart', shutdown:'restart', shutdownOnce:'restart', command:'tools',
+    oneshot:'history', turn:'history', unidentified:'history',
+    cli:null, stop:null, stopCrash:null, complete:null,
+  })) {
+    const {journal,attempt,run,task,read,file}=sample(t,'Codex');
+    attempt.finish(run,true);
+    const next=journal.begin(run,'write',task,null,[]);
+    next.beforeSend(2147483646,!['oneshot','shutdownOnce'].includes(why));
+    const append=(type,payload)=>fs.appendFileSync(file,JSON.stringify({timestamp:new Date().toISOString(),type,payload})+'\n');
+    append('event_msg',{type:'item_completed',turn_id:'t1',item:{type:'UserMessage',content:[{type:'text',text:'write'}]}});
+    if(why==='command') {
+      append('response_item',{type:'custom_tool_call',call_id:'c',name:'exec',input:'text(await tools.exec_command({cmd:"npm test"}))'});
+      append('response_item',{type:'custom_tool_call_output',call_id:'c',output:'aborted by user after 5.6s'});
+    }
+    append('response_item',{type:'message',role:'developer',content:[{type:'input_text',text:'<turn_aborted>'}]});
+    append('event_msg',{type:'turn_aborted',reason:'interrupted',
+      ...(why!=='unidentified' && {turn_id:why==='turn'?'t2':'t1'})});
+    if(why==='complete') append('event_msg',{type:'task_complete',turn_id:'t1'});
+    if(why.startsWith('stop')) next.stop();
+    if(why==='stop') next.finish({...run,status:'stopped',stoppedByUser:true},true);
+    else if(why.startsWith('shutdown')) next.finish({...run,status:'stopped',stoppedByUser:true,shutdown:true});
+    else if(why==='cli') next.finish(run);
+    else {
+      // The server was killed: its row has no ending and its process is gone.
+      const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+      db.rows.at(-1).owner={pid:2147483646,token:'dead',started:'x'};
+      db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+      fs.writeFileSync(journal.file,JSON.stringify(db));
+    }
+    const {recovery}=read();
+    assert.equal(recovery?.reason ?? null,expected,why);
+    assert.equal(Boolean(recovery?.ready),expected==='restart',why);
+  }
+});
+test('a stop that recovery could not save is kept elsewhere and never resumed',t=>{
+  for (const kept of ['same ID','temporary ID',false]) {
+    const {journal,attempt,run,task,append}=sample(t,'Codex');
+    attempt.finish(run,true);
+    const taskMeta={};
+    if(kept) journal.keepStop=(id,stoppedRun)=>{taskMeta[kept==='temporary ID'?'new:temp':id]={stoppedRun};};
+    const next=journal.begin(run,'write',task,null,[]);
+    next.beforeSend(2147483646,true);
+    const {edit}=journal;
+    journal.edit=()=>{throw Error('disk full');};
+    next.stop();
+    next.finish({...run,status:'stopped',stoppedByUser:true},true);
+    journal.edit=edit;
+    append({type:'event_msg',payload:{type:'item_completed',turn_id:'t1',item:{type:'UserMessage',content:[{type:'text',text:'write'}]}}});
+    append({type:'event_msg',payload:{type:'turn_aborted',reason:'interrupted',turn_id:'t1'}});
+    const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+    db.rows.at(-1).owner={pid:2147483646,token:'dead',started:'x'};
+    db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+    fs.writeFileSync(journal.file,JSON.stringify(db));
+    const card={...task};
+    new Recovery(journal.dir).attach([card],{taskMeta});
+    // The second case shows that only the kept stop tells it from a lost server.
+    assert.equal(card.recovery?.ready,kept?undefined:true);
+  }
+});
+test('Claude interruption written during a server shutdown is not a new user message',t=>{
+  for (const [why,expected] of Object.entries({shutdown:'restart',tool:'tools',toolUnseen:'tools',text:null,error:null,late:null,prompt:null,stop:null})) {
+    const {attempt,run,read,append}=sample(t);
+    if(why==='tool') append({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id:'x',input:{command:'npm test'}}]}});
+    if(why==='prompt') append({type:'user',message:{content:'typed elsewhere'}});
+    append({type:'user',...(why==='late' && {timestamp:new Date(Date.now()+60000).toISOString()}),
+      message:{content:[{type:'text',text:'[Request interrupted by user'+(why.startsWith('tool')?' for tool use]':']')},
+        ...(why==='text'?[{type:'text',text:'do this instead'}]:[])]}});
+    if(why==='stop') attempt.stop();
+    attempt.finish({...run,status:'stopped',...(!['error','stop'].includes(why) && {shutdown:true})});
+    const {recovery}=read();
+    // Without a shutdown the marker may be a user's own, so it still ends the notice.
+    assert.equal(recovery?.reason ?? null,expected,why);
+  }
 });
 test('a dashboard task binds its real ID and server shutdown is distinct from a user stop',t=>{
   const {run,task,journal,attempt,read}=sample(t);

@@ -185,6 +185,11 @@ export function markDeclined(taskId, declinedAt) {
   return writeMeta(taskId, {}, false, declinedAt);
 }
 
+/** Keeps which run the user stopped when the recovery record itself could not be written. */
+export function markStopped(taskId, stoppedRun) {
+  return mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], stoppedRun }; });
+}
+
 function writeMeta(taskId, patch, local, declinedAt) {
   return mutateStore(store => {
     const prev = store.taskMeta[taskId] || {};
