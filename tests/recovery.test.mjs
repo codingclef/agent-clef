@@ -143,7 +143,7 @@ test('SIGKILL between delivery and completion, two servers race, repeated HTTP r
   t.after(async()=>{
     await Promise.all(servers.map(kill));
     for(const r of received().slice(1)) stopCli(r.pid);
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:4});
+    await fs.promises.rm(dir,{recursive:true,force:true,maxRetries:4});
   });
   async function start() {
     const probe=net.createServer().listen(0,'127.0.0.1');

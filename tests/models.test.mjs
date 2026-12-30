@@ -18,7 +18,7 @@ function tmp(t, stop) {
   // One hook: a server that still writes would make the removal fail and then outlive the test.
   t.after(async () => {
     await stop?.();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return dir;
 }

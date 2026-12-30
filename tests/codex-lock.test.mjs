@@ -24,7 +24,7 @@ function tempDir(t) {
       child.kill('SIGKILL');
       await once(child, 'exit');
     }
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return dir;
 }

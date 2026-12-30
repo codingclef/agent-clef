@@ -16,7 +16,8 @@ function tempDir(t, stop) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef 폴링-'));
   t.after(async () => {
     await stop();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    // A CLI double of the killed server can still be writing here. Only the asynchronous call waits and tries again.
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return dir;
 }

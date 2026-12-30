@@ -26,7 +26,7 @@ function copyApp(t) {
   // One hook: a server that still writes would make the removal fail and then outlive the test.
   t.after(async () => {
     await stopServer(dir);
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   for (const name of ['src', 'public', 'package.json']) {
     fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });

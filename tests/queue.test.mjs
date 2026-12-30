@@ -84,7 +84,7 @@ async function startApp(t, { resident = true, store = {}, agents } = {}) {
   const quit = async (signal = 'SIGTERM') => {
     if (child.exitCode == null && !child.signalCode) { child.kill(signal); await once(child, 'exit'); }
   };
-  t.after(async () => { fs.writeFileSync(path.join(dir, 'go'), ''); await quit(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  t.after(async () => { fs.writeFileSync(path.join(dir, 'go'), ''); await quit(); await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 }); });
   const call = async (target, body, method = body ? 'POST' : 'GET') => {
     const origin = `http://127.0.0.1:${port}`;
     const res = await fetch(origin + target, { method, headers: { 'content-type': 'application/json', origin }, body: body && JSON.stringify(body) });
