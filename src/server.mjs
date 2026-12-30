@@ -12,6 +12,8 @@ import {
   loadStore, bindLocalTask,
   createEpic,
   deleteEpic,
+  markDeclined,
+  markStarted,
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
@@ -150,6 +152,22 @@ function isHookCurrent(hook, task, liveRun) {
   return age < lifetime;
 }
 
+// After a restart, a refusal that ended the last run is judged like that run. Antigravity CLI tasks keep their own state.
+function declinedRun(meta) {
+  const at = meta?.declinedAt;
+  const age = typeof at === 'number' ? Date.now() - at : -1;
+  return age >= 0 && age <= DAY_MS ? { status: 'done', declined: true, saved: true, endedAt: at } : null;
+}
+
+function keepRefusal({ taskId, declined, endedAt }) {
+  if (!declined || taskId.startsWith('agy:')) return;
+  try {
+    markDeclined(taskId, endedAt);
+  } catch (err) {
+    console.error(`[store] ${err.message}`); // the card is right until a restart
+  }
+}
+
 // Is another program (a terminal or a desktop app) in the middle of a turn in this session?
 function isActiveElsewhere(task, liveRun) {
   if (!task.turnActive || liveRun?.status === 'running') return false;
@@ -256,7 +274,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
     const liveRun = getRunState(collected.id);
     // A finished schedule gives up its run details; how it ended still decides what the card says.
-    const run = liveRun || scheduler.ended(collected.id);
+    let run = liveRun || declinedRun(store.taskMeta[collected.id]) || scheduler.ended(collected.id);
     const task = applyTaskMeta(run ? settleSuspect(collected, run) : collected, store);
     observeTranscript(task);
     const hook = hookSignals.get(task.id);
@@ -264,6 +282,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     let next = task;
     const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
     if (hookIsCurrent) task[Symbol.for('clef.liveHook')]=true;
+    if (run?.saved && hookIsCurrent) run = scheduler.ended(task.id); // the session went on after that refusal
     const asks = hookIsCurrent && hook.status === 'attention' && !hook.acknowledged && !task.statusOverride;
 
     if (hookIsCurrent && task.statusOverride) {
@@ -302,7 +321,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
         && Date.now() - run.endedAt <= DAY_MS) {
       // The refusal ended the turn, so the transcript only has what was said before it.
       const seen = next.acknowledgedAt >= run.endedAt;
-      next = { ...next, status: seen ? 'done' : 'attention', statusBasis: null, actionType: seen ? null : 'decision',
+      next = { ...next, declined: true, status: seen ? 'done' : 'attention', statusBasis: null, actionType: seen ? null : 'decision',
         summary: DECLINED_TEXT, fullSummary: DECLINED_TEXT, actionHighlight: DECLINED_TEXT, updatedAt: Math.max(next.updatedAt, run.endedAt) };
     }
     if (run.approval) {
@@ -447,6 +466,7 @@ function tryHold(taskId, reason) {
 
 // The next message goes out only from here and only after a run of ours, never from a poll.
 function runEnded(run) {
+  keepRefusal(run);
   // For example, the CLI was just being updated. Such a run ends as an error or stopped, which holds the queue.
   if (neverDelivered(run.taskId)) trySettle(run.taskId, false);
   let waiting = false;
@@ -654,7 +674,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
     throw err;
   }
 
-  updateTaskMeta(taskId, { acknowledgedAt: null, statusOverride: null });
+  markStarted(taskId);
   prevStatuses.set(taskId, 'running');
   await refreshState({ notifyTransitions: false });
   return answer(202, { run });

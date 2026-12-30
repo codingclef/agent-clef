@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.6',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'improve',
+        ko: '승인 요청을 거절해 끝난 코덱스 작업의 안내가 AgentClef를 다시 켜도 남도록 개선',
+        ja: '承認を拒否して終わったCodexのタスクの案内が、AgentClefを再起動しても残るように改善',
+        en: 'A Codex task that ended because you declined its request still says so after AgentClef restarts',
+      },
+    ],
+  },
+  {
     version: '0.15.5',
     date: '2026-12-30',
     changes: [

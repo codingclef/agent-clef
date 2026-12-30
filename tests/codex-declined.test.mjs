@@ -34,6 +34,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (method === 'turn/start') {
     turn = 'turn' + ++count;
     const text = params.input[0].text;
+    if (text === 'die') process.exit(); // nothing about this turn is recorded
+    if (text === 'hang') return;
     fs.appendFileSync(home + '/prompts', text + '\\n');
     record({ type: 'task_started' });
     record({ type: 'user_message', message: text });
@@ -80,18 +82,19 @@ async function startServer(t, { listed = true } = {}) {
   fs.writeFileSync(path.join(bin, 'clock.js'), `const now = Date.now;
 Date.now = () => now() + (require('node:fs').existsSync(process.env.HOME + '/tomorrow') ? 25 * 3600_000 : 0);`);
   const list = () => execFileSync('python3', ['-c', `
-import sqlite3, sys, time
+import os, sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1])
 db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INT, updated_at INT, source TEXT, cwd TEXT, title TEXT, first_user_message TEXT, tokens_used INT, archived INT)")
-db.execute("INSERT INTO threads VALUES ('abc', ?, ?, ?, 'vscode', ?, 'T', 'T', 0, 0)", (sys.argv[2], int(time.time()), int(time.time()), sys.argv[3]))
+db.execute("INSERT INTO threads VALUES ('abc', ?, ?, ?, 'vscode', ?, 'T', 'T', 0, 0)", (sys.argv[2], int(time.time()), int(os.path.getmtime(sys.argv[2])), sys.argv[3]))
 db.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, dir]);
   if (listed) list();
   const probe = net.createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
-  child = spawn(process.execPath, ['-r', path.join(bin, 'clock.js'), 'src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { AGENTCLEF_NOTIFY: 'off', HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
+  const serve = () => { child = spawn(process.execPath, ['-r', path.join(bin, 'clock.js'), 'src/server.mjs'], { cwd: dir, stdio: 'ignore',
+    env: { AGENTCLEF_NOTIFY: 'off', HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } }); };
+  serve();
   const call = async (target, body, method = 'POST') => {
     const res = await fetch(`http://127.0.0.1:${port}${target}`, body && { method,
       headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -106,7 +109,22 @@ db.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, dir]);
     assert.fail('timed out');
   };
   await until((state) => state.adapters);
-  return { dir, call, until, rollout, list, at: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && x.liveRun && check(x.liveRun, x))) };
+  const store = path.join(dir, 'data', 'store.json');
+  const restart = async (change, signal) => {
+    child.kill(signal);
+    await once(child, 'exit');
+    if (change) {
+      const saved = JSON.parse(fs.readFileSync(store, 'utf8'));
+      change(saved.taskMeta['codex:abc']);
+      fs.writeFileSync(store, JSON.stringify(saved));
+    }
+    serve();
+    await until((state) => state.adapters);
+  };
+  return { dir, call, until, rollout, list, restart,
+    meta: () => JSON.parse(fs.readFileSync(store, 'utf8')).taskMeta['codex:abc'],
+    card: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && check(x))),
+    at: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && x.liveRun && check(x.liveRun, x))) };
 }
 
 test('a Codex request refused by ending the turn leaves the next step, not a finished task',
@@ -161,32 +179,114 @@ test('a declined Codex run says so before its session is listed, and just as wel
     assert.deepEqual(shown(listed), ['attention', 'decision', SAID, SAID, SAID]);
   });
 
-test('the user, a newer signal, a newer turn and a day later decide over a declined run',
-  { skip: process.platform === 'win32' }, async (t) => {
+for (const restarted of [false, true]) {
+  test(`the user, a newer signal, a newer turn and a day later decide over a declined run${restarted ? ' after a restart' : ''}`, { skip: process.platform === 'win32' }, async (t) => {
     const s = await startServer(t);
     await decline(s);
+    if (restarted) await s.restart();
+    const first = await s.card((x) => x.summary === SAID);
+    assert.deepEqual([...shown(first), Boolean(first.liveRun)], ['attention', 'decision', SAID, SAID, SAID, !restarted]);
+    assert.deepEqual([first.reviewKey, first.externalActive], [undefined, false]);
     const meta = (body) => s.call('/api/tasks/codex%3Aabc', body, 'PATCH');
     await meta({ statusOverride: 'waiting' });
-    assert.equal((await s.at((run, x) => x.status === 'waiting')).summary, 'I will ask.');
+    assert.equal((await s.card((x) => x.status === 'waiting')).summary, 'I will ask.');
     await meta({ statusOverride: null, acknowledgedAt: null });
-    await s.at((run, x) => x.summary === SAID);
+    await s.card((x) => x.summary === SAID);
+
+    // Confirming moves the card to done, and taking that back returns it.
+    await meta({ acknowledgedAt: first.updatedAt });
+    assert.equal((await s.card((x) => x.status === 'done')).summary, SAID);
+    await meta({ acknowledgedAt: null });
+    await s.card((x) => x.status === 'attention');
 
     fs.writeFileSync(path.join(s.dir, 'tomorrow'), '');
-    assert.equal((await s.at((run, x) => x.summary !== SAID)).status, 'done');
+    assert.equal((await s.card((x) => x.summary !== SAID)).status, 'done');
     fs.rmSync(path.join(s.dir, 'tomorrow'));
-    await s.at((run, x) => x.summary === SAID);
+    await s.card((x) => x.summary === SAID);
 
     // The session goes on in a terminal: first its hook, then its record.
+    if (restarted) {
+      await s.call('/api/hook', { agent: 'codex', sessionId: 'abc', event: 'UserPromptSubmit' });
+      const working = await s.card(() => true);
+      assert.deepEqual([working.status, working.summary, working.externalActive], ['running', 'I will ask.', true]);
+      const refused = await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'answer' });
+      assert.deepEqual([refused.http, refused.code], [409, 'external_active']);
+    }
     await s.call('/api/hook', { agent: 'codex', sessionId: 'abc', event: 'PermissionRequest', message: 'rm x' });
-    assert.equal((await s.at(() => true)).actionHighlight, '실행 승인 대기 중: rm x');
+    assert.equal((await s.card(() => true)).actionHighlight, '실행 승인 대기 중: rm x');
     // A record settles a hook only when it is clearly later.
     await new Promise((resolve) => setTimeout(resolve, 3500));
     const record = (payload) => fs.appendFileSync(s.rollout,
       JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload }) + '\n');
     for (const payload of [{ type: 'task_started' }, { type: 'user_message', message: 'go on' },
       { type: 'agent_message', message: 'newer answer' }, { type: 'task_complete' }]) record(payload);
-    const newer = await s.at((run, x) => x.summary === 'newer answer');
-    assert.deepEqual([newer.status, newer.actionType, newer.liveRun.declined], ['attention', 'review', true]);
+    const newer = await s.card((x) => x.summary === 'newer answer');
+    assert.deepEqual([newer.status, newer.actionType], ['attention', 'review']);
+  });
+}
+
+
+test('a restart keeps a refusal and the messages it holds, and a new run settles both',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t, { listed: false }); // a session that has no card of its own yet
+    const api = '/api/tasks/codex%3Aabc';
+    const prompts = () => fs.readFileSync(path.join(s.dir, 'prompts'), 'utf8').trim().split('\n');
+    await s.call('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'talk' });
+    const asking = await s.at((run) => run.approval);
+    await s.call(api, { note: 'keep me' }, 'PATCH');
+    await s.call(`${api}/queue`, { prompt: 'answer' });
+    await s.call(`${api}/approval`, { token: asking.liveRun.approval.token, allow: false });
+    const { liveRun } = await s.at((run, x) => run.endedAt && x.queue?.held);
+    assert.deepEqual([s.meta().declinedAt, s.meta().note, s.meta().origin], [liveRun.endedAt, 'keep me', 'agent-clef']);
+    await s.restart();
+    s.list();
+    const { queue, ...task } = await s.card((x) => x.summary === SAID);
+    assert.deepEqual([...shown(task), queue.held, queue.items.length], ['attention', 'decision', SAID, SAID, SAID, 'error', 1]);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.deepEqual(prompts(), ['talk'], 'nothing is sent by itself');
+    await s.call(`${api}/queue/resume`, { held: queue.held, first: queue.items[0].id, ended: queue.ended });
+    await s.card((x) => x.liveRun?.endedAt && x.summary === 'earlier answer');
+    assert.deepEqual([prompts(), s.meta().declinedAt, s.meta().note], [['talk', 'answer'], undefined, 'keep me']);
+  });
+
+test('an old refusal does not come back after a run that left no record, nor from damaged data',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t);
+    const { liveRun } = await decline(s);
+    await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'die' });
+    await s.at((run) => run.prompt === 'die' && run.status === 'error');
+    await s.restart();
+    assert.equal((await s.card(() => true)).summary, 'I will ask.');
+    // The server is killed during a run, so nothing sees that run end.
+    await s.restart((meta) => { meta.declinedAt = liveRun.endedAt; });
+    await s.card((x) => x.summary === SAID);
+    await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'hang' });
+    await s.at((run) => run.prompt === 'hang' && run.status === 'running');
+    await s.restart(null, 'SIGKILL');
+    assert.notEqual((await s.card(() => true)).summary, SAID);
+    for (const damaged of ['x', String(liveRun.endedAt), -1, 9e15, {}, null, true]) {
+      await s.restart((meta) => { meta.declinedAt = damaged; });
+      assert.equal((await s.card(() => true)).summary, 'I will ask.', JSON.stringify(damaged));
+    }
+    await s.restart((meta) => { meta.declinedAt = liveRun.endedAt; });
+    assert.equal((await s.card(() => true)).summary, SAID);
+  });
+
+test('a refusal that cannot be saved still ends the run and holds the messages',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+    const s = await startServer(t);
+    await s.call('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'talk' });
+    const asking = await s.at((run) => run.approval);
+    await s.call('/api/tasks/codex%3Aabc/queue', { prompt: 'answer' });
+    const data = path.join(s.dir, 'data');
+    fs.chmodSync(data, 0o500);
+    try {
+      await s.call('/api/tasks/codex%3Aabc/approval', { token: asking.liveRun.approval.token, allow: false });
+      const task = await s.at((run, x) => run.endedAt && x.queue?.held);
+      assert.deepEqual([...shown(task), task.liveRun.status, task.queue.held], ['attention', 'decision', SAID, SAID, SAID, 'done', 'error']);
+      assert.equal(s.meta().declinedAt, undefined);
+    } finally { fs.chmodSync(data, 0o700); }
+    assert.equal(fs.readFileSync(path.join(s.dir, 'prompts'), 'utf8'), 'talk\n');
   });
 
 test('waiting messages stay while Codex asks, and a refusal that ends the turn holds them',
@@ -242,6 +342,9 @@ test('the card of a declined Codex run follows the language of the page', async 
   const task = { id: 'codex:a', rawId: 'a', agent: 'Codex', title: 'T', status: 'attention', actionType: 'decision', summary: SAID, fullSummary: SAID,
     actionHighlight: SAID, repo: 'r', branch: '-', cwd: '/w', createdAt: 1, updatedAt: Date.now(), logs: [], prLinks: [],
     liveRun: { status: 'done', declined: true, startedAt: 1, endedAt: 2, logs: [] } };
+  const later = await openPage(t, { local: { agentclef_lang: 'en' }, // after a restart there is no run any more
+    snapshot: { tasks: [{ ...task, declined: true, liveRun: undefined }], epics: [], adapters: {}, settings: {}, repos: [], updatedAt: 1 } });
+  assert.match(later.text('[data-task-id="codex:a"]'), /The declined request was not run/);
   const page = await openPage(t, { local: { agentclef_lang: 'en' }, snapshot: { tasks: [task], epics: [], adapters: {}, settings: {}, repos: [], updatedAt: 1 } });
   assert.match(page.text('[data-task-id="codex:a"]'), /The declined request was not run/);
   // As a subsession it is only a line on the card of its parent, folded or not.
@@ -253,4 +356,7 @@ test('the card of a declined Codex run follows the language of the page', async 
   assert.doesNotMatch(card(), /거절한/);
   if (!family.$$('.family-child').length) await family.click('.family-toggle');
   assert.match(family.text('.family-child'), /The declined request was not run/);
+  const kept = await openPage(t, { local: { agentclef_lang: 'en' }, snapshot: { tasks: [parent, { ...task, parentId: 'codex:p', declined: true, liveRun: undefined }],
+    epics: [], adapters: {}, settings: {}, repos: [], updatedAt: 1 } });
+  assert.match(kept.text('[data-task-id="codex:p"]'), /The declined request was not run/);
 });
