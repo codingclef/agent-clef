@@ -3,6 +3,54 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.2',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '옆 카드가 길 때 코덱스·클로드·안티그래비티 카드의 하위 목록이 카드 중간으로 내려가던 문제 수정',
+        ja: '隣のカードが長いと、Codex・Claude・Antigravity のカードの子一覧がカードの中ほどに下がる問題を修正',
+        en: 'The sub-list of a Codex, Claude or Antigravity card no longer drifts to the middle when the card beside it is taller',
+      },
+    ],
+  },
+  {
+    version: '0.15.1',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'improve',
+        ko: '개발 규칙에 코덱스·클로드·안티그래비티 모두를 확인하고 실제로 검증하는 기준 추가',
+        ja: '開発ルールに、Codex・Claude・Antigravity のすべてを確認し、実際に検証する基準を追加',
+        en: 'Development rules now require covering Codex, Claude and Antigravity and verifying for real',
+      },
+    ],
+  },
+  {
+    version: '0.15.0',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'add',
+        ko: 'AgentClef에서 지시한 Codex·Claude·Antigravity CLI 작업이 중단되면 카드에 표시. ‘재개 필요’ 카드에서 ‘재개’를 누르면 같은 대화에서 남은 작업을 이어갑니다.',
+        ja: 'AgentClef から指示した Codex・Claude・Antigravity CLI の作業が中断するとカードに表示。「再開が必要」のカードで「再開」を押すと、同じ会話で残りの作業を続けられます。',
+        en: 'Cards flag interrupted Codex, Claude and Antigravity CLI tasks you directed through AgentClef. On a “Resume needed” card, select “Resume” to continue in the same conversation.',
+      },
+      {
+        type: 'improve',
+        ko: '중복 실행을 막기 위해 명령과 실행 결과를 대조합니다. 배포 등 이미 실행됐을 수 있는 작업의 결과가 불분명하면 ‘결과 확인 필요’로 표시합니다.',
+        ja: '重複実行を防ぐため、コマンドと実行結果を照合します。デプロイなど、すでに実行された可能性のある操作の結果が不明な場合は「結果の確認が必要」と表示します。',
+        en: 'AgentClef checks commands against their results to prevent duplicate runs. “Check outcome” flags actions such as deployments that may have run without a confirmed result.',
+      },
+      {
+        type: 'improve',
+        ko: '갑작스러운 전원 차단에 대비해 작업 중 대화 기록을 주기적으로 디스크에 동기화합니다.',
+        ja: '突然の電源断に備え、作業中の会話記録を定期的にディスクに同期します。',
+        en: 'AgentClef periodically syncs active conversation logs to disk to reduce data loss during a power outage.',
+      },
+    ],
+  },
+  {
     version: '0.14.1',
     date: '2026-12-29',
     changes: [

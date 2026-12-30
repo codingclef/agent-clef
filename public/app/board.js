@@ -1,3 +1,4 @@
+import { recoveryView, recover } from './recovery.js';
 import { awaitsApproval, childState, filterTasks, getActiveTasks, getArchivedTasks, openQuestions, state } from './state.js';
 import {
   agentLabel, agyText, api, escapeHtml, formatElapsed, formatRelativeTime, getStatusMeta, showToast, t,
@@ -36,7 +37,7 @@ function familyMarkup(task) {
   const counts = new Map();
   const rows = task.children.map(child => {
     const key = childState(child);
-    const label = t('child_' + key);
+    const label = recoveryView(child)?.badge || t('child_' + key);
     counts.set(label, (counts.get(label) || 0) + 1);
     const detail = child.actionHighlight || child.summary || '';
     const prompt = child.lastUserPrompt;
@@ -286,6 +287,13 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     calloutVariant = 'done';
   }
 
+  const recovery = recoveryView(task);
+  if (recovery) {
+    actionBadgeHtml = '<span class="badge badge-blocked">'+recovery.badge+'</span>';
+    calloutLabel = recovery.label;
+    calloutText = recovery.text;
+  }
+
   // Progress bar (if structured steps exist from update_steps / update_plan / TodoWrite)
   let progressHtml = '';
   if (task.progress && task.progress.total > 0) {
@@ -320,7 +328,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
 
   const reviewKeys = !task.archived && task.children?.some(child => child.reviewKey)
     ? [task, ...task.children].map(member => member.reviewKey).filter(Boolean) : [];
-  const quickActionsHtml =
+  const quickActionsHtml = recovery ? `<div class="card-footer-actions">${recovery.actions}</div>` :
     !task.archived && task.status === 'attention'
       ? `<div class="card-footer-actions">
           <button type="button" class="btn btn-wait" data-wait-id="${escapeHtml(task.id)}">${t('btn_wait')}</button>
@@ -388,6 +396,8 @@ function renderTaskCard(task, { showRepo = true } = {}) {
 
 export function renderBoard() {
   document.getElementById('btn-schedules').classList.toggle('hidden', !state.schedules);
+  const warning = document.getElementById('recovery-warning');
+  warning.textContent = state.settings.recoveryFailed ? t('recover_storage') : '';
   const active = getActiveTasks();
   const archived = getArchivedTasks();
   const cards = state.view === 'epic' ? getActiveTasks({ byEpic: true }) : active;
@@ -537,6 +547,8 @@ export function renderBoard() {
 function bindCardClicks() {
   document.querySelectorAll('.task-card').forEach((el) => {
     el.addEventListener('click', (e) => {
+      const action = e.target.closest('[data-recover]');
+      if (action) return recover(state.tasks.find(t=>t.id===el.dataset.taskId), action.dataset.recover, renderBoard);
       const child = e.target.closest('[data-child-id]');
       if (child) return openDrawer(child.dataset.childId);
       if (e.target.closest('.family-toggle') || e.target.closest('.family-alert')) {

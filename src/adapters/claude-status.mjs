@@ -53,7 +53,9 @@ export function parseClaudeAgents(stdout, checkedAt = Date.now()) {
 }
 
 /** Live Claude sessions by id, or null when the CLI cannot report them. */
-export async function claudeAgents({ fresh = false } = {}) {
+export async function claudeAgents({ fresh = false, strict = false } = {}) {
+  // Recovery must not accept the cached fallback after a failed live lookup.
+  if (strict) return await supported() ? parseClaudeAgents(await run(['agents', '--json'])) : null;
   if (!fresh && last && Date.now() - last.at < FRESH_MS) return last.sessions;
   pending ||= (async () => {
     const at = Date.now();
