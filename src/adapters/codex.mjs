@@ -293,7 +293,8 @@ function emptyRollout() {
   return {
     logs: [],
     recentTurns: [],
-    lastActivityMs: 0,
+    lastActivityMs: 0, // when the file was written
+    lastRecordMs: 0, // what the records say themselves
     hasError: false,
     lastRole: null,
     turnCompleted: false,
@@ -398,6 +399,7 @@ function parseRecords(result, ends) {
   for (const obj of tail.records) {
     try {
       const ts = normalizeTimestampMs(obj.timestamp || obj.ts || obj.created_at);
+      result.lastRecordMs = Math.max(result.lastRecordMs, ts);
       const timeTag = ts ? `[${formatLogTime(ts)}]` : '';
       const settings = threadSettings(obj);
       if (settings) {
@@ -745,6 +747,16 @@ export function codexThreadHolders(rawId, { homeDir = CODEX_HOME, strict = false
   });
 }
 
+/**
+ * When something last happened in the session. Codex sets the times of the file and in the database to
+ * now when a session is unarchived. An old question must not become a new one by that. Otherwise the
+ * times are at most a moment apart, and that of the file stays the one that confirmations refer to.
+ */
+function lastActive(row, rollout) {
+  const touched = Math.max(normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at), rollout.lastActivityMs || 0);
+  return rollout.lastRecordMs && touched - rollout.lastRecordMs > 5000 ? rollout.lastRecordMs : touched;
+}
+
 let listedRollouts = [];
 /** The rollouts of all sessions and subagents in the database, also of those that are not shown. */
 export const codexRollouts = () => listedRollouts;
@@ -800,6 +812,17 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     }
     if (parent && kept.has(parent)) row.parent_thread_id = parent;
   }
+  // Codex archives the subagents together with their session. One that was archived alone asks nothing.
+  const byId = new Map(threads.map((row) => [row.id, row]));
+  const isPutAway = (row) => {
+    if (!row.archived) return false;
+    let root = row;
+    for (const seen = new Set(); byId.has(root.parent_thread_id) && !seen.has(root.id);) {
+      seen.add(root.id);
+      root = byId.get(root.parent_thread_id);
+    }
+    return !root.archived;
+  };
   const tasks = [];
   const workers = [];
   let unreadable = 0;
@@ -809,11 +832,9 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   // Answers are looked up and kept for as long as the call is open, also while the session is busy.
   const waiting = new Map();
   for (const row of threads) {
-    if (row.archived) continue;
-    const updatedAt = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
     const rollout = await summarizeRollout(row.rollout_path);
-    const { turnCompleted, lastActivityMs } = rollout;
-    const age = now - Math.max(updatedAt || 0, lastActivityMs || 0);
+    const { turnCompleted } = rollout;
+    const age = now - lastActive(row, rollout);
     const asked = (rollout.asksUser ? [...plainAsks(rollout), ...rollout.commands.scripts.filter(mayStillAsk)] : [])
       .filter((tool) => tool.startedAt);
     if (turnCompleted || !asked.length || age >= DAY_MS) continue;
@@ -823,10 +844,10 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
   for (const row of threads) {
     const createdAt = normalizeTimestampMs(row.created_at);
-    const updatedAt = normalizeTimestampMs(row.updated_at) || createdAt;
 
     const rollout = await summarizeRollout(row.rollout_path);
-    const effectiveUpdatedAt = Math.max(updatedAt, rollout.lastActivityMs || 0);
+    const effectiveUpdatedAt = lastActive(row, rollout);
+    const recorded = { at: rollout.lastRecordMs || effectiveUpdatedAt, shownAs: effectiveUpdatedAt };
     const ageMs = now - effectiveUpdatedAt;
 
     const receipt = receipts[row.id];
@@ -839,12 +860,13 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
 
     const sourceArchived = Boolean(row.archived);
 
-    const state = sourceArchived ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
+    // The state is that of the session also while it is archived: the user can restore the card here.
+    const state = isPutAway(row) ? { status: 'done' } : classifyCodex(rollout, ageMs, hasUnread, answers.get(row.id));
     let { status } = state;
     if (rollout.failed) {
       readErrors.push(rollout.failed);
       if (rollout.lasting) lasting++;
-    } else if (state.unreadable) unreadable++;
+    } else if (state.unreadable && !sourceArchived) unreadable++;
 
     // An open question outlives the turn that asked it.
     const asked = rollout.hasError || state.unreadable ? [] : rollout.asked;
@@ -868,18 +890,20 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
         id: 'codex:' + row.id, parentId: 'codex:' + row.parent_thread_id, title,
         ...workerState(rollout.hasError && ageMs >= DAY_MS ? 'done' : status, analysis, rollout.hasError, unknown),
         updatedAt: effectiveUpdatedAt,
+        [Symbol.for('clef.recorded')]: recorded,
         actionHighlight: status === 'running' ? runningDetail : analysis.actionHighlight || rollout.summary,
         progress: rollout.progress, lastUserPrompt: rollout.lastUserPrompt,
       });
       continue;
     }
-    const isSuspect = rollout.suspect && !rollout.failed && !sourceArchived && ageMs < DAY_MS;
+    const isSuspect = rollout.suspect && !rollout.failed && ageMs < DAY_MS;
     const gitInfo = getGitInfo(row.cwd);
     const branch = row.git_branch || gitInfo.branch || (row.git_sha ? String(row.git_sha).slice(0, 7) : '-');
     tasks.push({
       id: `codex:${row.id}`,
       rawId: row.id,
       [Symbol.for('clef.transcript')]: row.rollout_path,
+      [Symbol.for('clef.recorded')]: recorded,
       agent: 'Codex',
       title,
       summary:
@@ -916,7 +940,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
       status,
       statusBasis: isSuspect ? 'suspect' : state.statusBasis || null,
       ...(isSuspect && { cliVersion: rollout.version }), // the one it was created with
-      turnActive: Boolean(state.turnActive),
+      turnActive: Boolean(state.turnActive) && !sourceArchived, // archiving closes the session
       readFailed: Boolean(state.unreadable && rollout.failed),
       repo: gitInfo.repo,
       branch,

@@ -670,6 +670,11 @@ test('a running session cannot be handed off, and both ends name and open each o
   assert.ok(!page.$('#btn-open-handoff').disabled);
 });
 
+test('a session that its app archived in the middle of a turn can be handed off', async (t) => {
+  const page = await open(t, { tasks: [card(ID, { status: 'running', sourceArchived: true })] });
+  assert.ok(!page.$('#btn-open-handoff').disabled);
+});
+
 test('sending and opening Terminal wait for a choice while the other session works', async (t) => {
   const page = await open(t, { tasks: [card(ID, { handoff: busy })], routes: {
     [`POST ${base}/prompt`]: (body) => (!body.force ? failure('external_active') : !body.skipHandoffCheck ? failure('handoff_active') : {}),

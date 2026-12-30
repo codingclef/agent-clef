@@ -343,6 +343,68 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     assert.ok(s.calls() >= before + 2, String(s.calls() - before));
   });
 
+  test('a Codex session that comes back from the archive does not notify about its old request', { concurrency: true }, async (t) => {
+    const QUESTION = [codexTurn('agent_message', 'A or B? <!-- clef:status=decision | action=Choose A or B -->'), codexTurn('task_complete')];
+    const APPROVAL = [{ type: 'turn_context', payload: { approval_policy: 'on-request', approvals_reviewer: 'user' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'a',
+        arguments: JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' }) } }];
+    const NO_MARKS = [QUESTION[0]]; // older records do not say where a turn ends
+    // Codex sets the time of a session to now when it is unarchived.
+    await Promise.all([
+      ['a recent question', 3600_000, QUESTION, 'attention'],
+      ['a question of last week', 7 * DAYS, QUESTION, 'done'],
+      ['a recent approval', 3600_000, APPROVAL, 'attention'],
+      ['an approval of last week', 7 * DAYS, APPROVAL, 'done'],
+      ['a question of last week without turn marks', 7 * DAYS, NO_MARKS, 'done'],
+      ['a question of last week, restored here before', 7 * DAYS, QUESTION, 'done', { archived: false }],
+      ['a question that was restored and seen here', 3600_000, QUESTION, 'done', { archived: false, acknowledgedAt: Date.now() }],
+    ].map(([name, age, request, status, patch]) => t.test(name, async (t) => {
+      const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup({ dir, append }) {
+        const timestamp = new Date(Date.now() - age).toISOString();
+        let rollout;
+        for (const record of [...(request === NO_MARKS ? [] : [codexTurn('task_started')]), codexTurn('user_message', '시작'), ...request]) {
+          rollout = append('.codex/r.jsonl', { timestamp, ...record });
+        }
+        backdate(age, rollout);
+        const at = Math.floor((Date.now() - age) / 1000);
+        python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title,archived);
+          insert into threads values('x','${rollout}',${at},${at},'t',1)`);
+      } });
+      const page = await watch(t, s);
+      const card = () => page.latest.tasks.find((task) => task.id === 'codex:x');
+      assert.ok(await until(() => card()?.archived, NOTICED));
+      if (patch) {
+        await fetch(s.url + '/api/tasks/codex%3Ax', { method: 'PATCH', body: JSON.stringify(patch) });
+        assert.ok(await until(() => card()?.archived === false, NOTICED));
+      }
+      await sleep(1000);
+
+      backdate(0, path.join(s.dir, '.codex', 'r.jsonl'));
+      python(codexThread(s.dir), `update threads set archived=0, updated_at=${Math.floor(Date.now() / 1000)}`);
+      assert.ok(await until(() => card()?.sourceArchived === false, NOTICED));
+      await sleep(request === APPROVAL ? 18_000 : request === NO_MARKS ? 48_000 : 1500); // until the silence would count as a request
+      assert.equal(card().status, status);
+      assert.equal(s.notes(), '', 'nothing new was asked');
+
+      const ask = async () => {
+        for (const type of ['task_started', 'user_message']) s.append('.codex/r.jsonl', codexTurn(type, '이어서'));
+        assert.ok(await until(() => card()?.status === 'running', NOTICED));
+        for (const record of QUESTION) s.append('.codex/r.jsonl', record);
+        assert.ok(await until(() => card()?.status === 'attention', NOTICED));
+      };
+      await ask();
+      assert.ok(await until(() => /내 차례/.test(s.notes()), NOTICED), 'a new question does');
+      if (patch) return; // what the user chose here wins over the app
+
+      python(codexThread(s.dir), 'update threads set archived=1');
+      assert.ok(await until(() => card()?.archived, NOTICED));
+      const before = s.notes();
+      await ask();
+      await sleep(1000);
+      assert.equal(s.notes(), before, 'an archived session is silent');
+    })));
+  });
+
   test('a session with an old record in another folder notifies once for each request', async (t) => {
     const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '200' }, setup({ dir, append }) {
       const timestamp = new Date(Date.now() - 25 * 3600_000).toISOString();
