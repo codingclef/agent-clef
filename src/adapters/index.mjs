@@ -110,10 +110,10 @@ export function describeGemini(app, cli, agy) {
  * Tasks as their sources report them. Add the user's own data with applyTaskMeta. CLI conversations
  * come apart in cliRecords: mergeAgyTasks needs the user's data to tell which ones were started here.
  */
-export async function collectAllTasks({ lookbackDays = 14 } = {}) {
+export async function collectAllTasks({ lookbackDays = 14, inUse } = {}) {
   const [codex, claude, antigravity, cliHistory, agy] = await Promise.all([
     collect('Codex', fetchCodexTasks, { lookbackDays }),
-    collect('Claude', fetchClaudeTasks, { lookbackDays }),
+    collect('Claude', fetchClaudeTasks, { lookbackDays, inUse }),
     collect('Gemini', fetchAntigravityTasks, { lookbackDays }),
     collect('Antigravity CLI', fetchAntigravityTasks, { lookbackDays, homeDir: AGY_HOME, prefix: 'agy' }),
     detectAgy(),
@@ -161,7 +161,8 @@ export function sourceStamp(tasks) {
   });
   // A subagent can ask while the record of its parent stays as it is. Only those of cards are shown,
   // also from a folder that the session has left.
-  const cards = new Set(tasks.filter((task) => task.agent === 'Claude').map((task) => task.rawId));
+  const cards = new Set(tasks.filter((task) => task.agent === 'Claude')
+    .flatMap((task) => [task.rawId, ...(task.formerIds || []).map((id) => id.slice('claude:'.length))]));
   for (const { path: record } of records) {
     if (!cards.has(path.basename(record, '.jsonl'))) continue;
     add(() => collectJsonlFiles(path.join(record.replace(/\.jsonl$/, ''), 'subagents'), [], 0, (code) => parts.push(code))
@@ -194,7 +195,7 @@ export function conversationStamp(task) {
 /** Recent messages of a collected task in full: { turns, failed, partial }, or `all` of them: { turns, failed, gap, missed }. */
 export async function readConversation(task, options) {
   const file = task[Symbol.for('clef.transcript')];
-  const read = file ? await readers[task.agent](file, options) : { turns: [], failed: null };
+  const read = file ? await readers[task.agent](file, { ...options, earlier: task[Symbol.for('clef.earlier')] }) : { turns: [], failed: null };
   if (read.failed || read.turns.length) return read;
   // A session that has just started, or a scheduled one no longer listed, is known only by its run.
   const run = task.liveRun;
@@ -222,6 +223,10 @@ export function settleSuspect(task, run) {
 
 export function applyTaskMeta(task, store) {
   const meta = store.taskMeta?.[task.id] || {};
+  // What the user wrote under an old ID of the session stays until it is changed here. The state does not:
+  // the session has gone on since.
+  const written = [meta, ...(task.formerIds || []).map((id) => store.taskMeta?.[id] || {})];
+  const kept = (key) => written.find((entry) => key in entry)?.[key];
   const acknowledgedAt = typeof meta.acknowledgedAt === 'number' ? meta.acknowledgedAt : null;
   const rawOverride = meta.statusOverride === 'blocked' ? 'attention' : meta.statusOverride || null;
   const isSeen = acknowledgedAt != null && (task.updatedAt || 0) <= acknowledgedAt;
@@ -239,17 +244,17 @@ export function applyTaskMeta(task, store) {
   return {
     ...task,
     ...(task.workers && { workers: task.workers.map(worker => applyTaskMeta(worker, store)) }),
-    title: meta.customTitle || task.title,
+    title: kept('customTitle') || task.title,
     originalTitle: task.title,
-    customTitle: meta.customTitle || null,
+    customTitle: kept('customTitle') || null,
     status: effectiveStatus,
     actionType: effectiveActionType,
     statusOverride: rawOverride,
     // Whoever set or confirmed the state knows it; the record no longer matters.
     statusBasis: rawOverride || (isSeen && effectiveStatus === 'done') ? null : task.statusBasis || null,
     acknowledgedAt,
-    epicId: meta.epicId || null,
+    epicId: kept('epicId') || null,
     archived,
-    note: meta.note || '',
+    note: kept('note') || '',
   };
 }

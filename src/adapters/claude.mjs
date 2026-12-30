@@ -14,6 +14,7 @@ import {
   readHeadLines,
   readTailRecords,
   readFullTurns,
+  CONVERSATION_TURNS,
   truncate,
   truncatePreserveLines,
   previewTurn,
@@ -26,7 +27,7 @@ import {
 } from './utils.mjs';
 import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
-import { CLAUDE_APP_DIR, archivedInApp } from './claude-app.mjs';
+import { CLAUDE_APP_DIR, readClaudeApp } from './claude-app.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
 
 export const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
@@ -489,6 +490,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   // The record that names the starter follows the copied turns, so in a long fork it is not read.
   const parent = startedBy || copiedFrom || otherLaunch;
   return { cwd, gitBranch, parentId: parent ? `claude:${parent}` : undefined, copiedFrom, untouchedCopy,
+    named: Boolean(custom || generated || summaryTitle),
     lastTurnIn: lastTurn?.sessionId || '', suspect, title: sessionTitle(custom, generated, summaryTitle, title, lastUserPrompt), createdAt, lastTurnAt, version, logs: logs.slice(-8),
     recentTurns: recentTurns.slice(-6), lastRole,
     // The summary stays that of the last answer until there is a new one, and so do its pictures.
@@ -590,7 +592,7 @@ function claudeMissed(records, commands) {
   return count;
 }
 
-export function readClaudeConversation(filePath, { all } = {}) {
+function readTranscript(filePath, all, seen) {
   // Older versions wrote subagent turns into the parent transcript. They are not part of the user's
   // conversation, unless the file holds nothing else.
   let ownTurns = false;
@@ -616,10 +618,62 @@ export function readClaudeConversation(filePath, { all } = {}) {
   const main = read((obj) => {
     if (obj.isSidechain) return false;
     ownTurns ||= isTurn(obj);
-    return true;
+    return !seen.has(obj.uuid);
   });
   const nothingFound = main.turns.length === 0 && (!main.failed || main.failed === 'format');
-  return nothingFound && !ownTurns ? read(() => true) : main;
+  return nothingFound && !ownTurns ? read((obj) => !seen.has(obj.uuid)) : main;
+}
+
+/** The IDs of all records of a transcript, in order. */
+function recordIds(filePath) {
+  const ids = [];
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(4 * 1024 * 1024);
+    let rest = '';
+    for (let n; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0;) {
+      const text = rest + buf.toString('latin1', 0, n);
+      // Quotes inside of a message are escaped, so only the records' own IDs match.
+      for (const [, id] of text.matchAll(/"uuid":"([^"\\]+)"/g)) ids.push(id);
+      rest = text.slice(-200);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return ids;
+}
+
+/**
+ * `earlier`: the transcripts of the same conversation under its old IDs, oldest first, as { file, keptUntil }.
+ * `file` is '' for a deleted one. What was copied counts once. `keptUntil` is there when the user edited a
+ * message and sent it again: the first version and its answer stay behind that record. The reader sees them,
+ * but `all`, which another agent gets to work with, leaves them out and counts them as `replaced`.
+ */
+export function readClaudeConversation(filePath, { all, earlier = [] } = {}) {
+  const own = readTranscript(filePath, all, new Set());
+  if (!earlier.length || own.failed || (!all && own.turns.length >= CONVERSATION_TURNS)) return own;
+  const files = [...earlier, { file: filePath }];
+  const ids = files.map(({ file }) => { try { return recordIds(file); } catch { return []; } });
+  const read = (i, without) => {
+    const skip = new Set(without);
+    for (const id of ids.slice(0, i).flat()) skip.add(id);
+    try { return readTranscript(files[i].file, all, skip); } catch (err) { return { turns: [], failed: err.code || 'format' }; }
+  };
+  const gone = new Set();
+  if (all) {
+    const later = new Set(); // what the conversation went on with
+    for (let i = files.length - 1; i >= 0; i--) {
+      const end = ids[i].lastIndexOf(files[i].keptUntil); // an ID can be listed twice
+      if (end >= 0) for (const id of ids[i].slice(end + 1)) if (!later.has(id)) gone.add(id);
+      for (const id of ids[i]) if (!gone.has(id)) later.add(id);
+    }
+  }
+  const parts = files.map((_, i) => read(i, gone));
+  const turns = parts.flatMap((part) => part.turns);
+  const lost = parts.some((part) => part.failed);
+  if (!all) return { turns: turns.slice(-CONVERSATION_TURNS), failed: null, partial: lost || parts.some((part) => part.partial) };
+  const replaced = gone.size ? files.reduce((n, _, i) => n + read(i, ids[i].filter((id) => !gone.has(id))).turns.length, 0) : 0;
+  return { turns, failed: null, replaced, gap: lost || parts.some((part) => part.gap), missed: parts.reduce((n, part) => n + (part.missed || 0), 0) };
 }
 
 /** Decide the state from the CLI's own report when there is one, otherwise from the transcript. */
@@ -668,7 +722,7 @@ function latestRecord(files) {
     .sort((a, b) => hasTurns(b) - hasTurns(a) || lastAt(b) - lastAt(a) || b.file.mtimeMs - a.file.mtimeMs)[0];
 }
 
-export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents,
+export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents, inUse = () => false,
   appDir = homeDir === CLAUDE_HOME ? CLAUDE_APP_DIR : null } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
   let found;
@@ -721,7 +775,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     return files;
   }
 
-  const archived = appDir ? archivedInApp(appDir, (code) => { folderError ||= code; }) : new Map();
+  const { archived, renamed } = appDir ? readClaudeApp(appDir, (code) => { folderError ||= code; }) : { archived: new Map(), renamed: [] };
   const recordsOf = new Map(); // session ID -> all its files, also old ones
   for (const file of found) {
     const id = path.basename(file.path, '.jsonl');
@@ -733,23 +787,58 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
     return Boolean(s?.lastRole && !s.failed && !s.unreadableLast && s.lastTurnAt >= copy.lastTurnAt);
   };
   const hidden = new Map(); // unused copy -> its parent
+  const isLive = (sessionId) => ['busy', 'waiting'].includes(agents?.get(sessionId)?.status);
 
-  for (const [sessionId, copies] of sessions) {
+  // The app can go on with a conversation under a new ID, in a copy of its recent part. It is one card, which
+  // reads all its records. An old one that was used after the app had left it stays a card of its own.
+  const goesOnAs = new Map(); // old ID -> new ID
+  const named = []; // the same as pairs, since several records can name one
+  const left = new Map(); // old ID -> when
+  const kept = new Map(); // old ID -> the last record kept of it
+  for (const { ids, leftAt, keptUntil } of renamed) {
+    for (const [i, id] of ids.slice(0, -1).entries()) {
+      const next = ids.slice(i + 1).findLast((other) => sessions.has(other));
+      if (!next) continue;
+      const old = latestRecord(recordsOf.get(id) || [])?.s; // its file may be gone, but not what the user wrote on its card
+      if (old && (old.failed || old.unreadableLast || !(old.lastTurnAt <= leftAt[id] + 10 * 1000))) continue;
+      if (isLive(id) || inUse(`claude:${id}`) || latestRecord(sessions.get(next))?.s.untouchedCopy || !isCoveredBy(next, old || { lastTurnAt: 0 })) continue;
+      goesOnAs.set(id, next);
+      named.push([id, next]);
+      left.set(id, leftAt[id] ?? 0);
+      if (keptUntil[id]) kept.set(id, keptUntil[id]);
+    }
+  }
+  const latestId = (id) => {
+    const seen = new Set();
+    while (goesOnAs.has(id) && !seen.has(id)) { seen.add(id); id = goesOnAs.get(id); }
+    return id;
+  };
+  // Two sessions can name the same old one, and damaged records each other. Then every one keeps its card.
+  const unclear = named.filter(([id, next]) => latestId(next) !== latestId(id) || goesOnAs.has(latestId(id)));
+  for (const [id] of unclear) goesOnAs.delete(id);
+  const formerIds = new Map(); // current ID -> its old ones, latest first
+  for (const id of [...goesOnAs.keys()].sort((a, b) => left.get(a) - left.get(b))) formerIds.set(latestId(id), [id, ...(formerIds.get(latestId(id)) || [])]);
+
+  for (const sessionId of new Set([...sessions.keys()].map(latestId))) {
     if (tasks.length >= 40) break;
+    const copies = sessions.get(sessionId);
+    const former = formerIds.get(sessionId) || [];
     const record = latestRecord(copies);
     if (!record) continue;
     const { file, s } = record;
-    const isLive = ['busy', 'waiting'].includes(agents?.get(sessionId)?.status);
     // Opening a side chat already writes the copy. Until something is said in it, there is nothing to
     // show that the card of the original does not show.
-    if (s.untouchedCopy && !isLive && isCoveredBy(s.copiedFrom, s)) {
+    if (s.untouchedCopy && !isLive(sessionId) && isCoveredBy(s.copiedFrom, s)) {
       hidden.set(`claude:${sessionId}`, s.parentId);
       continue;
     }
     if (s.failed) readErrors.push(s.failed);
     // A session that goes on after it was put away, here or in a terminal, comes back to the board.
-    const sourceArchived = archived.has(sessionId) && !isLive && s.lastTurnAt <= archived.get(sessionId) + 10 * 1000;
-    const { cwd, gitBranch, title, summary, logs, hasError, progress } = s;
+    const sourceArchived = archived.has(sessionId) && !isLive(sessionId) && s.lastTurnAt <= archived.get(sessionId) + 10 * 1000;
+    const { cwd, gitBranch, summary, logs, hasError, progress } = s;
+    const before = former.map((id) => latestRecord(recordsOf.get(id) || [])).filter(Boolean); // latest first
+    // Without a name of its own the conversation is called after its start, which may not have been copied.
+    const title = s.named ? s.title : (before.find((r) => r.s.named) || before.at(-1))?.s.title || s.title;
 
     const ageMs = now - file.mtimeMs;
     const listed = agents?.get(sessionId);
@@ -783,15 +872,24 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
 
     // Subagents may still write to the folder that the session has left.
     const children = new Map(); // file name -> its latest record
-    for (const child of subagentFiles(sessionId)) {
-      const name = path.basename(child.path);
-      if (child.mtimeMs < cutoffMs || !name.startsWith('agent-')) continue;
-      if (!(children.get(name)?.mtimeMs >= child.mtimeMs)) children.set(name, child);
+    const lastTurnOf = (child) => cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true })).lastTurnAt;
+    for (const id of [sessionId, ...former]) {
+      const files = new Map();
+      for (const child of subagentFiles(id)) {
+        const name = path.basename(child.path);
+        if (name.startsWith('agent-') && !(files.get(name)?.mtimeMs >= child.mtimeMs)) files.set(name, { ...child, sessionId: id });
+      }
+      // Of an old ID's subagent there can be a copy, which has nothing newer to tell. What was confirmed
+      // is stored under the first one.
+      for (const [name, child] of files) {
+        if (!children.has(name) || lastTurnOf(child) >= lastTurnOf(children.get(name))) children.set(name, child);
+      }
     }
     // A fork also gets copies of the subagents so far. They count once, where they worked.
     const originals = new Set(s.copiedFrom && children.size
-      ? [s.copiedFrom, s.parentId.slice('claude:'.length)].flatMap(subagentFiles).map((file) => path.basename(file.path)) : []);
+      ? [s.copiedFrom, s.parentId.slice('claude:'.length)].filter((id) => !former.includes(id)).flatMap(subagentFiles).map((file) => path.basename(file.path)) : []);
     for (const child of children.values()) {
+      if (child.mtimeMs < cutoffMs) continue;
       const detail = cachedByFile(child.path, (file) => parseClaudeTranscript(file, { worker: true }));
       // One that went on in the fork has turns of its own.
       if (originals.has(path.basename(child.path)) && detail.lastTurnIn !== sessionId && !detail.failed) continue;
@@ -804,7 +902,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       const report = analyzeAssistantMessage(detail.rawLastAssistant, { forcedQuestion: phase.question || '' });
       const unknown = staleTool || detail.failed || detail.unreadableLast || (!detail.lastRole && !detail.openTools.length && !detail.hasError);
       workers.push({
-        id: 'worker:' + sessionId + ':' + path.basename(child.path), parentId: 'claude:' + sessionId,
+        id: 'worker:' + child.sessionId + ':' + path.basename(child.path), parentId: 'claude:' + sessionId,
         title: detail.title || detail.lastUserPrompt || 'Claude',
         ...workerState(phase.status, report, detail.hasError, unknown),
         updatedAt: child.mtimeMs,
@@ -816,8 +914,13 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
 
     tasks.push({
       [Symbol.for('clef.transcript')]: file.path,
+      ...(former.length && { [Symbol.for('clef.earlier')]: former.flatMap((id) => {
+        const old = recordsOf.has(id) ? latestRecord(recordsOf.get(id))?.file.path : '';
+        return old === undefined ? [] : { file: old, keptUntil: kept.get(id) };
+      }).reverse() }),
       id: `claude:${sessionId}`,
       rawId: sessionId,
+      ...(former.length && { formerIds: former.map((id) => `claude:${id}`) }),
       parentId: s.parentId,
       agent: 'Claude',
       title: title ||
@@ -860,19 +963,32 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       cwd,
       tokensUsed: usage?.total || 0,
       tokensCached: usage?.cached || 0,
-      createdAt: Math.min(s.createdAt, file.birthtimeMs || file.mtimeMs),
+      createdAt: Math.min(s.createdAt, file.birthtimeMs || file.mtimeMs,
+        ...before.map((r) => r.s.createdAt)),
       updatedAt: file.mtimeMs,
       sourceArchived,
       logs,
     });
   }
 
-  // What was opened from an unused copy belongs to the session that the copy stands for.
+  // What was opened from an unused copy belongs to the session that the copy stands for, and what was
+  // opened under an old ID to the current one, which itself belongs to whatever had started the old one.
+  const standsFor = (task, parent) => {
+    const id = parent.slice('claude:'.length);
+    if (task.formerIds?.includes(parent)) return latestRecord(recordsOf.get(id) || [])?.s.parentId;
+    return goesOnAs.has(id) ? `claude:${goesOnAs.get(id)}` : hidden.has(parent) ? hidden.get(parent) : parent;
+  };
   for (const task of tasks) {
-    for (const seen = new Set(); hidden.has(task.parentId) && !seen.has(task.parentId);) {
-      seen.add(task.parentId);
-      task.parentId = hidden.get(task.parentId);
+    const seen = new Set([task.id]);
+    let parent = task.parentId;
+    while (parent && !seen.has(parent)) {
+      seen.add(parent);
+      const next = standsFor(task, parent);
+      if (next === parent) break;
+      parent = next;
+      if (seen.has(parent)) parent = undefined; // damaged records that name each other
     }
+    task.parentId = parent;
   }
   attachWorkers(tasks, workers);
   return { available: true, state: unreadable || folderError || readErrors.length ? 'partial' : 'ok', unreadable, version,

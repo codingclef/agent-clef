@@ -780,6 +780,32 @@ test('a new task is sent as filled in, and its details follow the real session I
   assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.path), [url(real, '/prompt')]);
 });
 
+test('an instruction not sent yet follows a session that went on under a new ID', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('claude:old'), task('claude:b')]) });
+  await page.click('[data-task-id="claude:old"]');
+  await page.type('#drawer-prompt-input', 'not sent yet');
+  await page.click('#btn-close-drawer');
+  await page.click('[data-task-id="claude:b"]');
+  await page.click('#btn-close-drawer');
+  await page.push(snap([task('claude:now', { formerIds: ['claude:old'] }), task('claude:b')]));
+  await page.click('[data-task-id="claude:now"]');
+  assert.equal(page.$('#drawer-prompt-input').value, 'not sent yet');
+});
+
+test('open details follow a session that went on under a new ID', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('claude:old', { statusOverride: 'done' })]) });
+  await page.click('[data-task-id="claude:old"]');
+  assert.equal(page.$('#drawer-status-select').value, 'done');
+  await page.type('#drawer-prompt-input', 'not sent yet');
+  await page.push(snap([task('claude:now', { formerIds: ['claude:old'] })]));
+  assert.equal(page.isVisible('#detail-drawer'), true);
+  assert.equal(page.text('#drawer-title-text'), 'Title claude:now');
+  assert.equal(page.$('#drawer-status-select').value, '');
+  assert.equal(page.$('#drawer-prompt-input').value, 'not sent yet');
+  await page.click('#btn-send-prompt');
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.path), [url('claude:now', '/prompt')]);
+});
+
 test('details open even when the real session ID arrives before the new task answer', async (t) => {
   const page = await openPage(t, { snapshot: snap([]) });
   page.routes['POST /api/tasks/new'] = () => {

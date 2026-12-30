@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.7',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: 'Claude 앱에서 메시지를 고쳐 다시 보내면 같은 대화가 카드 두 개로 나뉘던 문제 수정. 메모와 이전 대화도 한 카드에 이어짐',
+        ja: 'Claudeアプリでメッセージを編集して送り直すと、同じ会話が2枚のカードに分かれる問題を修正。メモと以前の会話も1枚のカードに引き継がれます',
+        en: 'A conversation no longer splits into two cards when you edit and resend a message in the Claude app; your note and the earlier messages stay on one card',
+      },
+      {
+        type: 'fix',
+        ko: '다른 에이전트에게 넘길 때 고쳐 보내기 전의 메시지와 그 답이 들어가지 않도록 수정',
+        ja: '他のエージェントに引き継ぐとき、編集前のメッセージとその回答が含まれないように修正',
+        en: 'Handing a task to another agent no longer includes the version of a message that you edited and resent',
+      },
+    ],
+  },
+  {
     version: '0.15.6',
     date: '2026-12-30',
     changes: [
