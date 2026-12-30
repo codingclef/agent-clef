@@ -1359,6 +1359,7 @@ window.AGENTCLEF_I18N = {
 // Messages the server sends, by their Korean text ({x} stands for a changing part).
 // tests/translations.test.mjs fails when the server gains a message that is missing here.
 window.AGENTCLEF_SERVER_TEXT = {
+  '이전 실행이 아직 끝나지 않아 보내지 않았습니다. 끝난 뒤 다시 보내 주세요.': {ja:'前の実行がまだ終わっていません。終わってからもう一度送信してください。', en:'The previous run has not finished yet. Send it again once it ends.'},
   '대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.': {
     ja: '待機列がいっぱいです。送信または削除してから追加してください。',
     en: 'The queue is full. Send or delete a message first.',

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Recovery, continuation } from '../src/recovery.mjs';
 
+const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 function temporary(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'clef 복구 '));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:4}));
@@ -29,6 +30,7 @@ function sample(t,agent='Claude',mode='readonly') {
     {type:'event_msg',payload:{type:'user_message',message:prompt}});
   const read=()=>{
     const copy={...task};
+    journal.retryAfter=0;
     journal.attach([copy],{taskMeta:{}});
     return copy;
   };
@@ -170,7 +172,9 @@ test('SIGKILL between delivery and completion, two servers race, repeated HTTP r
   const busy=await a.card();
   assert.equal(busy.recovery?.ready,false);
   assert.equal((await a.post('recover',{id:busy.recovery.id,dismiss:true})).status,409);
-  assert.equal((await a.post('prompt',{prompt:'duplicate',force:true})).status,409);
+  const refused=await a.post('prompt',{prompt:'duplicate',force:true});
+  assert.equal(refused.status,409);
+  assert.match((await refused.json()).error,/^이전 실행이 아직 끝나지 않아/);
   assert.equal(received().length,1);
   stopCli(cli.pid);
   const ready=await waitFor(async()=>{const c=await a.card();return c.recovery?.ready && c;});
@@ -837,9 +841,10 @@ test('Antigravity second-precision delivery needs the exact preceding user step'
   fs.writeFileSync(file,JSON.stringify(prompt(0))+'\n');
   const next=journal.begin(run,'same',task,null,[]);
   next.beforeSend(2147483646);
+  const delivered=prompt(1); // before the end, which a new second must not come between
   next.finish(run);
   assert.equal(read().recovery.ready,false);
-  fs.appendFileSync(file,JSON.stringify(prompt(1))+'\n');
+  fs.appendFileSync(file,JSON.stringify(delivered)+'\n');
   append(agyCall('cat marker.txt',2));
   assert.equal(read().recovery.reason,'tools');
   append(agyResult(3));
@@ -934,5 +939,306 @@ test('all providers reject abbreviated output and pager options and contradictor
     const a=agyOperations({step_index:0});
     assert.ok(a.accept(agyCall('npm test')));
     assert.equal(a.accept(agyResult(2,patch)),false);
+  }
+});
+
+// The journal stays readable, but nothing can be written until the returned function runs.
+function blockWrites(journal) {
+  const backup=journal.file+'.bak';
+  fs.renameSync(backup,backup+'.kept');
+  fs.mkdirSync(backup);
+  return ()=>{fs.rmdirSync(backup);fs.renameSync(backup+'.kept',backup);};
+}
+for (const agent of ['Claude','Codex','Gemini']) {
+  test(agent+' run whose end could not be saved does not hold its task until a restart',t=>{
+    for (const outcome of ['done','lost']) {
+      const s=sample(t,agent);
+      const allow=blockWrites(s.journal);
+      s.attempt.finish({...s.run,status:outcome==='done'?'done':'error'},outcome==='done');
+      // Without a saved receipt the notice is there, but its button is not.
+      assert.equal(s.read().recovery?.ready,outcome==='lost'?false:undefined);
+      // Nothing may be sent that cannot be recorded.
+      assert.throws(()=>s.journal.begin(s.run,'next',s.task,null,[]));
+      allow();
+      if (outcome==='lost') assert.equal(s.read().recovery.ready,true);
+      const next=s.journal.begin(s.run,'next',s.task,null,[]);
+      next.beforeSend(2147483646);
+      const rows=new Recovery(s.journal.dir).read();
+      assert.equal(rows.length,2);
+      assert.ok(rows[0].ended && rows[0].closed);
+      assert.throws(()=>s.journal.begin(s.run,'twice',s.task,null,[]));
+    }
+  });
+  test(agent+' end is saved by the next refresh, so another server can go on',t=>{
+    const s=sample(t,agent);
+    const allow=blockWrites(s.journal);
+    s.attempt.finish(s.run);
+    s.read();
+    const other=new Recovery(s.journal.dir);
+    assert.equal(other.read()[0].ended,undefined);
+    allow();
+    s.read();
+    assert.ok(other.read()[0].ended);
+    other.begin(s.run,'next',s.task,null,[]);
+    assert.throws(()=>s.journal.begin(s.run,'twice',s.task,null,[]));
+  });
+  test(agent+' resume that could be neither recorded nor withdrawn is offered again and sent once',t=>{
+    const s=sample(t,agent);
+    s.attempt.finish(s.run);
+    const opts=s.request();
+    const next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    const allow=blockWrites(s.journal);
+    assert.throws(()=>next.beforeSend(2147483646));
+    next.finish(s.run);
+    assert.equal(s.read().recovery.id,opts.recovery.id);
+    allow();
+    const retry=s.journal.begin(s.run,opts.prompt,s.task,s.request().recovery,[]);
+    retry.beforeSend(2147483646);
+    assert.throws(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+    assert.equal(s.journal.read().filter(r=>r.previous && r.sent).length,1);
+  });
+  test(agent+' resume notice survives a server shutdown before anything was sent, not a user stop',t=>{
+    for (const kind of ['resume','manual']) for (const shutdown of [true,false]) {
+      const s=sample(t,agent);
+      s.attempt.finish(s.run);
+      const opts=s.request();
+      const next=kind==='resume' ? s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]) :
+        s.journal.begin(s.run,'manual',s.task,null,[]);
+      if (!shutdown) next.stop();
+      next.finish({...s.run,shutdown,stoppedByUser:true,status:'stopped'});
+      assert.equal(s.read().recovery?.id,shutdown?opts.recovery.id:undefined,kind);
+      if (!shutdown) continue;
+      assert.equal(s.read().recovery.ready,true);
+      s.journal.begin(s.run,opts.prompt,s.task,s.request().recovery,[]).beforeSend(2147483646);
+      assert.equal(s.journal.read().filter(r=>r.previous && r.sent).length,1);
+    }
+  });
+}
+test('a folder guard whose release could not be saved does not block later runs',t=>{
+  const s=sample(t);
+  s.attempt.finish({...s.run,status:'done'},true);
+  const release=s.journal.guard(s.task.cwd,s.task.id);
+  const allow=blockWrites(s.journal);
+  release();
+  allow();
+  s.journal.begin(s.run,'next',s.task,null,[]);
+});
+test('a claim that reached the disk before its write failed is withdrawn',t=>{
+  const s=sample(t);
+  s.attempt.finish(s.run);
+  const opts=s.request(), rename=fs.renameSync;
+  t.after(()=>{fs.renameSync=rename;});
+  const failing=(journal,operation)=>{
+    fs.renameSync=(from,to)=>{
+      rename(from,to);
+      if (to===journal.file) throw Object.assign(new Error('late'),{code:'EIO'});
+    };
+    try { assert.throws(operation,/late/); } finally { fs.renameSync=rename; }
+  };
+  failing(s.journal,()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+  assert.equal(s.read().recovery.id,opts.recovery.id);
+  s.journal.begin(s.run,opts.prompt,s.task,s.request().recovery,[]).beforeSend(2147483646);
+  const other=sample(t);
+  other.attempt.finish({...other.run,status:'done'},true);
+  failing(other.journal,()=>other.journal.guard(other.task.cwd,other.task.id));
+  other.journal.begin(other.run,'next',other.task,null,[]);
+});
+
+test('only a follow-up refused by an unfinished earlier run says so',async t=>{
+  const unfinished=/^이전 실행이 아직 끝나지 않아/, changed=/^복구 상태가 바뀌었습니다/;
+  const refused=(operation,message)=>assert.throws(operation,err=>err.statusCode===409 && message.test(err.message));
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const s=sample(t,agent);
+    refused(()=>s.journal.begin(s.run,'next',s.task,null,[]),unfinished);
+    const orphan=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore'});
+    t.after(()=>orphan.kill());
+    await once(orphan,'spawn');
+    s.attempt.finish(s.run);
+    const opts=s.request(), id=s.journal.read()[0].id;
+    s.journal.update(id,{pid:orphan.pid});
+    refused(()=>s.journal.begin(s.run,'next',s.task,null,[]),unfinished);
+    refused(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]),changed);
+    refused(()=>s.journal.dismiss(s.task.id,id),changed);
+    refused(()=>s.journal.guard(s.task.cwd,s.task.id),changed);
+    s.journal.update(id,{pid:2147483646});
+    refused(()=>s.journal.begin(s.run,opts.prompt,s.task,{...opts.recovery,version:'old'},[]),changed);
+    s.journal.begin(s.run,'next',s.task,null,[]);
+  }
+});
+
+// One more delivered run in the same journal, with a transcript of its own.
+function another(s,suffix) {
+  const file=s.file.replace('s.jsonl',suffix+'.jsonl');
+  const task={...s.task,id:s.task.id+suffix,[Symbol.for('clef.transcript')]:file};
+  const attempt=s.journal.begin({...s.run,taskId:task.id},'private command',task,null,[]);
+  attempt.beforeSend(2147483646);
+  const line=JSON.parse(fs.readFileSync(s.file,'utf8').split('\n')[0]);
+  fs.writeFileSync(file,JSON.stringify({...line,timestamp:new Date().toISOString()})+'\n');
+  return {task,attempt,file};
+}
+// What another process would find after this server was killed: its rows without a living owner.
+function crashed(journal) {
+  const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+  for (const row of db.rows) row.owner={pid:2147483646,token:'dead',started:'x'};
+  db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+  fs.writeFileSync(journal.file,JSON.stringify(db));
+  return new Recovery(journal.dir);
+}
+test('a user stop that no file took is saved once either file can be written again',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) for (const back of ['journal','store','none']) for (const ended of [true,false]) {
+    const s=sample(t,agent), taskMeta={};
+    let full=true, tries=0;
+    s.journal.keepStop=(id,stoppedRun)=>{tries++;if(full)throw Error('disk full');taskMeta[id]={stoppedRun};};
+    const allow=blockWrites(s.journal);
+    s.attempt.stop();
+    assert.equal(tries,1);
+    if(ended) s.attempt.finish({...s.run,status:'stopped',stoppedByUser:true},true);
+    assert.equal(s.read().recovery,undefined);
+    assert.equal(tries,2);
+    if(back==='store') full=false;
+    if(back==='journal') allow();
+    s.read();
+    s.read();
+    // Once kept there, the store is left alone. The journal still waits for its own turn.
+    if(back!=='none') assert.equal(tries,back==='store'?3:2);
+    assert.equal(s.journal.unsaved.size,back==='journal'?0:1);
+    if(back!=='journal') allow();
+    const card={...s.task};
+    crashed(s.journal).attach([card],{taskMeta});
+    // Only a server that dies while neither can be written forgets the stop.
+    assert.equal(card.recovery?.ready,back==='none'?true:undefined,[agent,back,ended].join());
+  }
+});
+test('a user stop during a server shutdown gives up the work, sent or not',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) for (const sent of [true,false]) for (const stop of [true,false]) {
+    const s=sample(t,agent);
+    s.attempt.finish(s.run);
+    const opts=s.request();
+    const next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    if(sent) next.beforeSend(2147483646);
+    if(stop) next.stop();
+    next.finish({...s.run,shutdown:true,stoppedByUser:true,status:'stopped'});
+    assert.equal(Boolean(s.read().recovery),!stop,[agent,sent,stop].join());
+  }
+});
+test('replaying an end that did reach the disk undoes nothing another server did since',t=>{
+  const s=sample(t), rename=fs.renameSync;
+  t.after(()=>{fs.renameSync=rename;});
+  s.attempt.pending(true);
+  s.attempt.pending(false);
+  fs.renameSync=(from,to)=>{rename(from,to);if(to===s.journal.file)throw Object.assign(new Error('late'),{code:'EIO'});};
+  s.attempt.finish(s.run);
+  fs.renameSync=rename;
+  assert.equal(s.journal.unsaved.size,1);
+  const other=new Recovery(s.journal.dir);
+  other.guard(s.task.cwd,s.task.id)();
+  assert.equal(s.journal.read()[0].pending,true);
+  const next=other.begin(s.run,'next',s.task,null,[]);
+  next.beforeSend(2147483646);
+  s.read();
+  const rows=other.read().filter(r=>!r.guard);
+  assert.ok(rows[0].closed);
+  assert.ok(rows[1].sent && !rows[1].closed && !rows[1].ended);
+});
+test('a long blocked journal keeps one change for each run and refuses every send',t=>{
+  const s=sample(t);
+  const allow=blockWrites(s.journal);
+  for(let i=0;i<20;i++) { s.attempt.pending(true); s.attempt.pending(false); }
+  s.attempt.finish({...s.run,status:'done'},true);
+  for(let i=0;i<20;i++) {
+    assert.throws(()=>s.journal.begin(s.run,'next',s.task,null,[]));
+    assert.throws(()=>s.journal.guard(s.task.cwd,s.task.id));
+  }
+  assert.equal(s.journal.unsaved.size,1);
+  allow();
+  s.journal.begin(s.run,'next',s.task,null,[]).beforeSend(2147483646);
+  assert.equal(s.journal.unsaved.size,0);
+  assert.equal(new Recovery(s.journal.dir).read().length,2);
+});
+test('refreshes do not try a blocked journal every time, the last chance does',t=>{
+  const s=sample(t);
+  const allow=blockWrites(s.journal);
+  s.attempt.finish({...s.run,status:'done'},true); // nothing else for a refresh to write
+  s.journal.retryAfter=performance.now()+60000;
+  allow();
+  s.journal.attach([{...s.task}],{taskMeta:{}});
+  assert.equal(s.journal.unsaved.size,1);
+  s.journal.retry(true);
+  assert.equal(s.journal.unsaved.size,0);
+});
+test('a first write that fails does not lock sending for good',t=>{
+  const cwd=temporary(t), rename=fs.renameSync;
+  t.after(()=>{fs.renameSync=rename;});
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const journal=new Recovery(path.join(cwd,agent));
+    const run={taskId:agent+':s',agent,startedAt:Date.now(),cwd,permissionMode:'default'}, task={id:run.taskId,agent};
+    fs.renameSync=(from,to)=>{if(to===journal.file)throw Object.assign(new Error('full'),{code:'ENOSPC'});rename(from,to);};
+    assert.throws(()=>journal.begin(run,'x',task,null,[]),/full/);
+    fs.renameSync=rename;
+    // Nothing is left behind, such as a temporary file for each try on a full disk.
+    assert.deepEqual(fs.readdirSync(journal.dir),[]);
+    const attempt=new Recovery(journal.dir).begin(run,'x',task,null,[]);
+    attempt.beforeSend(2147483646);
+    // From the first send on, a lost journal is noticed.
+    fs.unlinkSync(journal.file);
+    assert.throws(()=>new Recovery(journal.dir).begin(run,'y',task,null,[]));
+  }
+});
+test('replaying a withdrawal that did reach the disk leaves the resume another server sent alone',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const s=sample(t,agent), rename=fs.renameSync;
+    s.attempt.finish(s.run);
+    const opts=s.request(), next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
+    fs.renameSync=(from,to)=>{rename(from,to);if(to===s.journal.file)throw Object.assign(new Error('late'),{code:'EIO'});};
+    try { next.finish(s.run); } finally { fs.renameSync=rename; }
+    const other=new Recovery(s.journal.dir);
+    other.begin(s.run,opts.prompt,s.task,opts.recovery,[]).beforeSend(2147483646);
+    assert.throws(()=>s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]));
+    s.read();
+    const open=other.read().filter(r=>!r.closed);
+    assert.equal(open.length,1);
+    assert.ok(open[0].sent);
+  }
+});
+test('while a lock is held elsewhere, a refresh blocks for one try however many runs have ended',t=>{
+  const s=sample(t), all=[s,...[1,2,3,4].map(i=>another(s,'s'+i))];
+  const tasks=all.map(x=>x.task), attempts=all.map(x=>x.attempt);
+  const edit=s.journal.edit;
+  let tries=0;
+  s.journal.edit=()=>{tries++;sleepSync(20);throw Error('store busy');};
+  for (const attempt of attempts) attempt.finish(s.run);
+  tries=0;
+  const cards=()=>{const copies=tasks.map(task=>({...task}));s.journal.attach(copies,{taskMeta:{}});return copies;};
+  for (const card of cards()) assert.equal(card.recovery?.ready ?? false,false);
+  assert.equal(tries,1);
+  // Also when only what the refresh itself found out is left to write.
+  s.journal.unsaved.clear();
+  s.journal.edit=edit;
+  for (const attempt of attempts) attempt.finish(s.run);
+  for (const finished of [false,true]) {
+    if (finished) for (const {file} of all) {
+      fs.appendFileSync(file,JSON.stringify({type:'assistant',message:{stop_reason:'end_turn',content:[]}})+'\n');
+    }
+    s.journal.edit=()=>{tries++;sleepSync(20);throw Error('store busy');};
+    s.journal.retryAfter=tries=0;
+    for (const card of cards()) assert.equal(card.recovery?.ready ?? false,false);
+    assert.equal(tries,1);
+  }
+  s.journal.edit=edit;
+  s.journal.retryAfter=0;
+  cards();
+  assert.ok(s.journal.read().every(r=>r.closed));
+});
+test('a run that another server has just closed does not delay the button of another run',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const s=sample(t,agent), {task,attempt}=another(s,'s2');
+    s.attempt.finish(s.run);
+    attempt.finish(s.run);
+    const other=new Recovery(s.journal.dir), {update}=s.journal, id=s.journal.read()[0].id;
+    s.journal.update=function(...args){if(args[0]===id)other.dismiss(s.task.id,id);return update.apply(this,args);};
+    const cards=[{...s.task},{...task}];
+    s.journal.attach(cards,{taskMeta:{}});
+    assert.equal(cards[0].recovery.ready,false);
+    assert.equal(cards[1].recovery.ready,true,agent);
   }
 });
