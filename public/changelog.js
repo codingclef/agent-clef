@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.2',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '옆 카드가 길 때 코덱스·클로드·안티그래비티 카드의 하위 목록이 카드 중간으로 내려가던 문제 수정',
+        ja: '隣のカードが長いと、Codex・Claude・Antigravity のカードの子一覧がカードの中ほどに下がる問題を修正',
+        en: 'The sub-list of a Codex, Claude or Antigravity card no longer drifts to the middle when the card beside it is taller',
+      },
+    ],
+  },
+  {
     version: '0.15.1',
     date: '2026-12-30',
     changes: [
