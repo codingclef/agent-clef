@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { isSafeModelId, modelCatalog } from './models.mjs';
-import { formatLogTime, getGitInfo, stripClefTags, stripCutTags, stripMarkdown, truncate } from './adapters/utils.mjs';
+import { analyzeAssistantMessage, formatLogTime, getGitInfo, stripClefTags, stripCutTags, stripMarkdown, truncate } from './adapters/utils.mjs';
 
 const pool = new SessionManager();
 export function scheduleSlots() { return Math.max(0,pool.max-pool.sessions.size); }
@@ -174,7 +174,7 @@ export function residentAvailable(agent) {
 }
 
 function launch(record, cmd, args, imagePaths, options, callbacks) {
-  const { onUpdate, onComplete, onSessionBound, permissionMode, owned } = callbacks;
+  const { onUpdate, onComplete, onSessionBound, onDelivered, permissionMode, owned } = callbacks;
   const text = buildFinalPrompt(record.prompt, record.agent, imagePaths);
   record.permissionMode = permissionMode;
   if (callbacks.journal && !record.schedule) {
@@ -218,6 +218,10 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     record.journal?.finish(record, record.terminal);
     onComplete?.(serializeRun(record));
   }
+  function deliver() {
+    record.delivered = true;
+    onDelivered?.();
+  }
   function once() {
     checkedFolder(record.cwd);
     const child = spawn(cmd, args, { cwd: record.cwd, stdio: 'pipe', detached: process.platform !== 'win32' });
@@ -226,6 +230,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     child.stdin.on('error', e => { record.error = e.message; });
     try { record.journal?.beforeSend(child.pid); }
     catch (err) { child.stdin.end(); terminate(child,'SIGTERM'); throw err; }
+    if (child.pid) deliver();
     child.stdin.end(text);
   }
   const turn = {
@@ -240,6 +245,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
     sent: () => { record.sent = true; },
+    delivered: deliver,
     log: (line, final) => {
       if (final) record.lastMessage = line;
       pushLog(record, final ? stripCutTags(line) : line);
@@ -545,6 +551,45 @@ export function serializeRun(record) {
   };
 }
 
+// Holding a message too often costs a click, sending one as an answer nobody meant can cost data. So this
+// looks for more than the analysis for the card does: a question anywhere, also under a tag that says "done",
+// and what asks for a decision without one. "Please check it in the browser" is no such thing.
+const ANSWER_CUE_RE = new RegExp([
+  /(답변?|회신|결정|선택|승인|허락|허가|동의|의견|지시|정|골라|말씀)(을|를|만|해)?\s*(주(세요|시면|십|셔야)|바랍|부탁|필요)|(허락|승인|허가|동의|결정|선택)(이|을|를)?\s*(필요|받아야|받으면|기다)|동의하시면|지시를?\s*기다/,
+  /(^|[.!:]\s+|\bplease\s+)(reply|respond|choose|pick|decide|approve)\b|\b(your|need|wait\w* (for|on))\s+(\w+\s+)?(approval|confirmation|decision|call|go-ahead|permission|input|ok)\b/,
+  /\b(once|if|when|unless|until) you('d)? (approve|agree|confirm|decide|want me|like me|say|tell me|object)\b|\b(tell me|say) (whether|which|if|how|what|"|“)|\b(up to you|ready when you are)\b/,
+  /(です|ます|でしょう)か[。\s]*$|(どちら|どれ|どの|よければ|よいか|進めて).*(教えて|知らせ|指示)|選んで(ください|いただ)|(回答|返信|選択|承認|許可|判断|指示)(を|して|が)?\s*(ください|お願い|いただ|必要|お?待ち)/,
+].map((cue) => cue.source).join('|'), 'im');
+const LIST_ITEM_RE = /^\s*([-*•・]|\d+[.)])\s/;
+
+function asksUser(message) {
+  if (analyzeAssistantMessage(message).actionType === 'decision') return true;
+  const text = stripClefTags(message).replace(/```[\s\S]*?(```|$)/g, '\n').replace(/`[^`\n]*`/g, ' ');
+  if (/[?？](?![\w/=&%.-])/.test(text) || analyzeAssistantMessage(text).actionType === 'decision') return true;
+  const lines = text.split('\n').filter((line) => line.trim());
+  // The choices may stand below the request for one.
+  return [lines, lines.filter((line) => !LIST_ITEM_RE.test(line))].some((some) => ANSWER_CUE_RE.test(some.slice(-3).join('\n')));
+}
+
+/**
+ * Why the next message must not follow this ended run by itself, or ''. A message written before the
+ * answer was known would read as the user's reply to a question in it.
+ */
+export function whyHold(taskId) {
+  const record = runs.get(taskId);
+  if (!record || record.status === 'running') return '';
+  if (record.stoppedByUser || record.status === 'stopped') return 'stopped';
+  if (record.status !== 'done' || record.declined) return 'error';
+  if (analyzeAssistantMessage(record.lastMessage).actionType === 'blocked') return 'error';
+  return asksUser(record.lastMessage) ? 'question' : '';
+}
+
+/** True when the last run ended before its prompt was handed to the CLI. When in doubt it was delivered. */
+export function neverDelivered(taskId) {
+  const record = runs.get(taskId);
+  return Boolean(record && record.status !== 'running' && !record.delivered);
+}
+
 export function getRunState(taskId) {
   const record = runs.get(taskId);
   return record ? serializeRun(record) : null;
@@ -773,10 +818,23 @@ function formatRunOptionsSuffix({ model, reasoningEffort }) {
   return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
 }
 
+/** Refuses what startFollowUp would refuse later, while the user still sees the message. */
+export function checkFollowUp(task, { prompt, images = [], permissionMode = 'default', model = '', reasoningEffort = '' }) {
+  if (task.source === 'agy') checkAgyOptions(images, permissionMode, model, reasoningEffort);
+  else if (task.agent !== 'Codex' && task.agent !== 'Claude') {
+    throw Object.assign(new Error('이 세션은 대시보드에서 후속 지시를 지원하지 않습니다.'), { statusCode: 400 });
+  }
+  const text = String(prompt || '').trim();
+  if (!text) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
+  buildPermissionArgs(task.agent, permissionMode);
+  buildModelAndReasoningArgs(task.agent, { model, reasoningEffort, permissionMode });
+  return { prompt: text, images: sanitizeImagePaths(images), permissionMode, model, reasoningEffort };
+}
+
 export function startFollowUp(
   task,
   prompt,
-  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, agy, journal, recovery, owned = false } = {}
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, owned = false } = {}
 ) {
   if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
@@ -853,7 +911,7 @@ export function startFollowUp(
   }
   pushLog(record, `▶ ${cmd} 실행 시작...${formatRunOptionsSuffix(modelOpt)}`);
   return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
-    onUpdate, onComplete, permissionMode, owned, journal, task, recovery,
+    onUpdate, onComplete, onDelivered, permissionMode, owned, journal, task, recovery,
   });
 }
 
