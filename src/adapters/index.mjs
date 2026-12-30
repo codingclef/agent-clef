@@ -82,7 +82,7 @@ async function collect(agent, fetchTasks, options) {
 function describeAdapter(a) {
   return {
     available: a.available, count: a.tasks.length, source: a.source || a.reason,
-    state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '',
+    state: a.state, reasonCode: a.reasonCode || null, reason: a.reason || '', reasonLasts: a.reasonLasts || false,
     lastReadAt: a.lastReadAt || null, unreadable: a.unreadable || 0,
     readFailed: a.readFailed || 0, lasting: a.lasting || 0, readError: a.readError || '', version: a.version || '',
   };
@@ -91,12 +91,14 @@ function describeAdapter(a) {
 const isTrouble = a => a.state === 'error' || a.state === 'partial';
 
 // The app and the CLI keep separate histories, shown under one name. Trouble with either one is reported.
-function describeGemini(app, cli, agy) {
+export function describeGemini(app, cli, agy) {
   const info = describeAdapter([app, cli].find(a => a.state === 'error') || [app, cli].find(isTrouble) ||
     [app, cli].find(a => a.available) || app);
   const sum = key => (app[key] || 0) + (cli[key] || 0);
+  // Unreadable files of the one do not hide what is wrong with the other.
+  const { reasonCode, reason, reasonLasts } = [info, describeAdapter(app), describeAdapter(cli)].find(a => a.reasonCode) || info;
   return {
-    ...info,
+    ...info, reasonCode, reason, reasonLasts,
     available: app.available || cli.available || !!agy.file,
     count: app.tasks.length + cli.tasks.length,
     source: app.source || cli.source || (agy.file ? 'Antigravity CLI' : info.source),
