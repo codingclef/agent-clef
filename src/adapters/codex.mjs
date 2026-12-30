@@ -14,6 +14,7 @@ import {
   MAX_TAIL_BYTES,
   DAY_MS,
   describeQueryError,
+  READ_LIMIT,
   fileEnds,
   isFormatSuspect,
   openTurnStatus,
@@ -161,7 +162,7 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
     execFile(
       'python3',
       ['-c', PY_QUERY_SCRIPT, dbPath, String(lookbackDays), String(limit)],
-      { timeout: 4000, maxBuffer: 64 * 1024 * 1024 },
+      { ...READ_LIMIT, maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err || !stdout) return resolve({ error: describeQueryError(err, stderr) });
         try {

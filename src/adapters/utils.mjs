@@ -353,6 +353,11 @@ export function openTurnStatus({ ageMs, hasOpenTool, quietAfter }) {
   return ageMs < quietAfter ? { status: 'running' } : { status: 'running', statusBasis: 'estimate' };
 }
 
+// Ends a program that hangs, also one that ignores being asked to stop: the updates of every agent wait
+// for it. A healthy one can take seconds when the CPU is busy. At most two run after each other in one
+// collection, which has to end before the server gives it up (STUCK_MS).
+export const READ_LIMIT = { timeout: 10000, killSignal: 'SIGKILL' };
+
 /** Last meaningful stderr line; execFile's own message embeds the whole script. */
 export function describeQueryError(err, stderr = '') {
   if (err?.code === 'ENOENT') return { reasonCode: 'no_python', reason: 'python3 not found' };

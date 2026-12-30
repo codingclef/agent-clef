@@ -18,7 +18,7 @@ function tmp(t, stop) {
   // One hook: a server that still writes would make the removal fail and then outlive the test.
   t.after(async () => {
     await stop?.();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return dir;
 }
@@ -256,7 +256,7 @@ test('/api/models serves the list, never looks up on its own and refuses foreign
   };
   let output = '';
   child.stdout.on('data', d => { output += d; });
-  for (let i = 0; i < 100 && !output.includes('running at'); i++) await sleep(50);
+  for (const until = Date.now() + 60000; Date.now() < until && !output.includes('running at') && child.exitCode == null && !child.signalCode;) await sleep(50);
   const call = (method, agent, headers = {}) => new Promise((resolve, reject) => {
     http.request({ port, host: '127.0.0.1', method, path: `/api/models?agent=${agent}`,
       headers: { Host: `localhost:${port}`, ...headers } }, res => {

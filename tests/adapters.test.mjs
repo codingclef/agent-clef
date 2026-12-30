@@ -1050,8 +1050,8 @@ for i in range(300):
   db.execute("insert into thread_spawn_edges values ('rules',?)", (str(i),))
   db.execute("insert into threads values (?,?,?,?,?)", (str(i), 'Child', '\\uac00' * 50000, now, '{"subagent":{}}'))
 db.commit()`, path.join(homeDir, 'state_5.sqlite')]);
-  const { state, tasks } = await fetchCodexTasks({ homeDir });
-  assert.equal(state, 'ok');
+  const { state, reason, tasks } = await fetchCodexTasks({ homeDir });
+  assert.equal(state, 'ok', reason);
   const titles = Object.fromEntries(tasks.map(item => [item.rawId, item.title]));
   assert.equal(titles.rules, 'Fix it');
   assert.match(titles.files, /^Fix it now/);
