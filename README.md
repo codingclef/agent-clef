@@ -104,6 +104,20 @@ New Claude and Codex tasks reuse a local process over stdio. External and unmark
 
 Restart after changing CLI paths or settings. For login startup, rerun `npm run autostart:install` from the desired environment.
 
+### Interrupted tasks
+
+AgentClef tracks tasks started here and follow-ups sent here to existing conversations. After a disconnect or restart it checks delivery, completion and running processes. It never sends automatically. **Resume** sends a new instruction in the same conversation to verify changes and continue remaining work. Read-only stays read-only. Broader permissions and prior approvals are not restored automatically.
+
+Codex matches commands to their results after the last instruction. Completed reads, searches, recognized tests and file additions or updates can resume when no calls remain open. No search matches and differences from `git diff --quiet` are normal outcomes. Check deletions, deployments, external writes, opaque scripts and missing or conflicting results manually. Verify any external effects of project test scripts before resuming.
+
+Claude matches tool results by call ID and checks for failures and background execution. Antigravity CLI requires one command followed immediately by a numbered result with an exit code. Check destructive commands, external effects and uncertain results manually for all three agents. Failed continuations, including quota errors, do not replay the original prompt.
+
+For **Check outcome**, inspect the conversation, files and external results. Close other sessions and check again, or send instructions manually. **Dismiss** only clears the notice. Claude needs live session listing and Codex needs lsof when checking a lock. External actions and sessions started in other apps can still overlap. Scheduled runs retain their own checks.
+
+Once a running Codex, Claude or Antigravity CLI (agy) transcript is located, AgentClef requests a disk sync of changed files about once a second. Unwritten or unsynced data and storage failures can still cause loss. For manual follow-ups, a pre-reboot unfinished turn alone no longer triggers a warning when a fresh check confirms the session is idle. Uncertain command results still require review.
+
+Local `data/recovery/runs.json` records IDs, directories, process and delivery state and prompt hashes without another copy of messages. Resolved entries expire on the next write after 30 days. An unreadable journal can prevent sending. Preserve both files and verify results before any repair. Restoring an older backup may reopen a spent request.
+
 ### Optional Antigravity CLI
 
 Follow [Google’s installation guide](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli) and sign in from the terminal on each device. Tested with `agy` 1.6.4. The server checks PATH and `~/.local/bin`. Run `~/.local/bin/agy` directly if needed. Missing or incompatible ACP support prevents new CLI runs. App and IDE history remains visible.
