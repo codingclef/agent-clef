@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.1',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'improve',
+        ko: '개발 규칙에 코덱스·클로드·안티그래비티 모두를 확인하고 실제로 검증하는 기준 추가',
+        ja: '開発ルールに、Codex・Claude・Antigravity のすべてを確認し、実際に検証する基準を追加',
+        en: 'Development rules now require covering Codex, Claude and Antigravity and verifying for real',
+      },
+    ],
+  },
+  {
     version: '0.15.0',
     date: '2026-12-30',
     changes: [

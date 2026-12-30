@@ -1,6 +1,6 @@
 {
   "name": "agent-clef",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Personal local web dashboard for monitoring Codex, Claude, and Gemini (Antigravity) sessions by Task, Repository, and Epic.",
   "type": "module",
   "private": true,
