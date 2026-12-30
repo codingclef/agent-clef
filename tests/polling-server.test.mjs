@@ -405,6 +405,82 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     })));
   });
 
+  test('archiving in the app and back brings up no old request again, for every agent', { concurrency: true }, async (t) => {
+    const ASK = 'A or B? <!-- clef:status=decision | action=Choose A or B -->';
+    const DONE = 'All finished.';
+    const at = Date.now() - 3600_000;
+    const timestamp = new Date(at).toISOString();
+    const record = path.join('Library', 'Application Support', 'Claude', 'claude-code-sessions', 'a', 'o');
+    const agy = (home) => ({
+      setup({ dir, append }) {
+        for (const [id, text] of [['ask', ASK], ['done', DONE]]) {
+          const file = `.gemini/${home}/brain/${id}/.system_generated/logs/transcript.jsonl`;
+          append(file, { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Go' });
+          backdate(3600_000, append(file, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: text }));
+        }
+        python(path.join(dir, '.gemini', home, 'conversation_summaries.db'), `
+          create table conversation_summaries(conversation_id,title,parent_conversation_id);
+          insert into conversation_summaries values('ask','ask',''),('done','done','');
+          create table conversations_fts(conversation_id,chunk_index,archived,title);
+          insert into conversations_fts values('ask',-1,0,''),('done',-1,0,'')`);
+      },
+      archive: (s, on) => python(path.join(s.dir, '.gemini', home, 'conversation_summaries.db'), `update conversations_fts set archived=${Number(on)}`),
+    });
+    const APPS = {
+      codex: {
+        setup({ dir, append }) {
+          const rows = [['ask', ASK], ['done', DONE]].map(([id, text]) => {
+            let file;
+            for (const r of [codexTurn('task_started'), codexTurn('user_message', 'Go'), codexTurn('agent_message', text), codexTurn('task_complete')]) {
+              file = append(`.codex/${id}.jsonl`, { timestamp, ...r });
+            }
+            fs.utimesSync(file, (at + 4) / 1000, (at + 4) / 1000);
+            return `('${id}','${file}',${Math.floor(at / 1000)},${Math.floor(at / 1000)},'t',0)`;
+          });
+          python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title,archived); insert into threads values ${rows}`);
+        },
+        archive(s, on) {
+          if (!on) backdate(0, path.join(s.dir, '.codex/ask.jsonl'), path.join(s.dir, '.codex/done.jsonl'));
+          python(codexThread(s.dir), `update threads set archived=${Number(on)}${on ? '' : `, updated_at=${Math.floor(Date.now() / 1000)}`}`);
+        },
+      },
+      claude: {
+        setup({ dir, append }) {
+          for (const [id, text] of [['ask', ASK], ['done', DONE]]) {
+            const turn = (type, message) => append(`.claude/projects/p/${id}.jsonl`, { type, sessionId: id, uuid: type, cwd: dir, timestamp, message: { role: type, ...message } });
+            turn('user', { content: 'Go' });
+            backdate(3600_000, turn('assistant', { stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
+          }
+        },
+        archive(s, on) {
+          fs.mkdirSync(path.join(s.dir, record), { recursive: true });
+          for (const id of ['ask', 'done']) {
+            fs.writeFileSync(path.join(s.dir, record, `local_${id}.json`), JSON.stringify({ cliSessionId: id, isArchived: on, archiveSetAtMs: Date.now() }));
+          }
+        },
+      },
+      antigravity: agy('antigravity'),
+      agy: agy('antigravity-cli'),
+    };
+    await Promise.all(Object.entries(APPS).map(([prefix, { setup, archive }]) => t.test(prefix, async (t) => {
+      const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup });
+      const page = await watch(t, s);
+      const card = (id) => page.latest.tasks.find((task) => task.id === `${prefix}:${id}`);
+      const states = () => ['ask', 'done'].map((id) => [card(id)?.status, card(id)?.actionType]);
+      const OPEN = [['attention', 'decision'], ['done', 'review']];
+      assert.ok(await until(() => card('done')?.reviewKey, NOTICED));
+      await s.post('/api/reviews/ack', { rootId: `${prefix}:done`, keys: [card('done').reviewKey] });
+      assert.ok(await until(() => card('done').status === 'done', NOTICED));
+      for (const on of [true, false]) {
+        archive(s, on);
+        assert.ok(await until(() => ['ask', 'done'].every((id) => card(id)?.archived === on), NOTICED), `archived: ${on}`);
+        await sleep(1500);
+        assert.deepEqual(states(), OPEN, `archived: ${on}`);
+      }
+      assert.equal(s.notes(), '');
+    })));
+  });
+
   test('a session with an old record in another folder notifies once for each request', async (t) => {
     const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '200' }, setup({ dir, append }) {
       const timestamp = new Date(Date.now() - 25 * 3600_000).toISOString();

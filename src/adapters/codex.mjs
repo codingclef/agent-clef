@@ -87,7 +87,7 @@ cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}
 wanted = [
     "id", "rollout_path", "created_at", "updated_at", "source",
     "model_provider", "cwd", "name", "first_user_message", "agent_nickname", "title", "tokens_used", "archived",
-    "archived_at", "git_sha", "git_branch", "git_origin_url"
+    "archived_at", "git_sha", "git_branch", "git_origin_url", "attached_thread_parent_id"
 ]
 select_cols = [c for c in wanted if c in cols]
 # A prompt can be very long. The request may follow project instructions (32 KB by default), so read past them.
@@ -761,6 +761,13 @@ let listedRollouts = [];
 /** The rollouts of all sessions and subagents in the database, also of those that are not shown. */
 export const codexRollouts = () => listedRollouts;
 
+/** Nothing was said in this thread yet. A record that is gone says nothing against it, one that cannot be read does. */
+function isUntouched(row, rollout) {
+  if (row.first_user_message || Number(row.tokens_used) > 0 || rollout.unreadable) return false;
+  if (rollout.failed && rollout.failed !== 'ENOENT') return false;
+  return !(rollout.lastRole || rollout.turnStarted || rollout.openTools.length || rollout.hasError);
+}
+
 export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME } = {}) {
   const failed = ({ reasonCode, reason }) => ({ available: false, state: 'error', reasonCode, reason, tasks: [] });
   let dbPath;
@@ -846,6 +853,9 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     const createdAt = normalizeTimestampMs(row.created_at);
 
     const rollout = await summarizeRollout(row.rollout_path);
+    // A side chat is a thread of its own, attached to the one it was opened from.
+    const openedFrom = !row.parent_thread_id && row.attached_thread_parent_id;
+    if (openedFrom && isUntouched(row, rollout)) continue;
     const effectiveUpdatedAt = lastActive(row, rollout);
     const recorded = { at: rollout.lastRecordMs || effectiveUpdatedAt, shownAs: effectiveUpdatedAt };
     const ageMs = now - effectiveUpdatedAt;
@@ -902,6 +912,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     tasks.push({
       id: `codex:${row.id}`,
       rawId: row.id,
+      ...(openedFrom && { parentId: `codex:${openedFrom}` }),
       [Symbol.for('clef.transcript')]: row.rollout_path,
       [Symbol.for('clef.recorded')]: recorded,
       agent: 'Codex',

@@ -3,6 +3,42 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.3',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '코덱스와 클로드에서 열기만 하고 쓰지 않은 사이드 채팅이 하위 세션으로 나오고, 복사된 질문이 ‘결정 필요’로 표시되던 문제 수정',
+        ja: 'CodexとClaudeで、開いただけのサイドチャットが子セッションとして表示され、コピーされた質問が判断待ちになる問題を修正',
+        en: 'Codex and Claude side chats that were only opened no longer appear as subsessions, nor do the questions copied into them ask for a decision',
+      },
+      {
+        type: 'improve',
+        ko: '대화한 사이드 채팅은 코덱스·클로드·안티그래비티 모두 원래 세션의 카드 아래에 표시',
+        ja: '会話したサイドチャットは、Codex・Claude・Antigravityのいずれも元のセッションのカードの下に表示',
+        en: 'Side chats you used appear under the card of their original session, for Codex, Claude and Antigravity',
+      },
+      {
+        type: 'improve',
+        ko: '클로드와 안티그래비티 앱에서 보관하거나 보관을 해제한 세션을 여기에도 반영. 보관 정보를 읽지 못하면 안내',
+        ja: 'ClaudeとAntigravityのアプリでアーカイブまたは解除したセッションを、ここにも反映。アーカイブ情報を読み取れないときは通知',
+        en: 'Sessions you archive or unarchive in the Claude and Antigravity apps follow here. A notice tells you when that state cannot be read',
+      },
+    ],
+  },
+  {
+    version: '0.15.2',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '옆 카드가 길 때 코덱스·클로드·안티그래비티 카드의 하위 목록이 카드 중간으로 내려가던 문제 수정',
+        ja: '隣のカードが長いと、Codex・Claude・Antigravity のカードの子一覧がカードの中ほどに下がる問題を修正',
+        en: 'The sub-list of a Codex, Claude or Antigravity card no longer drifts to the middle when the card beside it is taller',
+      },
+    ],
+  },
+  {
     version: '0.15.1',
     date: '2026-12-30',
     changes: [

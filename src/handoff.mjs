@@ -188,8 +188,8 @@ export const agentName = (task) => (task.source?.startsWith('agy') ? 'Antigravit
 /** Someone, here or elsewhere, is working in this session right now. */
 export function isBusy(task) {
   return Boolean(task) && (task.liveRun?.status === 'running' || Boolean(task.externalActive) ||
-    // Codex closes a session that is archived in its app, also in the middle of a turn.
-    (task.status === 'running' && !task.statusOverride && !task.sourceArchived));
+    // Codex closes a session that is archived in its app, also in the middle of a turn. Others may go on.
+    (task.status === 'running' && !task.statusOverride && !(task.sourceArchived && task.agent === 'Codex')));
 }
 
 /**

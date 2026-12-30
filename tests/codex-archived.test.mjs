@@ -136,6 +136,7 @@ test('a Codex session archived with an open turn does not hold up the sessions i
     half: { records: START, archived: 1 } }).collect();
   assert.deepEqual([open.turnActive, put.turnActive, put.status], [true, false, 'attention']);
   assert.deepEqual([half.status, isWorking(half), isWorking({ ...half, sourceArchived: false })], ['running', false, true]);
+  for (const agent of ['Claude', 'Gemini']) assert.equal(isWorking({ ...half, agent }), true, `${agent} may go on in the archive`);
   assert.equal(isWorking({ ...half, liveRun: { status: 'running' } }), true, 'a run from here counts');
 });
 
