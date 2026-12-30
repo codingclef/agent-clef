@@ -1,6 +1,7 @@
 // Handing a task to another agent: a new session gets a summary-free excerpt of the conversation.
 import crypto from 'node:crypto';
 import { ENVELOPES } from './adapters/family.mjs';
+import { currentIds } from './adapters/utils.mjs';
 
 // Characters, not messages: one message alone can hold 20,000 of them.
 export const HANDOFF_CHARS = 40000;
@@ -122,8 +123,9 @@ export function conversationDigest(turns, { gap = false, missed = 0 } = {}) {
  * `intro` and `context` and sends exactly the text it showed. `received` says that the session itself
  * began with such a text: what it holds is then passed on as the conversation it was. `gap` says that
  * the record was too large to be read as a whole, and `missed` how many messages were not understood.
+ * `replaced` is how many were left out because the user had sent another version instead.
  */
-export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = false, gap = false, missed = 0 }) {
+export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = false, gap = false, missed = 0, replaced = 0 }) {
   const text = Object.hasOwn(TEXT, lang) ? TEXT[lang] : TEXT.ko;
   const startAt = own.findIndex((turn) => turn.role === 'user');
   const earlier = received && startAt >= 0 ? readHandoff(own[startAt].text) : null;
@@ -159,7 +161,7 @@ export function buildHandoff({ turns: own, agent, git, lang = 'ko', received = f
     middle.unshift(next);
   }
   // What stands before the first instruction is not shown either.
-  const omitted = from - firstAt - 1 - middle.length + Math.max(firstAt, 0) + (earlier?.omitted || 0);
+  const omitted = from - firstAt - 1 - middle.length + Math.max(firstAt, 0) + (earlier?.omitted || 0) + replaced;
   if (omitted > 0) middle.unshift(text.omitted(omitted));
   if (gap || missed || earlier?.gap) middle.unshift(text.gap);
 
@@ -188,7 +190,8 @@ export const agentName = (task) => (task.source?.startsWith('agy') ? 'Antigravit
 /** Someone, here or elsewhere, is working in this session right now. */
 export function isBusy(task) {
   return Boolean(task) && (task.liveRun?.status === 'running' || Boolean(task.externalActive) ||
-    (task.status === 'running' && !task.statusOverride));
+    // Codex closes a session that is archived in its app, also in the middle of a turn. Others may go on.
+    (task.status === 'running' && !task.statusOverride && !(task.sourceArchived && task.agent === 'Codex')));
 }
 
 /**
@@ -199,7 +202,14 @@ export function attachHandoffs(tasks, store) {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const given = new Map(); // source ID -> the sessions it was handed to
   const origins = new Map();
-  for (const [id, meta] of Object.entries(store.taskMeta)) if (meta?.handoffFrom?.id) origins.set(id, meta.handoffFrom);
+  // A session can have gone on under another ID since.
+  const current = currentIds(tasks);
+  for (const [id, meta] of Object.entries(store.taskMeta)) {
+    const from = meta?.handoffFrom;
+    // What is stored under the current ID counts first.
+    if (!from?.id || (current(id) !== id && origins.has(current(id)))) continue;
+    origins.set(current(id), { ...from, id: current(from.id) });
+  }
   // Until it has a real ID, only the run knows where a new session came from.
   for (const task of tasks) if (task.liveRun?.handoffFrom) origins.set(task.id, task.liveRun.handoffFrom);
   for (const [id, from] of origins) {

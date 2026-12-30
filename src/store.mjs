@@ -175,7 +175,22 @@ export function updateTaskMeta(taskId, patch) {
   return writeMeta(taskId, patch, false);
 }
 
-function writeMeta(taskId, patch, local) {
+/** A new run settles what the user had decided about the last one, and a refusal that ended it. */
+export function markStarted(taskId) {
+  return writeMeta(taskId, { acknowledgedAt: null, statusOverride: null }, false, null);
+}
+
+/** Keeps when a refusal ended the last run, so that a restart does not forget it. */
+export function markDeclined(taskId, declinedAt) {
+  return writeMeta(taskId, {}, false, declinedAt);
+}
+
+/** Keeps which run the user stopped when the recovery record itself could not be written. */
+export function markStopped(taskId, stoppedRun) {
+  return mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], stoppedRun }; });
+}
+
+function writeMeta(taskId, patch, local, declinedAt) {
   return mutateStore(store => {
     const prev = store.taskMeta[taskId] || {};
     const next = { ...prev };
@@ -204,6 +219,8 @@ function writeMeta(taskId, patch, local) {
     if ('note' in patch) {
       next.note = String(patch.note || '').slice(0, 1000);
     }
+    if (declinedAt === null) delete next.declinedAt;
+    else if (declinedAt) next.declinedAt = declinedAt;
     next.updatedAt = new Date().toISOString();
 
     store.taskMeta[taskId] = next;

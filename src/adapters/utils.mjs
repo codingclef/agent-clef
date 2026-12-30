@@ -228,7 +228,7 @@ export function isFormatSuspect(check, records) {
 /** How much of the start and the end of a transcript its conversation can need. */
 export const CONVERSATION_HEAD_BYTES = 4 * 1024 * 1024;
 export const CONVERSATION_BYTES = 64 * 1024 * 1024;
-const CONVERSATION_TURNS = 50;
+export const CONVERSATION_TURNS = 50;
 const TURN_CHARS = 20000;
 
 /** One message in full, with its line breaks. Null when nothing is left to show. */
@@ -331,8 +331,16 @@ export function readFullTurns(filePath, { messages, isKnown, isBroken = () => fa
     partial: gapAt >= 0 && turns.length > 0 && (turns.length < CONVERSATION_TURNS || gapAt > turns.length - CONVERSATION_TURNS) };
 }
 
+/** Finds the ID that a session has now. The Claude app can go on with one under a new ID. */
+export function currentIds(tasks) {
+  const renamed = new Map(tasks.flatMap((task) => (task.formerIds || []).map((id) => [id, task.id])));
+  return (id) => renamed.get(id) ?? id;
+}
+
 const MINUTE = 60 * 1000;
 export const DAY_MS = 24 * 60 * MINUTE;
+/** What a card says when the user declined a request and that ended the turn. */
+export const DECLINED_TEXT = '거절한 요청은 실행하지 않았습니다. 계속하려면 다음 지시를 보내 주세요.';
 
 /**
  * Classify a turn that the transcript shows as unfinished. Elapsed time alone cannot tell a long

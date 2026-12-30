@@ -536,22 +536,181 @@ test('an image attached while a follow-up is being sent is kept for the next one
   assertBody(second, { prompt: 'second', images: ['/uploads/2.png'] });
 });
 
-test('a running task blocks a second follow-up and can be stopped', async (t) => {
+const runningTask = (id, over = {}) => task(id, { status: 'running',
+  liveRun: { status: 'running', prompt: 'working on it', logs: ['step 1'], permissionMode: 'default' }, ...over });
+const waiting = (held, ...prompts) => ({ held, ended: 7, error: '', max: 5, items: prompts.map((prompt, i) => ({ id: `q${i + 1}`, prompt, images: 0 })) });
+
+test('a follow-up to a running task waits in the queue, and the run can be stopped', async (t) => {
   const id = 'claude:a';
-  const running = task(id, { status: 'running', liveRun: { status: 'running', prompt: 'working on it', logs: ['step 1'], permissionMode: 'default' } });
+  const page = await openPage(t, { snapshot: snap([runningTask(id)]), routes: { [`POST ${url(id, '/queue')}`]: { ok: true } } });
+  await page.click(card(id));
+  assert.equal(page.isVisible('#drawer-queue'), false);
+  assert.match(page.text('#drawer-live-run'), /working on it[\s\S]*step 1/);
+  await page.type('#drawer-prompt-input', 'later');
+  await page.click('#btn-send-prompt');
+  assertBody(page.sent('POST', url(id, '/queue'))[0], { prompt: 'later', permissionMode: 'default', images: [] });
+  assert.equal(page.$('#drawer-prompt-input').value, '');
+  assert.equal(page.$('#btn-send-prompt').disabled, false, 'another one can follow');
+  await page.click('#btn-stop-run');
+  assert.equal(page.sent('POST', url(id, '/stop')).length, 1);
+
+  await page.push(snap([task(id, { status: 'attention', liveRun: { ...runningTask(id).liveRun, status: 'stopped' } })]));
+  assert.equal(page.isVisible('#btn-stop-run'), false);
+  await page.type('#drawer-prompt-input', 'next');
+  await page.click('#btn-send-prompt');
+  assert.equal(page.sent('POST', '/prompt').length, 1, 'without a run it is sent at once');
+});
+
+test('a scheduled run still takes no follow-up', async (t) => {
+  const id = 'claude:a';
+  const running = runningTask(id);
+  running.liveRun.scheduleRunId = 'r1';
   const page = await openPage(t, { snapshot: snap([running]) });
   await page.click(card(id));
   assert.equal(page.$('#drawer-prompt-input').disabled, true);
   assert.equal(page.$('#btn-send-prompt').disabled, true);
-  assert.match(page.text('#drawer-live-run'), /working on it[\s\S]*step 1/);
-  await page.click('#btn-stop-run');
-  assert.equal(page.sent('POST', url(id, '/stop')).length, 1);
+});
 
-  await page.push(snap([{ ...running, status: 'attention', liveRun: { ...running.liveRun, status: 'stopped' } }]));
-  assert.equal(page.isVisible('#btn-stop-run'), false);
-  await page.type('#drawer-prompt-input', 'next');
+test('a task that a schedule started shows its waiting messages, which the list leaves out', async (t) => {
+  const id = 'claude:a';
+  const listed = runningTask(id, { scheduleRunId: 'r1' });
+  const page = await openPage(t, { snapshot: snap([listed]), routes: { [`GET ${url(id, '/detail')}`]: { ...listed, queue: waiting(null, 'one') } } });
+  await page.click(card(id));
+  assert.equal(page.$$('#drawer-queue .queue-text').length, 1);
+  await page.push(snap([listed]));
+  assert.equal(page.$$('#drawer-queue .queue-text').length, 1);
+  await page.type('#drawer-prompt-input', 'two');
   await page.click('#btn-send-prompt');
-  assert.equal(page.sent('POST', '/prompt').length, 1);
+  assert.equal(page.sent('POST', url(id, '/queue')).length, 1);
+});
+
+test('waiting messages are shown in order, and a full queue takes no more', async (t) => {
+  const id = 'claude:a';
+  const queue = waiting(null, '<b>one</b>', 'two');
+  const page = await openPage(t, { snapshot: snap([runningTask(id, { queue })]) });
+  await page.click(card(id));
+  assert.deepEqual(page.$$('#drawer-queue .queue-text').map((el) => el.textContent), ['<b>one</b>', 'two']);
+  assert.equal(page.$$('[data-queue-resume]').length, 0);
+  // Between two runs the order still counts.
+  await page.push(snap([task(id, { queue })]));
+  await page.type('#drawer-prompt-input', 'three');
+  await page.click('#btn-send-prompt');
+  assert.equal(page.sent('POST', '/prompt').length, 0);
+  assert.equal(page.sent('POST', '/queue').length, 1);
+  await page.push(snap([runningTask(id, { queue: waiting(null, '1', '2', '3', '4', '5') })]));
+  assert.equal(page.$('#btn-send-prompt').disabled, true);
+});
+
+test('held messages say why, let the question be answered first and go on when asked', async (t) => {
+  const id = 'claude:a';
+  const page = await openPage(t, { snapshot: snap([task(id, { status: 'attention', queue: waiting('question', 'go ahead') })]) });
+  const resume = `POST ${url(id, '/queue/resume')}`;
+  page.routes[resume] = { ok: true };
+  await page.click(card(id));
+  assert.ok(page.$('#drawer-queue').classList.contains('is-held'));
+  const reasons = new Set();
+  for (const held of ['question', 'stopped', 'error', 'restart', 'external', 'refused']) {
+    await page.push(snap([task(id, { status: 'attention', queue: { ...waiting(held, 'go ahead'), error: held === 'refused' ? 'WHY' : '' } })]));
+    reasons.add(page.text('#drawer-queue .queue-reason'));
+  }
+  assert.equal(reasons.size, 6);
+  assert.match([...reasons].at(-1), /WHY/);
+  await page.type('#drawer-prompt-input', 'the answer');
+  await page.click('#btn-send-prompt');
+  assertBody(page.sent('POST', '/prompt')[0], { prompt: 'the answer' });
+  await page.click('[data-queue-resume]');
+  assert.equal(page.sent('POST', url(id, '/queue/resume')).length, 1);
+  assertBody(page.sent('POST', url(id, '/queue/resume'))[0], { held: 'refused', first: 'q1', ended: 7 });
+});
+
+test('editing brings a waiting message back with its choices, deleting drops it', async (t) => {
+  const id = 'claude:a';
+  const item = { id: 'q1', prompt: 'one', images: ['/uploads/a.png'], permissionMode: 'readonly', model: 'model-a', reasoningEffort: 'high' };
+  const page = await openPage(t, { snapshot: snap([runningTask(id, { queue: waiting(null, 'one', 'two') })]), routes: {
+    [`DELETE ${url(id, '/queue/q1')}`]: { item }, [`DELETE ${url(id, '/queue/q2')}`]: { item: { ...item, id: 'q2', prompt: 'two' } },
+  } });
+  await page.click(card(id));
+  await page.click('[data-queue-delete="q2"]');
+  assert.equal(page.$('#drawer-prompt-input').value, '');
+  await page.click('[data-queue-edit="q1"]');
+  assert.equal(page.$('#drawer-prompt-input').value, 'one');
+  await page.click('#btn-send-prompt');
+  assertBody(page.sent('POST', '/queue')[0], { prompt: 'one', images: ['/uploads/a.png'], permissionMode: 'readonly', model: 'model-a', reasoningEffort: 'high' });
+
+  await page.type('#drawer-prompt-input', 'mine');
+  await page.click('[data-queue-edit="q1"]');
+  assert.equal(page.$('#drawer-prompt-input').value, 'mine\none', 'what was being written stays');
+});
+
+test('unsent text keeps its permission and model, and joined texts get the stricter permission', async (t) => {
+  const [a, b] = ['claude:a', 'claude:b'];
+  const item = { id: 'q1', prompt: 'one', images: [], permissionMode: 'readonly', model: 'model-a', reasoningEffort: 'high' };
+  const page = await openPage(t, { snapshot: snap([runningTask(a, { queue: waiting(null, 'one') }), task(b)]), routes: {
+    [`DELETE ${url(a, '/queue/q1')}`]: { item } } });
+  const again = async () => { await page.click(card(b)); await page.click(card(a)); };
+  await page.click(card(a));
+  await page.click('[data-queue-edit="q1"]');
+  await page.click(card(b));
+  assert.equal(page.$('#drawer-permission-mode').value, 'default', 'it does not follow to the other task');
+  await page.click(card(a));
+  await page.click('#btn-send-prompt');
+  assertBody(page.sent('POST', '/queue')[0], { prompt: 'one', permissionMode: 'readonly', model: 'model-a', reasoningEffort: 'high' });
+
+  await page.choose('#drawer-permission-mode', 'default');
+  await page.type('#drawer-prompt-input', 'mine');
+  await page.click('[data-queue-edit="q1"]');
+  await again();
+  await page.click('#btn-send-prompt');
+  assertBody(page.sent('POST', '/queue')[1], { prompt: 'mine\none', permissionMode: 'readonly' });
+});
+
+test('editing keeps the images that are attached or still on their way, and asks for room first', async (t) => {
+  const id = 'claude:a';
+  const queue = waiting(null, 'one', 'two');
+  queue.items[0].images = 1;
+  queue.items[1].images = 3;
+  let uploaded;
+  const page = await openPage(t, { snapshot: snap([runningTask(id, { queue })]), routes: {
+    'POST /api/uploads': () => new Promise((resolve) => { uploaded = resolve; }),
+    [`DELETE ${url(id, '/queue/q1')}`]: { item: { id: 'q1', prompt: 'one', images: ['/uploads/q.png'], permissionMode: 'default' } } } });
+  await page.click(card(id));
+  await page.attach('#drawer-image-file', [{ name: 'mine.png', type: 'image/png' }]);
+  await page.click('[data-queue-edit="q1"]');
+  uploaded({ name: 'mine.png', path: '/uploads/mine.png' });
+  await page.settle();
+  await page.click('[data-queue-edit="q2"]');
+  assert.equal(page.sent('DELETE', '/queue/q2').length, 0, 'five images do not fit');
+  await page.click('#btn-send-prompt');
+  assertBody(page.sent('POST', '/queue')[0], { images: ['/uploads/q.png', '/uploads/mine.png'] });
+});
+
+test('a strict permission in the box stays when a wider message joins it', async (t) => {
+  const id = 'claude:a';
+  const page = await openPage(t, { snapshot: snap([runningTask(id, { queue: waiting(null, 'one') })]), routes: {
+    [`DELETE ${url(id, '/queue/q1')}`]: { item: { id: 'q1', prompt: 'one', images: [], permissionMode: 'workspace_auto' } } } });
+  await page.click(card(id));
+  await page.type('#drawer-prompt-input', 'only look');
+  await page.choose('#drawer-permission-mode', 'readonly');
+  await page.click('[data-queue-edit="q1"]');
+  assert.equal(page.$('#drawer-permission-mode').value, 'readonly');
+});
+
+test('a message taken out for editing and unsent text survive opening another task', async (t) => {
+  const [a, b] = ['claude:a', 'claude:b'];
+  let answer;
+  const page = await openPage(t, { snapshot: snap([runningTask(a, { queue: waiting(null, 'one') }), task(b)]), routes: {
+    [`DELETE ${url(a, '/queue/q1')}`]: () => new Promise((resolve) => { answer = resolve; }),
+  } });
+  await page.click(card(a));
+  await page.type('#drawer-prompt-input', 'draft');
+  await page.click('[data-queue-edit="q1"]');
+  await page.click(card(b));
+  assert.equal(page.$('#drawer-prompt-input').value, '');
+  answer({ item: { id: 'q1', prompt: 'one', images: [], permissionMode: 'default' } });
+  await page.settle();
+  assert.equal(page.$('#drawer-prompt-input').value, '');
+  await page.click(card(a));
+  assert.equal(page.$('#drawer-prompt-input').value, 'draft\none');
 });
 
 test('an approval shows the command and sends one answer for that request', async (t) => {
@@ -619,6 +778,32 @@ test('a new task is sent as filled in, and its details follow the real session I
   assert.equal(page.$('#drawer-prompt-input').value, 'more');
   await page.click('#btn-send-prompt');
   assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.path), [url(real, '/prompt')]);
+});
+
+test('an instruction not sent yet follows a session that went on under a new ID', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('claude:old'), task('claude:b')]) });
+  await page.click('[data-task-id="claude:old"]');
+  await page.type('#drawer-prompt-input', 'not sent yet');
+  await page.click('#btn-close-drawer');
+  await page.click('[data-task-id="claude:b"]');
+  await page.click('#btn-close-drawer');
+  await page.push(snap([task('claude:now', { formerIds: ['claude:old'] }), task('claude:b')]));
+  await page.click('[data-task-id="claude:now"]');
+  assert.equal(page.$('#drawer-prompt-input').value, 'not sent yet');
+});
+
+test('open details follow a session that went on under a new ID', async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('claude:old', { statusOverride: 'done' })]) });
+  await page.click('[data-task-id="claude:old"]');
+  assert.equal(page.$('#drawer-status-select').value, 'done');
+  await page.type('#drawer-prompt-input', 'not sent yet');
+  await page.push(snap([task('claude:now', { formerIds: ['claude:old'] })]));
+  assert.equal(page.isVisible('#detail-drawer'), true);
+  assert.equal(page.text('#drawer-title-text'), 'Title claude:now');
+  assert.equal(page.$('#drawer-status-select').value, '');
+  assert.equal(page.$('#drawer-prompt-input').value, 'not sent yet');
+  await page.click('#btn-send-prompt');
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.path), [url('claude:now', '/prompt')]);
 });
 
 test('details open even when the real session ID arrives before the new task answer', async (t) => {

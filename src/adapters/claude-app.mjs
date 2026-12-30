@@ -8,9 +8,12 @@ export const CLAUDE_APP_DIR = path.join(os.homedir(), 'Library', 'Application Su
 
 function readRecord(file) {
   try {
-    const { cliSessionId, isArchived, archiveSetAtMs } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const { cliSessionId, isArchived, archiveSetAtMs, priorCliSessionIds, priorCliSessionLeftAt, rewindEdges } = JSON.parse(fs.readFileSync(file, 'utf8'));
     return { id: typeof cliSessionId === 'string' ? cliSessionId : '', archived: isArchived === true,
-      at: Number.isFinite(archiveSetAtMs) ? archiveSetAtMs : fs.statSync(file).mtimeMs };
+      at: Number.isFinite(archiveSetAtMs) ? archiveSetAtMs : fs.statSync(file).mtimeMs,
+      former: Array.isArray(priorCliSessionIds) ? priorCliSessionIds.filter((id) => id && typeof id === 'string') : [],
+      leftAt: Object.fromEntries(Object.entries(priorCliSessionLeftAt || {}).filter(([, at]) => Number.isFinite(at))),
+      edits: (Array.isArray(rewindEdges) ? rewindEdges : []).filter((edit) => edit?.parent && edit.child) };
   } catch (err) {
     return { failed: err.code || 'format' };
   }
@@ -36,11 +39,13 @@ function entries(dir, pick, onError) {
 const subfolders = (dir, onError) => entries(dir, (entry) => (entry.isDirectory() ? [path.join(dir, entry.name)] : []), onError);
 
 /**
- * Sessions archived in the desktop app: session ID -> when. What cannot be read keeps its last known
- * state, and without one it counts as not archived, so that no session disappears because of it.
+ * What the desktop app knows about sessions. `archived`: session ID -> when. `renamed`: the sessions that
+ * have gone on under another ID, each as { ids, leftAt, keptUntil }, the current ID last.
+ * `keptUntil`: old ID -> the last record kept of it, when a message after that was edited and sent again. What cannot be read keeps
+ * its last known state, and without one nothing is archived or renamed, so that no session disappears.
  * `onError` gets the code of what could not be read. Without the app there is nothing to report.
  */
-export function archivedInApp(dir = CLAUDE_APP_DIR, onError = () => {}) {
+export function readClaudeApp(dir = CLAUDE_APP_DIR, onError = () => {}) {
   // <account>/<organization>/local_<id>.json
   const records = subfolders(dir, onError).flatMap((account) => subfolders(account, onError)).flatMap((folder) =>
     entries(folder, (entry) => (/^local_.+\.json$/.test(entry.name)
@@ -53,5 +58,11 @@ export function archivedInApp(dir = CLAUDE_APP_DIR, onError = () => {}) {
   }
   // Two accounts can list the same session. It is put away only when both have done so.
   for (const { id, archived: isArchived } of records) if (id && !isArchived) archived.delete(id);
-  return archived;
+  const renamed = records.filter(({ id, former }) => id && former.length)
+    .map(({ id, former, leftAt, edits }) => {
+      const ids = [...former.filter((other) => other !== id), id];
+      // The latest entry counts. Without a string the ID has changed and nothing was edited.
+      return { ids, leftAt, keptUntil: Object.fromEntries(edits.filter((edit) => ids.includes(edit.child)).map((edit) => [edit.parent, typeof edit.forkPoint === 'string' ? edit.forkPoint : ''])) };
+    });
+  return { archived, renamed };
 }

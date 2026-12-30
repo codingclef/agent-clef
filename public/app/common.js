@@ -26,9 +26,9 @@ export function serverText(message) {
   return text;
 }
 
-// Cards of Antigravity CLI tasks may carry a message of our server instead of an answer.
+// Cards of Antigravity CLI tasks and declined runs may carry a message of our server instead of an answer.
 export function agyText(task, text) {
-  return task.source === 'agy' ? serverText(text) : text;
+  return task.source === 'agy' || task.declined || task.liveRun?.declined ? serverText(text) : text;
 }
 
 export function agentLabel(task) {

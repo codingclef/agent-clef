@@ -1,11 +1,11 @@
 import { boot, earlierBoot, protectTranscript, staleTurn } from './recovery-storage.mjs';
-import { agyOperations, claudeOperations, codexOperations } from './recovery-commands.mjs';
+import { agyOperations, claudeLaunched, claudeOperations, codexOperations } from './recovery-commands.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomic, newOwner, running, withFileLock } from './schedule-store.mjs';
-import { getGitInfo, normalizeTimestampMs, readTailRecords } from './adapters/utils.mjs';
+import { currentIds, getGitInfo, normalizeTimestampMs, readTailRecords } from './adapters/utils.mjs';
 
 export const continuation = '직전 작업의 완료 여부를 먼저 확인해 주세요. 마지막 사용자 요청과 이후 대화, 현재 파일과 변경 내역, 실행 중인 명령 및 확인 가능한 외부 결과를 대조하세요. 이미 끝났으면 결과만 알려 주세요. 남은 범위가 명확한 작업만 이어가고 기존 변경은 보존하세요. 배포·결제·메시지 발송·삭제 등 중복되거나 되돌리기 어려운 행동은 다시 실행하지 말고 결과가 불확실하면 먼저 물어보세요. 이전 승인이나 질문에 대한 답을 추정하지 마세요.';
 // A model connection can be dropped even when the CLI reports a formal failed turn.
@@ -61,7 +61,7 @@ function claudeStartup(task,baseline) {
       let o;
       try { o=JSON.parse(line); } catch { return false; }
       return o.sessionId===task.rawId && !o.message &&
-        (['api-request-route','cost-state','tools-used'].includes(o.type) ||
+        (['api-request-route','cost-state','tools-used'].includes(o.type) || claudeLaunched(o) ||
           (o.type==='mode' && o.mode==='normal'));
     }) && stamp(file)===current;
   };
@@ -70,6 +70,9 @@ function claudeStartup(task,baseline) {
 const agyUser=o=>o.type==='USER_INPUT' || o.source==='USER_EXPLICIT' || o.role==='user';
 const claudeUser=o=>o.type==='user' && !o.isSidechain && !o.isMeta &&
   !o.message?.content?.some?.(b=>b.type==='tool_result');
+// Claude writes this as a user message, also when the server shuts it down.
+const claudeCut=o=>claudeUser(o) && o.message?.content?.length===1 &&
+  /^\[Request interrupted by user(?: for tool use)?\]$/.test(o.message.content[0]?.text);
 const codexUser=o=>o.type==='event_msg' && (o.payload?.type==='user_message' || o.payload?.item?.type==='UserMessage');
 const userRecord=agent=>agent==='Claude'?claudeUser:agent==='Gemini'?agyUser:codexUser;
 
@@ -94,17 +97,20 @@ function evidence(task, row) {
   const before = stamp(file);
   const claude = task.agent === 'Claude', agy = task.source === 'agy';
   const user=userRecord(task.agent);
-  const tail = readTailRecords(file,{relevant:user,want:2});
+  const tail = readTailRecords(file,{relevant:user,want:claude?3:2});
   if (tail.failed || tail.broken || tail.lines !== tail.records.length || before !== stamp(file)) return 'history';
   const entries = tail.records;
   let index = entries.length - 1;
   while (index >= 0 && !user(entries[index])) index--;
+  const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
+  const cut = claude && row.ended && row.reason==='shutdown' && index>0 && claudeCut(entries[index]) &&
+    time(entries[index])<=row.ended ? entries[index--] : null;
+  while (cut && index >= 0 && !user(entries[index])) index--;
   if (index < 0) return 'history';
   const prompt = entries[index];
   let text = claude ? prompt.message?.content : agy ? prompt.content || prompt.text : prompt.payload.message ?? prompt.payload.item?.content;
   if (Array.isArray(text)) text = text.map(b=>b.text).join('');
   if (agy && typeof text === 'string') text = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? text;
-  const time = o => normalizeTimestampMs(o.timestamp || o.created_at || o.ts);
   const at = time(prompt);
   if (row.ended && at > row.ended) return 'later';
   const previous=entries.slice(0,index).filter(user).at(-1);
@@ -126,11 +132,11 @@ function evidence(task, row) {
   if (row.failedResume) return 'history';
   if (row.receipt && row.receipt !== hash(JSON.stringify(prompt))) return 'later';
   const commands = claude ? claudeOperations() : agy ? agyOperations(prompt) : codexOperations();
-  let unsafe = false;
+  let unsafe = Boolean(cut?.message.content[0].text.endsWith('for tool use]'));
   for (const o of entries.slice(index + 1)) {
     const p = o.payload || {};
     if (claude) {
-      if (o.isSidechain) continue;
+      if (o.isSidechain || o===cut) continue;
       if (o.isApiErrorMessage || o.type==='system' && o.subtype==='api_error') {
         if (!disconnected(JSON.stringify(o.message || o.content))) unsafe=true;
         continue;
@@ -142,8 +148,18 @@ function evidence(task, row) {
           !o.error && !commands.pending()) return 'complete';
       if (!commands.accept(o)) unsafe=true;
     } else {
-      if (o.type === 'event_msg' && (p.type==='task_complete' ||
-          (p.type==='turn_aborted' && p.reason==='interrupted'))) return 'complete';
+      if (o.type==='event_msg' && p.type==='task_complete') return 'complete';
+      if (o.type==='event_msg' && p.type==='turn_aborted' && p.reason==='interrupted') {
+        // The same record follows a user stop and a lost server. A dashboard stop is
+        // saved before it is sent, and attach() skips it. Another Codex process cannot
+        // interrupt this turn: the thread is locked within one CODEX_HOME, and from
+        // another home it only gets turns with an ID of their own. So the server shut
+        // down or took its resident CLI with it. A one-shot CLI outlives a crash: who
+        // interrupted that one is unknown.
+        if (row.ended && row.reason!=='shutdown') return 'complete';
+        if (!(row.resident || row.ended) || !p.turn_id || p.turn_id!==prompt.payload.turn_id) return 'history';
+        continue;
+      }
       if (o.type==='event_msg' && p.type==='error' && disconnected(p.message)) continue;
       if (!commands.accept(o.type,p)) unsafe=true;
     }
@@ -287,10 +303,10 @@ export class Recovery {
     };
     return {
       bind: task => safe({task}),
-      beforeSend: pid => {
+      beforeSend: (pid,resident=false) => {
         if (row.sent) throw conflict();
         validate();
-        update({...deliveryAnchor(task,run),pid,sent:Date.now()});
+        update({...deliveryAnchor(task,run),pid,resident,sent:Date.now()});
         // A competing app may append while the lock and fsyncs are pending.
         // Throw before stdin.write. finish() restores the prior claim.
         validate();
@@ -298,7 +314,14 @@ export class Recovery {
       },
       pending: pending=>safe({pending}),
       permission: mode=>safe({mode}),
-      stop: ()=>safe({userStop:true}),
+      stop: ()=>{
+        try { update({userStop:true}); }
+        catch {
+          this.failed=true;
+          // Unsaved, this stop would look like a lost server after a restart.
+          try { this.keepStop?.(run.boundTaskId || run.taskId,row.id); } catch {}
+        }
+      },
       finish: (run,terminal)=>{
         writer.finish();
         const ended=Date.now();
@@ -349,6 +372,9 @@ export class Recovery {
     }
     try { rows=this.read(); } catch { this.failed=true; return; }
     const index=new Map(tasks.map(task=>[task.id,task]));
+    // By run: a new task may have got its real ID after the stop was kept.
+    const stopped=new Set(Object.values(store.taskMeta).map(meta=>meta?.stoppedRun));
+    const current=currentIds(tasks);
     for (const [id,entry] of this.writers) {
       if (entry.until<Date.now()) this.writers.delete(id);
     }
@@ -364,9 +390,11 @@ export class Recovery {
       if (r.reason==='dismissed' && index.has(r.task) && !(index.get(r.task).updatedAt>r.closed)) {
         index.get(r.task).recoveryDismissed=true;
       }
-      if (r.guard || r.userStop || r.closed || active(r)) continue;
+      if (r.guard || r.userStop || stopped.has(r.id) || r.closed || active(r)) continue;
       let task=index.get(r.task);
       if (task?.archived || store.taskMeta[r.task]?.archived || (task && protectedTask(task)) || task?.liveRun?.status==='running') continue;
+      // The app has gone on with the session under another ID, so nothing is left to resume.
+      if (!task && current(r.task)!==r.task) continue;
       if (!task) {
         task={id:r.task,agent:r.agent,title:r.agent+' · '+r.task,repo:path.basename(r.cwd),cwd:r.cwd,branch:'-',
           createdAt:r.start,updatedAt:r.ended||r.start,logs:[],recentTurns:[],prLinks:[],summary:'',recoveryOnly:true};

@@ -48,7 +48,7 @@ test('the page scripts show no Korean of their own', () => {
 
 test('every message the server answers with can be translated', () => {
   const missing = [];
-  for (const name of ['server', 'runner', 'session-manager', 'system', 'interaction', 'models', 'transports', 'store']) {
+  for (const name of ['server', 'runner', 'session-manager', 'system', 'interaction', 'models', 'transports', 'store', 'queue']) {
     for (const line of read(`src/${name}.mjs`).split('\n')) {
       const found = line.match(/(?:Error|conflict|invalid|reject)\((['`])(.*?)\1|\b(?:error|reason|diff): ?(['`])(.*?)\3|ok: true.*message: (['`])(.*?)\5/);
       const text = found?.[2] ?? found?.[4] ?? found?.[6];

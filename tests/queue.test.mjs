@@ -1,0 +1,605 @@
+// Follow-ups that wait for a run: sent once, in order, one at a time, and only after a run that ended well.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ID = 'claude:src1';
+const API = `/api/tasks/${encodeURIComponent(ID)}`;
+
+// Works on a prompt with HOLD until the test writes the file "go". ANSWER:x makes x its answer.
+const FAKE_CLAUDE = `#!${process.execPath}
+import fs from 'node:fs';
+import { createInterface } from 'node:readline';
+const home = process.env.HOME;
+if (process.argv.includes('agents')) {
+  if (!fs.existsSync(home + '/agents')) process.exit(1);
+  if (process.argv.includes('--help')) { console.log('Usage: claude agents --json '); process.exit(); }
+  const status = fs.readFileSync(home + '/agents', 'utf8');
+  if (status === 'broken') process.exit(1);
+  console.log(JSON.stringify(status === 'none' ? [] : [{ sessionId: 'src1', status, waitingFor: 'permission prompt' }]));
+  fs.appendFileSync(home + '/asked', status + '\\n');
+  process.exit();
+}
+if (process.argv.includes('--help')) { console.log('--input-format --permission-prompt-tool'); process.exit(); }
+const id = process.argv[process.argv.indexOf('--resume') + 1];
+const out = (m) => console.log(JSON.stringify(m));
+const log = (type, content) => fs.appendFileSync(home + '/.claude/projects/p/' + id + '.jsonl', JSON.stringify({ type, uuid: String(Math.random()),
+  timestamp: new Date().toISOString(), cwd: process.cwd(), message: { role: type, content, stop_reason: 'end_turn' } }) + '\\n');
+let busy = false;
+async function work(text) {
+  fs.appendFileSync(home + '/prompts.txt', JSON.stringify({ text, overlap: busy, args: process.argv.slice(2), pid: process.pid }) + '\\n');
+  busy = true;
+  log('user', text);
+  out({ type: 'system', subtype: 'init', session_id: id });
+  while ((text.includes('HOLD') && !fs.existsSync(home + '/go')) || text.includes('WAIT')) {
+    if (!fs.existsSync(home)) process.exit(); // the test is over
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const result = text.match(/ANSWER:(.*)/s)?.[1] || 'ok';
+  busy = false;
+  if (text.includes('FAIL')) return out({ type: 'result', session_id: id, is_error: true, result: 'broken' });
+  log('assistant', [{ type: 'text', text: result }]);
+  out({ type: 'result', session_id: id, subtype: 'success', result });
+}
+if (process.argv.includes('--input-format')) {
+  createInterface({ input: process.stdin }).on('close', () => fs.existsSync(home + '/ends') && process.exit()).on('line', async (l) => {
+    const m = JSON.parse(l);
+    while (fs.existsSync(home + '/slow')) await new Promise((r) => setTimeout(r, 20)); // still starting
+    if (m.type === 'control_request') return out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
+    if (m.type === 'user') work([].concat(m.message.content).map((x) => x.text ?? x).join(''));
+  });
+} else work(fs.readFileSync(0, 'utf8'));
+`;
+
+async function startApp(t, { resident = true, store = {}, agents } = {}) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-queue-한글 ')));
+  for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
+  for (const name of ['bin', 'work', 'data', '.claude/projects/p']) fs.mkdirSync(path.join(dir, name), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bin', 'package.json'), '{"type":"module"}');
+  fs.writeFileSync(path.join(dir, 'bin', 'claude'), FAKE_CLAUDE, { mode: 0o755 });
+  if (agents) fs.writeFileSync(path.join(dir, 'agents'), agents); // what "claude agents" says about the session
+  const file = path.join(dir, '.claude/projects/p/src1.jsonl');
+  const line = (type, content) => JSON.stringify({ type, uuid: type, timestamp: new Date(Date.now() - 60000).toISOString(),
+    cwd: path.join(dir, 'work'), message: { role: type, content, stop_reason: 'end_turn' } });
+  fs.writeFileSync(file, `${line('user', 'GOAL')}\n${line('assistant', [{ type: 'text', text: 'first' }])}\n`);
+  const storeFile = path.join(dir, 'data', 'store.json');
+  fs.writeFileSync(storeFile, JSON.stringify({ epics: [], settings: { notifyMacOS: false },
+    taskMeta: { [ID]: { note: 'keep me', ...(resident && { origin: 'agent-clef' }), ...store } } }));
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  probe.close();
+  let child;
+  const serve = () => {
+    child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+      env: { HOME: dir, PORT: String(port), PATH: `${path.join(dir, 'bin')}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off' } });
+  };
+  const quit = async (signal = 'SIGTERM') => {
+    if (child.exitCode == null && !child.signalCode) { child.kill(signal); await once(child, 'exit'); }
+  };
+  t.after(async () => { fs.writeFileSync(path.join(dir, 'go'), ''); await quit(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  const call = async (target, body, method = body ? 'POST' : 'GET') => {
+    const origin = `http://127.0.0.1:${port}`;
+    const res = await fetch(origin + target, { method, headers: { 'content-type': 'application/json', origin }, body: body && JSON.stringify(body) });
+    return { status: res.status, data: await res.json() };
+  };
+  const until = async (check) => {
+    let task;
+    for (let i = 0; i < 200; i++) {
+      task = await call('/api/state').then((r) => r.data.tasks?.find((x) => x.id === ID), () => null);
+      if (task && check(task)) return task;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return assert.fail(`timed out: ${JSON.stringify({ queue: task?.queue, run: task?.liveRun })}`);
+  };
+  serve();
+  await until(() => true);
+  const sent = () => (fs.existsSync(path.join(dir, 'prompts.txt')) ? fs.readFileSync(path.join(dir, 'prompts.txt'), 'utf8').trim().split('\n').filter(Boolean).map((x) => JSON.parse(x)) : []);
+  return {
+    dir, call, until, sent, quit,
+    texts: () => sent().map((x) => x.text),
+    meta: () => JSON.parse(fs.readFileSync(storeFile, 'utf8')).taskMeta[ID],
+    start: async (prompt, over) => { assert.equal((await call(`${API}/prompt`, { prompt, ...over })).status, 202); await until((x) => x.liveRun?.prompt === prompt && sent().some((y) => y.text === prompt)); },
+    resume: async (seen) => {
+      const { queue } = seen || (await call('/api/state')).data.tasks.find((x) => x.id === ID);
+      return call(`${API}/queue/resume`, { held: queue?.held, first: queue?.items[0]?.id, ended: queue?.ended });
+    },
+    add: (prompt, over) => call(`${API}/queue`, { prompt, ...over }),
+    go: () => fs.writeFileSync(path.join(dir, 'go'), ''),
+    // A CLI that outlived its server keeps the session, so nothing can be sent before it has ended.
+    gone: async () => {
+      const alive = ({ pid }) => { try { return process.kill(pid, 0); } catch { return false; } };
+      for (let i = 0; i < 400 && sent().some(alive); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(!sent().some(alive), 'the old CLI has ended');
+    },
+    // Only when nothing runs and nothing is being checked is a new message refused as "queue_idle".
+    settled: async () => {
+      for (let i = 0; i < 200; i++) {
+        const { data } = await call(`${API}/queue`, { prompt: 'probe' });
+        if (data.code === 'queue_idle') return;
+        const { queue } = (await call('/api/state')).data.tasks.find((x) => x.id === ID);
+        for (const { id, prompt } of queue?.items || []) if (prompt === 'probe') await call(`${API}/queue/${id}`, undefined, 'DELETE');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.fail('never idle');
+    },
+    restart: async (signal) => { await quit(signal); serve(); await until(() => true); },
+  };
+}
+const idle = (x) => x.liveRun?.status !== 'running';
+
+for (const resident of [true, false]) {
+  test(`messages follow in order, one at a time (${resident ? 'resident' : 'one-shot'} CLI)`, async (t) => {
+    const app = await startApp(t, { resident });
+    assert.equal((await app.add('too early')).data.code, 'queue_idle');
+    await app.start('HOLD 1');
+    assert.equal((await app.add('two', { permissionMode: 'readonly' })).status, 202);
+    assert.equal((await app.add('three')).status, 202);
+    const shown = await app.until((x) => x.queue?.items.length === 2);
+    assert.equal(shown.queue.held, null);
+    assert.deepEqual(app.texts(), ['HOLD 1'], 'nothing reaches the run in progress');
+    app.go();
+    await app.until((x) => idle(x) && x.liveRun?.prompt === 'three');
+    assert.deepEqual(app.texts(), ['HOLD 1', 'two', 'three']);
+    assert.ok(app.sent().every((x) => !x.overlap));
+    if (!resident) {
+      assert.ok(app.sent()[1].args.includes('plan'), 'the permission chosen for the message');
+      assert.ok(!app.sent()[2].args.includes('plan'));
+    }
+    assert.equal(app.meta().queue, undefined);
+    assert.equal(app.meta().note, 'keep me');
+  });
+}
+
+test('a message can be taken out until it is sent, and the queue has a limit', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  for (const prompt of ['a', 'b', 'c', 'd', 'e']) await app.add(prompt, { model: 'opus' });
+  assert.equal((await app.add('f')).data.code, 'queue_full');
+  const { queue } = await app.until((x) => x.queue?.items.length === 5);
+  const remove = (i) => app.call(`${API}/queue/${queue.items[i].id}`, undefined, 'DELETE');
+  const { item } = (await remove(1)).data;
+  assert.deepEqual([item.prompt, item.model, item.permissionMode], ['b', 'opus', 'default']);
+  assert.equal((await remove(1)).data.code, 'queue_gone');
+  for (const i of [0, 2, 3]) await remove(i);
+  assert.equal((await app.add(' ')).status, 400);
+  assert.equal((await app.add('x', { permissionMode: 'everything' })).status, 400);
+  app.go();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'e');
+  assert.deepEqual(app.texts(), ['HOLD', 'e']);
+  assert.equal((await remove(4)).data.code, 'queue_gone');
+});
+
+for (const [name, answer] of [['a question', 'Delete the data?'], ['a status tag', 'Done. <!-- clef:status=decision | action=pick -->'],
+  ['a question despite its tag', '지울까요?\n<!-- clef:status=review | summary=done -->'],
+  ['a question before its options', 'Which one?\n1. A\n2. B\n3. C\n4. D'],
+  ['a question before more text', 'Delete it? Let me know.\n<!-- clef:status=review | summary=done -->'],
+  ['a request for a reply', 'Reply YES to delete the database.'], ['답변 요청', '삭제해도 되는지 답변해 주세요.'],
+  ['a missing approval', 'Ready. I need your approval before I drop the table.'],
+  ['선택 요청 뒤의 목록', '어느 쪽으로 할지 정해 주세요.\n1. 가\n2. 나\n3. 다\n4. 라']]) {
+  test(`${name} holds the messages until the user goes on`, async (t) => {
+    const app = await startApp(t);
+    await app.start(`HOLD ANSWER:${answer}`);
+    await app.add('go ahead');
+    app.go();
+    await app.until((x) => idle(x) && x.queue?.held === 'question');
+    await app.start('no');
+    await app.until(idle);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(app.texts().length, 2, 'answering does not release them');
+    assert.equal((await app.resume()).status, 200);
+    await app.until((x) => idle(x) && x.liveRun?.prompt === 'go ahead');
+    assert.deepEqual(app.texts().slice(1), ['no', 'go ahead']);
+  });
+}
+
+test('stopping and a failed run hold the messages', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('next');
+  await app.call(`${API}/stop`, {});
+  await app.until((x) => idle(x) && x.queue?.held === 'stopped');
+  app.go();
+  await app.start('FAIL');
+  await app.until((x) => x.liveRun?.status === 'error');
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
+
+  fs.rmSync(path.join(app.dir, 'go'));
+  await app.start('HOLD FAIL');
+  await app.add('after');
+  app.go();
+  await app.until((x) => x.queue?.held === 'error');
+  assert.equal(app.texts().filter((x) => x === 'after').length, 0);
+});
+
+for (const signal of ['SIGTERM', 'SIGKILL']) {
+  test(`after a restart (${signal}) the messages are still there, on hold`, async (t) => {
+    const app = await startApp(t);
+    await app.start('HOLD');
+    await app.add('next');
+    await app.restart(signal);
+    const task = await app.until((x) => x.queue);
+    assert.deepEqual([task.queue.held, task.queue.items[0].prompt], ['restart', 'next']);
+    // After SIGKILL the CLI is still at work without us, which the user is asked about.
+    const alone = signal === 'SIGKILL';
+    if (alone) assert.equal((await app.call(`${API}/prompt`, { prompt: 'hello' })).data.code, 'external_active');
+    app.go();
+    await app.gone();
+    await app.start('hello', { force: alone });
+    await app.until(idle);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(!app.texts().includes('next'));
+  });
+}
+
+test('a message that cannot be sent stays, with the reason', async (t) => {
+  const app = await startApp(t, { resident: false });
+  await app.start('HOLD');
+  await app.add('next');
+  fs.renameSync(path.join(app.dir, 'work'), path.join(app.dir, 'moved'));
+  app.go();
+  const { queue } = await app.until((x) => x.queue?.held === 'refused');
+  assert.equal(queue.error, '원래 작업 폴더를 찾을 수 없습니다.');
+  assert.equal(queue.items[0].prompt, 'next');
+  fs.renameSync(path.join(app.dir, 'moved'), path.join(app.dir, 'work'));
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
+  assert.equal(app.texts().filter((x) => x === 'next').length, 1);
+});
+
+test('pressing "continue" twice sends the message once', async (t) => {
+  const app = await startApp(t, { store: { queue: { held: 'stopped', items: [{ id: 'a', prompt: 'one' }, { id: 'b', prompt: 'HOLD two' }] } } });
+  const seen = await app.until((x) => x.queue);
+  await Promise.all([1, 2, 3].map(() => app.resume(seen)));
+  await app.until((x) => x.liveRun?.prompt === 'HOLD two');
+  assert.deepEqual(app.texts(), ['one', 'HOLD two']);
+});
+
+test('an answer without a question does not hold the messages', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD ANSWER:Fixed `a ? b : c` and https://x.test/?q=1.\n```\nreally?\n```\n말씀드린 대로 고쳤습니다. 브라우저에서 확인해 주세요. All tests pass.');
+  await app.add('next');
+  app.go();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
+});
+
+for (const [after, name, held] of [
+  ['idle', 'a request that was answered before the run ended does not hold the messages', undefined],
+  ['waiting', 'a session that still waits after the run holds the messages', 'question'],
+  ['broken', 'without a newer report the messages are held, but not as if there was a question', 'restart'],
+]) {
+  test(name, async (t) => {
+    const app = await startApp(t, { agents: 'idle' });
+    await app.start('HOLD 1');
+    fs.writeFileSync(path.join(app.dir, 'agents'), 'waiting');
+    await app.add('two');
+    // Right after the CLI was asked, so that the answer from before the end is still in use.
+    const asked = () => fs.readFileSync(path.join(app.dir, 'asked'), 'utf8').split('waiting').length;
+    const before = asked();
+    await app.until(() => asked() > before);
+    fs.writeFileSync(path.join(app.dir, 'agents'), after);
+    app.go();
+    const task = await app.until((x) => x.queue?.held || (idle(x) && x.liveRun?.prompt === 'two'));
+    assert.equal(task.queue?.held, held);
+    assert.deepEqual(app.texts(), held ? ['HOLD 1'] : ['HOLD 1', 'two']);
+  });
+}
+
+test('unusable entries neither stop the server nor get lost', async (t) => {
+  const broken = [null, { id: 'a' }, { prompt: 'no id' }];
+  const app = await startApp(t, { store: { queue: { held: null, items: [...broken, { id: 'ok', prompt: 'fine' }] } } });
+  const { queue } = await app.until((x) => x.queue);
+  assert.deepEqual([queue.held, queue.items.map((x) => x.prompt)], ['restart', ['fine']]);
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'fine');
+  assert.deepEqual(app.meta().queue.items, broken);
+});
+
+test('a hold that cannot be saved still holds', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD ANSWER:Delete everything?');
+  await app.add('yes do it');
+  const data = path.join(app.dir, 'data');
+  fs.chmodSync(data, 0o555);
+  try {
+    app.go();
+    await app.until(idle);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  } finally { fs.chmodSync(data, 0o755); }
+  await app.start('no, keep it');
+  await app.until(idle);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(app.texts().slice(1), ['no, keep it']);
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'yes do it');
+});
+
+for (const resident of [true, false]) {
+  test(`a message whose run never started goes back to the queue (${resident ? 'resident' : 'one-shot'} CLI)`, async (t) => {
+    const app = await startApp(t, { resident });
+    await app.start('HOLD');
+    await app.add('next', { permissionMode: 'readonly' });
+    await app.add('after');
+    const cli = path.join(app.dir, 'bin', 'claude');
+    fs.renameSync(cli, `${cli}.gone`);
+    app.go();
+    const { queue } = await app.until((x) => idle(x) && x.queue?.held);
+    assert.deepEqual([queue.held, queue.items.map((x) => x.prompt)], ['error', ['next', 'after']]);
+    fs.renameSync(`${cli}.gone`, cli);
+    await app.resume();
+    await app.until((x) => idle(x) && x.liveRun?.prompt === 'after');
+    assert.deepEqual(app.texts(), ['HOLD', 'next', 'after']);
+  });
+}
+
+// Another program has just begun to work on the session, whose message is still on hold.
+async function elsewhere(t) {
+  const app = await startApp(t, { store: { queue: { items: [{ id: 'q1', prompt: 'next' }], held: 'restart' } } });
+  fs.appendFileSync(path.join(app.dir, '.claude/projects/p/src1.jsonl'), JSON.stringify({ type: 'user', uuid: 'other',
+    timestamp: new Date().toISOString(), cwd: path.join(app.dir, 'work'), message: { role: 'user', content: 'by hand' } }) + '\n');
+  await app.until((x) => x.externalActive && x.queue);
+  return app;
+}
+
+test('a session that seems to run elsewhere is asked about, and going on again sends', async (t) => {
+  const app = await elsewhere(t);
+  await app.resume();
+  await app.until((x) => x.queue?.held === 'external');
+  assert.ok(!app.texts().includes('next'));
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
+  assert.equal(app.texts().filter((x) => x === 'next').length, 1);
+});
+
+// The CLI starts anew for another permission, and "slow" keeps it from taking the message.
+async function whileStarting(t) {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('next', { permissionMode: 'readonly' });
+  await app.add('after');
+  fs.writeFileSync(path.join(app.dir, 'slow'), '');
+  app.go();
+  await app.until((x) => x.liveRun?.prompt === 'next');
+  return { ...app, ready: () => fs.rmSync(path.join(app.dir, 'slow')) };
+}
+
+for (const signal of ['SIGTERM', 'SIGKILL']) {
+  test(`a message whose CLI was still starting survives ${signal}`, async (t) => {
+    const app = await whileStarting(t);
+    await app.restart(signal);
+    const { queue } = await app.until((x) => x.queue);
+    assert.deepEqual([queue.held, queue.items.map((x) => x.prompt)], ['restart', ['next', 'after']]);
+    app.ready();
+  });
+}
+
+test('a message that the recovery journal refuses at the last moment goes back to the queue', async (t) => {
+  const app = await whileStarting(t);
+  const folder = path.join(app.dir, 'data', 'recovery');
+  fs.chmodSync(folder, 0o500);
+  let task;
+  try {
+    app.ready();
+    task = await app.until((x) => idle(x) && x.queue?.held);
+  } finally {
+    fs.chmodSync(folder, 0o700);
+  }
+  assert.deepEqual(task.queue.items.map((x) => x.prompt), ['next', 'after']);
+  assert.ok(!app.texts().includes('next'));
+});
+
+test('a message that cannot be written back is not lost', async (t) => {
+  const app = await whileStarting(t);
+  const data = path.join(app.dir, 'data');
+  fs.chmodSync(data, 0o555);
+  try {
+    await app.call(`${API}/stop`, {});
+    const { queue } = await app.until((x) => idle(x) && x.queue?.held);
+    assert.deepEqual(queue.items.map((x) => x.prompt), ['next', 'after']);
+  } finally { fs.chmodSync(data, 0o755); }
+  app.ready();
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'after');
+  assert.deepEqual(app.texts(), ['HOLD', 'next', 'after']);
+});
+
+test('a message that reached the CLI is not queued again by a restart', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD 1');
+  await app.add('WAIT next');
+  app.go();
+  await app.until((x) => x.liveRun?.prompt === 'WAIT next' && app.texts().includes('WAIT next'));
+  await app.restart('SIGKILL');
+  const { data } = await app.call('/api/state');
+  assert.equal(data.tasks.find((x) => x.id === ID).queue, undefined);
+});
+
+test('"continue" releases only the hold that the page showed', async (t) => {
+  const app = await elsewhere(t);
+  const seen = await app.until((x) => x.queue);
+  await app.resume(seen);
+  await app.until((x) => x.queue?.held === 'external');
+  assert.equal((await app.resume(seen)).data.code, 'queue_changed');
+  assert.ok(!app.texts().includes('next'));
+  assert.equal((await app.call(`${API}/queue/resume`, {})).status, 409);
+});
+
+test('a run that reports a blocker holds the messages', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD ANSWER:Stuck. <!-- clef:status=blocked | action=no access -->');
+  await app.add('next');
+  app.go();
+  await app.until((x) => idle(x) && x.queue?.held === 'error');
+});
+
+test('messages from before a restart stay on hold when the store could not be written at the start', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('next');
+  const data = path.join(app.dir, 'data');
+  fs.chmodSync(data, 0o555);
+  try { await app.restart('SIGKILL'); } finally { fs.chmodSync(data, 0o755); }
+  app.go();
+  await app.gone();
+  await app.start('hello', { force: true });
+  await app.until(idle);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.ok(!app.texts().includes('next'));
+  assert.equal((await app.until((x) => x.queue)).queue.held, 'restart');
+});
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('"continue" does not release the same kind of hold after another run', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD ANSWER:Delete A?');
+  await app.add('yes');
+  app.go();
+  const seen = await app.until((x) => idle(x) && x.queue?.held === 'question');
+  await app.start('ANSWER:Delete the database?');
+  await app.until((x) => idle(x) && x.liveRun?.prompt.includes('database') && x.queue?.held === 'question');
+  assert.equal((await app.resume(seen)).data.code, 'queue_changed');
+  assert.ok(!app.texts().includes('yes'));
+  await app.resume(await app.until((x) => x.queue.ended !== seen.queue.ended));
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'yes');
+});
+
+test('a delivery that could not be written is written later, so a restart does not offer the message again', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('next', { permissionMode: 'readonly' });
+  fs.writeFileSync(path.join(app.dir, 'slow'), '');
+  app.go();
+  await app.until((x) => x.liveRun?.prompt === 'next');
+  await pause(300);
+  const data = path.join(app.dir, 'data');
+  fs.chmodSync(data, 0o555);
+  try {
+    fs.rmSync(path.join(app.dir, 'slow'));
+    while (!app.texts().includes('next')) await pause(20);
+  } finally { fs.chmodSync(data, 0o755); }
+  await app.until(idle);
+  await app.start('hello');
+  await app.until(idle);
+  await pause(300);
+  assert.equal(app.meta().queue, undefined);
+});
+
+test('a message that was on its way before a restart is shown as soon as the store can be written', async (t) => {
+  const app = await startApp(t);
+  await app.quit();
+  const file = path.join(app.dir, 'data', 'store.json');
+  const store = JSON.parse(fs.readFileSync(file, 'utf8'));
+  store.taskMeta[ID].queue = { items: [], held: null, sending: { id: 'x', prompt: 'precious' } };
+  fs.writeFileSync(file, JSON.stringify(store));
+  const data = path.dirname(file);
+  fs.chmodSync(data, 0o555);
+  try { await app.restart(); } finally { fs.chmodSync(data, 0o755); }
+  const { queue } = await app.until((x) => x.queue);
+  assert.deepEqual([queue.held, queue.items[0].prompt], ['restart', 'precious']);
+});
+
+test('a second server on the same folder does not bring back a message that was sent', async (t) => {
+  const app = await whileStarting(t);
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  probe.close();
+  const second = spawn(process.execPath, ['src/server.mjs'], { cwd: app.dir, stdio: 'ignore',
+    env: { HOME: app.dir, PORT: String(port), PATH: `${path.join(app.dir, 'bin')}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off' } });
+  t.after(() => second.kill('SIGKILL'));
+  for (let i = 0; i < 200 && app.meta().queue.held !== 'restart'; i++) await pause(50);
+  assert.deepEqual(app.meta().queue.items.map((x) => x.prompt), ['next', 'after']);
+  app.ready();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
+  assert.deepEqual(app.meta().queue.items.map((x) => x.prompt), ['after']);
+});
+
+test('a page from before a restart cannot release a hold either', async (t) => {
+  const app = await startApp(t, { store: { queue: { held: 'question', items: [{ id: 'a', prompt: 'yes' }] } } });
+  const seen = await app.until((x) => x.queue);
+  await app.start('ANSWER:Delete the database?');
+  await app.until(idle);
+  await app.restart('SIGTERM');
+  assert.equal((await app.resume(seen)).data.code, 'queue_changed');
+  assert.ok(!app.texts().includes('yes'));
+  await app.resume();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'yes');
+});
+
+// A run that was cut off offers to go on with it, while the messages behind it are on hold: two ways to go on.
+async function cutOff(t) {
+  const app = await startApp(t, { agents: 'none' });
+  await app.start('HOLD 1');
+  await app.add('two');
+  fs.writeFileSync(path.join(app.dir, 'ends'), ''); // the CLI ends with the server
+  await app.restart('SIGKILL');
+  const task = await app.until((x) => x.recovery?.ready && x.queue?.held);
+  assert.equal(task.queue.held, 'restart');
+  const recover = () => app.call(`${API}/recover`, { id: task.recovery.id, version: task.recovery.version, requestId: 'press-1' });
+  const continued = () => app.texts().filter((x) => !['HOLD 1', 'two', 'three'].includes(x)).length;
+  return { app, task, recover, continued };
+}
+
+test('going on with a run that was cut off leaves the messages on hold until the user releases them', async (t) => {
+  const { app, recover, continued } = await cutOff(t);
+  assert.equal((await recover()).status, 202);
+  await app.until((x) => x.liveRun?.status === 'done' && !x.recovery);
+  await app.settled();
+  assert.equal(continued(), 1);
+  assert.ok(!app.texts().includes('two'));
+  const task = await app.until((x) => x.queue);
+  assert.deepEqual([task.queue.held, task.queue.items.length], ['restart', 1]);
+  assert.equal((await app.resume()).status, 200);
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'two');
+  assert.deepEqual([app.texts().length, app.texts().at(-1)], [3, 'two']);
+});
+
+test('sending the messages first withdraws the offer to go on with the run that was cut off', async (t) => {
+  const { app, task, recover, continued } = await cutOff(t);
+  assert.equal((await app.resume(task)).status, 200);
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'two' && !x.recovery);
+  assert.equal((await recover()).status, 409);
+  assert.equal(continued(), 0);
+  assert.deepEqual(app.texts(), ['HOLD 1', 'two']);
+});
+
+test('pressing both at once sends each at most once and never at the same time', async (t) => {
+  const { app, task, recover, continued } = await cutOff(t);
+  const [first] = await Promise.all([recover(), app.resume(task)]);
+  await app.until((x) => idle(x) && !x.queue && app.texts().includes('two'));
+  assert.equal(continued(), first.status === 202 ? 1 : 0);
+  assert.equal(app.texts().filter((x) => x === 'two').length, 1);
+  assert.ok(app.sent().every((x) => !x.overlap));
+});
+
+test('a session that runs from here stays apart when the Claude app has gone on with it', async (t) => {
+  const app = await startApp(t, { agents: 'none' });
+  const save = (file, data) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, data); };
+  await app.start('HOLD');
+  const records = path.join(app.dir, '.claude/projects/p');
+  save(path.join(app.dir, 'Library/Application Support/Claude/claude-code-sessions/a/o/local_1.json'),
+    JSON.stringify({ cliSessionId: 'src2', priorCliSessionIds: ['src1'], priorCliSessionLeftAt: { src1: Date.now() } }));
+  save(path.join(records, 'src2.jsonl'), fs.readFileSync(path.join(records, 'src1.jsonl'), 'utf8') + JSON.stringify({ type: 'user',
+    uuid: 'new', timestamp: new Date().toISOString(), cwd: path.join(app.dir, 'work'), message: { role: 'user', content: 'on' } }) + '\n');
+  let next;
+  for (let i = 0; i < 400 && !next; i++) {
+    next = (await app.call('/api/state')).data.tasks.find((x) => x.id === 'claude:src2');
+    if (!next) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(next.formerIds, undefined);
+  assert.equal((await app.call(`${API}/stop`, {})).status, 200, 'what is asked of it does not reach the new session');
+  for (let i = 0; i < 400 && !next.formerIds; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    next = (await app.call('/api/state')).data.tasks.find((x) => x.id === 'claude:src2');
+  }
+  assert.deepEqual(next.formerIds, [ID], 'one card once it has ended');
+});

@@ -6,6 +6,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Recovery, continuation } from '../src/recovery.mjs';
 
@@ -319,6 +320,82 @@ test('a failed write before sending leaves the original attempt available, dupli
   const retry=journal.begin(run,opts.prompt,task,request().recovery,[]);
   retry.beforeSend(2147483646);
   assert.throws(()=>retry.beforeSend(2147483646));
+});
+test('Codex interruption: lost server resumes, unknown origin needs review, user stop stays closed',t=>{
+  for (const [why,expected] of Object.entries({
+    crash:'restart', shutdown:'restart', shutdownOnce:'restart', command:'tools',
+    oneshot:'history', turn:'history', unidentified:'history',
+    cli:null, stop:null, stopCrash:null, complete:null,
+  })) {
+    const {journal,attempt,run,task,read,file}=sample(t,'Codex');
+    attempt.finish(run,true);
+    const next=journal.begin(run,'write',task,null,[]);
+    next.beforeSend(2147483646,!['oneshot','shutdownOnce'].includes(why));
+    const append=(type,payload)=>fs.appendFileSync(file,JSON.stringify({timestamp:new Date().toISOString(),type,payload})+'\n');
+    append('event_msg',{type:'item_completed',turn_id:'t1',item:{type:'UserMessage',content:[{type:'text',text:'write'}]}});
+    if(why==='command') {
+      append('response_item',{type:'custom_tool_call',call_id:'c',name:'exec',input:'text(await tools.exec_command({cmd:"npm test"}))'});
+      append('response_item',{type:'custom_tool_call_output',call_id:'c',output:'aborted by user after 5.6s'});
+    }
+    append('response_item',{type:'message',role:'developer',content:[{type:'input_text',text:'<turn_aborted>'}]});
+    append('event_msg',{type:'turn_aborted',reason:'interrupted',
+      ...(why!=='unidentified' && {turn_id:why==='turn'?'t2':'t1'})});
+    if(why==='complete') append('event_msg',{type:'task_complete',turn_id:'t1'});
+    if(why.startsWith('stop')) next.stop();
+    if(why==='stop') next.finish({...run,status:'stopped',stoppedByUser:true},true);
+    else if(why.startsWith('shutdown')) next.finish({...run,status:'stopped',stoppedByUser:true,shutdown:true});
+    else if(why==='cli') next.finish(run);
+    else {
+      // The server was killed: its row has no ending and its process is gone.
+      const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+      db.rows.at(-1).owner={pid:2147483646,token:'dead',started:'x'};
+      db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+      fs.writeFileSync(journal.file,JSON.stringify(db));
+    }
+    const {recovery}=read();
+    assert.equal(recovery?.reason ?? null,expected,why);
+    assert.equal(Boolean(recovery?.ready),expected==='restart',why);
+  }
+});
+test('a stop that recovery could not save is kept elsewhere and never resumed',t=>{
+  for (const kept of ['same ID','temporary ID',false]) {
+    const {journal,attempt,run,task,append}=sample(t,'Codex');
+    attempt.finish(run,true);
+    const taskMeta={};
+    if(kept) journal.keepStop=(id,stoppedRun)=>{taskMeta[kept==='temporary ID'?'new:temp':id]={stoppedRun};};
+    const next=journal.begin(run,'write',task,null,[]);
+    next.beforeSend(2147483646,true);
+    const {edit}=journal;
+    journal.edit=()=>{throw Error('disk full');};
+    next.stop();
+    next.finish({...run,status:'stopped',stoppedByUser:true},true);
+    journal.edit=edit;
+    append({type:'event_msg',payload:{type:'item_completed',turn_id:'t1',item:{type:'UserMessage',content:[{type:'text',text:'write'}]}}});
+    append({type:'event_msg',payload:{type:'turn_aborted',reason:'interrupted',turn_id:'t1'}});
+    const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
+    db.rows.at(-1).owner={pid:2147483646,token:'dead',started:'x'};
+    db.check=createHash('sha256').update(JSON.stringify(db.rows)).digest('hex');
+    fs.writeFileSync(journal.file,JSON.stringify(db));
+    const card={...task};
+    new Recovery(journal.dir).attach([card],{taskMeta});
+    // The second case shows that only the kept stop tells it from a lost server.
+    assert.equal(card.recovery?.ready,kept?undefined:true);
+  }
+});
+test('Claude interruption written during a server shutdown is not a new user message',t=>{
+  for (const [why,expected] of Object.entries({shutdown:'restart',tool:'tools',toolUnseen:'tools',text:null,error:null,late:null,prompt:null,stop:null})) {
+    const {attempt,run,read,append}=sample(t);
+    if(why==='tool') append({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id:'x',input:{command:'npm test'}}]}});
+    if(why==='prompt') append({type:'user',message:{content:'typed elsewhere'}});
+    append({type:'user',...(why==='late' && {timestamp:new Date(Date.now()+60000).toISOString()}),
+      message:{content:[{type:'text',text:'[Request interrupted by user'+(why.startsWith('tool')?' for tool use]':']')},
+        ...(why==='text'?[{type:'text',text:'do this instead'}]:[])]}});
+    if(why==='stop') attempt.stop();
+    attempt.finish({...run,status:'stopped',...(!['error','stop'].includes(why) && {shutdown:true})});
+    const {recovery}=read();
+    // Without a shutdown the marker may be a user's own, so it still ends the notice.
+    assert.equal(recovery?.reason ?? null,expected,why);
+  }
 });
 test('a dashboard task binds its real ID and server shutdown is distinct from a user stop',t=>{
   const {run,task,journal,attempt,read}=sample(t);
@@ -677,6 +754,40 @@ test('Claude counts real calls once, ignores diagnostic copies and matches paral
   assert.equal(s.read().recovery.reason,'tools');
 });
 
+// Record types seen after the prompt when a real Claude 2.1.358 was killed mid-answer.
+const claudeNotices=['environment','model','deferred_tools_delta','agent_listing_delta','skill_listing',
+  'total_tokens_reminder','plan_mode','auto_mode','instructions','session_context','date','credential_org',
+  'remote_session_change','prompt_snapshot'].map(type=>({type:'attachment',attachment:{type}}));
+const claudeAccounting=['data-flow-records','atis-latch','last-prompt','session-owner','api-request-route',
+  'api-request-shape','api-request-blob','api-request','file-history-snapshot','queue-operation'].map(type=>({type}));
+const derived=(...via)=>({type:'derived-from',sessionId:'s',sessions:via.map(via=>({type:'claude_code_session',id:'parent',via}))});
+claudeAccounting.push(derived('launch'),derived('subprocess'));
+
+test('a Claude answer cut off before any tool offers a resume despite notices and accounting',t=>{
+  for(const mode of ['default','readonly']){
+    const s=sample(t,'Claude',mode);
+    for(const o of [...claudeNotices,...claudeAccounting])s.append(o);
+    s.attempt.finish(s.run);
+    assert.equal(s.read().recovery.ready,true);
+    s.append(bashCall('git push'));
+    assert.equal(s.read().recovery.reason,'tools');
+  }
+});
+
+test('Claude records that are unknown or can mean unfinished work still need a manual check',t=>{
+  for(const o of [{type:'call-started',toolUseId:'a',name:'Bash',input:{command:'pwd'}},{type:'brand-new-record'},{},
+    derived('compact'),derived('fork'),derived('clear'),derived('launch','compact'),derived(),{type:'derived-from'},
+    ...['task_status','queued_command','brand_new_notice',undefined].map(type=>({type:'attachment',attachment:{type}})),
+    {type:'attachment'},{type:'total_tokens_reminder'},{type:'attachment',attachment:{type:'derived-from'}}]){
+    const s=sample(t);
+    for(const known of [...claudeNotices,...claudeAccounting])s.append(known);
+    s.append(o);
+    s.attempt.finish(s.run);
+    assert.equal(s.read().recovery.ready,false,JSON.stringify(o));
+    assert.equal(s.read().recovery.reason,'tools',JSON.stringify(o));
+  }
+});
+
 test('Claude rejects dangerous commands, background launches, missing and contradictory results',async()=>{
   const {claudeOperations}=await import('../src/recovery-commands.mjs');
   const ready=(...events)=>{const ops=claudeOperations();return events.every(o=>ops.accept(o))&&!ops.pending()};
@@ -740,15 +851,19 @@ test('Antigravity second-precision delivery needs the exact preceding user step'
 });
 
 test('Claude startup allows a timestamp touch but rejects a new turn, replaced bytes or foreign metadata',t=>{
-  for(const change of ['touch','cost','new','foreign','replace','partial']){
+  for(const change of ['touch','cost','derived','compacted','new','foreign','foreignDerived','message','unknown','replace','partial']){
     const s=sample(t);s.attempt.finish(s.run);
     const opts=s.request(),next=s.journal.begin(s.run,opts.prompt,s.task,opts.recovery,[]);
     if(change==='touch')fs.utimesSync(s.file,new Date(),new Date(Date.now()+1000));
     if(change==='cost'||change==='foreign')s.append({type:'cost-state',sessionId:change==='cost'?'s':'other'});
+    if(change==='derived'||change==='foreignDerived')s.append({...derived('subprocess'),sessionId:change==='derived'?'s':'other'});
+    if(change==='compacted')s.append(derived('compact'));
+    if(change==='message')s.append({...derived('launch'),message:{content:'next'}});
+    if(change==='unknown')s.append({type:'brand-new-record',sessionId:'s'});
     if(change==='new')s.append({type:'user',message:{content:'next'}});
     if(change==='replace')fs.writeFileSync(s.file,fs.readFileSync(s.file,'utf8').replace('private','changed'));
     if(change==='partial')fs.appendFileSync(s.file,'{');
-    if(['touch','cost'].includes(change))next.beforeSend(2147483646);
+    if(['touch','cost','derived'].includes(change))next.beforeSend(2147483646);
     else assert.throws(()=>next.beforeSend(2147483646));
     next.finish(s.run);
   }
