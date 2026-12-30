@@ -343,6 +343,144 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     assert.ok(s.calls() >= before + 2, String(s.calls() - before));
   });
 
+  test('a Codex session that comes back from the archive does not notify about its old request', { concurrency: true }, async (t) => {
+    const QUESTION = [codexTurn('agent_message', 'A or B? <!-- clef:status=decision | action=Choose A or B -->'), codexTurn('task_complete')];
+    const APPROVAL = [{ type: 'turn_context', payload: { approval_policy: 'on-request', approvals_reviewer: 'user' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'a',
+        arguments: JSON.stringify({ cmd: 'git push', sandbox_permissions: 'require_escalated' }) } }];
+    const NO_MARKS = [QUESTION[0]]; // older records do not say where a turn ends
+    // Codex sets the time of a session to now when it is unarchived.
+    await Promise.all([
+      ['a recent question', 3600_000, QUESTION, 'attention'],
+      ['a question of last week', 7 * DAYS, QUESTION, 'done'],
+      ['a recent approval', 3600_000, APPROVAL, 'attention'],
+      ['an approval of last week', 7 * DAYS, APPROVAL, 'done'],
+      ['a question of last week without turn marks', 7 * DAYS, NO_MARKS, 'done'],
+      ['a question of last week, restored here before', 7 * DAYS, QUESTION, 'done', { archived: false }],
+      ['a question that was restored and seen here', 3600_000, QUESTION, 'done', { archived: false, acknowledgedAt: Date.now() }],
+    ].map(([name, age, request, status, patch]) => t.test(name, async (t) => {
+      const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup({ dir, append }) {
+        const timestamp = new Date(Date.now() - age).toISOString();
+        let rollout;
+        for (const record of [...(request === NO_MARKS ? [] : [codexTurn('task_started')]), codexTurn('user_message', '시작'), ...request]) {
+          rollout = append('.codex/r.jsonl', { timestamp, ...record });
+        }
+        backdate(age, rollout);
+        const at = Math.floor((Date.now() - age) / 1000);
+        python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title,archived);
+          insert into threads values('x','${rollout}',${at},${at},'t',1)`);
+      } });
+      const page = await watch(t, s);
+      const card = () => page.latest.tasks.find((task) => task.id === 'codex:x');
+      assert.ok(await until(() => card()?.archived, NOTICED));
+      if (patch) {
+        await fetch(s.url + '/api/tasks/codex%3Ax', { method: 'PATCH', body: JSON.stringify(patch) });
+        assert.ok(await until(() => card()?.archived === false, NOTICED));
+      }
+      await sleep(1000);
+
+      backdate(0, path.join(s.dir, '.codex', 'r.jsonl'));
+      python(codexThread(s.dir), `update threads set archived=0, updated_at=${Math.floor(Date.now() / 1000)}`);
+      assert.ok(await until(() => card()?.sourceArchived === false, NOTICED));
+      await sleep(request === APPROVAL ? 18_000 : request === NO_MARKS ? 48_000 : 1500); // until the silence would count as a request
+      assert.equal(card().status, status);
+      assert.equal(s.notes(), '', 'nothing new was asked');
+
+      const ask = async () => {
+        for (const type of ['task_started', 'user_message']) s.append('.codex/r.jsonl', codexTurn(type, '이어서'));
+        assert.ok(await until(() => card()?.status === 'running', NOTICED));
+        for (const record of QUESTION) s.append('.codex/r.jsonl', record);
+        assert.ok(await until(() => card()?.status === 'attention', NOTICED));
+      };
+      await ask();
+      assert.ok(await until(() => /내 차례/.test(s.notes()), NOTICED), 'a new question does');
+      if (patch) return; // what the user chose here wins over the app
+
+      python(codexThread(s.dir), 'update threads set archived=1');
+      assert.ok(await until(() => card()?.archived, NOTICED));
+      const before = s.notes();
+      await ask();
+      await sleep(1000);
+      assert.equal(s.notes(), before, 'an archived session is silent');
+    })));
+  });
+
+  test('archiving in the app and back brings up no old request again, for every agent', { concurrency: true }, async (t) => {
+    const ASK = 'A or B? <!-- clef:status=decision | action=Choose A or B -->';
+    const DONE = 'All finished.';
+    const at = Date.now() - 3600_000;
+    const timestamp = new Date(at).toISOString();
+    const record = path.join('Library', 'Application Support', 'Claude', 'claude-code-sessions', 'a', 'o');
+    const agy = (home) => ({
+      setup({ dir, append }) {
+        for (const [id, text] of [['ask', ASK], ['done', DONE]]) {
+          const file = `.gemini/${home}/brain/${id}/.system_generated/logs/transcript.jsonl`;
+          append(file, { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Go' });
+          backdate(3600_000, append(file, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: text }));
+        }
+        python(path.join(dir, '.gemini', home, 'conversation_summaries.db'), `
+          create table conversation_summaries(conversation_id,title,parent_conversation_id);
+          insert into conversation_summaries values('ask','ask',''),('done','done','');
+          create table conversations_fts(conversation_id,chunk_index,archived,title);
+          insert into conversations_fts values('ask',-1,0,''),('done',-1,0,'')`);
+      },
+      archive: (s, on) => python(path.join(s.dir, '.gemini', home, 'conversation_summaries.db'), `update conversations_fts set archived=${Number(on)}`),
+    });
+    const APPS = {
+      codex: {
+        setup({ dir, append }) {
+          const rows = [['ask', ASK], ['done', DONE]].map(([id, text]) => {
+            let file;
+            for (const r of [codexTurn('task_started'), codexTurn('user_message', 'Go'), codexTurn('agent_message', text), codexTurn('task_complete')]) {
+              file = append(`.codex/${id}.jsonl`, { timestamp, ...r });
+            }
+            fs.utimesSync(file, (at + 4) / 1000, (at + 4) / 1000);
+            return `('${id}','${file}',${Math.floor(at / 1000)},${Math.floor(at / 1000)},'t',0)`;
+          });
+          python(codexThread(dir), `create table threads(id,rollout_path,created_at,updated_at,title,archived); insert into threads values ${rows}`);
+        },
+        archive(s, on) {
+          if (!on) backdate(0, path.join(s.dir, '.codex/ask.jsonl'), path.join(s.dir, '.codex/done.jsonl'));
+          python(codexThread(s.dir), `update threads set archived=${Number(on)}${on ? '' : `, updated_at=${Math.floor(Date.now() / 1000)}`}`);
+        },
+      },
+      claude: {
+        setup({ dir, append }) {
+          for (const [id, text] of [['ask', ASK], ['done', DONE]]) {
+            const turn = (type, message) => append(`.claude/projects/p/${id}.jsonl`, { type, sessionId: id, uuid: type, cwd: dir, timestamp, message: { role: type, ...message } });
+            turn('user', { content: 'Go' });
+            backdate(3600_000, turn('assistant', { stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
+          }
+        },
+        archive(s, on) {
+          fs.mkdirSync(path.join(s.dir, record), { recursive: true });
+          for (const id of ['ask', 'done']) {
+            fs.writeFileSync(path.join(s.dir, record, `local_${id}.json`), JSON.stringify({ cliSessionId: id, isArchived: on, archiveSetAtMs: Date.now() }));
+          }
+        },
+      },
+      antigravity: agy('antigravity'),
+      agy: agy('antigravity-cli'),
+    };
+    await Promise.all(Object.entries(APPS).map(([prefix, { setup, archive }]) => t.test(prefix, async (t) => {
+      const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup });
+      const page = await watch(t, s);
+      const card = (id) => page.latest.tasks.find((task) => task.id === `${prefix}:${id}`);
+      const states = () => ['ask', 'done'].map((id) => [card(id)?.status, card(id)?.actionType]);
+      const OPEN = [['attention', 'decision'], ['done', 'review']];
+      assert.ok(await until(() => card('done')?.reviewKey, NOTICED));
+      await s.post('/api/reviews/ack', { rootId: `${prefix}:done`, keys: [card('done').reviewKey] });
+      assert.ok(await until(() => card('done').status === 'done', NOTICED));
+      for (const on of [true, false]) {
+        archive(s, on);
+        assert.ok(await until(() => ['ask', 'done'].every((id) => card(id)?.archived === on), NOTICED), `archived: ${on}`);
+        await sleep(1500);
+        assert.deepEqual(states(), OPEN, `archived: ${on}`);
+      }
+      assert.equal(s.notes(), '');
+    })));
+  });
+
   test('a session with an old record in another folder notifies once for each request', async (t) => {
     const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '200' }, setup({ dir, append }) {
       const timestamp = new Date(Date.now() - 25 * 3600_000).toISOString();

@@ -1,0 +1,161 @@
+// Follow-ups that wait until the run in progress has ended. They are kept with their task in store.json,
+// so a restart loses none. Nothing here sends: the server does, one at a time.
+import crypto from 'node:crypto';
+import { loadStore, mutateStore } from './store.mjs';
+
+export const MAX_QUEUED = 5;
+const SHOWN_CHARS = 500;
+
+const refuse = (message, code) => Object.assign(new Error(message), { statusCode: 409, code });
+const usable = (item) => typeof item?.id === 'string' && typeof item.prompt === 'string';
+const unsaved = new Map(); // taskId -> { held, error }: holds that could not be written yet
+const inFlight = new Map(); // taskId -> ID of the message that is on its way to the CLI
+const outcomes = new Map(); // message ID -> { taskId, delivered }, until that is written
+let leftoversHeld = false;
+
+/**
+ * Entries that cannot be used are neither shown nor sent, but a write keeps them. `sending` is the message
+ * of the run in progress until the CLI has it: whatever ends the run or the server before that loses nothing.
+ */
+function readQueue(meta) {
+  const { items, held = null, error = '', sending } = meta?.queue || {};
+  // Another server on the same folder may have taken a message on its way for one left behind.
+  const all = (Array.isArray(items) ? items : []).filter((item) => !outcomes.get(item?.id)?.delivered);
+  const queue = { items: all.filter(usable), unusable: all.filter((item) => !usable(item)), held, error, sending: usable(sending) ? sending : null };
+  if (queue.sending && outcomes.has(sending.id)) {
+    if (!outcomes.get(sending.id).delivered) queue.items.unshift(sending);
+    queue.sending = null;
+  }
+  return queue;
+}
+
+function writeQueue(store, taskId, { unusable, sending, ...queue }) {
+  const { queue: before, ...meta } = store.taskMeta[taskId] || {};
+  if (!queue.items.length) Object.assign(queue, { held: null, error: '' }); // the next message starts a new queue
+  const items = [...queue.items, ...unusable];
+  if (items.length || sending) store.taskMeta[taskId] = { ...meta, queue: { ...queue, items, ...(sending && { sending }) } };
+  else if (before) store.taskMeta[taskId] = meta;
+}
+
+/**
+ * After a restart nobody saw how the last run ended, so what was waiting is held. Every other function here
+ * needs this done first: when the store could not be written at the start, it is tried again.
+ */
+export function holdLeftovers() {
+  if (leftoversHeld) return;
+  const waits = ({ items, held, sending }) => sending || (items.length && !held);
+  if (Object.values(loadStore().taskMeta).some((meta) => waits(readQueue(meta)))) {
+    mutateStore((store) => {
+      for (const [taskId, meta] of Object.entries(store.taskMeta)) {
+        const queue = readQueue(meta);
+        if (!waits(queue)) continue;
+        if (queue.sending) queue.items.unshift(queue.sending);
+        writeQueue(store, taskId, { ...queue, sending: null, held: queue.held || 'restart' });
+      }
+    });
+  }
+  leftoversHeld = true;
+}
+
+function change(taskId, edit) {
+  holdLeftovers();
+  const result = mutateStore((store) => {
+    const meta = store.taskMeta[taskId];
+    const queue = readQueue(meta);
+    if (queue.items.length && !queue.held) Object.assign(queue, unsaved.get(taskId));
+    const answer = edit(queue);
+    writeQueue(store, taskId, queue);
+    return answer;
+  });
+  unsaved.delete(taskId);
+  for (const [id, outcome] of outcomes) if (outcome.taskId === taskId) outcomes.delete(id);
+  return result;
+}
+
+/** Writes what could not be written before. Without it, a restart would offer a message that was sent. */
+export function writePending() {
+  holdLeftovers();
+  for (const taskId of new Set([...unsaved.keys(), ...[...outcomes.values()].map((outcome) => outcome.taskId)])) change(taskId, () => {});
+}
+
+/** The waiting messages of a task: { items, held, error }. `held` names why nothing is sent by itself. */
+export function queueOf(taskId) {
+  holdLeftovers();
+  const queue = readQueue(loadStore().taskMeta[taskId]);
+  return queue.held ? queue : { ...queue, ...unsaved.get(taskId) };
+}
+
+export function addToQueue(taskId, message) {
+  return change(taskId, (queue) => {
+    if (queue.items.length >= MAX_QUEUED) throw refuse('대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.', 'queue_full');
+    queue.items.push({ id: crypto.randomBytes(6).toString('hex'), at: Date.now(), ...message });
+  });
+}
+
+/** Removes one message and returns it, so it can be edited. It fails for one that was just sent. */
+export function removeFromQueue(taskId, itemId) {
+  return change(taskId, (queue) => {
+    const at = queue.items.findIndex((item) => item.id === itemId);
+    if (at < 0) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
+    return queue.items.splice(at, 1)[0];
+  });
+}
+
+/**
+ * Takes the first message right before it is sent, and only if it is still the one that was checked.
+ * settleSending has to follow.
+ */
+export function takeFirst(taskId, itemId) {
+  change(taskId, (queue) => {
+    if (queue.held || queue.items[0]?.id !== itemId) throw refuse('대기열이 바뀌었습니다.', 'queue_changed');
+    queue.sending = queue.items.shift();
+  });
+  inFlight.set(taskId, itemId);
+}
+
+/** The message on its way was delivered, or goes back to the front. This counts even when it throws. */
+export function settleSending(taskId, delivered) {
+  if (!inFlight.has(taskId)) return;
+  outcomes.set(inFlight.get(taskId), { taskId, delivered });
+  inFlight.delete(taskId);
+  change(taskId, () => {});
+}
+
+/**
+ * Keeps the messages from being sent until the user releases them. An earlier reason stays.
+ * It holds even when this throws because the store could not be written.
+ */
+export function holdQueue(taskId, held, error = '') {
+  if (!unsaved.has(taskId)) unsaved.set(taskId, { held, error });
+  const { items, held: saved } = readQueue(loadStore().taskMeta[taskId]);
+  if (items.length && !saved) change(taskId, () => {});
+  else unsaved.delete(taskId);
+}
+
+/**
+ * Returns the reason that no longer holds. `seen` is what the user decided on, { held, first, ended }: a page
+ * that is behind must not release a hold after a later run, which may have asked something it has not shown yet.
+ */
+export function releaseQueue(taskId, seen, ended) {
+  const { items: [first], held } = queueOf(taskId);
+  if (first?.id !== seen.first || (seen.ended ?? null) !== ended || (held || 'restart') !== seen.held) throw refuse('대기열이 바뀌었습니다.', 'queue_changed');
+  if (held) change(taskId, (queue) => { Object.assign(queue, { held: null, error: '' }); });
+  return held;
+}
+
+/**
+ * What the page shows. `active` says that a run whose end sends the next message is under way, `ended` tells
+ * one run from the next.
+ */
+export function queueView(taskId, meta, active, ended) {
+  const queue = readQueue(meta);
+  const { items } = queue;
+  const { held, error } = queue.held ? queue : unsaved.get(taskId) || queue;
+  if (!items.length) return null;
+  return {
+    held: held || (active ? null : 'restart'), ended, error: error || '', max: MAX_QUEUED,
+    items: items.map(({ id, prompt, images }) => ({
+      id, prompt: prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+    })),
+  };
+}

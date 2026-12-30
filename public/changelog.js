@@ -3,6 +3,54 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.6',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'improve',
+        ko: '승인 요청을 거절해 끝난 코덱스 작업의 안내가 AgentClef를 다시 켜도 남도록 개선',
+        ja: '承認を拒否して終わったCodexのタスクの案内が、AgentClefを再起動しても残るように改善',
+        en: 'A Codex task that ended because you declined its request still says so after AgentClef restarts',
+      },
+    ],
+  },
+  {
+    version: '0.15.5',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '최신 코덱스가 명령 실행 승인을 요청하면 승인 창 없이 오류로 끝나던 문제 수정',
+        ja: '最新のCodexがコマンドの実行承認を求めると、承認画面が出ずにエラーで終わる問題を修正',
+        en: 'Command approval requests from the latest Codex now appear for you to answer instead of ending the run with an error',
+      },
+      {
+        type: 'improve',
+        ko: '승인 요청을 거절해 끝난 코덱스 작업을 안티그래비티처럼 ‘내 차례’에 남기고 거절했다고 표시',
+        ja: '承認を拒否して終わったCodexのタスクを、Antigravityと同じく「自分の番」に残し、拒否したことを表示',
+        en: 'A Codex task that ended because you declined its request stays in your turn and says so, as Antigravity tasks do',
+      },
+    ],
+  },
+  {
+    version: '0.15.4',
+    date: '2026-12-30',
+    changes: [
+      {
+        type: 'fix',
+        ko: '코덱스 앱에서 보관한 세션을 여기서 복원하면 답을 기다리는 질문이 있어도 ‘완료’로 나오던 문제 수정',
+        ja: 'Codexアプリでアーカイブしたセッションをここで復元すると、回答待ちの質問があっても完了と表示される問題を修正',
+        en: 'A session archived in the Codex app no longer shows as done when you restore it here while a question is still open',
+      },
+      {
+        type: 'fix',
+        ko: '코덱스 앱에서 보관을 해제하면 지난 질문에 ‘내 차례’ 알림이 울리고, 이미 확인한 결과가 다시 나타나던 문제 수정',
+        ja: 'Codexアプリでアーカイブを解除すると、以前の質問で通知が届き、確認済みの結果が再び表示される問題を修正',
+        en: 'Unarchiving a session in the Codex app no longer notifies you about an old question or brings back results you had confirmed',
+      },
+    ],
+  },
+  {
     version: '0.15.3',
     date: '2026-12-30',
     changes: [

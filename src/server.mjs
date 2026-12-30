@@ -12,11 +12,13 @@ import {
   loadStore, bindLocalTask,
   createEpic,
   deleteEpic,
+  markDeclined,
+  markStarted,
   updateTaskMeta,
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
-import { DAY_MS, truncate } from './adapters/utils.mjs';
+import { DAY_MS, DECLINED_TEXT, truncate } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
@@ -26,7 +28,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident,
+  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered,
 } from './runner.mjs';
 import {
   closePicker,
@@ -39,6 +41,9 @@ import {
   pickFolder,
   removeManagedWorktree,
 } from './system.mjs';
+import {
+  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, settleSending, takeFirst, writePending,
+} from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { modelCatalog } from './models.mjs';
 import { listPictures, readPicture } from './pictures.mjs';
@@ -147,6 +152,22 @@ function isHookCurrent(hook, task, liveRun) {
   return age < lifetime;
 }
 
+// After a restart, a refusal that ended the last run is judged like that run. Antigravity CLI tasks keep their own state.
+function declinedRun(meta) {
+  const at = meta?.declinedAt;
+  const age = typeof at === 'number' ? Date.now() - at : -1;
+  return age >= 0 && age <= DAY_MS ? { status: 'done', declined: true, saved: true, endedAt: at } : null;
+}
+
+function keepRefusal({ taskId, declined, endedAt }) {
+  if (!declined || taskId.startsWith('agy:')) return;
+  try {
+    markDeclined(taskId, endedAt);
+  } catch (err) {
+    console.error(`[store] ${err.message}`); // the card is right until a restart
+  }
+}
+
 // Is another program (a terminal or a desktop app) in the middle of a turn in this session?
 function isActiveElsewhere(task, liveRun) {
   if (!task.turnActive || liveRun?.status === 'running') return false;
@@ -222,6 +243,19 @@ function dashboardStore() {
   }
 }
 
+let retryAfter = 0;
+
+// While another process keeps the store locked, one try blocks for more than half a second.
+function retryPending() {
+  const start = Date.now();
+  if (start < retryAfter) return;
+  try {
+    writePending();
+  } catch {
+    retryAfter = Date.now() + 20 * (Date.now() - start);
+  }
+}
+
 const journal = new Recovery();
 async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
@@ -232,13 +266,15 @@ async function refreshState({ notifyTransitions = false } = {}) {
 
   if (generation < lastApplied) return latestSnapshot;
   lastApplied = generation;
+  // Only the server that has the port may touch what a former one left.
+  if (server.listening) retryPending();
   // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
   const store = dashboardStore();
   const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
   const mergedCollected = [...collectedTasks, ...cliTasks].map((collected) => {
     const liveRun = getRunState(collected.id);
     // A finished schedule gives up its run details; how it ended still decides what the card says.
-    const run = liveRun || scheduler.ended(collected.id);
+    let run = liveRun || declinedRun(store.taskMeta[collected.id]) || scheduler.ended(collected.id);
     const task = applyTaskMeta(run ? settleSuspect(collected, run) : collected, store);
     observeTranscript(task);
     const hook = hookSignals.get(task.id);
@@ -246,6 +282,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
     let next = task;
     const hookIsCurrent = Boolean(hook) && isHookCurrent(hook, task, run);
     if (hookIsCurrent) task[Symbol.for('clef.liveHook')]=true;
+    if (run?.saved && hookIsCurrent) run = scheduler.ended(task.id); // the session went on after that refusal
     const asks = hookIsCurrent && hook.status === 'attention' && !hook.acknowledged && !task.statusOverride;
 
     if (hookIsCurrent && task.statusOverride) {
@@ -279,6 +316,13 @@ async function refreshState({ notifyTransitions = false } = {}) {
       next = { ...next, summary, fullSummary: summary, actionHighlight: '', actionType: null };
     } else if (agy && run.status === 'done' && !run.declined && run.lastMessage && next.updatedAt <= run.endedAt) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
+    }
+    if (run.declined && !agy && !hookIsCurrent && !next.statusOverride && next.updatedAt <= run.endedAt + 1000
+        && Date.now() - run.endedAt <= DAY_MS) {
+      // The refusal ended the turn, so the transcript only has what was said before it.
+      const seen = next.acknowledgedAt >= run.endedAt;
+      next = { ...next, declined: true, status: seen ? 'done' : 'attention', statusBasis: null, actionType: seen ? null : 'decision',
+        summary: DECLINED_TEXT, fullSummary: DECLINED_TEXT, actionHighlight: DECLINED_TEXT, updatedAt: Math.max(next.updatedAt, run.endedAt) };
     }
     if (run.approval) {
       next = { ...next, status: 'attention', statusBasis: null, actionType: 'decision',
@@ -326,6 +370,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
     task.startedHere = own;
     task.interactive = own && residentAvailable(task.agent);
+    const queue = queueView(task.id, store.taskMeta[task.id], isAdvancing(task.id), endedAt(task.id));
+    if (queue) task.queue = queue;
     task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -401,13 +447,237 @@ async function launchNewTask(options, { agy, handoffFrom }) {
         broadcastSse(latestSnapshot);
       } else refreshState({ notifyTransitions: true }).catch(() => {});
     },
-    onComplete: () => {
-      refreshState({ notifyTransitions: true }).catch(() => {});
-    },
+    onComplete: runEnded,
   });
 
   await refreshState({ notifyTransitions: false });
   return run;
+}
+
+const advancing = new Map(); // taskId -> what happened while its next message was being checked
+
+function trySettle(taskId, delivered) {
+  try { settleSending(taskId, delivered); } catch (err) { console.error(`[queue] ${err.message}`); }
+}
+
+function tryHold(taskId, reason) {
+  try { holdQueue(taskId, reason); } catch (err) { console.error(`[queue] ${err.message}`); }
+}
+
+// The next message goes out only from here and only after a run of ours, never from a poll.
+function runEnded(run) {
+  keepRefusal(run);
+  // For example, the CLI was just being updated. Such a run ends as an error or stopped, which holds the queue.
+  if (neverDelivered(run.taskId)) trySettle(run.taskId, false);
+  let waiting = false;
+  try {
+    waiting = !closing && queueOf(run.taskId).items.length > 0;
+  } catch {
+    tryHold(run.taskId, 'restart');
+  }
+  if (waiting) advanceQueue(run.taskId, { ended: true });
+  else refreshState({ notifyTransitions: true }).catch(() => {});
+}
+
+/** One at a time for each task, so that two events at once cannot send two messages. */
+async function advanceQueue(taskId, event) {
+  if (advancing.has(taskId)) return advancing.set(taskId, event);
+  try {
+    for (let next = event; next; next = advancing.get(taskId)) {
+      advancing.set(taskId, null);
+      await sendNext(taskId, next);
+    }
+  } catch (err) {
+    console.error(`[queue] ${err.message}`);
+    tryHold(taskId, 'restart'); // how the run ended was not judged
+  } finally {
+    advancing.delete(taskId);
+  }
+  await refreshState({ notifyTransitions: true }).catch(() => {});
+}
+
+async function sendNext(taskId, { ended, force }) {
+  if (ended) {
+    let reason = whyHold(taskId);
+    if (!reason) {
+      // The transcript also knows questions that are not in the last message.
+      const look = async () => (await refreshState()).tasks.find((t) => t.id === taskId);
+      let task = await look();
+      // The CLI's report is kept for a few seconds. One from before the end may name a request that has been
+      // answered since. The first new call may join one that was already on its way, so ask up to twice.
+      const outdated = () => task?.cli?.status === 'waiting' && task.cli.checkedAt <= endedAt(taskId);
+      for (let i = 0; i < 2 && outdated(); i++) {
+        await claudeAgents({ fresh: true });
+        task = await look();
+      }
+      if (outdated()) reason = 'restart'; // the CLI gives no newer report: how the run ended is not known
+      else if (task?.status === 'attention') reason = { decision: 'question', blocked: 'error' }[task.actionType] || '';
+    }
+    if (reason) return holdQueue(taskId, reason);
+  }
+  const { items: [first], held } = queueOf(taskId);
+  if (!first || held || closing) return;
+  let refused;
+  let reason = 'refused';
+  try {
+    const { status, data } = await sendPrompt(taskId, { ...first, force }, { take: () => {
+      if (closing) throw Object.assign(new Error('closing'), { code: 'queue_changed' });
+      takeFirst(taskId, first.id);
+      return (delivered) => trySettle(taskId, delivered);
+    } });
+    if (status !== 202) refused = data.error;
+    if (data.code === 'external_active') reason = 'external';
+  } catch (err) {
+    // The user removed it or stopped meanwhile. Look again at what is left.
+    if (err.code === 'queue_changed') return advancing.get(taskId) || advancing.set(taskId, {});
+    refused = err.message;
+  }
+  // A run that started meanwhile sends it when it ends.
+  if (refused && getRunState(taskId)?.status !== 'running') holdQueue(taskId, reason, refused);
+}
+
+const startedAt = Date.now();
+// When our last run ended, or null while it goes on. Without one, a page from before a restart must not match.
+const endedAt = (taskId) => {
+  const run = getRunState(taskId);
+  return run ? run.endedAt : startedAt;
+};
+const isAdvancing = (taskId) => advancing.has(taskId) || getRunState(taskId)?.status === 'running';
+
+/** Adds (no `itemId`), removes (no `body`) or, with the ID "resume", releases waiting messages: { status, data }. */
+async function changeQueue(id, itemId, body) {
+  // A window opened right after the start still asks with the temporary ID.
+  const task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
+  if (!task) return { status: 404, data: { error: 'Task not found' } };
+  const refuse = (error, code) => ({ status: 409, data: { error, code } });
+  let data = { ok: true };
+  if (!body) {
+    if (!itemId) return { status: 405, data: { error: 'Method Not Allowed' } };
+    data = { item: removeFromQueue(task.id, itemId) };
+  } else if (itemId === 'resume') {
+    // The notice said that it seems to run elsewhere, and the user goes on: the same choice as for a direct message.
+    const force = releaseQueue(task.id, body, endedAt(task.id)) === 'external';
+    if (!isAdvancing(task.id)) await advanceQueue(task.id, { force });
+  } else if (itemId) {
+    return { status: 404, data: { error: 'Not Found' } };
+  } else {
+    if (task.id.startsWith('new:')) return refuse('아직 시작 중인 세션입니다. 잠시 뒤 다시 시도해 주세요.');
+    const run = getRunState(task.id);
+    if (run?.status === 'running' && run.scheduleRunId) return refuse('예약 실행 중');
+    // It may just have ended. Sending now is the user's choice: the answer may hold a question.
+    if (!isAdvancing(task.id)) return refuse('작업이 방금 끝나 대기열에 넣지 않았습니다. 결과를 확인한 뒤 전송해 주세요.', 'queue_idle');
+    addToQueue(task.id, checkFollowUp(task, body));
+  }
+  await refreshState();
+  return { status: body && !itemId ? 202 : 200, data };
+}
+
+/**
+ * Sends a follow-up after every check that applies right now: { status, data }. `take` runs once nothing
+ * can hold the message back any more, and returns what to call with whether the CLI got it.
+ * With `recover`, `body` names the interrupted run to go on with, and the journal supplies the message.
+ */
+async function sendPrompt(taskId, body, { take, recover = false } = {}) {
+  const answer = (status, data) => ({ status, data });
+  let task = latestSnapshot.tasks.find((t) => t.id === taskId);
+  if (!task) return answer(404, { error: 'Task not found' });
+  const request = body;
+  if (recover) body = {};
+  if (task.recoveryOnly) return answer(409, { error: '복구 상태가 바뀌었습니다. 다시 확인해 주세요.' });
+
+  const preBoot = Symbol.for('clef.preBoot');
+  const verify = Boolean(task[preBoot] && !body.force);
+  let idle = false;
+  if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
+    // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
+    const holders = await codexThreadHolders(task.rawId,{strict:recover || verify});
+    idle = holders?.length === 0;
+    // A conversation loaded in this dashboard's own process can be held by nobody else.
+    if (!holders && (recover || !hasResident(task.id))) {
+      return answer(409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
+    }
+    if (holders?.length > 0 && !ownsProcesses(task.id, holders)) {
+      return answer(409, { code: 'codex_locked', error: '다른 곳의 Codex가 이 대화를 열어 두고 있어 보낼 수 없습니다.' });
+    }
+  }
+
+  // Asked first: it may wait for the CLI, and nothing may change after the checks below.
+  const agy = task.source === 'agy' ? await requireAgy() : null;
+  if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
+    // Decide on the state right now, not on a snapshot that may be several seconds old.
+    if (task.agent === 'Claude' || task.handoff) {
+      const sessions = await claudeAgents({ fresh:true, strict:recover || verify });
+      if (task.agent==='Claude') {
+        idle = Boolean(sessions && !sessions.has(task.rawId));
+        // A cached snapshot must never overrule the fresh session list.
+        if (verify && !idle) return answer(409,{code:'external_active',error:'다른 곳에서 실행 중인 세션입니다.'});
+      }
+      if (recover && task.agent==='Claude' && (!sessions || sessions.has(task.rawId))) {
+        return answer(409,{error:'다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.'});
+      }
+    }
+    const snapshot = await refreshState({ notifyTransitions: false });
+    task = snapshot.tasks.find((t) => t.id === taskId) || (recover ? null : task);
+    if (recover) {
+      if (!task || snapshot.settings.readOnly || scheduler.protectedTask(task,true) ||
+          snapshot.tasks.some(t=>t.id!==task.id && t.cwd===task.cwd && (t.externalActive || t.liveRun?.status==='running'))) {
+        return answer(409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
+      }
+      body = journal.options(task,request);
+    }
+    // An unfinished pre-reboot turn is not a live process. Only a fresh,
+    // successful CLI check may clear this estimate for a manual follow-up.
+    const stale = verify && idle && snapshot.tasks.includes(task) && task[preBoot];
+    if (!body.force && task.externalActive && !stale) {
+      return answer(409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
+    }
+    if (!body.skipHandoffCheck && task.handoff?.busy) {
+      return answer(409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
+    }
+  }
+
+  // Checked after the waits above, so a schedule that started meanwhile is seen.
+  if (scheduler.protectedTask(task) || getRunState(task.id)?.status === 'running') return answer(409, { error: '이미 실행 중입니다.' });
+  const settle = take?.();
+  let run;
+  try {
+    run = startFollowUp(task, body.prompt, {
+      journal,
+      recovery: recover ? {
+        ...body.recovery,
+        check: () => !closing && !scheduler.protectedTask(task,true) &&
+          !isHookCurrent(hookSignals.get(task.id),task,getRunState(task.id)) &&
+          !loadStore().taskMeta[task.id]?.archived,
+      } : undefined,
+      agy,
+      owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
+      images: body.images || [],
+      permissionMode: body.permissionMode || 'default',
+      model: body.model || '',
+      reasoningEffort: body.reasoningEffort || '',
+      onUpdate: run => {
+        const current = latestSnapshot.tasks.find(t => t.id === taskId);
+        if (run.approval || current?.liveRun?.approval || !current) {
+          refreshState({ notifyTransitions: true }).catch(() => {});
+          return;
+        }
+        current.status = 'running';
+        current.liveRun = run;
+        latestSnapshot.updatedAt = Date.now();
+        broadcastSse(latestSnapshot);
+      },
+      onComplete: runEnded,
+      onDelivered: () => settle?.(true),
+    });
+  } catch (err) {
+    settle?.(false);
+    throw err;
+  }
+
+  markStarted(taskId);
+  prevStatuses.set(taskId, 'running');
+  await refreshState({ notifyTransitions: false });
+  return answer(202, { run });
 }
 
 async function guarded(task, operation) {
@@ -820,10 +1090,8 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(
         pathname.slice('/api/tasks/'.length, recover ? -'/recover'.length : -'/prompt'.length)
       );
-      let task = latestSnapshot.tasks.find((t) => t.id === taskId);
-      if (!task) return sendJson(res, 404, { error: 'Task not found' });
-      let body = await readJsonBody(req);
-      const request = body;
+      if (!latestSnapshot.tasks.some((t) => t.id === taskId)) return sendJson(res, 404, { error: 'Task not found' });
+      const body = await readJsonBody(req);
       if (recover) {
         if (req.headers.origin !== 'http://'+req.headers.host || !/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')) {
           return sendJson(res,403,{error:'origin'});
@@ -837,97 +1105,16 @@ const server = http.createServer(async (req, res) => {
         if (journal.read().some(r=>r.task===taskId && r.previous===body.id && (r.sent || !r.closed) && r.requestId && r.requestId===body.requestId)) {
           return sendJson(res,200,{ok:true});
         }
-        body = {};
       }
-      if (task.recoveryOnly) return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
+      const answer = await sendPrompt(taskId, body, { recover });
+      return sendJson(res, answer.status, answer.data);
+    }
 
-      const preBoot = Symbol.for('clef.preBoot');
-      const verify = Boolean(task[preBoot] && !body.force);
-      let idle = false;
-      if (task.agent === 'Codex' && !body.skipLockCheck && getRunState(task.id)?.status !== 'running') {
-        // Codex refuses a second writer, so `force` cannot help here. skipLockCheck is for a check that timed out.
-        const holders = await codexThreadHolders(task.rawId,{strict:recover || verify});
-        idle = holders?.length === 0;
-        // A conversation loaded in this dashboard's own process can be held by nobody else.
-        if (!holders && (recover || !hasResident(task.id))) {
-          return sendJson(res, 409, { code: 'codex_unchecked', error: '다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.' });
-        }
-        if (holders?.length > 0 && !ownsProcesses(task.id, holders)) {
-          return sendJson(res, 409, { code: 'codex_locked', error: '다른 곳의 Codex가 이 대화를 열어 두고 있어 보낼 수 없습니다.' });
-        }
-      }
-
-      // Asked first: it may wait for the CLI, and nothing may change after the checks below.
-      const agy = task.source === 'agy' ? await requireAgy() : null;
-      if ((!body.force || (task.handoff && !body.skipHandoffCheck)) && getRunState(task.id)?.status !== 'running') {
-        // Decide on the state right now, not on a snapshot that may be several seconds old.
-        if (task.agent === 'Claude' || task.handoff) {
-          const sessions = await claudeAgents({ fresh:true, strict:recover || verify });
-          if (task.agent==='Claude') {
-            idle = Boolean(sessions && !sessions.has(task.rawId));
-            // A cached snapshot must never overrule the fresh session list.
-            if (verify && !idle) return sendJson(res,409,{code:'external_active',error:'다른 곳에서 실행 중인 세션입니다.'});
-          }
-          if (recover && task.agent==='Claude' && (!sessions || sessions.has(task.rawId))) {
-            return sendJson(res,409,{error:'다른 곳에서 열려 있는지 확인하지 못해 보내지 않았습니다.'});
-          }
-        }
-        const snapshot = await refreshState({ notifyTransitions: false });
-        task = snapshot.tasks.find((t) => t.id === taskId) || (recover ? null : task);
-        if (recover) {
-          if (!task || snapshot.settings.readOnly || scheduler.protectedTask(task,true) ||
-              snapshot.tasks.some(t=>t.id!==task.id && t.cwd===task.cwd && (t.externalActive || t.liveRun?.status==='running'))) {
-            return sendJson(res,409,{error:'복구 상태가 바뀌었습니다. 다시 확인해 주세요.'});
-          }
-          body = journal.options(task,request);
-        }
-        // An unfinished pre-reboot turn is not a live process. Only a fresh,
-        // successful CLI check may clear this estimate for a manual follow-up.
-        const stale = verify && idle && snapshot.tasks.includes(task) && task[preBoot];
-        if (!body.force && task.externalActive && !stale) {
-          return sendJson(res, 409, { code: 'external_active', error: '다른 곳에서 실행 중인 세션입니다.' });
-        }
-        if (!body.skipHandoffCheck && task.handoff?.busy) {
-          return sendJson(res, 409, { code: 'handoff_active', error: '연결된 세션이 같은 폴더에서 작업 중입니다.', peer: task.handoff.busy });
-        }
-      }
-
-      // Checked after the waits above, so a schedule that started meanwhile is seen.
-      if (scheduler.protectedTask(task) || getRunState(task.id)?.status === 'running') return sendJson(res, 409, { error: '이미 실행 중입니다.' });
-      const run = startFollowUp(task, body.prompt, {
-        journal,
-        recovery: recover ? {
-          ...body.recovery,
-          check: () => !closing && !scheduler.protectedTask(task,true) &&
-            !isHookCurrent(hookSignals.get(task.id),task,getRunState(task.id)) &&
-            !loadStore().taskMeta[task.id]?.archived,
-        } : undefined,
-        agy,
-        owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
-        images: body.images || [],
-        permissionMode: body.permissionMode || 'default',
-        model: body.model || '',
-        reasoningEffort: body.reasoningEffort || '',
-        onUpdate: run => {
-          const current = latestSnapshot.tasks.find(t => t.id === taskId);
-          if (run.approval || current?.liveRun?.approval || !current) {
-            refreshState({ notifyTransitions: true }).catch(() => {});
-            return;
-          }
-          current.status = 'running';
-          current.liveRun = run;
-          latestSnapshot.updatedAt = Date.now();
-          broadcastSse(latestSnapshot);
-        },
-        onComplete: () => {
-          refreshState({ notifyTransitions: true }).catch(() => {});
-        },
-      });
-
-      updateTaskMeta(taskId, { acknowledgedAt: null, statusOverride: null });
-      prevStatuses.set(taskId, 'running');
-      await refreshState({ notifyTransitions: false });
-      return sendJson(res, 202, { run });
+    if (pathname.startsWith('/api/tasks/') && /\/queue(\/[^/]+)?$/.test(pathname) && ['POST', 'DELETE'].includes(req.method)) {
+      const [, id, itemId] = pathname.match(/^\/api\/tasks\/(.+)\/queue(?:\/([^/]+))?$/).map((part) => part && decodeURIComponent(part));
+      const body = req.method === 'POST' ? await readJsonBody(req) : null;
+      const answer = await changeQueue(id, itemId, body);
+      return sendJson(res, answer.status, answer.data);
     }
 
     if (req.method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/approval')) {
@@ -943,6 +1130,8 @@ const server = http.createServer(async (req, res) => {
         pathname.slice('/api/tasks/'.length, -'/stop'.length)
       );
       if (getRunState(taskId)?.scheduleRunId) return sendJson(res,409,{error:'runId required'});
+      // Held first: whatever this run still answers, the next message must not follow a stop.
+      try { holdQueue(taskId, 'stopped'); } catch { /* stopping works without the store, and the hold counts anyway */ }
       const result = stopFollowUp(taskId);
       await refreshState({ notifyTransitions: false });
       return sendJson(res, 200, result);
@@ -1031,6 +1220,7 @@ const server = http.createServer(async (req, res) => {
     if (res.headersSent) return res.destroy();
     sendJson(res, err.statusCode || 500, {
       error: err.message || 'Internal Server Error',
+      code: err.code?.startsWith?.('queue_') ? err.code : undefined,
       needsForce: Boolean(err.needsForce),
     });
   }
@@ -1074,6 +1264,7 @@ server.listen(PORT, '127.0.0.1', async () => {
   if (dashboardStore().settings.readOnly) console.warn('store.json 읽기 실패 · 읽기 전용 관제');
   // Only the server that got the port may own the schedules. Then show their Tasks.
   scheduler.open();
+  try { holdLeftovers(); } catch { /* tried again before anything is sent */ }
   await refreshState({notifyTransitions:false});
   console.log(`\n  🎼 AgentClef running at http://localhost:${PORT}`);
   console.log(`  Adapters:`, Object.entries(latestSnapshot.adapters)

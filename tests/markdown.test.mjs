@@ -153,10 +153,13 @@ test('long and broken answers are read quickly', () => {
   for (const piece of ['*a ', '**', '_a_', '[', '![a](', '`', '``a', '> ', '- ', '  - a\n', '|', '| a | b |\n|---|---|\n', '# ', ' ', '#', '\\', 'http://', '~~a', '<!--', '(', '- - x', '**`a` ', '*[a](/b) ', `${'[a]('.repeat(20)}${' '.repeat(80)}x${')'.repeat(20)}`, `a|b\n-${' '.repeat(9000)}x\n`,
     `x [a](${'a/'.repeat(980)} b)`, `[a](${'a.'.repeat(980)} b)`, `[a](${'a, '.repeat(600)}b)`]) {
     for (const text of [piece.repeat(20000 / piece.length), `# ${piece.repeat(20000 / piece.length)}x`]) {
-      const start = performance.now();
+      // Processor time of this test's own process, not the clock: waiting for a busy computer is not slow reading.
+      const start = process.cpuUsage();
       md(text);
       previewTurn(text, 280);
-      assert.ok(performance.now() - start < 1500, `${JSON.stringify(piece)} took ${performance.now() - start} ms`);
+      const { user, system } = process.cpuUsage(start);
+      const ms = (user + system) / 1000;
+      assert.ok(ms < 1500, `${JSON.stringify(piece)} took ${ms} ms of processor time`);
     }
   }
 });
