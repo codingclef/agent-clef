@@ -16,7 +16,8 @@ function tempDir(t, stop) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef 폴링-'));
   t.after(async () => {
     await stop();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    // A CLI double of the killed server can still be writing here. Only the asynchronous call waits and tries again.
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return dir;
 }
@@ -63,8 +64,8 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
   child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
   const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (i > 100) throw err; await sleep(50); }
+  for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
+    try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null || child.signalCode) throw err; await sleep(50); }
   }
   const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
   const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -309,6 +310,70 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     assert.equal(queries() - before, 1);
   });
 
+  // Depth after every line of a log of starts and ends. The refreshes of the start itself can meet the
+  // first ticks, so it counts from the second time that nothing was under way.
+  const steady = (lines) => {
+    let open = 0, idle = 0;
+    return lines.map((line) => {
+      open += line === 'start' ? 1 : -1;
+      if (idle >= 2) return open;
+      if (open === 0) idle++;
+      return null;
+    }).filter((depth) => depth !== null);
+  };
+  const patch = (dir, file, from, to) => {
+    const at = path.join(dir, file);
+    const text = fs.readFileSync(at, 'utf8');
+    assert.ok(text.includes(from), `${file} still has: ${from}`);
+    fs.writeFileSync(at, text.replace(from, () => to));
+  };
+
+  for (const [agent, database] of [['Codex', '.codex/state_5.sqlite'], ['Antigravity', '.gemini/antigravity/conversation_summaries.db'],
+    ['Antigravity CLI', '.gemini/antigravity-cli/conversation_summaries.db'], ['Claude', null]]) {
+    test(`a slow read of ${agent} is not joined by another collection at the next tick`, async (t) => {
+      const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir, bin }) => {
+        if (!database) {
+          // Collections share one call of the CLI, so the reads themselves are counted.
+          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\necho x >> "${dir}/calls"\nsleep 1\necho '[]'\n`, { mode: 0o755 });
+          patch(dir, 'src/adapters/index.mjs', "collect('Claude', fetchClaudeTasks,", `collect('Claude', async (options) => {
+            fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'start\\n');
+            try { return await fetchClaudeTasks(options); } finally { fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'end\\n'); }
+          },`);
+          return;
+        }
+        fs.mkdirSync(path.join(dir, path.dirname(database), 'brain'), { recursive: true });
+        fs.writeFileSync(path.join(dir, database), 'x');
+        fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho start >> "${dir}/reads"\nsleep 1\necho end >> "${dir}/reads"\necho 'unreadable, so it is asked every time'\n`, { mode: 0o755 });
+      } });
+      const depths = () => steady(s.read('reads').split('\n').filter(Boolean));
+      // Claude is asked at most every 3 seconds, and only then a read is slow.
+      const seen = () => depths().length >= 8 && (database || s.calls() >= 4);
+      assert.ok(await until(seen, 60_000), 'the reads end, and it goes on collecting');
+      assert.ok(Math.max(...depths()) <= 1, depths().join(' '));
+    });
+  }
+
+  test('one collection that never ends delays the updates once, not for good', async (t) => {
+    const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir }) => patch(dir, 'src/adapters/index.mjs',
+      "collect('Codex', fetchCodexTasks,", `collect('Codex', async (options) => {
+        fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'x');
+        if (fs.existsSync(${JSON.stringify(path.join(dir, 'hang'))})) {
+          fs.rmSync(${JSON.stringify(path.join(dir, 'hang'))});
+          await new Promise(() => {});
+        }
+        return fetchCodexTasks(options);
+      },`) });
+    const reads = () => s.read('reads').length;
+    assert.ok(await until(() => reads() > 5, 30_000));
+    fs.writeFileSync(path.join(s.dir, 'hang'), '');
+    assert.ok(await until(() => !fs.existsSync(path.join(s.dir, 'hang')), NOTICED));
+    const stuck = reads();
+    await sleep(3000);
+    assert.equal(reads(), stuck, 'the next ticks wait for it');
+    assert.ok(await until(() => reads() > stuck, 45_000), 'but not forever');
+    assert.ok(await until(() => reads() > stuck + 5, 20_000), 'and then the updates are as frequent as before');
+  });
+
   test('an idle server waits, a session that goes on is noticed at the next tick and still notifies', async (t) => {
     const s = await serve(t);
     await settle(s);
@@ -344,6 +409,7 @@ describe('a server that collects less often while idle', { concurrency: true, sk
   });
 
   test('a Codex session that comes back from the archive does not notify about its old request', { concurrency: true }, async (t) => {
+    const LATE = 60_000; // these servers collect all the time, so only whether it is noticed counts
     const QUESTION = [codexTurn('agent_message', 'A or B? <!-- clef:status=decision | action=Choose A or B -->'), codexTurn('task_complete')];
     const APPROVAL = [{ type: 'turn_context', payload: { approval_policy: 'on-request', approvals_reviewer: 'user' } },
       { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'a',
@@ -372,32 +438,32 @@ describe('a server that collects less often while idle', { concurrency: true, sk
       } });
       const page = await watch(t, s);
       const card = () => page.latest.tasks.find((task) => task.id === 'codex:x');
-      assert.ok(await until(() => card()?.archived, NOTICED));
+      assert.ok(await until(() => card()?.archived, LATE));
       if (patch) {
         await fetch(s.url + '/api/tasks/codex%3Ax', { method: 'PATCH', body: JSON.stringify(patch) });
-        assert.ok(await until(() => card()?.archived === false, NOTICED));
+        assert.ok(await until(() => card()?.archived === false, LATE));
       }
       await sleep(1000);
 
       backdate(0, path.join(s.dir, '.codex', 'r.jsonl'));
       python(codexThread(s.dir), `update threads set archived=0, updated_at=${Math.floor(Date.now() / 1000)}`);
-      assert.ok(await until(() => card()?.sourceArchived === false, NOTICED));
+      assert.ok(await until(() => card()?.sourceArchived === false, LATE));
       await sleep(request === APPROVAL ? 18_000 : request === NO_MARKS ? 48_000 : 1500); // until the silence would count as a request
       assert.equal(card().status, status);
       assert.equal(s.notes(), '', 'nothing new was asked');
 
       const ask = async () => {
         for (const type of ['task_started', 'user_message']) s.append('.codex/r.jsonl', codexTurn(type, '이어서'));
-        assert.ok(await until(() => card()?.status === 'running', NOTICED));
+        assert.ok(await until(() => card()?.status === 'running', LATE));
         for (const record of QUESTION) s.append('.codex/r.jsonl', record);
-        assert.ok(await until(() => card()?.status === 'attention', NOTICED));
+        assert.ok(await until(() => card()?.status === 'attention', LATE));
       };
       await ask();
-      assert.ok(await until(() => /내 차례/.test(s.notes()), NOTICED), 'a new question does');
+      assert.ok(await until(() => /내 차례/.test(s.notes()), LATE), 'a new question does');
       if (patch) return; // what the user chose here wins over the app
 
       python(codexThread(s.dir), 'update threads set archived=1');
-      assert.ok(await until(() => card()?.archived, NOTICED));
+      assert.ok(await until(() => card()?.archived, LATE));
       const before = s.notes();
       await ask();
       await sleep(1000);

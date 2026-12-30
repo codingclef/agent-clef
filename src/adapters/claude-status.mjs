@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { READ_LIMIT } from './utils.mjs';
 
 const FRESH_MS = 3000;
 const RETRY_MS = 10 * 60 * 1000;
@@ -13,7 +14,7 @@ function run(args) {
     ? { ...process.env, CLAUDE_CONFIG_DIR: process.env.CLAUDE_HOME }
     : process.env;
   return new Promise((resolve) => {
-    const child = execFile('claude', args, { timeout: 3000, maxBuffer: 4 * 1024 * 1024, env },
+    const child = execFile('claude', args, { ...READ_LIMIT, maxBuffer: 4 * 1024 * 1024, env },
       (err, stdout) => resolve(err ? null : stdout));
     child.stdin?.on('error', () => {});
     child.stdin?.end();

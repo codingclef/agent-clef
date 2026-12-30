@@ -60,6 +60,9 @@ const PORT = Number(process.env.PORT || 4173);
 const POLL_INTERVAL_MS = Number(process.env.AGENTCLEF_POLL_MS || 4000);
 // An interval the user chose is kept as it is. Otherwise nothing is collected for up to this long while idle.
 const IDLE_POLL_MS = process.env.AGENTCLEF_POLL_MS ? POLL_INTERVAL_MS : 30 * 1000;
+// Longer than any collection takes, whose programs are all stopped after a while. One that still never
+// ends is no longer waited for.
+const STUCK_MS = 30 * 1000;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -430,6 +433,22 @@ async function refreshState({ notifyTransitions = false } = {}) {
   return latestSnapshot;
 }
 
+// A run can report several times a second, faster than a busy Mac collects. Its reports share the
+// collection under way, and one more follows for what that one may have missed.
+let updating = null; // { at, again }
+function refreshForRun() {
+  if (underway(updating)) {
+    updating.again = true;
+    return;
+  }
+  const own = updating = { at: performance.now(), again: false };
+  refreshState({ notifyTransitions: true }).catch(() => {}).finally(() => {
+    if (updating !== own) return;
+    updating = null;
+    if (own.again) refreshForRun();
+  });
+}
+
 // Starts a new session and keeps its card up to date.
 async function launchNewTask(options, { agy, handoffFrom }) {
   const run = await startNewTask(options, {
@@ -454,7 +473,7 @@ async function launchNewTask(options, { agy, handoffFrom }) {
       if (current?.source === 'agy' && !current.liveRun?.approval && !run.approval) {
         current.liveRun = run;
         broadcastSse(latestSnapshot);
-      } else refreshState({ notifyTransitions: true }).catch(() => {});
+      } else refreshForRun();
     },
     onComplete: runEnded,
   });
@@ -672,7 +691,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
       onUpdate: run => {
         const current = latestSnapshot.tasks.find(t => t.id === taskId);
         if (run.approval || current?.liveRun?.approval || !current) {
-          refreshState({ notifyTransitions: true }).catch(() => {});
+          refreshForRun();
           return;
         }
         current.status = 'running';
@@ -998,7 +1017,7 @@ const server = http.createServer(async (req, res) => {
       req.on('close', () => sseClients.delete(res));
       // A page that reconnects does not ask for the state first.
       // One collection under way is enough: its result goes to every page.
-      if (!polling && Date.now() - latestSnapshot.updatedAt >= 4000) poll().catch(() => {});
+      if (!underway(polling) && Date.now() - latestSnapshot.updatedAt >= 4000) poll().catch(() => {});
       return;
     }
 
@@ -1257,23 +1276,28 @@ server.on('connection', (socket) => {
 await refreshState({ notifyTransitions: false });
 
 const pace = new PollPace({ base: POLL_INTERVAL_MS, idle: IDLE_POLL_MS });
-let polling = 0;
+let polling = null; // the latest poll until it ends: { at }
+// The clock of the Mac can be set back, this one cannot.
+const underway = (work) => Boolean(work) && performance.now() - work.at < STUCK_MS;
 // Reading the store also holds the schedules back at once when it cannot be read.
 const currentStamp = () => JSON.stringify(dashboardStore()) + journal.lastChange() + sourceStamp(latestSnapshot.tasks);
 
 async function poll() {
-  polling++;
+  const own = polling = { at: performance.now() };
   try {
     // Taken first: what changes while collecting must count as a change at the next tick.
     pace.started(currentStamp());
     pace.finished(await refreshState({ notifyTransitions: true }));
   } finally {
-    polling--;
+    if (polling === own) polling = null;
   }
 }
 
 async function tick() {
   journal.retry(); // also while nothing else would be collected
+  // A collection can outlast the interval when this Mac is busy. More of them at once would only slow it
+  // further. One that hangs must not stop the updates for good.
+  if (underway(polling)) return;
   if (pace.isDue(latestSnapshot, currentStamp)) return poll();
   if (!sseClients.size) return;
   // Nothing to collect, but an open page shows the load of this Mac live.

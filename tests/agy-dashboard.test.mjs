@@ -25,7 +25,7 @@ function tempDir(t) {
   t.after(async () => {
     const child = servers.get(dir);
     if (child && child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return dir;
 }
