@@ -119,7 +119,7 @@ cur = conn.cursor()
 
 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 if "conversation_summaries" not in tables:
-    print("{}")
+    print('{"map": {}}')
     sys.exit(0)
 
 cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
@@ -129,6 +129,25 @@ wanted = [
 ]
 select_cols = [c for c in wanted if c in cols]
 rows = cur.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries").fetchall()
+
+# Side questions (/btw) are not listed above, but their origin is known.
+origins = {}
+if {"conversation_id", "parent_id"} <= {r[1] for r in cur.execute("PRAGMA table_info(conversation_parents)")}:
+    origins = {r[0]: r[1] for r in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents") if r[0] and r[1]}
+
+# The app marks only one of the entries that a conversation has in its search index.
+# The index can be in a form that this Python does not read. Then nothing counts as archived, and the titles stay.
+archived = []
+index_error = None
+if "conversations_fts" in tables:
+    try:
+        if "archived" in {r[1] for r in cur.execute("PRAGMA table_info(conversations_fts)")}:
+            archived = [r[0] for r in cur.execute("SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1")]
+    except sqlite3.Error as e:
+        if "locked" in str(e):
+            raise # this passes, so everything is asked again
+        archived = []
+        index_error = str(e)
 conn.close()
 
 out = {}
@@ -137,10 +156,10 @@ for r in rows:
     cid = d.get("conversation_id")
     if cid:
         out[cid] = d
-print(json.dumps(out, default=str))
+print(json.dumps({"map": out, "origins": origins, "archived": archived, "index_error": index_error}, default=str))
 `;
 
-const lastSummaries = new Map(); // home folder -> titles and parents of its conversations
+const lastSummaries = new Map(); // home folder -> what is known about its conversations
 
 // On failure the previous map keeps subagent transcripts recognizable.
 function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
@@ -152,12 +171,13 @@ function loadConversationSummaries(homeDir = ANTIGRAVITY_HOME) {
       ['-c', PY_SUMMARIES_SCRIPT, dbPath],
       { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
-        const failed = (error) => resolve({ map: lastSummaries.get(homeDir) || {}, error });
+        const failed = (error) => resolve({ map: {}, ...lastSummaries.get(homeDir), error });
         if (err || !stdout) return failed(describeQueryError(err, stderr));
         try {
-          const map = JSON.parse(stdout);
-          lastSummaries.set(homeDir, map);
-          resolve({ map });
+          const { index_error: indexError, ...summaries } = JSON.parse(stdout);
+          lastSummaries.set(homeDir, summaries);
+          // Not an `error`: the rest was read, and only a change of the file can help.
+          resolve({ ...summaries, indexError });
         } catch (e) {
           failed({ reasonCode: 'db', reason: e.message });
         }
@@ -319,7 +339,18 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     return { available: false, state: 'missing', reason: `~/.gemini/${path.basename(homeDir)}/brain not found`, tasks: [] };
   }
 
-  const { map: summariesMap, error: summariesError } = await loadConversationSummaries(homeDir);
+  const { map: summariesMap, origins = {}, archived = [], indexError,
+    error: summariesError = indexError ? { reasonCode: 'db', reason: indexError } : undefined } = await loadConversationSummaries(homeDir);
+  const archivedIds = new Set(archived);
+  // The app reaches an unlisted side question only through its origin, so both are put away together.
+  const isArchived = (id) => {
+    const seen = new Set();
+    while (!archivedIds.has(id) && !summariesMap[id] && origins[id] && !seen.has(id)) {
+      seen.add(id);
+      id = origins[id];
+    }
+    return archivedIds.has(id);
+  };
   const activeChildByParent = new Map();
   const workers = new Map();
   for (const meta of Object.values(summariesMap)) {
@@ -383,6 +414,8 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     if (!worker && tasks.length >= 40) continue;
 
     const summaryMeta = summariesMap[item.id] || null;
+    const openedFrom = origins[item.id];
+    const sourceArchived = isArchived(item.id);
     if (
       !worker && Number(summaryMeta?.nesting_depth || 0) > 0
     ) {
@@ -582,7 +615,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
     if (tail.failed) readErrors.push(tail.failed);
     const isUnreadable = (tail.unreadable || tail.failed) && ageMs < DAY_MS;
     if (isUnreadable) {
-      if (!tail.failed) unreadable++;
+      if (!tail.failed && !sourceArchived) unreadable++;
       status = 'attention';
     } else if (pendingQuestion && ageMs < 24 * 60 * 60 * 1000) {
       status = 'attention';
@@ -631,12 +664,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       }
       continue;
     }
-    const isSuspect = tail.suspect && !tail.failed && ageMs < DAY_MS;
+    const isSuspect = tail.suspect && !tail.failed && !sourceArchived && ageMs < DAY_MS;
     const usage = readTokenUsage(item.path, '_tokens"', extractAntigravityUsage, budget);
 
     tasks.push({
       id: `${prefix}:${item.id}`,
       rawId: item.id,
+      ...(openedFrom && { parentId: `${prefix}:${openedFrom}` }),
       [Symbol.for('clef.transcript')]: item.path,
       agent: 'Gemini',
       title: title || lastUserPrompt || `Antigravity 대화 (${item.id.slice(0, 8)})`,
@@ -670,7 +704,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       tokensCached: usage?.cached || 0,
       createdAt,
       updatedAt: item.mtimeMs,
-      sourceArchived: false,
+      sourceArchived,
       logs: logs.length > 0 ? logs.slice(-8) : [`[${formatLogTime(item.mtimeMs)}] 세션 로드됨`],
     });
   }
@@ -686,7 +720,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
   return {
     available: true, state: unreadable || readErrors.length || summariesError ? 'partial' : 'ok', unreadable,
     readFailed: readErrors.length, readError: readErrors[0],
-    reasonCode: summariesError?.reasonCode, reason: summariesError?.reason,
+    reasonCode: summariesError?.reasonCode, reason: summariesError?.reason, reasonLasts: Boolean(indexError),
     source: 'brain/*/transcript.jsonl', tasks,
   };
 }
