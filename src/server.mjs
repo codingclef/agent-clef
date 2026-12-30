@@ -16,7 +16,7 @@ import {
   updateSettings,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
-import { DAY_MS, truncate } from './adapters/utils.mjs';
+import { DAY_MS, DECLINED_TEXT, truncate } from './adapters/utils.mjs';
 import { codexThreadHolders } from './adapters/codex.mjs';
 import { claudeAgents } from './adapters/claude-status.mjs';
 import { sendMacNotification } from './notify.mjs';
@@ -297,6 +297,13 @@ async function refreshState({ notifyTransitions = false } = {}) {
       next = { ...next, summary, fullSummary: summary, actionHighlight: '', actionType: null };
     } else if (agy && run.status === 'done' && !run.declined && run.lastMessage && next.updatedAt <= run.endedAt) {
       next = { ...next, summary: run.lastMessage.slice(0, 160), fullSummary: run.lastMessage };
+    }
+    if (run.declined && !agy && !hookIsCurrent && !next.statusOverride && next.updatedAt <= run.endedAt + 1000
+        && Date.now() - run.endedAt <= DAY_MS) {
+      // The refusal ended the turn, so the transcript only has what was said before it.
+      const seen = next.acknowledgedAt >= run.endedAt;
+      next = { ...next, status: seen ? 'done' : 'attention', statusBasis: null, actionType: seen ? null : 'decision',
+        summary: DECLINED_TEXT, fullSummary: DECLINED_TEXT, actionHighlight: DECLINED_TEXT, updatedAt: Math.max(next.updatedAt, run.endedAt) };
     }
     if (run.approval) {
       next = { ...next, status: 'attention', statusBasis: null, actionType: 'decision',
