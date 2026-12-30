@@ -896,10 +896,20 @@ import { nextTimes } from './schedule-clock.js';
       ];
       task.updatedAt = Date.now();
       activeTimers.delete(task.id);
-      broadcast();
+      const next = task.queue && !task.queue.held && takeQueued(task, task.queue.items[0].id);
+      if (next) simulateRun(task, next.prompt, false, next);
+      else broadcast();
     }, 3100);
 
     activeTimers.set(task.id, [step1, step2, step3]);
+  }
+
+  function takeQueued(task, itemId) {
+    const item = task.queue?.items.find((entry) => entry.id === itemId);
+    if (!item) return null;
+    task.queue.items = task.queue.items.filter((entry) => entry !== item);
+    if (!task.queue.items.length) delete task.queue;
+    return { ...item, images: [] };
   }
 
   function jsonResponse(data, status = 200) {
@@ -1160,6 +1170,31 @@ import { nextTimes } from './schedule-clock.js';
       return jsonResponse({ ok: true });
     }
 
+    // POST /api/tasks/:id/queue, POST .../queue/resume, DELETE .../queue/:itemId
+    const queueMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/queue(?:\/([^/]+))?$/);
+    if (queueMatch) {
+      const task = db.tasks.find((t) => t.id === decodeURIComponent(queueMatch[1]));
+      if (!task) return jsonResponse({ error: 'Task not found' }, 404);
+      const running = task.liveRun?.status === 'running';
+      let item;
+      if (method === 'DELETE') {
+        item = takeQueued(task, queueMatch[2]);
+        if (!item) return jsonResponse({ error: '이미 전송했거나 삭제한 메시지입니다.', code: 'queue_gone' }, 409);
+      } else if (queueMatch[2] === 'resume') {
+        if (task.queue) task.queue.held = null;
+        const next = !running && task.queue && takeQueued(task, task.queue.items[0].id);
+        if (next) simulateRun(task, next.prompt, false, next);
+      } else {
+        if (!running) return jsonResponse({ error: '작업이 방금 끝나 대기열에 넣지 않았습니다. 결과를 확인한 뒤 전송해 주세요.', code: 'queue_idle' }, 409);
+        if (task.queue?.items.length >= 5) return jsonResponse({ error: '대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.', code: 'queue_full' }, 409);
+        task.queue ||= { held: null, error: '', max: 5, items: [] };
+        task.queue.items.push({ id: `q${Date.now()}-${task.queue.items.length}`, prompt: String(body.prompt || '').trim(), images: body.images?.length || 0,
+          model: body.model || '', reasoningEffort: body.reasoningEffort || '', permissionMode: body.permissionMode || 'default' });
+      }
+      broadcast();
+      return jsonResponse({ ok: true, ...(item && { item }) });
+    }
+
     // POST /api/tasks/:id/stop
     const stopMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/stop$/);
     if (stopMatch && method === 'POST') {
@@ -1171,6 +1206,7 @@ import { nextTimes } from './schedule-clock.js';
       }
       if (task && task.liveRun) {
         task.liveRun.status = 'stopped';
+        if (task.queue) task.queue.held = 'stopped';
         task.liveRun.logs.push(`[${nowClock()}] ⏹ 사용자 요청으로 실행을 중단했습니다.`);
         task.status = 'attention';
         task.actionType = 'review';

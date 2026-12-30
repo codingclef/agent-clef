@@ -1136,7 +1136,7 @@ test('a stopped Codex turn ends although a script was left in the background', a
     at({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'a', output: 'Script running with cell ID 1\n' } }, 890),
     at(event('task_complete'), 880), at(event('task_started'), 870)];
   const state = async (records, quiet) => {
-    const { tasks: [task] } = await fetchCodexTasks({ homeDir: codexHome(t, [...left, ...records], quiet) });
+    const { tasks: [task] } = await fetchCodexTasks({ homeDir: codexHome(t, [...left, ...records, at(event('token_count'), quiet)], quiet) });
     return [task.status, task.statusBasis];
   };
   assert.deepEqual(await state([], 60), ['running', 'estimate']);

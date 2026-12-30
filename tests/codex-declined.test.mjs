@@ -34,6 +34,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (method === 'turn/start') {
     turn = 'turn' + ++count;
     const text = params.input[0].text;
+    fs.appendFileSync(home + '/prompts', text + '\\n');
     record({ type: 'task_started' });
     record({ type: 'user_message', message: text });
     send({ id, result: { turn: { id: turn } } });
@@ -44,9 +45,15 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     }
     if (text === 'talk') say('I will ask.');
     send({ id: 'ask', method: 'item/commandExecution/requestApproval', params: { threadId: 'abc', turnId: turn, command: 'touch x.txt',
-      availableDecisions: ['accept', { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['touch'] } }, 'cancel'] } });
+      availableDecisions: text === 'soft' ? ['accept', 'decline']
+        : ['accept', { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['touch'] } }, 'cancel'] } });
   }
   if (result) fs.appendFileSync(home + '/decisions', JSON.stringify(result.decision) + '\\n');
+  if (result?.decision === 'accept' || result?.decision === 'decline') {
+    say('went on');
+    record({ type: 'task_complete' });
+    end('completed');
+  }
   if (result?.decision === 'cancel' || method === 'turn/interrupt') {
     if (method) send({ id, result: {} });
     record({ type: 'turn_aborted', reason: 'interrupted' });
@@ -180,6 +187,55 @@ test('the user, a newer signal, a newer turn and a day later decide over a decli
       { type: 'agent_message', message: 'newer answer' }, { type: 'task_complete' }]) record(payload);
     const newer = await s.at((run, x) => x.summary === 'newer answer');
     assert.deepEqual([newer.status, newer.actionType, newer.liveRun.declined], ['attention', 'review', true]);
+  });
+
+test('waiting messages stay while Codex asks, and a refusal that ends the turn holds them',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t);
+    const api = '/api/tasks/codex%3Aabc';
+    const prompts = () => fs.readFileSync(path.join(s.dir, 'prompts'), 'utf8').trim().split('\n');
+    const answer = (task, allow) => s.call(`${api}/approval`, { token: task.liveRun.approval.token, allow });
+    const resume = ({ queue }) => s.call(`${api}/queue/resume`, { held: queue.held, first: queue.items[0].id, ended: queue.ended });
+    const ask = async (prompt) => {
+      const asking = await s.at((run) => run.prompt === prompt && run.approval);
+      assert.equal((await s.call(`${api}/queue`, { prompt: 'answer' })).http, 202);
+      const waiting = await s.at((run, x) => x.queue);
+      assert.deepEqual([waiting.liveRun.approval?.token, waiting.actionType, waiting.queue.held], [asking.liveRun.approval.token, 'decision', null]);
+      return waiting;
+    };
+    const sent = [];
+    const expect = (...more) => { sent.push(...more); assert.deepEqual(prompts(), sent); };
+
+    // Only `cancel` is offered: the refusal ends the turn, and the next message needs the user.
+    assert.equal((await s.call('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'talk' })).http, 202);
+    let task = await ask('talk');
+    expect('talk');
+    await answer(task, false);
+    task = await s.at((run, x) => run.endedAt && x.queue?.held);
+    assert.deepEqual([...shown(task), task.queue.held, task.queue.items.length], ['attention', 'decision', SAID, SAID, SAID, 'error', 1]);
+    expect();
+    assert.equal((await resume(task)).http, 200);
+    await s.at((run, x) => run.prompt === 'answer' && run.endedAt && !x.queue && x.summary === 'earlier answer');
+    expect('answer');
+
+    // The turn goes on after `decline` or an approval and ends well, so the message follows once.
+    for (const [prompt, allow] of [['soft', false], ['quiet', true]]) {
+      assert.equal((await s.call(`${api}/prompt`, { prompt })).http, 202);
+      task = await ask(prompt);
+      expect(prompt);
+      await answer(task, allow);
+      await s.at((run, x) => run.prompt === 'answer' && run.startedAt > task.liveRun.startedAt && run.endedAt && !x.queue);
+      expect('answer');
+    }
+
+    // A stop while Codex asks is a stop for the messages too.
+    assert.equal((await s.call(`${api}/prompt`, { prompt: 'quiet' })).http, 202);
+    await ask('quiet');
+    await s.call(`${api}/stop`, {});
+    task = await s.at((run, x) => run.endedAt && x.queue?.held);
+    assert.deepEqual([task.queue.held, task.liveRun.declined, task.queue.items.length], ['stopped', false, 1]);
+    expect('quiet');
+    assert.deepEqual(fs.readFileSync(path.join(s.dir, 'decisions'), 'utf8').trim().split('\n'), ['"cancel"', '"decline"', '"accept"']);
   });
 
 test('the card of a declined Codex run follows the language of the page', async (t) => {

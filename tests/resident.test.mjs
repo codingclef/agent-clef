@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { SessionManager } from '../src/session-manager.mjs';
 import { codexTransport } from '../src/transports.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { startFollowUp, withWorktreeLock } from '../src/runner.mjs';
 
 function fixture(t, max = 1) {
@@ -30,6 +31,7 @@ function fixture(t, max = 1) {
         id: (agent === 'Gemini' ? 'agy' : agent.toLowerCase()) + ':' + rawId, cwd: process.cwd(),
         text: 'hello', images: ['/tmp/example image.png'], options: [], permissionMode },
       attach: s => { record.s = s; record.child = s.child; },
+      delivered: () => { record.delivered = (record.delivered || 0) + 1; },
       log() {}, claude() {}, stopped: () => record.stopped,
       finish: (error, outcome) => { record.results.push(error); record.outcome = outcome; }, bind: id => record.id = id,
       approval: a => record.view = a, once: () => record.fallback = true,
@@ -279,7 +281,6 @@ test('retiring a CLI also stops a tool that ignores TERM and closes its pipes',
   { skip: process.platform === 'win32', timeout: 10000 }, async t => {
     const { spawn } = await import('node:child_process');
     const { once } = await import('node:events');
-    const { setTimeout: delay } = await import('node:timers/promises');
     const tool = "process.on('SIGTERM',()=>{}); process.send('ready'); setTimeout(()=>process.exit(),8000)";
     const cli = `
       const tool = require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(tool)}],
@@ -343,4 +344,30 @@ test('ACP retires the process without prompting on a mode conflict during setup'
   assert.equal(results.length,1);
   assert.match(results[0],/권한/);
   assert.ok(!child.sent.some(m => m.method === 'session/prompt'));
+});
+
+test('a prompt counts as delivered once it is handed to the CLI, not while the CLI starts', async t => {
+  const { run } = fixture(t, 3);
+  const codex = await run('Codex');
+  codex.child.send({ id: 1, result: {} });
+  await delay(5);
+  assert.equal(codex.delivered, undefined);
+  codex.child.send({ id: 2, result: { thread: { id: 'abc' } } });
+  await delay(5);
+  assert.equal(codex.delivered, 1);
+
+  const claude = await run('Claude', 'abc');
+  await delay(5);
+  assert.equal(claude.delivered, undefined);
+  claude.child.send({ type: 'control_response', response: { subtype: 'success', request_id: claude.child.sent[0].request_id } });
+  await delay(5);
+  assert.equal(claude.delivered, 1);
+
+  const agy = await run('Gemini', 'xyz');
+  agy.child.send({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  await delay(5);
+  assert.equal(agy.delivered, undefined);
+  agy.child.send({ jsonrpc: '2.0', id: 2, result: { modes: { currentModeId: 'default' } } });
+  await delay(5);
+  assert.equal(agy.delivered, 1);
 });
