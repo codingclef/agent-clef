@@ -2,6 +2,7 @@
 // between files. Fixed wording is avoided: other work may change it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { publicTask } from '../src/scheduler.mjs';
 import { openPage as open } from './helpers/page.mjs';
 
 const HOUR = 3600_000;
@@ -1143,6 +1144,23 @@ test('sending to a session open elsewhere asks first, then sends the chosen mode
   assertBody(requests[1], { force: true, prompt: 'go on', model: 'big', reasoningEffort: 'ultra' });
   assert.equal(page.isVisible('#drawer-external'), false);
 });
+
+for (const readOnly of [false, true]) {
+  test(`${readOnly ? 'read-only' : 'scheduled'} subsessions stay on the parent card after filtering`, async t => {
+    const parent = task('claude:root', { status: 'running' });
+    const child = task('claude:child', {
+      parentId: parent.id, status: 'attention', actionType: 'decision',
+      scheduleRunId: readOnly ? undefined : 'run', actionHighlight: 'PRIVATE',
+    });
+    const tasks = [parent, child].map(item => publicTask(item, readOnly));
+    assert.doesNotMatch(JSON.stringify(tasks), /PRIVATE/);
+    const page = await openPage(t, { snapshot: snap(tasks, { settings: { readOnly } }) });
+    assert.deepEqual(board(page), [parent.id]);
+    assert.ok(page.$('.badge-row .badge-decision'));
+    await page.click('.family-toggle');
+    assert.deepEqual(page.$$('.family-child').map(row => row.dataset.childId), [child.id]);
+  });
+}
 
 test('linked sessions share one urgent slot, keep their disclosure and open the correct drawer', async t => {
   const parent = task('claude:root', { status: 'running' });

@@ -1,3 +1,4 @@
+import { recoveryView, recover } from './recovery.js';
 import { awaitsApproval, state } from './state.js';
 import {
   agentLabel, agyText, api, escapeHtml, formatElapsed, formatRelativeTime, getStatusMeta, serverText,
@@ -311,6 +312,15 @@ export function renderDrawerDynamic(task, detailed = false) {
     if (document.getElementById('detail-drawer').dataset.detailId===task.id) return;
   }
   document.getElementById('detail-drawer').dataset.detailId=task.id;
+  const recovery = recoveryView(task);
+  const panel = document.getElementById('drawer-recovery');
+  panel.classList.toggle('hidden', !recovery && !task.recoveryDismissed);
+  panel.innerHTML = recovery ? '<b>'+recovery.label+'</b><p>'+recovery.text+'</p>'+recovery.actions :
+    task.recoveryDismissed ? t('recover_dismissed') : '';
+  panel.onclick = e => {
+    const button=e.target.closest('[data-recover]');
+    if (button) recover(task, button.dataset.recover, refreshDrawer);
+  };
   const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
@@ -331,7 +341,7 @@ export function renderDrawerDynamic(task, detailed = false) {
 
   // Show "확인 완료" only when the task actually needs attention or is waiting
   const doneBtn = document.getElementById('btn-drawer-done');
-  const needsAck = !task.archived && (task.status === 'attention' || task.status === 'waiting');
+  const needsAck = !task.archived && !task.recovery && (task.status === 'attention' || task.status === 'waiting');
   doneBtn.classList.toggle('hidden', !needsAck);
 
   const archiveBtn = document.getElementById('btn-drawer-archive');
@@ -357,7 +367,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   const stopBtn = document.getElementById('btn-stop-run');
   const promptInput = document.getElementById('drawer-prompt-input');
 
-  formEl.classList.toggle('hidden', !canPrompt);
+  formEl.classList.toggle('hidden', !canPrompt || Boolean(task.recoveryOnly));
   unsupportedEl.classList.toggle('hidden', canPrompt);
   renderSuggestion(task, canPrompt);
   renderQueue(task);
@@ -369,7 +379,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   if (agy) document.getElementById('drawer-model-custom').classList.add('hidden');
   promptInput.placeholder = t(sendMode() === 'queue' ? 'queue_placeholder' : agy ? 'agy_continue' : 'followup_placeholder');
   const terminal = document.getElementById('btn-open-resume');
-  terminal.classList.toggle('hidden', external || (agy && !cli?.terminal));
+  terminal.classList.toggle('hidden', task.recoveryOnly || external || (agy && !cli?.terminal));
   if (agy) {
     terminal.disabled = !!task.handed || !cli?.available || task.liveRun?.status === 'running';
   }
@@ -442,7 +452,7 @@ function renderHandoffState(task) {
   const { from, to } = task.handoff || {};
   const run = task.liveRun?.status === 'running';
   const running = run || task.externalActive || (task.status === 'running' && !task.statusOverride);
-  const reason = running ? 'handoff_running' : task.cwd ? '' : 'handoff_no_cwd';
+  const reason = running ? 'handoff_running' : task.recoveryOnly ? 'recover_history' : task.cwd ? '' : 'handoff_no_cwd';
   document.getElementById('btn-open-handoff').disabled = Boolean(reason);
   const why = document.getElementById('drawer-handoff-why');
   why.classList.toggle('hidden', !reason);

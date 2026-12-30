@@ -22,7 +22,7 @@ if (process.argv.includes('agents')) {
   if (!fs.existsSync(home + '/agents')) process.exit(1);
   if (process.argv.includes('--help')) { console.log('Usage: claude agents --json '); process.exit(); }
   const status = fs.readFileSync(home + '/agents', 'utf8');
-  console.log(JSON.stringify([{ sessionId: 'src1', status, waitingFor: 'permission prompt' }]));
+  console.log(JSON.stringify(status === 'none' ? [] : [{ sessionId: 'src1', status, waitingFor: 'permission prompt' }]));
   fs.appendFileSync(home + '/asked', status + '\\n');
   process.exit();
 }
@@ -48,7 +48,7 @@ async function work(text) {
   out({ type: 'result', session_id: id, subtype: 'success', result });
 }
 if (process.argv.includes('--input-format')) {
-  createInterface({ input: process.stdin }).on('line', async (l) => {
+  createInterface({ input: process.stdin }).on('close', () => fs.existsSync(home + '/ends') && process.exit()).on('line', async (l) => {
     const m = JSON.parse(l);
     while (fs.existsSync(home + '/slow')) await new Promise((r) => setTimeout(r, 20)); // still starting
     if (m.type === 'control_request') return out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
@@ -85,7 +85,8 @@ async function startApp(t, { resident = true, store = {}, agents } = {}) {
   };
   t.after(async () => { fs.writeFileSync(path.join(dir, 'go'), ''); await quit(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
   const call = async (target, body, method = body ? 'POST' : 'GET') => {
-    const res = await fetch(`http://127.0.0.1:${port}${target}`, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    const origin = `http://127.0.0.1:${port}`;
+    const res = await fetch(origin + target, { method, headers: { 'content-type': 'application/json', origin }, body: body && JSON.stringify(body) });
     return { status: res.status, data: await res.json() };
   };
   const until = async (check) => {
@@ -209,10 +210,11 @@ for (const signal of ['SIGTERM', 'SIGKILL']) {
     await app.restart(signal);
     const task = await app.until((x) => x.queue);
     assert.deepEqual([task.queue.held, task.queue.items[0].prompt], ['restart', 'next']);
-    // The turn that was cut off looks like work of another program, which the user is asked about.
-    assert.equal((await app.call(`${API}/prompt`, { prompt: 'hello' })).data.code, 'external_active');
+    // After SIGKILL the CLI is still at work without us, which the user is asked about.
+    const alone = signal === 'SIGKILL';
+    if (alone) assert.equal((await app.call(`${API}/prompt`, { prompt: 'hello' })).data.code, 'external_active');
     app.go();
-    await app.start('hello', { force: true });
+    await app.start('hello', { force: alone });
     await app.until(idle);
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.ok(!app.texts().includes('next'));
@@ -318,11 +320,17 @@ for (const resident of [true, false]) {
   });
 }
 
+// Another program has just begun to work on the session, whose message is still on hold.
+async function elsewhere(t) {
+  const app = await startApp(t, { store: { queue: { items: [{ id: 'q1', prompt: 'next' }], held: 'restart' } } });
+  fs.appendFileSync(path.join(app.dir, '.claude/projects/p/src1.jsonl'), JSON.stringify({ type: 'user', uuid: 'other',
+    timestamp: new Date().toISOString(), cwd: path.join(app.dir, 'work'), message: { role: 'user', content: 'by hand' } }) + '\n');
+  await app.until((x) => x.externalActive && x.queue);
+  return app;
+}
+
 test('a session that seems to run elsewhere is asked about, and going on again sends', async (t) => {
-  const app = await startApp(t);
-  await app.start('HOLD');
-  await app.add('next');
-  await app.restart('SIGTERM');
+  const app = await elsewhere(t);
   await app.resume();
   await app.until((x) => x.queue?.held === 'external');
   assert.ok(!app.texts().includes('next'));
@@ -380,10 +388,7 @@ test('a message that reached the CLI is not queued again by a restart', async (t
 });
 
 test('"continue" releases only the hold that the page showed', async (t) => {
-  const app = await startApp(t);
-  await app.start('HOLD');
-  await app.add('next');
-  await app.restart('SIGTERM');
+  const app = await elsewhere(t);
   const seen = await app.until((x) => x.queue);
   await app.resume(seen);
   await app.until((x) => x.queue?.held === 'external');
@@ -492,4 +497,50 @@ test('a page from before a restart cannot release a hold either', async (t) => {
   assert.ok(!app.texts().includes('yes'));
   await app.resume();
   await app.until((x) => idle(x) && x.liveRun?.prompt === 'yes');
+});
+
+// A run that was cut off offers to go on with it, while the messages behind it are on hold: two ways to go on.
+async function cutOff(t) {
+  const app = await startApp(t, { agents: 'none' });
+  await app.start('HOLD 1');
+  await app.add('two');
+  fs.writeFileSync(path.join(app.dir, 'ends'), ''); // the CLI ends with the server
+  await app.restart('SIGKILL');
+  const task = await app.until((x) => x.recovery?.ready && x.queue?.held);
+  assert.equal(task.queue.held, 'restart');
+  const recover = () => app.call(`${API}/recover`, { id: task.recovery.id, version: task.recovery.version, requestId: 'press-1' });
+  const continued = () => app.texts().filter((x) => !['HOLD 1', 'two', 'three'].includes(x)).length;
+  return { app, task, recover, continued };
+}
+
+test('going on with a run that was cut off leaves the messages on hold until the user releases them', async (t) => {
+  const { app, recover, continued } = await cutOff(t);
+  assert.equal((await recover()).status, 202);
+  let task = await app.until((x) => x.liveRun?.status === 'done' && !x.recovery);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(continued(), 1);
+  assert.ok(!app.texts().includes('two'));
+  task = await app.until((x) => x.queue);
+  assert.deepEqual([task.queue.held, task.queue.items.length], ['restart', 1]);
+  assert.equal((await app.resume()).status, 200);
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'two');
+  assert.deepEqual([app.texts().length, app.texts().at(-1)], [3, 'two']);
+});
+
+test('sending the messages first withdraws the offer to go on with the run that was cut off', async (t) => {
+  const { app, task, recover, continued } = await cutOff(t);
+  assert.equal((await app.resume(task)).status, 200);
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'two' && !x.recovery);
+  assert.equal((await recover()).status, 409);
+  assert.equal(continued(), 0);
+  assert.deepEqual(app.texts(), ['HOLD 1', 'two']);
+});
+
+test('pressing both at once sends each at most once and never at the same time', async (t) => {
+  const { app, task, recover, continued } = await cutOff(t);
+  const [first] = await Promise.all([recover(), app.resume(task)]);
+  await app.until((x) => idle(x) && !x.queue && app.texts().includes('two'));
+  assert.equal(continued(), first.status === 202 ? 1 : 0);
+  assert.equal(app.texts().filter((x) => x === 'two').length, 1);
+  assert.ok(app.sent().every((x) => !x.overlap));
 });
