@@ -1066,6 +1066,16 @@ test('only a follow-up refused by an unfinished earlier run says so',async t=>{
   }
 });
 
+// One more delivered run in the same journal, with a transcript of its own.
+function another(s,suffix) {
+  const file=s.file.replace('s.jsonl',suffix+'.jsonl');
+  const task={...s.task,id:s.task.id+suffix,[Symbol.for('clef.transcript')]:file};
+  const attempt=s.journal.begin({...s.run,taskId:task.id},'private command',task,null,[]);
+  attempt.beforeSend(2147483646);
+  const line=JSON.parse(fs.readFileSync(s.file,'utf8').split('\n')[0]);
+  fs.writeFileSync(file,JSON.stringify({...line,timestamp:new Date().toISOString()})+'\n');
+  return {task,attempt,file};
+}
 // What another process would find after this server was killed: its rows without a living owner.
 function crashed(journal) {
   const db=JSON.parse(fs.readFileSync(journal.file,'utf8'));
@@ -1191,13 +1201,8 @@ test('replaying a withdrawal that did reach the disk leaves the resume another s
   }
 });
 test('while a lock is held elsewhere, a refresh blocks for one try however many runs have ended',t=>{
-  const s=sample(t), tasks=[s.task], attempts=[s.attempt];
-  for (let i=0;i<4;i++) {
-    const task={...s.task,id:'claude:s'+i}, attempt=s.journal.begin({...s.run,taskId:task.id},'private command',task,null,[]);
-    attempt.beforeSend(2147483646);
-    tasks.push(task);
-    attempts.push(attempt);
-  }
+  const s=sample(t), all=[s,...[1,2,3,4].map(i=>another(s,'s'+i))];
+  const tasks=all.map(x=>x.task), attempts=all.map(x=>x.attempt);
   const edit=s.journal.edit;
   let tries=0;
   s.journal.edit=()=>{tries++;sleepSync(20);throw Error('store busy');};
@@ -1206,8 +1211,34 @@ test('while a lock is held elsewhere, a refresh blocks for one try however many 
   const cards=()=>{const copies=tasks.map(task=>({...task}));s.journal.attach(copies,{taskMeta:{}});return copies;};
   for (const card of cards()) assert.equal(card.recovery?.ready ?? false,false);
   assert.equal(tries,1);
+  // Also when only what the refresh itself found out is left to write.
+  s.journal.unsaved.clear();
+  s.journal.edit=edit;
+  for (const attempt of attempts) attempt.finish(s.run);
+  for (const finished of [false,true]) {
+    if (finished) for (const {file} of all) {
+      fs.appendFileSync(file,JSON.stringify({type:'assistant',message:{stop_reason:'end_turn',content:[]}})+'\n');
+    }
+    s.journal.edit=()=>{tries++;sleepSync(20);throw Error('store busy');};
+    s.journal.retryAfter=tries=0;
+    for (const card of cards()) assert.equal(card.recovery?.ready ?? false,false);
+    assert.equal(tries,1);
+  }
   s.journal.edit=edit;
   s.journal.retryAfter=0;
   cards();
-  assert.equal(s.journal.unsaved.size,0);
+  assert.ok(s.journal.read().every(r=>r.closed));
+});
+test('a run that another server has just closed does not delay the button of another run',t=>{
+  for (const agent of ['Claude','Codex','Gemini']) {
+    const s=sample(t,agent), {task,attempt}=another(s,'s2');
+    s.attempt.finish(s.run);
+    attempt.finish(s.run);
+    const other=new Recovery(s.journal.dir), {update}=s.journal, id=s.journal.read()[0].id;
+    s.journal.update=function(...args){if(args[0]===id)other.dismiss(s.task.id,id);return update.apply(this,args);};
+    const cards=[{...s.task},{...task}];
+    s.journal.attach(cards,{taskMeta:{}});
+    assert.equal(cards[0].recovery.ready,false);
+    assert.equal(cards[1].recovery.ready,true,agent);
+  }
 });

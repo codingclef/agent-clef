@@ -254,8 +254,8 @@ export class Recovery {
     const start=performance.now();
     if (start<this.retryAfter) return false;
     try { write(); return true; }
-    catch {
-      this.retryAfter=performance.now()+20*(performance.now()-start);
+    catch (err) {
+      if (!err.gone) this.retryAfter=performance.now()+20*(performance.now()-start);
       return false;
     }
   }
@@ -274,7 +274,7 @@ export class Recovery {
   update(id, patch) {
     this.edit(rows=>{
       const row = rows.find(r=>r.id===id && !r.closed);
-      if (!row) throw conflict();
+      if (!row) throw Object.assign(conflict(),{gone:true}); // closed by another server; writing still works
       Object.assign(row,patch);
     });
   }
