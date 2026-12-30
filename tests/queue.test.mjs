@@ -17,9 +17,16 @@ const API = `/api/tasks/${encodeURIComponent(ID)}`;
 const FAKE_CLAUDE = `#!${process.execPath}
 import fs from 'node:fs';
 import { createInterface } from 'node:readline';
-if (process.argv.includes('--help')) { console.log('--input-format --permission-prompt-tool'); process.exit(); }
-if (process.argv.includes('agents')) process.exit(1);
 const home = process.env.HOME;
+if (process.argv.includes('agents')) {
+  if (!fs.existsSync(home + '/agents')) process.exit(1);
+  if (process.argv.includes('--help')) { console.log('Usage: claude agents --json '); process.exit(); }
+  const status = fs.readFileSync(home + '/agents', 'utf8');
+  console.log(JSON.stringify([{ sessionId: 'src1', status, waitingFor: 'permission prompt' }]));
+  fs.appendFileSync(home + '/asked', status + '\\n');
+  process.exit();
+}
+if (process.argv.includes('--help')) { console.log('--input-format --permission-prompt-tool'); process.exit(); }
 const id = process.argv[process.argv.indexOf('--resume') + 1];
 const out = (m) => console.log(JSON.stringify(m));
 const log = (type, content) => fs.appendFileSync(home + '/.claude/projects/p/' + id + '.jsonl', JSON.stringify({ type, uuid: String(Math.random()),
@@ -50,12 +57,13 @@ if (process.argv.includes('--input-format')) {
 } else work(fs.readFileSync(0, 'utf8'));
 `;
 
-async function startApp(t, { resident = true, store = {} } = {}) {
+async function startApp(t, { resident = true, store = {}, agents } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-queue-한글 ')));
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   for (const name of ['bin', 'work', 'data', '.claude/projects/p']) fs.mkdirSync(path.join(dir, name), { recursive: true });
   fs.writeFileSync(path.join(dir, 'bin', 'package.json'), '{"type":"module"}');
   fs.writeFileSync(path.join(dir, 'bin', 'claude'), FAKE_CLAUDE, { mode: 0o755 });
+  if (agents) fs.writeFileSync(path.join(dir, 'agents'), agents); // what "claude agents" says about the session
   const file = path.join(dir, '.claude/projects/p/src1.jsonl');
   const line = (type, content) => JSON.stringify({ type, uuid: type, timestamp: new Date(Date.now() - 60000).toISOString(),
     cwd: path.join(dir, 'work'), message: { role: type, content, stop_reason: 'end_turn' } });
@@ -241,6 +249,27 @@ test('an answer without a question does not hold the messages', async (t) => {
   app.go();
   await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
 });
+
+for (const [after, name, held] of [
+  ['idle', 'a request that was answered before the run ended does not hold the messages', undefined],
+  ['waiting', 'a session that still waits after the run holds the messages', 'question'],
+]) {
+  test(name, async (t) => {
+    const app = await startApp(t, { agents: 'idle' });
+    await app.start('HOLD 1');
+    fs.writeFileSync(path.join(app.dir, 'agents'), 'waiting');
+    await app.add('two');
+    // Right after the CLI was asked, so that the answer from before the end is still in use.
+    const asked = () => fs.readFileSync(path.join(app.dir, 'asked'), 'utf8').split('waiting').length;
+    const before = asked();
+    await app.until(() => asked() > before);
+    fs.writeFileSync(path.join(app.dir, 'agents'), after);
+    app.go();
+    const task = await app.until((x) => x.queue?.held || (idle(x) && x.liveRun?.prompt === 'two'));
+    assert.equal(task.queue?.held, held);
+    assert.deepEqual(app.texts(), held ? ['HOLD 1'] : ['HOLD 1', 'two']);
+  });
+}
 
 test('unusable entries neither stop the server nor get lost', async (t) => {
   const broken = [null, { id: 'a' }, { prompt: 'no id' }];
