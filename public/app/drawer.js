@@ -147,16 +147,21 @@ async function copyText(text) {
   }
 }
 
+// The list moves up after a deletion, which puts another message under the second half of a double click.
+let deletingQueued = false;
+
 async function pressQueueButton(button) {
   const taskId = state.selectedTaskId;
   const { queueEdit, queueDelete, queueNow, queueCopy } = button.dataset;
   if (queueCopy) return copyText(shownQueue.items.find((item) => item.id === queueCopy)?.prompt || '');
+  if (queueDelete && deletingQueued) return;
   const itemId = queueEdit || queueDelete || queueNow;
   const target = `/api/tasks/${encodeURIComponent(taskId)}/queue/`;
   // Without a prompt box the focus stays with the list, or goes to the title after its last message.
   const next = !cannotSend(state.tasks.find((item) => item.id === taskId)) ? 'drawer-prompt-input'
     : shownQueue.items.length > 1 ? 'drawer-queue' : 'drawer-title';
   button.disabled = true;
+  if (queueDelete) deletingQueued = true;
   try {
     if (!itemId) {
       const { held, ended, items: [first] } = shownQueue;
@@ -171,6 +176,7 @@ async function pressQueueButton(button) {
     showToast(err.message);
   } finally {
     button.disabled = false;
+    if (queueDelete) setTimeout(() => { deletingQueued = false; }, 500);
     if (state.selectedTaskId === taskId && [document.body, button, document.getElementById('drawer-queue')].includes(document.activeElement)) {
       document.getElementById(next).focus();
     }

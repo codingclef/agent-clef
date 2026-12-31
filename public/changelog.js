@@ -18,6 +18,12 @@ window.AGENTCLEF_CHANGELOG = [
         ja: '会話の記録がなくなった作業や元のセッションが削除された作業で、待機メッセージが表示されない問題を修正。内容を確認し、コピーまたは削除できます（Codex・Claude・Antigravity）',
         en: 'Waiting messages no longer disappear from a task whose conversation record is gone or whose original was deleted; they can be read, copied and deleted (Codex, Claude and Antigravity)',
       },
+      {
+        type: 'fix',
+        ko: '대기 메시지의 ‘삭제’를 두 번 연달아 누르면 옆 메시지까지 지워지던 문제 수정 (코덱스·클로드·안티그래비티)',
+        ja: '待機メッセージの「削除」を続けて2回押すと、隣のメッセージまで削除される問題を修正（Codex・Claude・Antigravity）',
+        en: 'Double-clicking “Delete” on a waiting message no longer deletes its neighbour too (Codex, Claude and Antigravity)',
+      },
     ],
   },
   {

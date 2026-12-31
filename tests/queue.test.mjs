@@ -275,6 +275,22 @@ test('without the conversation record the messages are shown whole, can be delet
   assert.deepEqual((await app.until((x) => x.queue?.items.length === 1)).queue.items[0].prompt, 'two');
 });
 
+test('a session deleted in its app shows the messages whole and lets them be deleted', async (t) => {
+  const long = 'x'.repeat(900);
+  const app = await startApp(t, { store: { queue: { held: 'stopped', items: [{ id: 'a', prompt: long }, { id: 'b', prompt: 'two' }] } } });
+  const record = path.join(app.dir, 'Library/Application Support/Claude/claude-code-sessions/account/org/local_src1.json');
+  fs.mkdirSync(path.dirname(record), { recursive: true });
+  fs.writeFileSync(record, JSON.stringify({ cliSessionId: 'src1', isArchived: false }));
+  for (let i = 0; i < 400 && !app.meta().sourceRecord; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(app.meta().sourceRecord, 'the session was seen in the app');
+  fs.unlinkSync(record);
+  const { queue } = await app.until((x) => x.sourceDeleted, 30_000);
+  assert.deepEqual(queue.items.map((x) => x.prompt), [long, 'two']);
+  assert.equal((await app.call(`${API}/queue/a`, undefined, 'DELETE')).data.item.prompt, long);
+  assert.deepEqual(app.meta().queue.items.map((x) => x.id), ['b']);
+  assert.deepEqual(app.texts(), []);
+});
+
 test('a message that cannot be sent stays, with the reason', async (t) => {
   const app = await startApp(t, { resident: false });
   await app.start('HOLD');

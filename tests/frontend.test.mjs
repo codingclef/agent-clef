@@ -723,13 +723,20 @@ test('a card whose record is gone shows its waiting messages to copy or delete, 
     assert.equal(page.sent('DELETE', url(id, '/queue/q1')).length, 1);
     assert.equal(page.document.activeElement.id, 'drawer-queue', 'the prompt box is hidden');
     await page.push(show('restart', 'two'));
+    await page.click('[data-queue-delete="q1"]');
+    assert.equal(page.sent('DELETE', url(id, '/queue/q1')).length, 1, 'a double click does not delete what moved into its place');
+    await page.advance(500);
     page.$('[data-queue-delete="q1"]').focus();
     await page.click('[data-queue-delete="q1"]');
     assert.equal(page.document.activeElement.id, 'drawer-title');
+    assert.equal(page.sent('DELETE', url(id, '/queue/q1')).length, 2);
+    await page.advance(500);
     await page.push(snap(cards));
     assert.equal(page.isVisible('#drawer-queue'), false, id);
   }
   assert.equal(kinds.size, 2, 'each kind of card says why');
+  // The stand-in focuses anything; a browser needs this to focus the list.
+  assert.equal(page.$('#drawer-queue').getAttribute('tabindex'), '-1');
 });
 
 test('a card without a prompt box that can be sent to again does not offer its waiting messages', async (t) => {
