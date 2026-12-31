@@ -319,3 +319,76 @@ test('a hand-off leaves out and counts what was sent again, and nothing else', a
   const back = await read({ old, mid: [...start, ...say('mid', 40, 'M', 'ma')], now: [...old, ...now] }, ['old', 'mid', 'pa']);
   assert.ok(back.said.startsWith('P,pa,Q,qa') && back.said.endsWith('N,na'));
 });
+
+test('the tokens of a card are those of all its records, and what was copied counts once', async (t) => {
+  const h = home(t);
+  const write = (id, records) => h.write(id, records.map((r) => ({ ...r, sessionId: id })));
+  // One response of 100 cached tokens and `out` others is written once per content block.
+  const answer = (name, out, minutesAgo, { blocks = 1, cached = 100, id = `msg-${name}` } = {}) => Array.from({ length: blocks }, (_, i) => {
+    const record = h.turn('x', 'assistant', name, minutesAgo);
+    return { ...record, uuid: `${name}-${i}`, message: { ...record.message, ...(id && { id }), usage: { output_tokens: out, cache_read_input_tokens: cached } } };
+  });
+  const ask = (minutesAgo) => h.turn('x', 'user', 'Ask', minutesAgo);
+  const tokens = async () => { const { now } = await h.fetch(); return [now.tokensUsed, now.tokensCached]; };
+  const left = { old: Date.now() - 50 * 60000, mid: Date.now() - 25 * 60000 };
+  const goOn = (...ids) => h.record({ cliSessionId: 'now', priorCliSessionIds: ids, priorCliSessionLeftAt: left });
+  const own = [ask(5), ...answer('own', 7, 4)];
+
+  // An ordinary session.
+  const early = [ask(90), ...answer('early', 1, 80, { blocks: 2 })];
+  const kept = answer('kept', 2, 60, { blocks: 3 });
+  write('old', [...early, ask(61), ...kept, ask(56), ...answer('replaced', 4, 55)]);
+  h.record({ cliSessionId: 'old' });
+  const { old } = await h.fetch();
+  assert.deepEqual([old.tokensUsed, old.tokensCached], [307, 300]);
+
+  // Only some blocks were copied. What was sent again had been answered, so that answer was paid for too.
+  goOn('old');
+  write('now', [ask(61), ...kept.slice(1), ...own]);
+  assert.deepEqual(await tokens(), [414, 400]);
+  // The app can also set the usage in its copies to zero.
+  write('now', [ask(61), ...answer('kept', 0, 60, { blocks: 3, cached: 0 }), ...own]);
+  assert.deepEqual(await tokens(), [414, 400]);
+  // Where the two differ, the higher one counts, whichever record has it.
+  for (const [out, cached, expected] of [[1, 50, [414, 400]], [6, 150, [468, 450]]]) {
+    write('now', [ask(61), ...answer('kept', out, 60, { cached }), ...own]);
+    assert.deepEqual(await tokens(), expected);
+  }
+  // Without an ID of the response, that of the record tells.
+  const nameless = answer('nameless', 5, 58, { id: null, blocks: 2 });
+  write('old', [...early, ask(61), ...kept, ...nameless]);
+  write('now', [ask(61), ...kept, ...nameless, ...own]);
+  assert.deepEqual(await tokens(), [520, 500]);
+
+  // Several old records, each with copies of the one before.
+  const mid = answer('mid', 8, 30);
+  write('mid', [ask(61), ...kept, ask(31), ...mid]);
+  write('now', [ask(61), ...kept, ...mid, ...own]);
+  goOn('old', 'mid');
+  assert.deepEqual(await tokens(), [628, 600]);
+  const lower = answer('kept', 1, 60, { cached: 50 });
+  write('mid', [ask(61), ...lower, ask(31), ...mid]);
+  assert.deepEqual(await tokens(), [628, 600], 'the higher one stays when a lower one was read before');
+  fs.appendFileSync(path.join(h.dir, 'now.jsonl'), answer('next', 9, 3).map((r) => JSON.stringify({ ...r, sessionId: 'now' }) + '\n').join(''));
+  assert.deepEqual(await tokens(), [737, 700]);
+
+  // A sum without one of them would be too low, so none is shown, as with a record that is not read to its end.
+  const file = path.join(h.dir, 'old.jsonl');
+  fs.chmodSync(file, 0);
+  assert.deepEqual(await tokens(), [0, 0], 'cannot be read');
+  fs.chmodSync(file, 0o600);
+  assert.deepEqual(await tokens(), [737, 700]);
+  fs.rmSync(file);
+  assert.deepEqual(await tokens(), [0, 0], 'deleted');
+});
+
+test('a long old record is read over several refreshes, and no partial sum is shown', async (t) => {
+  const h = home(t);
+  const write = (id, records) => h.write(id, records.map((r) => ({ ...r, sessionId: id })));
+  const answer = (name, minutesAgo) => { const r = h.turn('x', 'assistant', name, minutesAgo); return { ...r, message: { ...r.message, id: name, usage: { output_tokens: 10 } } }; };
+  const filler = Array.from({ length: 40 }, (_, i) => ({ type: 'attachment', uuid: `f${i}`, data: 'x'.repeat(1024 * 1024) }));
+  write('old', [h.turn('old', 'user', 'Ask', 61), answer('a', 60), ...filler, answer('b', 51)]);
+  write('now', [h.turn('now', 'user', 'Go on', 5), answer('c', 4)]);
+  assert.equal((await h.fetch()).now.tokensUsed, 0);
+  assert.equal((await h.fetch()).now.tokensUsed, 30);
+});

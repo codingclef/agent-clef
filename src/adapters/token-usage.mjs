@@ -65,6 +65,31 @@ export function readTokenUsage(filePath, marker, extract, budget = tokenBudget()
   }
 }
 
+/**
+ * The same for a conversation that went on in other transcripts. A response that was copied counts once,
+ * with its highest usage, as within one transcript. Null as long as one of the transcripts is not known.
+ */
+export function readJoinedUsage(filePaths, marker, extract, budget = tokenBudget()) {
+  if (filePaths.length === 1) return readTokenUsage(filePaths[0], marker, extract, budget);
+  const sum = { total: 0, cached: 0 };
+  const counted = new Map(); // id -> the usage that is in the sum
+  for (const filePath of filePaths) {
+    const usage = readTokenUsage(filePath, marker, extract, budget);
+    if (!usage) return null;
+    sum.total += usage.total;
+    sum.cached += usage.cached;
+    for (const [id, own] of files.get(filePath).seen) {
+      const other = counted.get(id);
+      const less = other && (own.total > other.total ? other : own);
+      if (less !== own) counted.set(id, own);
+      if (!less) continue;
+      sum.total -= less.total;
+      sum.cached -= less.cached;
+    }
+  }
+  return sum;
+}
+
 function advance(f, consumed) {
   f.offset += consumed.length;
   f.last = Buffer.from(consumed.subarray(-64));

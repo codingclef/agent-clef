@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.3',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: 'Claude 앱에서 보낸 메시지를 고쳐 보내 새 ID로 이어진 대화의 누적 토큰이 실제보다 적게 나오던 문제 수정. 이전 기록의 사용량까지 더하며, 이전 기록을 읽을 수 없으면 -로 표시',
+        ja: 'Claudeアプリで送信済みのメッセージを編集して送り直し、新しいIDで続いた会話の累計トークンが実際より少なく表示される問題を修正。以前の記録の使用量も加え、以前の記録を読めないときは「-」と表示します',
+        en: 'Total tokens are no longer too low for a conversation that the Claude app continued under a new ID after you edited a sent message; the earlier records now count too, and - is shown when one of them cannot be read',
+      },
+    ],
+  },
+  {
     version: '0.18.2',
     date: '2026-12-31',
     changes: [
