@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.0',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'add',
+        ko: 'PR 탭에서 새 리뷰 코멘트·충돌·CI 실패를 한 메시지로 묶어 그 브랜치의 세션이나 새 세션에 보내는 기능 추가. 보낼 내용을 먼저 확인하고 고칠 수 있으며, 실행 중인 세션에는 끝난 뒤 한 번 전송 (코덱스·클로드·안티그래비티 CLI)',
+        ja: 'PRタブから、新しいレビューコメント・競合・CI失敗を1つのメッセージにまとめ、そのブランチのセッションまたは新しいセッションに送る機能を追加。送る内容は事前に確認・編集でき、実行中のセッションには終わった後に1回だけ送信（Codex・Claude・Antigravity CLI）',
+        en: 'The PR tab can now send new review comments, conflicts and failed checks as one message to the session on that branch or to a new one. You check and edit the message first, and a busy session gets it once, after its run (Codex, Claude and Antigravity CLI)',
+      },
+      {
+        type: 'add',
+        ko: 'PR 내용을 보낼 때 맡길 범위 선택 추가. 기본은 수정과 보고까지이며, 고르면 세션이 커밋·푸시하고 내 GitHub 계정으로 코멘트에 답장까지 등록',
+        ja: 'PRの内容を送るとき、任せる範囲を選べるように。既定は修正と報告までで、選ぶとセッションがコミット・プッシュし、自分のGitHubアカウントでコメントへの返信まで投稿',
+        en: 'Choose how far a session goes with what you send from a pull request: it fixes and reports by default, or also commits, pushes and replies to the comments with your GitHub account',
+      },
+    ],
+  },
+  {
     version: '0.17.2',
     date: '2026-12-31',
     changes: [
