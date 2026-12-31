@@ -595,6 +595,28 @@ test('the window sends exactly the text it shows, and an outdated one needs a re
   assert.ok(hidden(page, '#handoff-modal'));
 });
 
+test('a click beside the window closes it only while no instruction is written', async (t) => {
+  const page = await open(t, { routes: { [`GET ${base}/handoff?lang=ko`]: preview(1) } });
+  const closed = () => hidden(page, '#handoff-modal');
+  await page.click('#btn-open-handoff');
+  await page.click('#handoff-backdrop');
+  assert.ok(closed());
+  await page.click('#btn-open-handoff');
+  await page.type('#handoff-instruction', 'extra');
+  await page.click('#handoff-backdrop');
+  assert.ok(!closed());
+  assert.equal(page.$('#handoff-instruction').value, 'extra');
+  await page.type('#handoff-instruction', ' ');
+  await page.click('#handoff-backdrop');
+  assert.ok(closed(), 'nothing is written any more');
+  for (const button of ['#btn-close-handoff', '#btn-cancel-handoff']) {
+    await page.click('#btn-open-handoff');
+    await page.type('#handoff-instruction', 'extra');
+    await page.click(button);
+    assert.ok(closed(), `${button} closes as before`);
+  }
+});
+
 test('with an unknown permission the hand-off waits until the user picks one', async (t) => {
   const cli = { Gemini: { cli: { available: true } } };
   const lost = card(ID, { lastSettings: { model: '', reasoningEffort: '', permissionMode: '', unknown: true } });
