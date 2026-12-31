@@ -3,6 +3,30 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.17.1',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'improve',
+        ko: '권한이 달라 ‘지금 전달’을 쓸 수 없는 대기 메시지에 고른 권한과 이유를 바로 표시. 마우스를 올리지 않아도 확인 가능 (코덱스·클로드)',
+        ja: '権限が異なるため「今すぐ渡す」を使えない待機メッセージに、選んだ権限と理由をそのまま表示。マウスを重ねなくても確認できます（Codex・Claude）',
+        en: 'A waiting message that cannot be delivered now because its permission differs shows that permission and the reason, without hovering (Codex and Claude)',
+      },
+      {
+        type: 'fix',
+        ko: '대화 기록이 없어 재개할 수 없는 카드와 ‘원본 삭제됨’ 카드에 전송 대기 메시지가 보이지 않던 문제 수정. 내용을 확인해 복사하거나 삭제할 수 있음 (코덱스·클로드·안티그래비티)',
+        ja: '会話の記録がなく再開できないカードと、元のセッションが削除されたカードに、待機メッセージが表示されない問題を修正。内容を確認し、コピーまたは削除できます（Codex・Claude・Antigravity）',
+        en: 'Cards that cannot resume because the conversation record is gone, and cards whose original was deleted, now show their waiting messages; they can be read, copied and deleted (Codex, Claude and Antigravity)',
+      },
+      {
+        type: 'fix',
+        ko: '대기 메시지의 ‘삭제’를 두 번 연달아 누르면 옆 메시지까지 지워지던 문제 수정 (코덱스·클로드·안티그래비티)',
+        ja: '待機メッセージの「削除」を続けて2回押すと、隣のメッセージまで削除される問題を修正（Codex・Claude・Antigravity）',
+        en: 'Double-clicking “Delete” on a waiting message no longer deletes its neighbour too (Codex, Claude and Antigravity)',
+      },
+    ],
+  },
+  {
     version: '0.17.0',
     date: '2026-12-31',
     changes: [

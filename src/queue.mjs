@@ -169,9 +169,9 @@ export function releaseQueue(taskId, seen, ended) {
 
 /**
  * What the page shows. `active` says that a run whose end sends the next message is under way, `ended` tells
- * one run from the next.
+ * one run from the next. `full` keeps long messages whole, for a card where they can only be copied.
  */
-export function queueView(taskId, meta, active, ended) {
+export function queueView(taskId, meta, active, ended, full = false) {
   const queue = readQueue(meta);
   const { items } = queue;
   const { held, error } = queue.held ? queue : unsaved.get(taskId) || queue;
@@ -179,7 +179,7 @@ export function queueView(taskId, meta, active, ended) {
   return {
     held: held || (active ? null : 'restart'), ended, error: error || '', max: MAX_QUEUED,
     items: items.map(({ id, prompt, images, permissionMode, now }) => ({
-      id, permissionMode, now, prompt: prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+      id, permissionMode, now, prompt: !full && prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
     })),
   };
 }
