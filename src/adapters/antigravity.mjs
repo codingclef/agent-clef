@@ -340,7 +340,7 @@ function readHead(file) {
   return head;
 }
 
-export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME, prefix = 'antigravity' } = {}) {
+export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIGRAVITY_HOME, prefix = 'antigravity', keepIds = new Set() } = {}) {
   const brainDir = path.join(homeDir, 'brain');
   if (!fs.existsSync(brainDir)) {
     return { available: false, state: 'missing', reason: `~/.gemini/${path.basename(homeDir)}/brain not found`, tasks: [] };
@@ -407,7 +407,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       try {
         const stat = fs.statSync(transcriptPath);
         activity.set(dirEntry.name, stat.mtimeMs);
-        if (stat.mtimeMs >= cutoffMs) {
+        if (stat.mtimeMs >= cutoffMs || keepIds.has(`${prefix}:${dirEntry.name}`)) {
           entries.push({
             id: dirEntry.name,
             path: transcriptPath,
@@ -431,7 +431,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
 
   for (const item of entries) {
     const worker = workers.get(item.id);
-    if (!worker && tasks.length >= 40) continue;
+    if (!worker && tasks.length >= 40 && !keepIds.has(`${prefix}:${item.id}`)) continue;
 
     const summaryMeta = summariesMap[item.id] || null;
     const openedFrom = origins[item.id];

@@ -1,6 +1,7 @@
 // Follow-ups that wait until the run in progress has ended. They are kept with their task in store.json,
 // so a restart loses none. Nothing here sends: the server does, one at a time.
 import crypto from 'node:crypto';
+import { listPictures } from './pictures.mjs';
 import { loadStore, mutateStore } from './store.mjs';
 
 export const MAX_QUEUED = 5;
@@ -31,6 +32,9 @@ function readQueue(meta) {
   }
   return queue;
 }
+
+/** The messages that wait according to `meta`, the stored data of a task. */
+export const waitingIn = (meta) => readQueue(meta).items;
 
 function writeQueue(store, taskId, { unusable, sending, ...queue }) {
   const { queue: before, ...meta } = store.taskMeta[taskId] || {};
@@ -112,11 +116,13 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort }, open) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent }, open) {
   if (returned.has(attempt)) return;
   const message = { id, at: Number(at) || 0, prompt, images, permissionMode, model, reasoningEffort };
-  if (!usable(message) || !id || !prompt.trim()) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
+  if (!usable(message) || !id || (!prompt.trim() && !images?.length)) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
   message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
+  // The ID of a session that never got its real one does not tell whose it was.
+  if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
   change(taskId, (queue) => {
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
@@ -194,7 +200,7 @@ export function releaseQueue(taskId, seen, ended) {
 
 /**
  * What the page shows. `active` says that a run whose end sends the next message is under way, `ended` tells
- * one run from the next. `full` keeps long messages whole, for a card where they can only be copied.
+ * one run from the next. `full` keeps long messages whole and lists their pictures, for a card where they can only be copied.
  */
 export function queueView(taskId, meta, active, ended, full = false) {
   const queue = readQueue(meta);
@@ -205,6 +211,7 @@ export function queueView(taskId, meta, active, ended, full = false) {
     held: held || (active ? null : 'restart'), ended, error: error || '', max: MAX_QUEUED,
     items: items.map(({ id, prompt, images, permissionMode, now }) => ({
       id, permissionMode, now, prompt: !full && prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+      ...(full && images?.length && { pictures: listPictures('', '', images.map((path) => ({ path }))) }),
     })),
   };
 }

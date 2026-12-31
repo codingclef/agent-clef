@@ -7,6 +7,7 @@ import {
 } from './common.js';
 import { requestCardText } from './request.js';
 import { openDrawer } from './drawer.js';
+import { draftTasks } from './drafts.js';
 
 const expandedFamilies = new Set();
 export const foldedSearchResults = new Set();
@@ -20,6 +21,15 @@ function childQuestionMarkup(task, child) {
     <button type="button" class="family-view">${t('child_view')} ›</button>
     ${task.archived || awaitsApproval(child) ? '' : `<button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(child.id)}">${t('child_ack')}</button>`}
   </div></div>`;
+}
+
+let withDraft = new Set(); // tasks with a text that is not sent yet
+
+/** What a card says about texts that did not reach the session. */
+function textBadges(task) {
+  const unsendable = task.recoveryOnly || task.sourceDeleted;
+  if (unsendable) return task.queue ? `<span class="badge badge-kept">${escapeHtml(t('queue_kept', { n: task.queue.items.length }))}</span>` : '';
+  return withDraft.has(task.id) ? `<span class="badge badge-draft">✎ ${t('badge_draft')}</span>` : '';
 }
 
 function familyOpen(task) {
@@ -48,7 +58,7 @@ function familyMarkup(task) {
     const target = child.selectable ? `type="button" data-child-id="${escapeHtml(child.id)}"` : '';
     return `<${tag} ${target} class="family-child child-${escapeHtml(key)}" style="--level:${Math.min(child.depth - 1, 4)}">
       <span class="family-copy"><span class="family-kind is-${kind}">${t('child_kind_' + kind)}</span><strong>${escapeHtml(child.title)}</strong>
-        ${child.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}
+        ${child.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}${textBadges(child)}
         ${detail ? `<span class="muted">${escapeHtml(detail)}</span>` : ''}
         ${prompt && prompt !== child.title && prompt !== detail ? `<span class="muted">${t('recent_prompt_prefix')} ${escapeHtml(prompt)}</span>` : ''}
       </span>
@@ -296,6 +306,13 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     calloutText = recovery.text;
   }
 
+  if (task.kept) {
+    actionBadgeHtml = `<span class="badge badge-unsure">${t('badge_no_record')}</span>`;
+    calloutLabel = escapeHtml(t('queue_kept', { n: task.queue.items.length }));
+    calloutVariant = 'unsure';
+    calloutText = task.queue.items.find((item) => item.prompt.trim())?.prompt || t('kept_only_images');
+  }
+
   // Progress bar (if structured steps exist from update_steps / update_plan / TodoWrite)
   let progressHtml = '';
   if (task.progress && task.progress.total > 0) {
@@ -322,7 +339,9 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     !task.title.startsWith(task.lastUserPrompt.slice(0, 18));
 
   const quietSec = Math.max(0, Math.floor((Date.now() - task.updatedAt) / 1000));
-  const unsureNote = unsure
+  const unsureNote = task.kept
+    ? `<p class="callout-note">${t('kept_note')}</p>`
+    : unsure
     ? `<p class="callout-note">${t('suspect_note')}</p>`
     : isEstimate
     ? `<p class="callout-note">${quietSec < 60 ? t('estimate_note_sec', { n: quietSec }) : t('estimate_note_min', { n: Math.floor(quietSec / 60) })}</p>`
@@ -331,7 +350,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
   const reviewKeys = !task.archived && task.children?.some(child => child.reviewKey)
     ? [task, ...task.children].map(member => member.reviewKey).filter(Boolean) : [];
   const quickActionsHtml = recovery ? `<div class="card-footer-actions">${recovery.actions}</div>` :
-    !task.archived && task.status === 'attention'
+    !task.archived && !task.kept && task.status === 'attention'
       ? `<div class="card-footer-actions">
           <button type="button" class="btn btn-wait" data-wait-id="${escapeHtml(task.id)}">${t('btn_wait')}</button>
           <button type="button" class="btn btn-ack" data-ack-id="${escapeHtml(task.id)}">${t('btn_ack')}</button>
@@ -359,6 +378,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
             ${epic ? `<span class="epic-pill"><span class="status-dot" style="background:${escapeHtml(epic.color)}"></span>${escapeHtml(epic.name)}</span>` : ''}
             ${task.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}
+            ${task.kept ? '' : textBadges(task)}
           </div>
           <span class="mono muted" style="font-size:11px;flex-shrink:0;">${formatRelativeTime(task.updatedAt)}</span>
         </div>
@@ -398,6 +418,7 @@ function renderTaskCard(task, { showRepo = true } = {}) {
 }
 
 export function renderBoard() {
+  withDraft = draftTasks();
   document.getElementById('btn-schedules').classList.toggle('hidden', !state.schedules);
   const warning = document.getElementById('recovery-warning');
   warning.textContent = state.settings.recoveryFailed ? t('recover_storage') : '';

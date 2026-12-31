@@ -1011,7 +1011,7 @@ test('an attached image counts too: the stricter permission that is shown goes b
   assert.deepEqual([body.permissionMode, body.images], ['readonly', ['/uploads/mine.png']]);
 });
 
-test('what is being sent, was sent or was never in the queue does not go back to it', async (t) => {
+test('what is being sent or was sent does not go to the queue', async (t) => {
   const id = 'claude:a';
   const { item } = EDITED[0];
   let answer;
@@ -1021,11 +1021,6 @@ test('what is being sent, was sent or was never in the queue does not go back to
     [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
   const returned = () => page.sent('POST', '/queue/return').length;
   await page.click(card(id));
-  await page.type('#drawer-prompt-input', 'never queued');
-  await page.push(gone);
-  assert.equal(returned(), 0);
-  await page.push(alive);
-  await page.type('#drawer-prompt-input', '');
   for (const [result, count] of [[{ ok: true }, 0], [new Error('refused'), 1]]) {
     await page.push(alive);
     await page.click('[data-queue-edit="q1"]');
@@ -1035,6 +1030,172 @@ test('what is being sent, was sent or was never in the queue does not go back to
     answer(result);
     await page.settle();
     assert.equal(returned(), count);
+  }
+});
+
+// What is written but not sent yet, for each agent that takes follow-ups.
+const WRITERS = [['claude:a', { agent: 'Claude' }], ['codex:b', { agent: 'Codex' }], ['agy:c', { agent: 'Gemini', source: 'agy' }]];
+const SOURCES = { adapters: { Codex: { available: true }, Claude: { available: true }, ...AGY.adapters } };
+const draftKeys = (local) => Object.keys(local).filter((key) => key.startsWith('agentclef_draft/'));
+
+for (const [id, over] of WRITERS) {
+  test(`a text that is not sent yet outlives a reload, and moves to the list once it cannot be sent (${id})`, async (t) => {
+    const alive = snap([task(id, over), task('claude:z')], SOURCES);
+    const local = {};
+    const routes = { [`POST ${url(id, '/queue/return')}`]: { ok: true }, [`POST ${url(id, '/prompt')}`]: { ok: true },
+      'POST /api/uploads': { name: 'a.png', path: '/uploads/a.png' } };
+    const open = () => openPage(t, { snapshot: alive, local, routes });
+    let page = await open();
+    await page.click(card(id));
+    assert.equal(page.$$('.badge-draft').length, 0);
+    await page.type('#drawer-prompt-input', 'half a');
+    assert.equal(page.$$(`${card(id)} .badge-draft`).length, 1);
+    await page.type('#drawer-prompt-input', 'half a thought');
+    if (!over.source) {
+      await page.choose('#drawer-permission-mode', 'readonly');
+      await page.attach('#drawer-image-file', [{ name: 'a.png', type: 'image/png', content: 'x'.repeat(50) }]);
+    }
+    assert.equal(draftKeys(local).length, 1);
+    assert.equal(local[draftKeys(local)[0]].includes('xxxxx'), false, 'the preview is not stored');
+
+    page = await open();
+    assert.equal(page.$$(`${card(id)} .badge-draft`).length, 1);
+    await page.click(card(id));
+    assert.equal(page.$('#drawer-prompt-input').value, 'half a thought');
+    if (!over.source) {
+      assert.equal(page.$('#drawer-permission-mode').value, 'readonly');
+      assert.equal(page.$$('.image-chip').length, 1);
+    }
+    assert.equal(page.sent('POST').length, 0, 'nothing is sent by itself');
+
+    for (const kind of Object.keys(GONE)) {
+      await page.push(snap([task(id, { ...over, ...GONE[kind] }), task('claude:z')], SOURCES));
+      const [{ body }, ...more] = page.sent('POST', '/queue/return');
+      assert.equal(more.length, 0, 'once');
+      assertBody({ body }, { prompt: 'half a thought', images: over.source ? [] : ['/uploads/a.png'], permissionMode: over.source ? 'default' : 'readonly', model: '' });
+      assert.ok(body.id && body.at);
+      assert.equal(page.$('#drawer-prompt-input').value, '');
+      assert.deepEqual(draftKeys(local), []);
+    }
+
+    // Sending or clearing the text forgets it.
+    await page.push(alive);
+    await page.type('#drawer-prompt-input', 'send this');
+    await page.click('#btn-send-prompt');
+    assert.deepEqual(draftKeys(local), []);
+    await page.type('#drawer-prompt-input', 'x');
+    await page.type('#drawer-prompt-input', '');
+    assert.deepEqual([draftKeys(local), page.$$('.badge-draft').length], [[], 0]);
+  });
+
+  test(`the text for a card that stays away moves after a while, but not when its source cannot be read (${id})`, async (t) => {
+    const alive = snap([task(id, over), task('claude:z')], SOURCES);
+    const without = snap([task('claude:z')], SOURCES);
+    const failed = snap([task('claude:z')], { adapters: { ...SOURCES.adapters, [over.agent]: { ...SOURCES.adapters[over.agent], state: 'error' } } });
+    const local = {};
+    const page = await openPage(t, { snapshot: alive, local, routes: { [`POST ${url(id, '/queue/return')}`]: { ok: true } } });
+    const returned = () => page.sent('POST', '/queue/return').map((request) => request.body.prompt);
+    await page.click(card(id));
+    await page.type('#drawer-prompt-input', 'mine');
+    await page.push(without);
+    await page.advance(9000);
+    await page.push(alive);
+    await page.advance(9000);
+    assert.deepEqual(returned(), [], 'it was only away for a moment');
+    await page.push(failed);
+    await page.advance(20_000);
+    await page.push(failed);
+    assert.deepEqual([returned(), draftKeys(local).length], [[], 1]);
+    await page.push(without);
+    await page.advance(10_000);
+    assert.deepEqual(returned(), ['mine']);
+    await page.push(without);
+    await page.advance(10_000);
+    assert.deepEqual([returned().length, draftKeys(local).length], [1, 0]);
+  });
+}
+
+test('two tabs that write to the same task keep both texts', async (t) => {
+  const id = 'claude:a';
+  const local = {};
+  const snapshot = snap([task(id)], SOURCES);
+  const routes = { [`POST ${url(id, '/queue/return')}`]: { ok: true }, [`POST ${url(id, '/prompt')}`]: { ok: true } };
+  const [a, b] = [await openPage(t, { snapshot, local, routes }), await openPage(t, { snapshot, local, routes })];
+  const value = (page) => page.$('#drawer-prompt-input').value;
+  await a.click(card(id));
+  await b.click(card(id));
+  await a.type('#drawer-prompt-input', 'from a');
+  await b.type('#drawer-prompt-input', 'from b');
+  await a.type('#drawer-prompt-input', 'from a, more');
+  assert.equal(draftKeys(local).length, 2);
+
+  // A third tab goes on with the last text. What it changes shows in the tab that has the same one.
+  const c = await openPage(t, { snapshot, local, routes });
+  await c.click(card(id));
+  assert.match(value(c), /^from (b|a, more)$/);
+  const [same, other] = value(c) === 'from b' ? [b, a] : [a, b];
+  const before = value(other);
+  await c.type('#drawer-prompt-input', 'from c');
+  for (const page of [a, b]) await page.storageChanged();
+  assert.deepEqual([value(same), value(other)], ['from c', before]);
+  await c.click('#btn-send-prompt');
+  for (const page of [a, b]) await page.storageChanged();
+  assert.deepEqual([value(same), value(other)], ['', before], 'what was sent is not offered again');
+
+  await other.push(snap([task(id, GONE.sourceDeleted)], SOURCES));
+  await same.push(snap([task(id, GONE.sourceDeleted)], SOURCES));
+  assert.deepEqual([other, same].map((page) => page.sent('POST', '/queue/return').map((request) => request.body.prompt)), [[before], []]);
+});
+
+test('texts work without storage, and a damaged one is left alone', async (t) => {
+  const id = 'claude:a';
+  const local = { 'agentclef_draft/x/claude:a': 'not json' };
+  const page = await openPage(t, { snapshot: snap([task(id), task('claude:z')], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: { ok: true } } });
+  page.storageFull = true;
+  await page.click(card(id));
+  assert.equal(page.$('#drawer-prompt-input').value, '');
+  await page.type('#drawer-prompt-input', 'only here');
+  await page.click(card('claude:z'));
+  await page.click(card(id));
+  assert.equal(page.$('#drawer-prompt-input').value, 'only here');
+  await page.push(snap([task(id, GONE.sourceDeleted)], SOURCES));
+  assert.deepEqual(page.sent('POST', '/queue/return').map((request) => request.body.prompt), ['only here']);
+  assert.equal(local['agentclef_draft/x/claude:a'], 'not json');
+});
+
+test('a text follows a new session to its real ID', async (t) => {
+  const run = { status: 'running', prompt: 'p', logs: [], permissionMode: 'default', temporaryId: 'new:1' };
+  const local = {};
+  const page = await openPage(t, { snapshot: snap([task('new:1', { liveRun: run })], SOURCES), local });
+  await page.click(card('new:1'));
+  await page.type('#drawer-prompt-input', 'next');
+  await page.push(snap([task('claude:real', { liveRun: run })], SOURCES));
+  assert.deepEqual(draftKeys(local).map((key) => key.split('/')[2]), ['claude:real']);
+  assert.equal(page.$('#drawer-prompt-input').value, 'next');
+  await page.type('#drawer-prompt-input', 'next one');
+  assert.equal(draftKeys(local).length, 1);
+});
+
+test('a card without a record shows its texts and pictures, and closes with the last one', async (t) => {
+  for (const [id, over] of WRITERS) {
+    const queue = { ...waiting('restart', '<b>one</b>', ''), items: [
+      { id: 'q1', prompt: '<b>one</b>', images: 1, pictures: [{ id: 'p1', version: 'v', name: 'a.png' }] }, { id: 'q2', prompt: '', images: 1, pictures: [{ id: 'p2', version: 'v', name: 'b.png' }] }] };
+    const kept = task(id, { ...over, ...(over.source && { source: 'agy-kept' }), status: 'attention', actionType: 'review', recoveryOnly: true, kept: true, queue });
+    const page = await openPage(t, { snapshot: snap([kept, task('claude:z')], SOURCES) });
+    assert.match(page.text(card(id)), /기록 확인 안 됨[\s\S]*보내지 못한 글 2건[\s\S]*<b>one<\/b>[\s\S]*확인하지 못했습니다/);
+    assert.equal(page.$$(`${card(id)} [data-ack-id]`).length, 0);
+    await page.click(card(id));
+    assert.deepEqual(['#drawer-prompt-form', '#drawer-prompt-unsupported', '#btn-drawer-done', '#drawer-queue'].map((el) => page.isVisible(el)), [false, false, false, true], id);
+    assert.doesNotMatch(page.text('#drawer-queue'), /삭제되어/);
+    assert.deepEqual([page.$$('[data-queue-copy]').length, page.$$('[data-queue-delete]').length, page.$$('#drawer-queue [data-picture]').length], [1, 2, 2]);
+
+    // Its record is back while the details are open.
+    await page.push(snap([task(id, { ...over, lastSettings: { permissionMode: 'workspace_auto' }, queue }), task('claude:z')], SOURCES));
+    assert.equal(page.isVisible('#drawer-prompt-form'), true);
+    if (!over.source) assert.equal(page.isVisible('#drawer-permission-note'), true, 'as if it had just been opened');
+    await page.push(snap([kept, task('claude:z')], SOURCES));
+    await page.push(snap([task('claude:z')], SOURCES));
+    assert.equal(page.$('#detail-drawer').getAttribute('aria-hidden'), 'true');
   }
 });
 

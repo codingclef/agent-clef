@@ -287,9 +287,13 @@ export function renderImageChips(listKey, containerId) {
       const idx = Number(btn.dataset.imgIdx);
       state[listKey].splice(idx, 1);
       renderImageChips(listKey, containerId);
+      imagesChanged.get(listKey)?.();
     });
   });
 }
+
+const imagesChanged = new Map(); // list key -> what to run after the user added or removed an image
+export const whenImagesChange = (listKey, run) => imagesChanged.set(listKey, run);
 
 const uploading = new WeakMap(); // image list -> its uploads under way
 
@@ -341,6 +345,7 @@ async function uploadImages(files, listKey, containerId) {
         previewUrl: dataUrl,
       });
       renderImageChips(listKey, containerId);
+      imagesChanged.get(listKey)?.();
     } catch (err) {
       showToast(t('toast_image_failed', { reason: err.message }));
     }

@@ -375,6 +375,11 @@
 .queue-list .is-kept { align-items:flex-start; }
 .is-kept .queue-text { display:block; max-height:132px; overflow:auto; white-space:pre-wrap; }
 .is-kept .queue-text, .is-kept .queue-number { padding-top:4px; }
+.queue-body { flex:1; min-width:0; display:grid; gap:6px; }
+.kept-pictures { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.kept-picture { flex:none; width:64px; border-radius:7px; }
+.kept-picture img { aspect-ratio:4/3; object-fit:cover; }
+.kept-pictures small { flex:1 1 130px; font-size:11.5px; line-height:1.4; }
 .queue-box:focus { outline:none; }
 .queue-box:not(.hidden) + .prompt-form { margin-top:2px; }
 .queue-list .is-going { border-style:dashed; }

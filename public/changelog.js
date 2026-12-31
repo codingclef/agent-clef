@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.3',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '세션에 쓰던 글이 새로고침하면 사라지던 문제 수정. 쓰던 글은 이 브라우저에 남고 카드에 ‘쓰던 글’로 표시되며, 세션에 보낼 수 없게 되면 대기 메시지와 함께 복사하거나 삭제할 수 있음 (코덱스·클로드·안티그래비티 CLI)',
+        ja: 'セッションに書きかけの文章が再読み込みで消える問題を修正。文章はこのブラウザに残り、カードに「下書き」と表示されます。セッションに送れなくなると、待機メッセージと一緒にコピーまたは削除できます（Codex・Claude・Antigravity CLI）',
+        en: 'What you were writing to a session no longer disappears when you reload. It stays in this browser, and the card is marked “Draft”. Once it can no longer be sent, you can copy or delete it together with the waiting messages (Codex, Claude and Antigravity CLI)',
+      },
+      {
+        type: 'fix',
+        ko: '대화 기록이 사라졌거나 오래된 세션의 대기 메시지를 볼 수 없던 문제 수정. 직접 보내거나 지울 때까지 카드가 남고, 첨부한 이미지도 볼 수 있음. 자동으로 전송되지 않음 (코덱스·클로드·안티그래비티 CLI)',
+        ja: '会話の記録がなくなったセッションや古いセッションの待機メッセージが見られない問題を修正。送信または削除するまでカードが残り、添付した画像も確認できます。自動では送信されません（Codex・Claude・Antigravity CLI）',
+        en: 'Waiting messages of a session that is old or has lost its conversation record can be seen again. The card stays until you send or delete them, and shows the attached images too. Nothing is sent by itself (Codex, Claude and Antigravity CLI)',
+      },
+    ],
+  },
+  {
     version: '0.18.1',
     date: '2026-12-31',
     changes: [

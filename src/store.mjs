@@ -190,6 +190,15 @@ export function markStopped(taskId, stoppedRun) {
   return mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], stoppedRun }; });
 }
 
+/** The user put a card without a record away, with every message that waited for it until then. */
+export function putAway(taskId, putAwayAt = Date.now()) {
+  if (putAwayAt == null && !loadStore().taskMeta[taskId]?.putAwayAt) return;
+  mutateStore((store) => {
+    const { putAwayAt: before, ...meta } = store.taskMeta[taskId] || {};
+    store.taskMeta[taskId] = { ...meta, ...(putAwayAt != null && { putAwayAt }) };
+  });
+}
+
 function writeMeta(taskId, patch, local, declinedAt) {
   return mutateStore(store => {
     const prev = store.taskMeta[taskId] || {};

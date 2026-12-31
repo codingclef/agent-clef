@@ -722,7 +722,7 @@ function latestRecord(files) {
     .sort((a, b) => hasTurns(b) - hasTurns(a) || lastAt(b) - lastAt(a) || b.file.mtimeMs - a.file.mtimeMs)[0];
 }
 
-export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents, inUse = () => false,
+export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOME, agents, inUse = () => false, keepIds = new Set(),
   appDir = homeDir === CLAUDE_HOME ? CLAUDE_APP_DIR : null } = {}) {
   const projectsDir = path.join(homeDir, 'projects');
   let found;
@@ -739,7 +739,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   const now = Date.now();
   const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
   const files = found
-    .filter((f) => f.mtimeMs >= cutoffMs)
+    .filter((f) => f.mtimeMs >= cutoffMs || keepIds.has(`claude:${path.basename(f.path, '.jsonl')}`))
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   // A session that moved to another folder leaves its old record behind. Two cards with one ID would
   // overwrite each other's state, so all records of a session count as one.
@@ -820,7 +820,7 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
   for (const id of [...goesOnAs.keys()].sort((a, b) => left.get(a) - left.get(b))) formerIds.set(latestId(id), [id, ...(formerIds.get(latestId(id)) || [])]);
 
   for (const sessionId of new Set([...sessions.keys()].map(latestId))) {
-    if (tasks.length >= 40) break;
+    if (tasks.length >= 40 && !keepIds.has(`claude:${sessionId}`)) continue;
     const copies = sessions.get(sessionId);
     const former = formerIds.get(sessionId) || [];
     const record = latestRecord(copies);

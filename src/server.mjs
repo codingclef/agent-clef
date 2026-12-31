@@ -16,6 +16,7 @@ import {
   markDeclined,
   markStarted,
   updateTaskMeta,
+  putAway,
   markStopped,
   updateSettings,
 } from './store.mjs';
@@ -44,7 +45,7 @@ import {
   removeManagedWorktree,
 } from './system.mjs';
 import {
-  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, returnToQueue, settleNow, settleSending, takeFirst, takeNow, writePending,
+  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, returnToQueue, settleNow, settleSending, takeFirst, takeNow, waitingIn, writePending,
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
@@ -372,6 +373,52 @@ function retryPending() {
   }
 }
 
+const waitingIds = (taskMeta) => new Set(Object.keys(taskMeta).filter((id) => waitingIn(taskMeta[id]).length));
+
+// A record can be unreadable for a moment. Only one that stays away gets a card of its own.
+const GONE_AFTER_MS = 10 * 1000;
+const absentSince = new Map(); // ID of a task with waiting messages but no card -> when that was first seen
+let absentCheck = null;
+
+/**
+ * Messages that wait for a session without a card get one, where they can be copied or deleted. It never says
+ * that the original was deleted: nothing here can tell. Those the user put away together with their card stay away.
+ */
+function addKept(tasks, store) {
+  const shown = new Set(tasks.flatMap((task) => [task.id, task.liveRun?.temporaryId, ...(task.formerIds || [])]));
+  const now = Date.now();
+  let soon = false;
+  const waiting = waitingIds(store.taskMeta);
+  for (const id of absentSince.keys()) if (shown.has(id) || !waiting.has(id)) absentSince.delete(id);
+  for (const id of waiting) {
+    if (shown.has(id)) continue;
+    const meta = store.taskMeta[id];
+    const items = waitingIn(meta);
+    if (items.every((item) => (item.at || 0) <= (meta.putAwayAt || 0))) continue;
+    if (!absentSince.has(id)) absentSince.set(id, now);
+    if (now - absentSince.get(id) < GONE_AFTER_MS) {
+      soon = true;
+      continue;
+    }
+    const [prefix] = id.split(':');
+    const rawId = id.slice(prefix.length + 1);
+    const agent = { codex: 'Codex', claude: 'Claude' }[prefix] || items.find((item) => item.agent)?.agent || 'Gemini';
+    const card = meta.sourceRecord?.card || {};
+    const at = card.updatedAt || items.at(-1).at || 0;
+    tasks.push({
+      ...applyTaskMeta({ agent, title: `${agent} · ${rawId.slice(0, 8)}`, repo: '-', branch: '-', cwd: '', createdAt: at, updatedAt: at, ...card,
+        id, rawId, logs: [], recentTurns: [], prLinks: [], summary: '', ...(agent === 'Gemini' && { source: 'agy-kept' }) }, store),
+      status: 'attention', actionType: 'review', statusBasis: null, recoveryOnly: true, kept: true,
+    });
+  }
+  if (!soon || absentCheck) return;
+  absentCheck = setTimeout(() => {
+    absentCheck = null;
+    refreshForRun();
+  }, GONE_AFTER_MS);
+  absentCheck.unref();
+}
+
 const journal = new Recovery();
 journal.keepStop = markStopped;
 async function refreshState({ notifyTransitions = false } = {}) {
@@ -380,7 +427,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   // Messages still wait under this ID, or it runs from here, so its card has to stay.
   const inUse = (id) => Boolean(taskMeta[id]?.queue) || prSend.uses(id) || getRunState(id)?.status === 'running';
   const [{ tasks: collectedTasks, cliRecords, adapters, inventories }, system] = await Promise.all([
-    collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse }),
+    collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse, keepIds: waitingIds(taskMeta) }),
     getSystemMetrics(),
   ]);
 
@@ -390,7 +437,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
   if (server.listening) retryPending();
   // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
   const store = dashboardStore();
-  const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
+  const keepIds = waitingIds(store.taskMeta);
+  const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14, Date.now(), keepIds);
   const originals = new Map([...collectedTasks, ...cliTasks].map(task => [task.id, task]));
   const mergedCollected = [...originals.values()].map((collected) => {
     const liveRun = getRunState(collected.id);
@@ -481,12 +529,13 @@ async function refreshState({ notifyTransitions = false } = {}) {
     return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
   });
   const tasks = [...pendingNew, ...mergedCollected];
-  reconcileSources(tasks, inventories, store, { originals, persist: server.listening });
+  reconcileSources(tasks, inventories, store, { originals, persist: server.listening, keepIds });
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
   attachHandoffs(tasks, store);
   // After the schedules: they add cards and live runs that decide what counts as a result.
   journal.attach(tasks,store,task=>task.scheduleRunId && scheduler.protectedTask(task,true));
   markResults(tasks, store);
+  addKept(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
@@ -503,7 +552,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const alertKey = (task) => (task.actionType === 'unreadable' && task.status === 'attention' ? 'unreadable' : task.status);
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
-      if (task.archived || task.sourceUnavailable || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
+      if (task.archived || task.kept || task.sourceUnavailable || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
       const prev = prevStatuses.get(task.id);
       if (prev && prev !== alertKey(task)) {
         if (alertKey(task) === 'attention') {
@@ -697,7 +746,9 @@ const unavailable = { status: 409, data: { code: 'source_unavailable', error: '�
 
 /** Hands one waiting message to the run in progress instead of sending it afterwards. */
 function deliverQueued(taskId, itemId) {
-  checkDeliver(taskId, queueOf(taskId).items.find((item) => item.id === itemId) || {});
+  const item = queueOf(taskId).items.find((entry) => entry.id === itemId) || {};
+  if (item.prompt?.trim() === '') throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
+  checkDeliver(taskId, item);
   const message = takeNow(taskId, itemId);
   const settle = (delivered) => {
     // It may have been read or not, so only the user can decide whether to send it again.
@@ -718,7 +769,10 @@ function deliverQueued(taskId, itemId) {
  */
 async function changeQueue(id, itemId, body) {
   // A window opened right after the start still asks with the temporary ID.
-  const task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
+  let task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
+  // The page has a text for a session whose card is gone. It has waited for the card already, so the text shows at once.
+  const gone = !task && itemId === 'return' && body && Object.keys(latestSnapshot.adapters).length && /^(codex|claude|agy|new):[\w.-]{1,200}$/.test(id);
+  if (gone) task = { id, recoveryOnly: true };
   if (!task) return { status: 404, data: { error: 'Task not found' } };
   const refuse = (error, code) => ({ status: 409, data: { error, code } });
   if (body && task.sourceUnavailable && itemId !== 'return') return unavailable;
@@ -728,6 +782,7 @@ async function changeQueue(id, itemId, body) {
     data = { item: removeFromQueue(task.id, itemId) };
   } else if (itemId === 'return') {
     returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted);
+    if (gone) absentSince.set(id, 0);
   } else if (itemId === 'resume') {
     // The notice said that it seems to run elsewhere, and the user goes on: the same choice as for a direct message.
     const force = releaseQueue(task.id, body, endedAt(task.id)) === 'external';
@@ -1277,7 +1332,9 @@ const server = http.createServer(async (req, res) => {
         }
         if (!body || typeof body.id!=='string') return sendJson(res,400,{error:'Bad Request'});
         if (body.dismiss === true) {
+          const only = latestSnapshot.tasks.find((t) => t.id === taskId)?.recoveryOnly;
           journal.dismiss(taskId,body.id);
+          if (only) putAway(taskId);
           await refreshState({notifyTransitions:false});
           return sendJson(res,200,{ok:true});
         }
@@ -1368,6 +1425,12 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length));
       const body = await readJsonBody(req);
       const meta = updateTaskMeta(taskId, body);
+      if ('archived' in body) {
+        // Archiving a card that only offers to resume hides what waits for it too, as the card says.
+        const shown = latestSnapshot.tasks.find((t) => t.id === taskId);
+        if (!body.archived) putAway(taskId, null);
+        else if (shown?.recoveryOnly && !shown.kept) putAway(taskId);
+      }
       const hook = hookSignals.get(taskId);
       if (hook && 'acknowledgedAt' in body) {
         // Undo sends back the previous value, which may be an acknowledgement of an earlier turn.

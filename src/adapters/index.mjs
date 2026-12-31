@@ -15,7 +15,7 @@ export function newerAgyTranscript(updatedAt, runTime) {
 }
 
 // Keep the legacy Gemini filter, but never infer control rights from a badge or a file.
-export function mergeAgyTasks(store, records, days, now = Date.now()) {
+export function mergeAgyTasks(store, records, days, now = Date.now(), keepIds = new Set()) {
   const tasks = new Map();
   for (const record of records) {
     if (!validAgyId(record.rawId)) continue;
@@ -27,7 +27,7 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
     const a = meta.agy;
     const record = tasks.get(id);
     const updatedAt = Math.max(record?.updatedAt || 0, a.time);
-    if (!a.handed && a.state !== 'running' && now - updatedAt > days * 86400000) continue;
+    if (!a.handed && a.state !== 'running' && !keepIds.has(id) && now - updatedAt > days * 86400000) continue;
     // Still "running" here: the server went away in the middle, so what was written later is no result.
     // Only what the terminal wrote after a hand-off counts again.
     const newer = record && newerAgyTranscript(record.updatedAt, a.time) &&
@@ -113,13 +113,14 @@ export function describeGemini(app, cli, agy) {
 /**
  * Tasks as their sources report them. Add the user's own data with applyTaskMeta. CLI conversations
  * come apart in cliRecords: mergeAgyTasks needs the user's data to tell which ones were started here.
+ * Cards whose IDs are in `keepIds` are listed whatever their age.
  */
-export async function collectAllTasks({ lookbackDays = 14, inUse } = {}) {
+export async function collectAllTasks({ lookbackDays = 14, inUse, keepIds } = {}) {
   const [codex, claude, antigravity, cliHistory, agy] = await Promise.all([
-    collect('Codex', fetchCodexTasks, { lookbackDays }),
-    collect('Claude', fetchClaudeTasks, { lookbackDays, inUse }),
+    collect('Codex', fetchCodexTasks, { lookbackDays, keepIds }),
+    collect('Claude', fetchClaudeTasks, { lookbackDays, inUse, keepIds }),
     collect('Gemini', fetchAntigravityTasks, { lookbackDays }),
-    collect('Antigravity CLI', fetchAntigravityTasks, { lookbackDays, homeDir: AGY_HOME, prefix: 'agy' }),
+    collect('Antigravity CLI', fetchAntigravityTasks, { lookbackDays, homeDir: AGY_HOME, prefix: 'agy', keepIds }),
     detectAgy(),
   ]);
 

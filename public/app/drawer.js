@@ -6,8 +6,9 @@ import {
 } from './common.js';
 import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
-  renderImageChips, renderModelNote, uploadsDone,
+  renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
 } from './controls.js';
+import { changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, renameDrafts, saveDraft, saveOpenDrafts, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -99,6 +100,26 @@ function noteQueueMove(taskId, ids) {
   queueSeen = { taskId, ids };
 }
 
+// Copying takes the text only, so the pictures are shown to be looked at.
+function keptPictures({ prompt, pictures }) {
+  if (!pictures?.length) return '';
+  const buttons = pictures.map(({ id, version, name }) => {
+    const src = escapeHtml(`/api/pictures/${encodeURIComponent(id)}?v=${encodeURIComponent(version)}`);
+    return `<button type="button" class="pic kept-picture" data-picture="${src}" data-name="${escapeHtml(name)}" data-label="" aria-label="${escapeHtml(t('kept_picture_label', { name }))}"><img src="${src}" alt="" /></button>`;
+  }).join('');
+  return `<span class="kept-pictures">${buttons}<small class="muted">${escapeHtml(t(prompt.trim() ? 'kept_images' : 'kept_enlarge'))}</small></span>`;
+}
+
+function keptRow(item, i) {
+  const text = item.prompt.trim();
+  return `<li class="is-kept">
+      <span class="queue-number">${i + 1}</span>
+      <span class="queue-body"><span class="queue-text${text ? '' : ' muted'}" tabindex="0">${escapeHtml(text ? item.prompt : t('kept_only_images'))}</span>${keptPictures(item)}</span>
+      ${text ? `<button type="button" class="btn btn-sm" data-queue-copy="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_copy_label', { n: i + 1 }))}">${escapeHtml(t('btn_copy'))}</button>` : ''}
+      <button type="button" class="btn btn-ghost btn-sm" data-queue-delete="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_delete_label', { n: i + 1 }))}">${escapeHtml(t('queue_delete'))}</button>
+    </li>`;
+}
+
 function renderQueue(task, canPrompt) {
   shownQueue = task.queue || null;
   const kept = cannotSend(task);
@@ -116,7 +137,7 @@ function renderQueue(task, canPrompt) {
     : items.some((item) => item.now) ? 'queue_going_hint' : 'queue_order';
   const head = kept
     ? `<div class="queue-head"><strong>${escapeHtml(t('queue_kept', { n: items.length }))}</strong></div>
-      <div class="queue-reason">${escapeHtml(t(task.sourceDeleted ? 'queue_kept_deleted' : 'queue_kept_history'))}</div>`
+      <div class="queue-reason">${escapeHtml(t(task.sourceDeleted ? 'queue_kept_deleted' : task.kept ? 'queue_kept_unknown' : 'queue_kept_history'))}</div>`
     : held
     ? `<div class="queue-head"><strong>${escapeHtml(t('queue_held', { n: items.length }))}</strong>
         <button type="button" class="btn btn-primary btn-sm" data-queue-resume>${escapeHtml(t('queue_resume'))}</button></div>
@@ -130,12 +151,7 @@ function renderQueue(task, canPrompt) {
     return `<button type="button" class="btn btn-sm queue-now" data-queue-now="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_now_label', { n: i + 1 }))}"
         ${reason}>${escapeHtml(t('queue_now'))}</button>`;
   };
-  const rows = items.map((item, i) => kept ? `<li class="is-kept">
-      <span class="queue-number">${i + 1}</span>
-      <span class="queue-text" tabindex="0">${item.images ? `📎 ${item.images} ` : ''}${escapeHtml(item.prompt)}</span>
-      <button type="button" class="btn btn-sm" data-queue-copy="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_copy_label', { n: i + 1 }))}">${escapeHtml(t('btn_copy'))}</button>
-      <button type="button" class="btn btn-ghost btn-sm" data-queue-delete="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_delete_label', { n: i + 1 }))}">${escapeHtml(t('queue_delete'))}</button>
-    </li>` : item.now ? `<li class="with-now is-going">
+  const rows = items.map((item, i) => kept ? keptRow(item, i) : item.now ? `<li class="with-now is-going">
       <span class="queue-number">${i + 1}</span>
       <span class="queue-text">${item.images ? `📎 ${item.images} ` : ''}${escapeHtml(item.prompt)}</span>
       <span class="queue-now queue-going">${escapeHtml(t('queue_going'))}</span>
@@ -192,9 +208,8 @@ async function pressQueueButton(button) {
   }
 }
 
-// What is written or attached but not sent stays with its task while another one is open.
+// What is written or attached but not sent stays with its task as { text, images, choices, from, agent }: see drafts.js.
 // `from` is the waiting message that the text began as, if any, with the choices the user changed since.
-const drafts = new Map(); // taskId -> { text, images, choices, from }
 let shownFrom = null; // the same for the text in the box
 const STRICTEST_FIRST = ['readonly', 'default', 'auto', 'workspace_auto'];
 
@@ -218,7 +233,7 @@ function joinDraft(draft, item) {
 }
 
 function readDraft() {
-  return { text: document.getElementById('drawer-prompt-input').value, images: state.drawerImages, from: shownFrom, choices: {
+  return { text: document.getElementById('drawer-prompt-input').value, images: state.drawerImages, from: shownFrom, agent: taskOf(state.selectedTaskId)?.agent, choices: {
     permissionMode: document.getElementById('drawer-permission-mode').value,
     model: readModelControlValue('drawer-model', 'drawer-model-custom'),
     reasoningEffort: document.getElementById('drawer-effort').value,
@@ -246,10 +261,20 @@ function noteChoice(...names) {
 }
 
 function keepDraft() {
-  if (!state.selectedTaskId) return;
-  const draft = readDraft();
-  if (draft.text.trim() || draft.images.length) drafts.set(state.selectedTaskId, draft);
-  else drafts.delete(state.selectedTaskId);
+  if (state.selectedTaskId) saveDraft(state.selectedTaskId, readDraft());
+}
+
+/** Another tab changed, sent or moved the text that is in the box. */
+export function followBox() {
+  const id = state.selectedTaskId;
+  if (id && !sendingPrompts.has(id) && changedElsewhere(id)) showDraft(taskOf(id), followDraft(id));
+}
+
+function carryDrafts() {
+  for (const id of draftTasks()) {
+    const task = taskOf(id);
+    if (task && task.id !== id) renameDrafts(id, task.id);
+  }
 }
 
 // The session may have gone on under another ID.
@@ -262,10 +287,11 @@ function returnToInput(id, item, { focus = true } = {}) {
   const taskId = task?.id ?? id;
   if (cannotSend(task)) return sendBack(taskId, item);
   if (state.selectedTaskId !== taskId) {
-    drafts.set(taskId, joinDraft(drafts.get(taskId) || { text: '', images: [] }, item));
+    saveDraft(taskId, { ...joinDraft(draftOf(taskId) || { text: '', images: [] }, item), agent: task?.agent });
     return;
   }
   showDraft(task, joinDraft(readDraft(), item));
+  keepDraft();
   if (focus) document.getElementById('drawer-prompt-input').focus();
 }
 
@@ -315,24 +341,48 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   }
 }
 
-const draftToQueue = (id, { text, images, from }) => sendBack(id, { ...from, prompt: text, images: images.map((image) => image.path) });
+function draftToQueue(id, { text, images, choices, from, agent, at }, entry) {
+  // A permission that was still to be chosen must not turn into one that allows more. The Antigravity CLI has no choices.
+  const chosen = agent === 'Gemini' ? { permissionMode: 'default', model: '', reasoningEffort: '' }
+    : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
+  sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
+    ...(id.startsWith('new:') && { agent }), prompt: text, images: images.map((image) => image.path) });
+}
 
-/** Without a text box, a waiting message that was being edited goes back to the list, with what was changed. */
-async function returnEdited() {
-  const stuck = (id, draft) => draft.from && draft.text.trim() && cannotSend(taskOf(id)) && !sendingPrompts.has(id);
-  if (state.selectedTaskId && stuck(state.selectedTaskId, readDraft())) {
-    await uploadsDone('drawerImages');
-    const id = state.selectedTaskId; // the user may have moved on
-    const draft = id && readDraft();
-    if (id && stuck(id, draft)) {
-      showDraft(null);
-      draftToQueue(id, draft);
-    }
+// A card can be missing for a moment. Its text only moves once it stays away.
+const GONE_AFTER_MS = 10 * 1000;
+const missing = new Map(); // task ID -> { timer, gone }
+
+function isGone(id) {
+  const source = state.adapters[draftOf(id)?.agent];
+  if (taskOf(id) || !source || source.state === 'error') {
+    clearTimeout(missing.get(id)?.timer);
+    missing.delete(id);
+    return false;
   }
-  for (const [id, draft] of drafts) {
-    if (!stuck(id, draft)) continue;
-    drafts.delete(id);
-    draftToQueue(id, draft);
+  if (!missing.has(id)) {
+    const entry = { gone: false };
+    entry.timer = setTimeout(() => { entry.gone = true; returnDrafts(); }, GONE_AFTER_MS);
+    missing.set(id, entry);
+  }
+  return missing.get(id).gone;
+}
+
+/** What is written for a session that takes no messages any more joins the ones that wait for it, to be copied or deleted. */
+async function returnDrafts() {
+  const stuck = (id) => !sendingPrompts.has(id) && (cannotSend(taskOf(id)) || isGone(id));
+  carryDrafts();
+  for (const id of draftTasks()) {
+    if (!stuck(id)) continue;
+    if (id === state.selectedTaskId) {
+      await uploadsDone('drawerImages');
+      if (!stuck(id)) continue;
+      if (id === state.selectedTaskId) { // the user may have moved on
+        keepDraft();
+        showDraft(null);
+      }
+    }
+    takeDrafts(id, (draft, entry) => draftToQueue(id, draft, entry));
   }
 }
 
@@ -405,6 +455,7 @@ function applySuggestion() {
   // Keep what is already written, and do not add the same message twice.
   const added = input.value === text || input.value.endsWith(`\n${text}`);
   if (!added) input.value = input.value.trim() ? `${input.value.trimEnd()}\n${text}` : text;
+  keepDraft();
   input.focus();
 }
 
@@ -448,6 +499,7 @@ function renderTimeline(task) {
   timelineEl.scrollTop = timelineEl.scrollHeight;
 }
 
+let shownKept = false; // the card in the details only holds texts of a session without a record
 let detailRequest = 0;
 // Without its settings file the server gives no content out, so the list entry is all there is, as for any other task.
 const hasDetail = (task) => Boolean(task?.scheduleRunId) && !state.settings.readOnly;
@@ -461,6 +513,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     if (document.getElementById('detail-drawer').dataset.detailId===task.id) return;
   }
   document.getElementById('detail-drawer').dataset.detailId=task.id;
+  shownKept = Boolean(task.kept);
   const recovery = recoveryView(task);
   const panel = document.getElementById('drawer-recovery');
   panel.classList.toggle('hidden', !recovery && !task.recoveryDismissed);
@@ -477,6 +530,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     ${task.liveRun?.status === 'running' && !task.liveRun.approval ? `<span class="badge badge-running">${t('badge_web_running')}</span>` : ''}
     ${task.archived ? `<span class="badge">${t('badge_archived')}</span>` : ''}
     ${task.sourceDeleted ? `<span class="badge badge-deleted">${t('source_deleted')}</span>` : ''}
+    ${task.kept ? `<span class="badge badge-unsure">${t('badge_no_record')}</span>` : ''}
   `;
   document.getElementById('drawer-elapsed').textContent = formatElapsed(task.createdAt, task.updatedAt);
   document.getElementById('drawer-updated').textContent = formatRelativeTime(task.updatedAt);
@@ -491,7 +545,7 @@ export function renderDrawerDynamic(task, detailed = false) {
 
   // Show "확인 완료" only when the task actually needs attention or is waiting
   const doneBtn = document.getElementById('btn-drawer-done');
-  const needsAck = !task.archived && !task.recovery && (task.status === 'attention' || task.status === 'waiting');
+  const needsAck = !task.kept && !task.archived && !task.recovery && (task.status === 'attention' || task.status === 'waiting');
   doneBtn.classList.toggle('hidden', !needsAck);
 
   const archiveBtn = document.getElementById('btn-drawer-archive');
@@ -519,7 +573,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   const promptInput = document.getElementById('drawer-prompt-input');
 
   formEl.classList.toggle('hidden', !canPrompt || Boolean(task.recoveryOnly));
-  unsupportedEl.classList.toggle('hidden', canPrompt);
+  unsupportedEl.classList.toggle('hidden', canPrompt || Boolean(task.kept));
   renderSuggestion(task, canPrompt);
   renderQueue(task, canPrompt);
   renderPromptHint();
@@ -791,15 +845,13 @@ export async function openDrawer(taskId) {
     renderPermissionOptions(state.drawerUsed.unknown ? '' : state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
     renderPromptHint();
     renderSendButton();
-    // A session that was new when the text was written has got its real ID since.
-    const draftId = [taskId, task.liveRun?.temporaryId, ...(task.formerIds || [])].find((key) => drafts.has(key));
     if (task.agent === 'Codex' || task.agent === 'Claude') {
       showModelChoice(task.agent, state.drawerUsed);
     } else {
       renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
     }
-    showDraft(task, drafts.get(draftId));
-    drafts.delete(draftId);
+    carryDrafts();
+    showDraft(task, draftOf(taskId));
   }
 
   // Epic select
@@ -820,6 +872,8 @@ export async function openDrawer(taskId) {
   const drawerEl = document.getElementById('detail-drawer');
   drawerEl.classList.add('open');
   drawerEl.setAttribute('aria-hidden', 'false');
+  // The texts are what such a card is opened for, and they come after everything else.
+  if (isDifferentTask && cannotSend(task) && task.queue) document.getElementById('drawer-queue').scrollIntoView?.({ block: 'center' });
 }
 
 function openTitleEdit() {
@@ -868,6 +922,7 @@ export function carryPendingNotes() {
 
 // Shows the latest server state in the open details, under the real ID once the session has one.
 export function refreshDrawer() {
+  carryDrafts();
   if (state.selectedTaskId) {
     const bound = state.tasks.find(t => t.liveRun?.temporaryId === state.selectedTaskId ||
       t.formerIds?.includes(state.selectedTaskId));
@@ -878,11 +933,16 @@ export function refreshDrawer() {
     }
     const current = state.tasks.find((t) => t.id === state.selectedTaskId);
     if (current) {
-      renderDrawerIdentity(current);
-      renderDrawerDynamic(current);
-    }
+      if (shownKept && !current.kept) { // its record is back, and with it what the box needs
+        state.selectedTaskId = null;
+        openDrawer(current.id);
+      } else {
+        renderDrawerIdentity(current);
+        renderDrawerDynamic(current);
+      }
+    } else if (shownKept) closeDrawer(); // its last text was deleted
   }
-  returnEdited();
+  returnDrafts();
 }
 
 async function triggerQuickOpen(target, { skipHandoffCheck = false } = {}) {
@@ -1000,7 +1060,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       }
       state.drawerImages = state.drawerImages.filter((img) => !images.includes(img));
       renderImageChips('drawerImages', 'drawer-image-list');
-    } else if (drafts.get(taskId)?.text.trim() === prompt) drafts.delete(taskId);
+      keepDraft();
+    } else if (draftOf(taskId)?.text.trim() === prompt) dropDraft(taskId);
     showToast(t(queueing ? 'toast_queued' : 'toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
@@ -1018,7 +1079,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     sendingPrompts.delete(taskId);
     if (failed || queueing) renderSendButton();
     renderSendBlock();
-    returnEdited(); // it had to wait for the answer
+    returnDrafts(); // it had to wait for the answer
     // Disabling or hiding the pressed button drops the keyboard focus, at once or a moment later. Unless the
     // user moved on, it goes back to that button or to the first choice of the notice that took its place.
     if (pressed && state.selectedTaskId === taskId && [document.body, pressed].includes(document.activeElement)) {
@@ -1241,7 +1302,10 @@ export function initDrawer() {
     submitFollowUpPrompt();
   });
 
-  for (const [id, saved] of Object.entries(returning())) if (saved?.id && saved.item?.prompt) sendBack(saved.id, saved.item, id);
+  for (const [id, saved] of Object.entries(returning())) if (saved?.id && (saved.item?.prompt || saved.item?.images?.length)) sendBack(saved.id, saved.item, id);
+  // After the listeners of the controls themselves, which may change another one.
+  for (const type of ['input', 'change']) document.getElementById('drawer-prompt-form').addEventListener(type, keepDraft);
+  whenImagesChange('drawerImages', () => { keepDraft(); saveOpenDrafts(); });
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
     noteChoice('permissionMode');
     renderPromptHint();
