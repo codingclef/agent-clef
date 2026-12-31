@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
 
 function escapeAppleScript(str) {
+  // Cut first: a cut through an escape would leave a script that does not compile.
   return String(str ?? '')
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
     .replace(/\r?\n/g, ' ')
-    .slice(0, 180);
+    .slice(0, 180)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"');
 }
 
 /**

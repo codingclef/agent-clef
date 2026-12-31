@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.16.0',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'add',
+        ko: 'PR 탭 추가: 내가 작성한 열린 PR을 대응 필요·머지 가능·리뷰 대기로 모아 보고, 머지 가능·새 리뷰 코멘트·충돌·CI 실패를 macOS 알림으로 받음. gh 로그인이 필요하며 직접 켜야 동작하고 읽기만 함',
+        ja: 'PRタブを追加: 自分が作成したオープンなPRを「対応が必要・マージ可能・レビュー待ち」にまとめ、マージ可能・新しいレビューコメント・競合・CI失敗をmacOS通知で受け取れます。ghのログインが必要で、オンにしたときだけ動作し、読み取りのみです',
+        en: 'New PR tab: your open pull requests grouped by what needs you, what is ready to merge and what waits for review, with macOS notifications for ready to merge, new review comments, conflicts and failed CI. Needs a gh login, is off until you turn it on, and only reads',
+      },
+    ],
+  },
+  {
     version: '0.15.9',
     date: '2026-12-31',
     changes: [

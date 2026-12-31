@@ -12,6 +12,7 @@ import { initPictures } from './app/pictures.js';
 import { initDocuments } from './app/documents.js';
 import { initHandoff, renderHandoff } from './app/handoff.js';
 import { initSchedules } from './schedule-ui.js';
+import { initPrs } from './app/prs.js';
 
 function applyStaticTranslations() {
   document.documentElement.lang = state.lang;
@@ -99,6 +100,7 @@ initDialogs();
 initHandoff();
 initPictures();
 initDocuments();
+initPrs(renderBoard);
 
 document.getElementById('btn-test-notify').addEventListener('click', async () => {
   const res = await api('/api/notify/test', { method: 'POST' }).catch((err) => ({ reason: err.message }));

@@ -1,3 +1,4 @@
+import { renderPrView } from './prs.js';
 import { recoveryView, recover } from './recovery.js';
 import { awaitsApproval, childState, filterTasks, getActiveTasks, getArchivedTasks, openQuestions, state } from './state.js';
 import {
@@ -175,7 +176,7 @@ function updateHeaderAndKpis(active, archived, cards) {
   });
 
   // The archive ignores the status filter, so it must not look applied there.
-  const statusFilter = state.view === 'archive' ? null : state.statusFilter;
+  const statusFilter = ['archive', 'pr'].includes(state.view) ? null : state.statusFilter;
   document.querySelectorAll('.kpi-card').forEach((card) => {
     card.classList.toggle('active', statusFilter === card.dataset.status);
   });
@@ -207,7 +208,7 @@ function updateHeaderAndKpis(active, archived, cards) {
   const banner = document.getElementById('filter-banner');
   const activeFilters = [];
   if (statusFilter) activeFilters.push(getStatusMeta(statusFilter).label);
-  if (state.agentFilter !== 'all') activeFilters.push(state.agentFilter);
+  if (state.agentFilter !== 'all' && state.view !== 'pr') activeFilters.push(state.agentFilter);
   if (state.search.trim()) activeFilters.push(`"${state.search.trim()}"`);
 
   if (activeFilters.length > 0) {
@@ -405,6 +406,7 @@ export function renderBoard() {
   const cards = state.view === 'epic' ? getActiveTasks({ byEpic: true }) : active;
   updateHeaderAndKpis(active, archived, cards);
   const root = document.getElementById('board-root');
+  if (renderPrView(root)) return;
 
   if (state.view === 'archive') {
     const items = filterTasks(archived);
