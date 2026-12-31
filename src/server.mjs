@@ -397,7 +397,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
     task.startedHere = own;
     task.interactive = own && residentAvailable(task.agent);
-    const queue = queueView(task.id, store.taskMeta[task.id], isAdvancing(task.id), endedAt(task.id));
+    const queue = queueView(task.id, store.taskMeta[task.id], isAdvancing(task.id), endedAt(task.id),
+      Boolean(task.recoveryOnly || task.sourceDeleted));
     if (queue) task.queue = queue;
     task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }

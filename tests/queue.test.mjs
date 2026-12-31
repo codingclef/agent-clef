@@ -254,6 +254,43 @@ for (const signal of ['SIGTERM', 'SIGKILL']) {
   });
 }
 
+test('without the conversation record the messages are shown whole, can be deleted and are never sent', async (t) => {
+  const app = await startApp(t);
+  const long = 'x'.repeat(900);
+  await app.start('HOLD');
+  await app.add(long);
+  await app.add('two');
+  assert.equal((await app.until((x) => x.queue?.items.length === 2)).queue.items[0].prompt.length, 501, 'shortened as long as it can be edited');
+  await app.quit('SIGKILL');
+  app.go();
+  await app.gone();
+  fs.rmSync(path.join(app.dir, '.claude/projects/p/src1.jsonl'));
+  await app.restart();
+  const { queue } = await app.until((x) => x.recoveryOnly && x.queue);
+  assert.deepEqual([queue.held, queue.items.map((x) => x.prompt)], ['restart', [long, 'two']]);
+  await app.resume();
+  await app.until((x) => x.queue?.held === 'refused');
+  assert.deepEqual(app.texts(), ['HOLD']);
+  assert.equal((await app.call(`${API}/queue/${queue.items[0].id}`, undefined, 'DELETE')).data.item.prompt, long);
+  assert.deepEqual((await app.until((x) => x.queue?.items.length === 1)).queue.items[0].prompt, 'two');
+});
+
+test('a session deleted in its app shows the messages whole and lets them be deleted', async (t) => {
+  const long = 'x'.repeat(900);
+  const app = await startApp(t, { store: { queue: { held: 'stopped', items: [{ id: 'a', prompt: long }, { id: 'b', prompt: 'two' }] } } });
+  const record = path.join(app.dir, 'Library/Application Support/Claude/claude-code-sessions/account/org/local_src1.json');
+  fs.mkdirSync(path.dirname(record), { recursive: true });
+  fs.writeFileSync(record, JSON.stringify({ cliSessionId: 'src1', isArchived: false }));
+  for (let i = 0; i < 400 && !app.meta().sourceRecord; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(app.meta().sourceRecord, 'the session was seen in the app');
+  fs.unlinkSync(record);
+  const { queue } = await app.until((x) => x.sourceDeleted, 30_000);
+  assert.deepEqual(queue.items.map((x) => x.prompt), [long, 'two']);
+  assert.equal((await app.call(`${API}/queue/a`, undefined, 'DELETE')).data.item.prompt, long);
+  assert.deepEqual(app.meta().queue.items.map((x) => x.id), ['b']);
+  assert.deepEqual(app.texts(), []);
+});
+
 test('a message that cannot be sent stays, with the reason', async (t) => {
   const app = await startApp(t, { resident: false });
   await app.start('HOLD');
