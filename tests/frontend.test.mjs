@@ -739,6 +739,32 @@ test('a card whose record is gone shows its waiting messages to copy or delete, 
   assert.equal(page.$('#drawer-queue').getAttribute('tabindex'), '-1');
 });
 
+test('only a list that just moved ignores Delete, not a slow answer or another task', async (t) => {
+  const [a, b] = ['claude:a', 'codex:b'];
+  const list = (...ids) => ({ ...waiting('stopped'), items: ids.map((id) => ({ id, prompt: id, images: 0 })) });
+  const show = (...ids) => snap([task(a, { queue: list(...ids) }), task(b, { agent: 'Codex', queue: list('b1', 'b2') })]);
+  const page = await openPage(t, { snapshot: show('a1', 'a2', 'a3') });
+  const press = async (id, item) => {
+    await page.click(`[data-queue-delete="${item}"]`);
+    return page.sent('DELETE', url(id, `/queue/${item}`)).length;
+  };
+  for (const item of ['a1', 'a2']) page.routes[`DELETE ${url(a, `/queue/${item}`)}`] = () => new Promise(() => {});
+  await page.click(card(a));
+  assert.equal(await press(a, 'a1'), 1);
+  assert.equal(await press(a, 'a2'), 1, 'the first request was never answered');
+  await page.push(show('a2', 'a3'));
+  assert.equal(await press(a, 'a3'), 0, 'the list has moved');
+  await page.click(card(b));
+  page.routes[`DELETE ${url(b, '/queue/b1')}`] = { item: { id: 'b1', prompt: 'b1' } };
+  assert.equal(await press(b, 'b1'), 1, 'another task is not held up');
+  await page.click(card(a));
+  await page.push(show('a3'));
+  await page.advance(499);
+  assert.equal(await press(a, 'a3'), 0);
+  await page.advance(1);
+  assert.equal(await press(a, 'a3'), 1);
+});
+
 test('a card without a prompt box that can be sent to again does not offer its waiting messages', async (t) => {
   const handed = task('agy:a', { agent: 'Gemini', source: 'agy', handed: true, queue: waiting('stopped', 'one') });
   const page = await openPage(t, { snapshot: snap([handed], { adapters: { Gemini: { available: true, cli: { available: true, terminal: true } } } }) });

@@ -86,10 +86,24 @@ let shownQueue = null; // the waiting messages of the task in the details, as th
 // Nothing can be sent to a session whose record is gone. What waited for it is still shown, to copy or delete.
 const cannotSend = (task) => Boolean(task?.recoveryOnly || task?.sourceDeleted);
 
+// When a message leaves the list, another one moves under the pointer, where a double click would delete it too.
+let queueMoved = 0;
+let queueSeen = {};
+
+function noteQueueMove(taskId, ids) {
+  const moved = queueSeen.taskId === taskId && queueSeen.ids.some((id, i) => ids[i] !== id);
+  if (moved || queueSeen.taskId !== taskId) {
+    clearTimeout(queueMoved);
+    queueMoved = moved ? setTimeout(() => { queueMoved = 0; }, 500) : 0;
+  }
+  queueSeen = { taskId, ids };
+}
+
 function renderQueue(task, canPrompt) {
   shownQueue = task.queue || null;
   const kept = cannotSend(task);
   const { items = [], held, error } = shownQueue || {};
+  noteQueueMove(task.id, items.map((item) => item.id));
   const box = document.getElementById('drawer-queue');
   box.classList.toggle('hidden', !items.length || (!canPrompt && !kept));
   box.classList.toggle('is-held', Boolean(held || kept));
@@ -147,21 +161,17 @@ async function copyText(text) {
   }
 }
 
-// The list moves up after a deletion, which puts another message under the second half of a double click.
-let deletingQueued = false;
-
 async function pressQueueButton(button) {
   const taskId = state.selectedTaskId;
   const { queueEdit, queueDelete, queueNow, queueCopy } = button.dataset;
   if (queueCopy) return copyText(shownQueue.items.find((item) => item.id === queueCopy)?.prompt || '');
-  if (queueDelete && deletingQueued) return;
+  if (queueDelete && queueMoved) return;
   const itemId = queueEdit || queueDelete || queueNow;
   const target = `/api/tasks/${encodeURIComponent(taskId)}/queue/`;
   // Without a prompt box the focus stays with the list, or goes to the title after its last message.
   const next = !cannotSend(state.tasks.find((item) => item.id === taskId)) ? 'drawer-prompt-input'
     : shownQueue.items.length > 1 ? 'drawer-queue' : 'drawer-title';
   button.disabled = true;
-  if (queueDelete) deletingQueued = true;
   try {
     if (!itemId) {
       const { held, ended, items: [first] } = shownQueue;
@@ -176,7 +186,6 @@ async function pressQueueButton(button) {
     showToast(err.message);
   } finally {
     button.disabled = false;
-    if (queueDelete) setTimeout(() => { deletingQueued = false; }, 500);
     if (state.selectedTaskId === taskId && [document.body, button, document.getElementById('drawer-queue')].includes(document.activeElement)) {
       document.getElementById(next).focus();
     }

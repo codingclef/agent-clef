@@ -14,9 +14,9 @@ window.AGENTCLEF_CHANGELOG = [
       },
       {
         type: 'fix',
-        ko: '대화 기록이 사라졌거나 원본이 삭제된 작업에서 전송 대기 메시지가 보이지 않던 문제 수정. 내용을 확인해 복사하거나 삭제할 수 있음 (코덱스·클로드·안티그래비티)',
-        ja: '会話の記録がなくなった作業や元のセッションが削除された作業で、待機メッセージが表示されない問題を修正。内容を確認し、コピーまたは削除できます（Codex・Claude・Antigravity）',
-        en: 'Waiting messages no longer disappear from a task whose conversation record is gone or whose original was deleted; they can be read, copied and deleted (Codex, Claude and Antigravity)',
+        ko: '대화 기록이 없어 재개할 수 없는 카드와 ‘원본 삭제됨’ 카드에 전송 대기 메시지가 보이지 않던 문제 수정. 내용을 확인해 복사하거나 삭제할 수 있음 (코덱스·클로드·안티그래비티)',
+        ja: '会話の記録がなく再開できないカードと、元のセッションが削除されたカードに、待機メッセージが表示されない問題を修正。内容を確認し、コピーまたは削除できます（Codex・Claude・Antigravity）',
+        en: 'Cards that cannot resume because the conversation record is gone, and cards whose original was deleted, now show their waiting messages; they can be read, copied and deleted (Codex, Claude and Antigravity)',
       },
       {
         type: 'fix',
