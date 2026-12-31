@@ -696,6 +696,49 @@ test('editing brings a waiting message back with its choices, deleting drops it'
   assert.equal(page.$('#drawer-prompt-input').value, 'mine\none', 'what was being written stays');
 });
 
+test('a card whose record is gone shows its waiting messages to copy or delete, never to send', async (t) => {
+  const cards = [['claude:a', 'Claude'], ['codex:b', 'Codex'], ['agy:c', 'Gemini']].flatMap(([id, agent]) => [
+    task(id, { agent, status: 'attention', recoveryOnly: true, recovery: { id: 'r', ready: false, reason: 'history' } }),
+    task(`${id}2`, { agent, source: id.startsWith('agy') ? 'agy' : undefined, archived: true, sourceDeleted: true, sourceUnavailable: true }),
+  ]);
+  const show = (held, ...prompts) => snap(cards.map((item) => ({ ...item, queue: waiting(held, ...prompts) })));
+  const page = await openPage(t, { snapshot: show('restart', '<b>one</b>\nmore', 'two') });
+  const kinds = new Set();
+  for (const { id, archived } of cards) {
+    await page.push(show('restart', '<b>one</b>\nmore', 'two'));
+    await page.click(`[data-view="${archived ? 'archive' : 'status'}"]`);
+    await page.click(card(id));
+    page.routes[`DELETE ${url(id, '/queue/q1')}`] = { item: { id: 'q1', prompt: 'one' } };
+    page.routes[`DELETE ${url(id, '/queue/q2')}`] = { item: { id: 'q2', prompt: 'two' } };
+    assert.equal(page.isVisible('#drawer-prompt-form'), false, id);
+    assert.equal(page.isVisible('#drawer-queue'), true, id);
+    assert.deepEqual(page.$$('#drawer-queue .queue-text').map((el) => el.textContent), ['<b>one</b>\nmore', 'two']);
+    assert.equal(page.$$('[data-queue-resume], [data-queue-edit], [data-queue-now]').length, 0, id);
+    kinds.add(page.text('#drawer-queue .queue-reason'));
+    await page.click('[data-queue-copy="q1"]');
+    assert.equal(page.clipboard, '<b>one</b>\nmore');
+    assert.equal(page.sent('DELETE', url(id, '/queue/q1')).length, 0, 'copying keeps it');
+    page.$('[data-queue-delete="q1"]').focus();
+    await page.click('[data-queue-delete="q1"]');
+    assert.equal(page.sent('DELETE', url(id, '/queue/q1')).length, 1);
+    assert.equal(page.document.activeElement.id, 'drawer-queue', 'the prompt box is hidden');
+    await page.push(show('restart', 'two'));
+    page.$('[data-queue-delete="q1"]').focus();
+    await page.click('[data-queue-delete="q1"]');
+    assert.equal(page.document.activeElement.id, 'drawer-title');
+    await page.push(snap(cards));
+    assert.equal(page.isVisible('#drawer-queue'), false, id);
+  }
+  assert.equal(kinds.size, 2, 'each kind of card says why');
+});
+
+test('a card without a prompt box that can be sent to again does not offer its waiting messages', async (t) => {
+  const handed = task('agy:a', { agent: 'Gemini', source: 'agy', handed: true, queue: waiting('stopped', 'one') });
+  const page = await openPage(t, { snapshot: snap([handed], { adapters: { Gemini: { available: true, cli: { available: true, terminal: true } } } }) });
+  await page.click(card('agy:a'));
+  assert.equal(page.isVisible('#drawer-queue'), false);
+});
+
 test('unsent text keeps its permission and model, and joined texts get the stricter permission', async (t) => {
   const [a, b] = ['claude:a', 'claude:b'];
   const item = { id: 'q1', prompt: 'one', images: [], permissionMode: 'readonly', model: 'model-a', reasoningEffort: 'high' };

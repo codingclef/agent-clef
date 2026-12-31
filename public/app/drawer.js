@@ -83,12 +83,16 @@ function renderPromptHint() {
 
 let shownQueue = null; // the waiting messages of the task in the details, as the server last reported them
 
-function renderQueue(task) {
-  shownQueue = task.sourceDeleted ? null : task.queue || null;
+// Nothing can be sent to a session whose record is gone. What waited for it is still shown, to copy or delete.
+const cannotSend = (task) => Boolean(task?.recoveryOnly || task?.sourceDeleted);
+
+function renderQueue(task, canPrompt) {
+  shownQueue = task.queue || null;
+  const kept = cannotSend(task);
   const { items = [], held, error } = shownQueue || {};
   const box = document.getElementById('drawer-queue');
-  box.classList.toggle('hidden', !items.length);
-  box.classList.toggle('is-held', Boolean(held));
+  box.classList.toggle('hidden', !items.length || (!canPrompt && !kept));
+  box.classList.toggle('is-held', Boolean(held || kept));
   const reason = { question: 'queue_held_question', stopped: 'queue_held_stopped', error: 'queue_held_error', external: 'queue_held_external', refused: 'queue_held_refused', unsure: 'queue_held_unsure' }[held] || 'queue_held_restart';
   // Only a run that is connected to AgentClef can take a message before it ends.
   const run = task.liveRun || {};
@@ -96,7 +100,10 @@ function renderQueue(task) {
   const takes = !held && run.steerable;
   const note = takes && asking ? (['question', 'plan'].includes(asking.kind) ? 'queue_now_answer' : 'queue_now_approval')
     : items.some((item) => item.now) ? 'queue_going_hint' : 'queue_order';
-  const head = held
+  const head = kept
+    ? `<div class="queue-head"><strong>${escapeHtml(t('queue_kept', { n: items.length }))}</strong></div>
+      <div class="queue-reason">${escapeHtml(t(task.sourceDeleted ? 'queue_kept_deleted' : 'queue_kept_history'))}</div>`
+    : held
     ? `<div class="queue-head"><strong>${escapeHtml(t('queue_held', { n: items.length }))}</strong>
         <button type="button" class="btn btn-primary btn-sm" data-queue-resume>${escapeHtml(t('queue_resume'))}</button></div>
       <div class="queue-reason">${escapeHtml(t(reason, { reason: serverText(error) }))}</div>`
@@ -109,7 +116,12 @@ function renderQueue(task) {
     return `<button type="button" class="btn btn-sm queue-now" data-queue-now="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_now_label', { n: i + 1 }))}"
         ${reason}>${escapeHtml(t('queue_now'))}</button>`;
   };
-  const rows = items.map((item, i) => item.now ? `<li class="with-now is-going">
+  const rows = items.map((item, i) => kept ? `<li class="is-kept">
+      <span class="queue-number">${i + 1}</span>
+      <span class="queue-text" tabindex="0">${item.images ? `📎 ${item.images} ` : ''}${escapeHtml(item.prompt)}</span>
+      <button type="button" class="btn btn-sm" data-queue-copy="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_copy_label', { n: i + 1 }))}">${escapeHtml(t('btn_copy'))}</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-queue-delete="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_delete_label', { n: i + 1 }))}">${escapeHtml(t('queue_delete'))}</button>
+    </li>` : item.now ? `<li class="with-now is-going">
       <span class="queue-number">${i + 1}</span>
       <span class="queue-text">${item.images ? `📎 ${item.images} ` : ''}${escapeHtml(item.prompt)}</span>
       <span class="queue-now queue-going">${escapeHtml(t('queue_going'))}</span>
@@ -126,11 +138,24 @@ function renderQueue(task) {
   if (box.queueHtml !== html) box.innerHTML = box.queueHtml = html;
 }
 
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(t('rq_copied'));
+  } catch {
+    showToast(t('rq_copy_failed'));
+  }
+}
+
 async function pressQueueButton(button) {
   const taskId = state.selectedTaskId;
-  const { queueEdit, queueDelete, queueNow } = button.dataset;
+  const { queueEdit, queueDelete, queueNow, queueCopy } = button.dataset;
+  if (queueCopy) return copyText(shownQueue.items.find((item) => item.id === queueCopy)?.prompt || '');
   const itemId = queueEdit || queueDelete || queueNow;
   const target = `/api/tasks/${encodeURIComponent(taskId)}/queue/`;
+  // Without a prompt box the focus stays with the list, or goes to the title after its last message.
+  const next = !cannotSend(state.tasks.find((item) => item.id === taskId)) ? 'drawer-prompt-input'
+    : shownQueue.items.length > 1 ? 'drawer-queue' : 'drawer-title';
   button.disabled = true;
   try {
     if (!itemId) {
@@ -146,8 +171,8 @@ async function pressQueueButton(button) {
     showToast(err.message);
   } finally {
     button.disabled = false;
-    if (state.selectedTaskId === taskId && [document.body, button].includes(document.activeElement)) {
-      document.getElementById('drawer-prompt-input').focus();
+    if (state.selectedTaskId === taskId && [document.body, button, document.getElementById('drawer-queue')].includes(document.activeElement)) {
+      document.getElementById(next).focus();
     }
   }
 }
@@ -395,7 +420,7 @@ export function renderDrawerDynamic(task, detailed = false) {
   formEl.classList.toggle('hidden', !canPrompt || Boolean(task.recoveryOnly));
   unsupportedEl.classList.toggle('hidden', canPrompt);
   renderSuggestion(task, canPrompt);
-  renderQueue(task);
+  renderQueue(task, canPrompt);
   renderPromptHint();
   renderPermissionNote();
 
@@ -1103,14 +1128,7 @@ export function initDrawer() {
   });
 
   document.getElementById('btn-use-suggestion').addEventListener('click', applySuggestion);
-  document.getElementById('btn-copy-suggestion').addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(document.getElementById('suggestion-text').textContent);
-      showToast(t('rq_copied'));
-    } catch {
-      showToast(t('rq_copy_failed'));
-    }
-  });
+  document.getElementById('btn-copy-suggestion').addEventListener('click', () => copyText(document.getElementById('suggestion-text').textContent));
 
   document.getElementById('drawer-prompt-form').addEventListener('submit', (e) => {
     e.preventDefault();

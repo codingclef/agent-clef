@@ -254,6 +254,27 @@ for (const signal of ['SIGTERM', 'SIGKILL']) {
   });
 }
 
+test('without the conversation record the messages are shown whole, can be deleted and are never sent', async (t) => {
+  const app = await startApp(t);
+  const long = 'x'.repeat(900);
+  await app.start('HOLD');
+  await app.add(long);
+  await app.add('two');
+  assert.equal((await app.until((x) => x.queue?.items.length === 2)).queue.items[0].prompt.length, 501, 'shortened as long as it can be edited');
+  await app.quit('SIGKILL');
+  app.go();
+  await app.gone();
+  fs.rmSync(path.join(app.dir, '.claude/projects/p/src1.jsonl'));
+  await app.restart();
+  const { queue } = await app.until((x) => x.recoveryOnly && x.queue);
+  assert.deepEqual([queue.held, queue.items.map((x) => x.prompt)], ['restart', [long, 'two']]);
+  await app.resume();
+  await app.until((x) => x.queue?.held === 'refused');
+  assert.deepEqual(app.texts(), ['HOLD']);
+  assert.equal((await app.call(`${API}/queue/${queue.items[0].id}`, undefined, 'DELETE')).data.item.prompt, long);
+  assert.deepEqual((await app.until((x) => x.queue?.items.length === 1)).queue.items[0].prompt, 'two');
+});
+
 test('a message that cannot be sent stays, with the reason', async (t) => {
   const app = await startApp(t, { resident: false });
   await app.start('HOLD');

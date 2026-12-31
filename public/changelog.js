@@ -12,6 +12,12 @@ window.AGENTCLEF_CHANGELOG = [
         ja: '権限が異なるため「今すぐ渡す」を使えない待機メッセージに、選んだ権限と理由をそのまま表示。マウスを重ねなくても確認できます（Codex・Claude）',
         en: 'A waiting message that cannot be delivered now because its permission differs shows that permission and the reason, without hovering (Codex and Claude)',
       },
+      {
+        type: 'fix',
+        ko: '대화 기록이 사라졌거나 원본이 삭제된 작업에서 전송 대기 메시지가 보이지 않던 문제 수정. 내용을 확인해 복사하거나 삭제할 수 있음 (코덱스·클로드·안티그래비티)',
+        ja: '会話の記録がなくなった作業や元のセッションが削除された作業で、待機メッセージが表示されない問題を修正。内容を確認し、コピーまたは削除できます（Codex・Claude・Antigravity）',
+        en: 'Waiting messages no longer disappear from a task whose conversation record is gone or whose original was deleted; they can be read, copied and deleted (Codex, Claude and Antigravity)',
+      },
     ],
   },
   {
