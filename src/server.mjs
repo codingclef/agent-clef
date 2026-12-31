@@ -375,7 +375,7 @@ function retryPending(write = writePending) {
 
 /**
  * Until when the user put the waiting messages of a task away together with a card that only offered to resume.
- * Before 0.18.3 only the journal, or the archived mark on such a card, tells that. It can only mean messages from then,
+ * Before 0.18.4 only the journal, or the archived mark on such a card, tells that. It can only mean messages from then,
  * which have no `came`, and never those of a deleted session: its card is in the archive.
  */
 function putAwayTime(id, meta, rows) {

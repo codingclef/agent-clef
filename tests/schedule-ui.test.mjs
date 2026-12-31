@@ -156,3 +156,131 @@ test('the open list keeps refreshing under a notice, and only a refresh error cl
   assert.equal(notice(), '');
   assert.equal(page.$('#schedules [data-action="run:job-1"]').disabled, true);
 });
+
+/** Esc: the key and then `cancel`, which a browser leaves out if the key was stopped. Each has to keep the text by itself. */
+async function escape(page) {
+  const event = (type, extra) => ({ type, bubbles: true, preventDefault() { this.defaultPrevented = true; }, ...extra });
+  const key = event('keydown', { key: 'Escape' });
+  page.document.dispatchEvent(key);
+  const cancel = event('cancel', { bubbles: false });
+  page.$('#schedules').dispatchEvent(cancel);
+  await page.settle();
+  // Chrome lets `cancel` be stopped once, and closes on the next Esc. Only a stopped key prevents that.
+  assert.ok(cancel.defaultPrevented);
+  return { stopped: Boolean(key.defaultPrevented), editing: page.$$('#schedule-form').length === 1 };
+}
+const stays = { stopped: true, editing: true };
+const leaves = { stopped: false, editing: false };
+
+test('Esc leaves the editor of a new or a saved schedule only while nothing was changed', async t => {
+  for (const jobs of [[], [job]]) {
+    const page = await openEditor(t, { codex: list(model('saved', ['low', 'high'])), jobs });
+    const reopen = () => page.click(`#schedules [data-action="${jobs.length ? 'edit:job-1' : 'new'}"]`);
+    assert.deepEqual(await escape(page), leaves);
+    await reopen();
+    const before = page.$(field('prompt')).value;
+    await page.type(field('prompt'), 'Look at the logs');
+    assert.deepEqual(await escape(page), stays);
+    assert.deepEqual(await escape(page), stays, 'also a second time');
+    assert.equal(page.$(field('prompt')).value, 'Look at the logs');
+    await page.type(field('prompt'), before);
+    assert.deepEqual(await escape(page), leaves, 'nothing is changed any more');
+
+    for (const [name, value] of [['agent', 'Claude'], ['repeat', 'monthly'], ['reasoningEffort', 'low']]) {
+      await reopen();
+      await page.choose(field(name), value);
+      assert.deepEqual(await escape(page), stays, name);
+      await page.click('#schedules [data-action="cancel"]');
+      assert.equal(page.$$('#schedule-form').length, 0, 'the button still leaves');
+    }
+    await reopen();
+    await page.click(field('enabled'));
+    assert.deepEqual(await escape(page), stays);
+    await page.click('#schedules [data-action="close"]');
+    assert.equal(page.$$('#schedule-form').length, 0);
+  }
+});
+
+test('an effort dropped by a late model list does not count as a change, a chosen one does', async t => {
+  for (const choose of [false, true]) {
+    let answer;
+    const page = await openEditor(t, { codex: () => new Promise(resolve => { answer = resolve; }), jobs: [job] });
+    if (choose) await page.choose(field('reasoningEffort'), 'low');
+    answer(list(model('saved', ['low'])));
+    await page.settle();
+    assert.equal(page.$(field('reasoningEffort')).value, choose ? 'low' : '');
+    assert.deepEqual(await escape(page), choose ? stays : leaves);
+  }
+});
+
+test('what is written after Esc, before the list is there, stays', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  const answer = page.routes['GET /api/schedules'];
+  let finish;
+  page.routes['GET /api/schedules'] = () => new Promise(resolve => { finish = () => resolve(answer); });
+  await escape(page);
+  await page.type(field('prompt'), 'just in time');
+  finish();
+  await page.settle();
+  assert.equal(page.$(field('prompt')).value, 'just in time');
+  assert.deepEqual(await escape(page), stays);
+
+  await page.click('#schedules [data-action="cancel"]');
+  await page.type(field('prompt'), 'too late');
+  finish();
+  await page.settle();
+  assert.equal(page.$$('#schedule-form').length, 0, 'the button leaves whatever is written');
+});
+
+test('the buttons and the branch check go on working while the list is loading after Esc', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  const answer = page.routes['GET /api/schedules'];
+  const project = page.routes['POST /api/schedules/project'];
+  const waiting = [];
+  const slow = () => { page.routes['GET /api/schedules'] = () => new Promise(resolve => waiting.push(() => resolve(answer))); };
+  const finish = async () => { waiting.splice(0).forEach(done => done()); await page.settle(); };
+  const editing = () => page.$$('#schedule-form').length === 1;
+  for (const button of ['cancel', 'close']) {
+    slow();
+    await escape(page);
+    await page.type(field('prompt'), 'typed');
+    await page.click(`#schedules [data-action="${button}"]`);
+    await finish();
+    assert.equal(editing(), false, button);
+    await page.click('#schedules [data-action="edit:job-1"]');
+  }
+
+  // The folder was changed and changed back, so its branch is still being checked.
+  let checked;
+  page.routes['POST /api/schedules/project'] = () => new Promise(resolve => { checked = () => resolve(project); });
+  page.$(field('cwd')).dispatchEvent({ type: 'change', bubbles: true });
+  await page.settle();
+  await escape(page);
+  await page.type(field('prompt'), 'typed');
+  page.routes['POST /api/schedules/project'] = project;
+  checked();
+  await page.settle();
+  assert.match(page.text('#schedule-branch'), /main/);
+  page.routes['PUT /api/schedules/job-1'] = {};
+  page.$('#schedule-form').requestSubmit();
+  await page.settle();
+  assert.deepEqual(page.sent('PUT', '/api/schedules/job-1').map(r => r.body.prompt), ['typed'], 'saved at the first press');
+  await finish();
+  assert.equal(editing(), false);
+});
+
+test('a list that fails to load after Esc says so only while nothing else was done', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  const answer = page.routes['GET /api/schedules'];
+  for (const cancel of [false, true]) {
+    let fail;
+    page.routes['GET /api/schedules'] = () => new Promise(resolve => { fail = () => resolve(new Error('storage')); });
+    await escape(page);
+    page.routes['GET /api/schedules'] = answer;
+    if (cancel) await page.click('#schedules [data-action="cancel"]');
+    fail();
+    await page.settle();
+    assert.equal(page.$$('#schedule-form').length, cancel ? 0 : 1);
+    assert.equal(page.text('#schedules .notice') !== '', !cancel);
+  }
+});

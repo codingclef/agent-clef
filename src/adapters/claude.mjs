@@ -28,7 +28,7 @@ import {
 import { isEffort, isSafeModelId } from '../models.mjs';
 import { claudeAgents } from './claude-status.mjs';
 import { CLAUDE_APP_DIR, readClaudeApp } from './claude-app.mjs';
-import { readTokenUsage, tokenBudget } from './token-usage.mjs';
+import { readJoinedUsage, tokenBudget } from './token-usage.mjs';
 
 export const CLAUDE_HOME = process.env.CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const CLAUDE_SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
@@ -184,7 +184,7 @@ export function extractClaudeUsage(obj) {
   const n = (v) => (Number.isFinite(v) ? v : 0);
   const cached = n(u.cache_read_input_tokens);
   // One response is written once per content block, each repeating the same usage.
-  return { id: obj.message.id, cached,
+  return { id: obj.message.id ?? obj.uuid, cached,
     total: n(u.input_tokens) + n(u.cache_creation_input_tokens) + cached + n(u.output_tokens) };
 }
 
@@ -910,7 +910,12 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
         progress: detail.progress, lastUserPrompt: detail.lastUserPrompt,
       });
     }
-    const usage = readTokenUsage(file.path, '"usage"', extractClaudeUsage, budget);
+    // What was sent again had been answered, so that answer counts too. Without a record the sum is unknown.
+    const oldPaths = former.map((id) => {
+      const all = recordsOf.get(id) || [];
+      return (latestRecord(all)?.file || all[0])?.path || '';
+    });
+    const usage = readJoinedUsage([...oldPaths, file.path], '"usage"', extractClaudeUsage, budget);
 
     tasks.push({
       [Symbol.for('clef.transcript')]: file.path,

@@ -3,7 +3,7 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
-    version: '0.18.3',
+    version: '0.18.4',
     date: '2026-12-31',
     changes: [
       {
@@ -17,6 +17,36 @@ window.AGENTCLEF_CHANGELOG = [
         ko: '대화 기록이 사라졌거나 오래된 세션의 대기 메시지를 볼 수 없던 문제 수정. 직접 보내거나 지울 때까지 카드가 남고, 첨부한 이미지도 볼 수 있음. 자동으로 전송되지 않음 (코덱스·클로드·안티그래비티 CLI)',
         ja: '会話の記録がなくなったセッションや古いセッションの待機メッセージが見られない問題を修正。送信または削除するまでカードが残り、添付した画像も確認できます。自動では送信されません（Codex・Claude・Antigravity CLI）',
         en: 'Waiting messages of a session that is old or has lost its conversation record can be seen again. The card stays until you send or delete them, and shows the attached images too. Nothing is sent by itself (Codex, Claude and Antigravity CLI)',
+      },
+    ],
+  },
+  {
+    version: '0.18.3',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: 'Claude 앱에서 보낸 메시지를 고쳐 보내 새 ID로 이어진 대화의 누적 토큰이 실제보다 적게 나오던 문제 수정. 이전 기록의 사용량까지 더하며, 이전 기록을 읽을 수 없으면 -로 표시',
+        ja: 'Claudeアプリで送信済みのメッセージを編集して送り直し、新しいIDで続いた会話の累計トークンが実際より少なく表示される問題を修正。以前の記録の使用量も加え、以前の記録を読めないときは「-」と表示します',
+        en: 'Total tokens are no longer too low for a conversation that the Claude app continued under a new ID after you edited a sent message; the earlier records now count too, and - is shown when one of them cannot be read',
+      },
+    ],
+  },
+  {
+    version: '0.18.2',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '새 작업 창과 Epic 창에서 내용을 입력하거나 바꾼 뒤 창 바깥을 누르면 그 내용이 사라지던 문제 수정. 바꾼 내용이 있으면 창이 닫히지 않음',
+        ja: '新しいタスクの画面とEpicの画面で、内容を入力・変更した後に画面の外側を押すとその内容が消える問題を修正。変更した内容があるときは閉じません',
+        en: 'Clicking beside the new task window or the Epic window no longer drops what you entered; with changes in it, the window stays open',
+      },
+      {
+        type: 'fix',
+        ko: '예약을 만들거나 고치다가 Esc를 누르면 바꾼 내용이 사라지던 문제 수정. 바꾼 내용이 있으면 편집 화면에 그대로 머무름 (코덱스·클로드)',
+        ja: '予約の作成中や編集中にEscを押すと変更した内容が消える問題を修正。変更した内容があるときは編集画面に留まります（Codex・Claude）',
+        en: 'Pressing Esc while you create or edit a schedule no longer drops your changes; with changes in it, the editor stays open (Codex and Claude)',
       },
     ],
   },
