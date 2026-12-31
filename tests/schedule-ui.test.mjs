@@ -268,3 +268,19 @@ test('the buttons and the branch check go on working while the list is loading a
   await finish();
   assert.equal(editing(), false);
 });
+
+test('a list that fails to load after Esc says so only while nothing else was done', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  const answer = page.routes['GET /api/schedules'];
+  for (const cancel of [false, true]) {
+    let fail;
+    page.routes['GET /api/schedules'] = () => new Promise(resolve => { fail = () => resolve(new Error('storage')); });
+    await escape(page);
+    page.routes['GET /api/schedules'] = answer;
+    if (cancel) await page.click('#schedules [data-action="cancel"]');
+    fail();
+    await page.settle();
+    assert.equal(page.$$('#schedule-form').length, cancel ? 0 : 1);
+    assert.equal(page.text('#schedules .notice') !== '', !cancel);
+  }
+});

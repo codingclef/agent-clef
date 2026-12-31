@@ -358,9 +358,13 @@ export function initSchedules() {
     if(e.target.name==='filter'){filter=e.target.value;offset=0;guard(refresh);}
   });
   pane.addEventListener('cancel',e=>{
-    if(pane.classList.contains('editor')) {e.preventDefault();if(!edited() && !busy)refresh(false,true).catch(error);}
+    if(pane.classList.contains('editor')) {
+      e.preventDefault();
+      const n=epoch;
+      if(!edited() && !busy)refresh(false,true).catch(err=>{if(n===epoch)error(err);});
+    }
   });
-  // Chrome closes the window on a second Esc in a row whatever `cancel` says, so the key itself is stopped.
+  // After a few Esc, Chrome closes the window whatever `cancel` says, so the key itself is stopped.
   document.addEventListener('keydown',e=>{if(e.key==='Escape' && edited())e.preventDefault();});
   document.addEventListener('modelcatalog',()=>{
     if(!info('form'))return;
