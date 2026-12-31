@@ -1218,6 +1218,15 @@ for (const [id, over] of WRITERS) {
         if (closed !== 'after') assert.equal(next.$('#drawer-prompt-input').value, kept ? 'do it' : '');
       }
     }
+    if (!over.source) { // an image that was added after the message had left was not sent with it
+      const local = {};
+      const page = await send(local);
+      page.routes['POST /api/uploads'] = { name: 'late.png', path: '/uploads/late.png' };
+      await page.attach('#drawer-image-file', [{ name: 'late.png', type: 'image/png', content: 'x' }]);
+      const next = await openPage(t, { snapshot: snap([run(page.sent('POST', '/prompt')[0].body.sendId)], SOURCES), local });
+      await next.click(card(id));
+      assert.equal(next.$$('.image-chip').length, 1);
+    }
     // A second tab with the same text closes while the first one sends it.
     const shared = {};
     let answer;
@@ -1292,6 +1301,39 @@ test('a kept text brings back only the choices that the user made, and never a w
       }
     }
   }
+});
+
+test('the list tells of a scheduled task what waits and what arrived, but not its content', async (t) => {
+  const items = [{ id: 'q1', prompt: 'secret', images: 0, sendId: 'mine' }, { id: 'q2', prompt: 'secret', images: 0 }];
+  const full = task('claude:a', { scheduleRunId: 'r', liveRun: { status: 'running', prompt: 'secret', sendId: 'run', logs: [] }, queue: { ...waiting(null, 'x'), items } });
+  const shown = publicTask(full);
+  assert.deepEqual([shown.queued, shown.liveRun.sendId, JSON.stringify(shown).includes('secret')], [['mine', null], 'run', false]);
+  for (const sending of ['mine', 'run', 'other']) {
+    const local = { 'agentclef_draft/x/claude:a': JSON.stringify({ text: 'go', images: [], at: 1, sending }) };
+    const page = await openPage(t, { snapshot: snap([shown], SOURCES), local });
+    await page.push(snap([shown], SOURCES));
+    assert.equal(draftKeys(local).length, sending === 'other' ? 1 : 0, sending);
+  }
+  const page = await openPage(t, { snapshot: snap([publicTask({ ...full, ...GONE.sourceDeleted, liveRun: null })], SOURCES) });
+  await page.click('.view-tab[data-view="archive"]');
+  assert.match(page.text(card('claude:a')), /보내지 못한 글 2건/);
+});
+
+test('the choices stay picked when another tab sends the text', async (t) => {
+  const id = 'claude:a';
+  const local = {};
+  const snapshot = snap([task(id, { lastSettings: { permissionMode: 'default', model: '', reasoningEffort: '' } })], SOURCES);
+  const page = await openPage(t, { snapshot, local });
+  await page.click(card(id));
+  await page.choose('#drawer-permission-mode', 'workspace_auto');
+  await page.type('#drawer-prompt-input', 'one');
+  for (const key of draftKeys(local)) delete local[key];
+  await page.storageChanged();
+  assert.deepEqual([page.$('#drawer-prompt-input').value, page.$('#drawer-permission-mode').value], ['', 'workspace_auto']);
+  await page.type('#drawer-prompt-input', 'two');
+  const next = await openPage(t, { snapshot, local });
+  await next.click(card(id));
+  assert.equal(next.$('#drawer-permission-mode').value, 'workspace_auto');
 });
 
 test('another tab does not replace a text that could not be saved, or an image on its way', async (t) => {

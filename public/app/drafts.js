@@ -91,7 +91,9 @@ export function saveDraft(taskId, draft) {
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
   // The same text is still the one on its way, whatever box it is read from. Null says that it did not arrive.
   const same = ({ text, images }) => JSON.stringify([text, images.map(({ path }) => path)]);
-  if (draft.sending === undefined && mine?.draft.sending && same(mine.draft) === same(draft)) draft.sending = mine.draft.sending;
+  // Compared with what was written down: the images of the box and of its text are the same list.
+  const before = mine && parse(mine.raw);
+  if (draft.sending === undefined && before?.sending && same(before) === same(draft)) draft.sending = before.sending;
   draft.sending ||= undefined;
   if (mine && !unsaved(mine) && content(parse(mine.raw)) === content(draft)) {
     mine.draft = Object.assign(draft, { at: mine.draft.at });

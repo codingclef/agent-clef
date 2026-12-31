@@ -452,7 +452,7 @@ test('CLI tasks take plain follow-ups; other cards open as before', async (t) =>
   assert.equal(page.isVisible('#drawer-prompt-form .prompt-options-row'), false);
   await page.type('#drawer-prompt-input', 'go on');
   await page.click('#btn-send-prompt');
-  assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.body), [{ prompt: 'go on' }]);
+  assert.deepEqual(page.sent('POST', '/prompt').map(({ body: { sendId, ...body } }) => body), [{ prompt: 'go on' }]);
   await page.click('[data-task-id="agy:b"]');
   assert.equal(page.isVisible('#drawer-prompt-form'), false);
   assert.equal(page.isVisible('#btn-open-resume'), false);
@@ -468,7 +468,7 @@ test('a CLI task that seems to run elsewhere can still be sent to after asking',
   assert.equal(page.isVisible('#drawer-external'), true);
   await page.click('#btn-external-send');
   assert.equal(page.isVisible('#drawer-external'), false);
-  assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.body), [{ prompt: 'go on' }, { prompt: 'go on', force: true }]);
+  assert.deepEqual(page.sent('POST', '/prompt').map(({ body: { sendId, ...body } }) => body), [{ prompt: 'go on' }, { prompt: 'go on', force: true }]);
 });
 
 test('the details of a CLI task show nothing left over', async (t) => {

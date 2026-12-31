@@ -470,11 +470,13 @@ export function publicTask(task, hideContent=false) {
   if (!hideContent) {
     safe.reviewKey=task.reviewKey;
     if (task.recovery) safe.recovery=task.recovery;
+    // How many messages wait, by the ID the page gave them, but not what they say.
+    if (task.queue) safe.queued=task.queue.items.map(item=>item.sendId||null);
     if (task.workers) safe.workers=task.workers.map(w=>publicWorker(w,task.agent));
   }
   const live=task.liveRun;
   return {...safe,summary:task.title,actionHighlight:'',logs:[],recentTurns:[],prLinks:[],
-    liveRun:live?pick(live,['status','startedAt','endedAt','temporaryId','scheduleRunId','permissionMode','model','reasoningEffort']):null};
+    liveRun:live?pick(live,['status','startedAt','endedAt','temporaryId','sendId','scheduleRunId','permissionMode','model','reasoningEffort']):null};
 }
 export function attachScheduledTasks(scheduler,tasks,store,managed) {
   const index=new Map(tasks.map(t=>[t.id,t]));

@@ -401,13 +401,14 @@ function waitingIds(taskMeta) {
 }
 
 /** Writes down what putAwayTime found out, before the journal forgets it. A session that is back shows its messages again. */
+const SETTLED_AFTER_MS = 30 * 1000; // by then it is known which sessions were deleted while no server ran
 function keepPutAway(tasks, store) {
   const usual = new Set(tasks.filter((task) => !task.recoveryOnly && !task.sourceUnavailable).map((task) => task.id));
   const waiting = Object.entries(store.taskMeta).filter(([, meta]) => waitingIn(meta).length);
   const rows = waiting.length ? journalRows() : [];
   for (const [id, meta] of waiting) {
     const until = putAwayTime(id, meta, rows);
-    if (until && (usual.has(id) || meta.putAwayAt === undefined)) putAway(id, usual.has(id) ? null : until);
+    if (until && (usual.has(id) || (meta.putAwayAt === undefined && Date.now() - startedAt > SETTLED_AFTER_MS))) putAway(id, usual.has(id) ? null : until);
   }
 }
 

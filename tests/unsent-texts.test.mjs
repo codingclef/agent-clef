@@ -247,7 +247,6 @@ test('what was put away before 0.18.3 stays away, and a text that comes later sh
   const hidden = [...ids('skipped'), ...ids('archived'), ...ids('healthy')];
   assert.deepEqual(tasks.filter((task) => hidden.includes(task.id)).map(({ id }) => id), []);
   assert.ok(ids('back').every((id) => by(tasks, id) && !by(tasks, id).kept));
-  for (const id of [...ids('skipped'), ...ids('archived')]) assert.ok(app.store()[id].putAwayAt >= 1, 'known after the journal forgot it');
 
   // Written before the card was put away, but it only arrives now.
   for (const id of ids('skipped')) {
@@ -264,6 +263,9 @@ test('what was put away before 0.18.3 stays away, and a text that comes later sh
   // Shown on its usual card since, so it is not hidden when the record goes again.
   fs.rmSync(path.join(app.dir, '.claude/projects/p/back.jsonl'));
   await app.until((all) => by(all, 'claude:back')?.kept);
+  // Written down for when the journal forgets it, once it is known which sessions were deleted meanwhile.
+  await app.until(() => [...ids('skipped'), ...ids('archived')].every((id) => app.store()[id].putAwayAt >= 1), 45_000);
+  for (const id of [...ids('skipped'), ...ids('archived')]) assert.equal(by((await app.call('/api/state')).data.tasks, id)?.queue.items.at(-1).prompt, 'draft', id);
   for (const images of ['abc', [5]]) assert.equal((await app.call(url('claude:bad', '/queue/return'), item('d2', '', { images }))).status, 400);
   assert.equal(app.calls(), '');
 });

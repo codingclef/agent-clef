@@ -283,14 +283,14 @@ export function followBox() {
   // An image on its way belongs to the text in this box. Once it is here, both become a text of their own.
   if (isUploading('drawerImages')) return void uploadsDone('drawerImages').then(followBox);
   const draft = followDraft(id);
-  if (draft !== null) showDraft(taskOf(id), draft);
+  if (draft !== null) showDraft(taskOf(id), draft || { picked: shownPicked }); // the controls stay as they are
 }
 
 // A reload while a message was on its way leaves its text here. The run or the queue shows the ID of what arrived.
 function forgetArrived() {
   for (const id of draftTasks()) {
     const task = taskOf(id);
-    if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.queue?.items || []).map((item) => item.sendId)]);
+    if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
   }
   followBox();
 }

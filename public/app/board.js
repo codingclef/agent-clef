@@ -28,7 +28,8 @@ let withDraft = new Set(); // tasks with a text that is not sent yet
 /** What a card says about texts that did not reach the session. */
 function textBadges(task) {
   const unsendable = task.recoveryOnly || task.sourceDeleted;
-  if (unsendable) return task.queue ? `<span class="badge badge-kept">${escapeHtml(t('queue_kept', { n: task.queue.items.length }))}</span>` : '';
+  const waiting = (task.queue?.items || task.queued || []).length; // the list has no messages of a scheduled task
+  if (unsendable) return waiting ? `<span class="badge badge-kept">${escapeHtml(t('queue_kept', { n: waiting }))}</span>` : '';
   return withDraft.has(task.id) ? `<span class="badge badge-draft">✎ ${t('badge_draft')}</span>` : '';
 }
 
