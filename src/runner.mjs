@@ -64,7 +64,7 @@ export function reclaimAgy(task) {
   if (!saved?.handed || handingOff.has(task.id)) throw conflict('Antigravity 세션 또는 폴더 상태가 변경되었습니다.');
   // A run cut off before the hand-off is settled once the terminal went on from there.
   const settled = saved.state === 'running' && task.updatedAt > (saved.handedAt ?? saved.time);
-  markAgy(task.id, { handed: false, ...(settled && { state: 'done' }) });
+  markAgy(task.id, { handed: false, reclaimedAt: Date.now(), ...(settled && { state: 'done' }) });
 }
 
 export async function withWorktreeLock(folder, remove) {

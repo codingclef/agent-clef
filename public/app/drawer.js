@@ -849,7 +849,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/${queueing ? 'queue' : 'prompt'}`, {
       method: 'POST',
-      body: JSON.stringify(agy ? { prompt, ...(skipHandoffCheck && { skipHandoffCheck }) } : {
+      body: JSON.stringify(agy ? { prompt, ...(force && { force }), ...(skipHandoffCheck && { skipHandoffCheck }) } : {
         prompt,
         ...(skipHandoffCheck && { skipHandoffCheck }),
         force,

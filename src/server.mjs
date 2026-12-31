@@ -112,7 +112,7 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
     return { taskId, signal: open };
   }
 
-  if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approve|허용|승인/i.test(message))) {
+  if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approv|허용|승인/i.test(message))) {
     const signal = {
       status: 'attention',
       actionType: 'decision',

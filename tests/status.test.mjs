@@ -867,6 +867,16 @@ for (const agents of [undefined, []]) {
   });
 }
 
+test('a notification that asks for an approval keeps the request open', async (t) => {
+  const s = await serve(t, { records: RUNNING });
+  for (const message of ['Claude needs your permission to use Bash', 'Claude Code needs your approval for the plan']) {
+    await s.hook('PermissionRequest', 'ExitPlanMode');
+    await s.post('/api/hook', { agent: 'claude', sessionId: 's', event: 'Notification', message });
+    const task = await s.task();
+    assert.deepEqual([task.status, task.actionType, task.externalActive], ['attention', 'decision', true], message);
+  }
+});
+
 test('an approval hook of a terminal that is gone does not block the session for a day', async (t) => {
   const s = await serve(t, { records: [user('시작'), reply('끝')] });
   assert.equal((await s.prompt()).status, 202);
