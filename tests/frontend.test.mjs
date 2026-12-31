@@ -575,6 +575,19 @@ test('"deliver now" sends one waiting message to the run, and only when the run 
   const page = await openPage(t, { snapshot: show(), routes: { [`POST ${url(id, '/queue/q2')}`]: { ok: true } } });
   await page.click(card(id));
   assert.deepEqual(buttons(), [false, false, true], 'another permission waits for the end');
+  // The reason is text on the page, for whoever cannot hover: it comes before the button and describes it.
+  const reasons = () => page.$$('#drawer-queue .queue-why');
+  const explained = () => {
+    assert.equal(reasons().length, 1, 'only where the permission differs');
+    const [why] = reasons();
+    assert.match(why.textContent, /읽기 전용.*권한이 달라/);
+    const row = why.closest('li');
+    assert.match(row.textContent, /three/);
+    const button = row.querySelector('[data-queue-now]');
+    assert.equal(button.getAttribute('aria-describedby'), why.id);
+    assert.ok(row.children.indexOf(why) < row.children.indexOf(button));
+  };
+  explained();
   const order = note();
   await page.click('[data-queue-now="q2"]');
   assert.equal(page.sent('POST', url(id, '/queue/q2')).length, 1);
@@ -590,15 +603,16 @@ test('"deliver now" sends one waiting message to the run, and only when the run 
   for (const kind of [undefined, 'question']) {
     await page.push(show({ approval: { kind, detail: 'ls', token: 'x', questions: kind && [{ question: 'Which?', options: [{ label: 'A' }] }] } }));
     assert.deepEqual(buttons(), [true, true, true]);
+    explained(); // an answer does not enable this one
     assert.equal(page.$('[data-queue-edit="q1"]').disabled, false);
     notes.add(note());
   }
   assert.equal(notes.size, 4, 'each state says why');
 
   await page.push(show({ steerable: false }));
-  assert.deepEqual(buttons(), []);
+  assert.deepEqual([buttons(), reasons().length], [[], 0]);
   await page.push(show({}, { held: 'stopped' }));
-  assert.deepEqual(buttons(), []);
+  assert.deepEqual([buttons(), reasons().length], [[], 0]);
 });
 
 test('a scheduled run still takes no follow-up', async (t) => {

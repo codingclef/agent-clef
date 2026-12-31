@@ -101,18 +101,22 @@ function renderQueue(task) {
         <button type="button" class="btn btn-primary btn-sm" data-queue-resume>${escapeHtml(t('queue_resume'))}</button></div>
       <div class="queue-reason">${escapeHtml(t(reason, { reason: serverText(error) }))}</div>`
     : `<div class="queue-head"><strong>${escapeHtml(t('queue_waiting', { n: items.length }))}</strong><span class="muted">${escapeHtml(t(note))}</span></div>`;
+  const differs = (item) => takes && item.permissionMode && item.permissionMode !== run.permissionMode;
+  // A disabled button gets no focus and touch shows no tooltip, so the reason is part of the page.
+  const why = (item, i) => `<span class="queue-why" id="queue-why-${i}">${escapeHtml(t(PERMISSION_LABELS[item.permissionMode]))} · ${escapeHtml(t('queue_now_permission'))}</span>`;
   const now = (item, i) => {
-    const other = item.permissionMode && item.permissionMode !== run.permissionMode;
+    const reason = differs(item) ? `disabled aria-describedby="queue-why-${i}"` : asking ? `disabled title="${escapeHtml(t(note))}"` : '';
     return `<button type="button" class="btn btn-sm queue-now" data-queue-now="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_now_label', { n: i + 1 }))}"
-        ${asking || other ? `disabled title="${escapeHtml(t(asking ? note : 'queue_now_permission'))}"` : ''}>${escapeHtml(t('queue_now'))}</button>`;
+        ${reason}>${escapeHtml(t('queue_now'))}</button>`;
   };
   const rows = items.map((item, i) => item.now ? `<li class="with-now is-going">
       <span class="queue-number">${i + 1}</span>
       <span class="queue-text">${item.images ? `📎 ${item.images} ` : ''}${escapeHtml(item.prompt)}</span>
       <span class="queue-now queue-going">${escapeHtml(t('queue_going'))}</span>
-    </li>` : `<li${takes ? ' class="with-now"' : ''}>
+    </li>` : `<li${takes ? ` class="with-now${differs(item) ? ' has-why' : ''}"` : ''}>
       <span class="queue-number">${i + 1}</span>
       <span class="queue-text">${item.images ? `📎 ${item.images} ` : ''}${escapeHtml(item.prompt)}</span>
+      ${differs(item) ? why(item, i) : ''}
       ${takes ? now(item, i) : ''}
       <button type="button" class="btn btn-ghost btn-sm" data-queue-edit="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_edit_label', { n: i + 1 }))}">${escapeHtml(t('queue_edit'))}</button>
       <button type="button" class="btn btn-ghost btn-sm" data-queue-delete="${escapeHtml(item.id)}" aria-label="${escapeHtml(t('queue_delete_label', { n: i + 1 }))}">${escapeHtml(t('queue_delete'))}</button>

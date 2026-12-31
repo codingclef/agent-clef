@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.17.1',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'improve',
+        ko: '권한이 달라 ‘지금 전달’을 쓸 수 없는 대기 메시지에 고른 권한과 이유를 바로 표시. 마우스를 올리지 않아도 확인 가능 (코덱스·클로드)',
+        ja: '権限が異なるため「今すぐ渡す」を使えない待機メッセージに、選んだ権限と理由をそのまま表示。マウスを重ねなくても確認できます（Codex・Claude）',
+        en: 'A waiting message that cannot be delivered now because its permission differs shows that permission and the reason, without hovering (Codex and Claude)',
+      },
+    ],
+  },
+  {
     version: '0.17.0',
     date: '2026-12-31',
     changes: [
