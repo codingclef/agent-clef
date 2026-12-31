@@ -209,6 +209,33 @@ test('identical prompt sent later in another app cannot authorize this run',t=>{
   append({type:'user',timestamp:new Date(Date.now()+100).toISOString(),uuid:'new',message:{content:'private command'}});
   assert.ok(!read().recovery?.ready);
 });
+test('a run that took more messages is never offered to resume, and closes once its end is recorded',t=>{
+  for (const [agent,more,end] of [
+    ['Claude',{type:'user',message:{content:'more'}},{type:'assistant',message:{stop_reason:'end_turn',content:[{type:'text',text:'ok'}]}}],
+    ['Codex',{type:'event_msg',payload:{type:'user_message',message:'more'}},{type:'event_msg',payload:{type:'task_complete'}}],
+    ['Gemini',{type:'USER_INPUT',content:'more'},{type:'PLANNER_RESPONSE',status:'DONE',content:'ok'}],
+  ]) {
+    const {attempt,run,read,append}=sample(t,agent);
+    attempt.steered(true);
+    append(more);
+    attempt.finish(run);
+    assert.equal(read().recovery?.ready,false,agent);
+    append(end);
+    assert.equal(read().recovery,undefined,agent);
+  }
+});
+test('a message that did not arrive leaves the run resumable, and a later instruction closes a run that took one',t=>{
+  const back=sample(t,'Codex');
+  back.attempt.steered(true);
+  back.attempt.steered(false);
+  back.attempt.finish(back.run);
+  assert.equal(back.read().recovery.ready,true);
+  const {attempt,run,read,append}=sample(t);
+  attempt.steered(true);
+  attempt.finish(run);
+  append({type:'user',timestamp:new Date(Date.now()+100).toISOString(),uuid:'new',message:{content:'something else'}});
+  assert.equal(read().recovery,undefined);
+});
 test('unknown formats and commands are not eligible even if the runner is gone',t=>{
   for (const example of ['suspect','unreadable','command','unknown','aborted']) {
     const {task,attempt,run,read,append}=sample(t,'Codex');

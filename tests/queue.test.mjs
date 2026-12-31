@@ -28,12 +28,15 @@ if (process.argv.includes('agents')) {
   fs.appendFileSync(home + '/asked', status + '\\n');
   process.exit();
 }
-if (process.argv.includes('--help')) { console.log('--input-format --permission-prompt-tool'); process.exit(); }
+if (process.argv.includes('--help')) { console.log('--input-format --permission-prompt-tool --replay-user-messages'); process.exit(); }
 const id = process.argv[process.argv.indexOf('--resume') + 1];
 const out = (m) => console.log(JSON.stringify(m));
 const log = (type, content) => fs.appendFileSync(home + '/.claude/projects/p/' + id + '.jsonl', JSON.stringify({ type, uuid: String(Math.random()),
   timestamp: new Date().toISOString(), cwd: process.cwd(), message: { role: type, content, stop_reason: 'end_turn' } }) + '\\n');
 let busy = false;
+// A message for the running turn is read when the test writes "read", or else in a turn of its own.
+let late = [];
+const read = (m) => { out({ type: 'user', isReplay: true, uuid: m.uuid, message: m.message }); fs.appendFileSync(home + '/read.txt', m.message.content + '\\n'); };
 async function work(text) {
   fs.appendFileSync(home + '/prompts.txt', JSON.stringify({ text, overlap: busy, args: process.argv.slice(2), pid: process.pid }) + '\\n');
   busy = true;
@@ -41,6 +44,7 @@ async function work(text) {
   out({ type: 'system', subtype: 'init', session_id: id });
   while ((text.includes('HOLD') && !fs.existsSync(home + '/go')) || text.includes('WAIT')) {
     if (!fs.existsSync(home)) process.exit(); // the test is over
+    if (fs.existsSync(home + '/read')) late.splice(0).forEach(read);
     await new Promise((r) => setTimeout(r, 20));
   }
   const result = text.match(/ANSWER:(.*)/s)?.[1] || 'ok';
@@ -48,11 +52,20 @@ async function work(text) {
   if (text.includes('FAIL')) return out({ type: 'result', session_id: id, is_error: true, result: 'broken' });
   log('assistant', [{ type: 'text', text: result }]);
   out({ type: 'result', session_id: id, subtype: 'success', result });
+  const next = late.shift();
+  if (next) { read(next); work(next.message.content); }
 }
 if (process.argv.includes('--input-format')) {
   createInterface({ input: process.stdin }).on('close', () => fs.existsSync(home + '/ends') && process.exit()).on('line', async (l) => {
     const m = JSON.parse(l);
     while (fs.existsSync(home + '/slow')) await new Promise((r) => setTimeout(r, 20)); // still starting
+    if (fs.existsSync(home + '/mute')) return;
+    if (m.request?.subtype === 'cancel_async_message') {
+      const cancelled = late.some((x) => x.uuid === m.request.message_uuid);
+      late = late.filter((x) => x.uuid !== m.request.message_uuid);
+      return out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { cancelled } } });
+    }
+    if (m.type === 'user' && busy) return late.push(m);
     if (m.type === 'control_request') return out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
     if (m.type === 'user') work([].concat(m.message.content).map((x) => x.text ?? x).join(''));
   });
@@ -660,4 +673,124 @@ test('a session that runs from here stays apart when the Claude app has gone on 
     next = (await app.call('/api/state')).data.tasks.find((x) => x.id === 'claude:src2');
   }
   assert.deepEqual(next.formerIds, [ID], 'one card once it has ended');
+});
+
+const deliver = async (app, prompt) => {
+  const { queue } = await app.until((x) => x.queue?.items.some((item) => item.prompt === prompt) && x.liveRun?.steerable);
+  return app.call(`${API}/queue/${queue.items.find((item) => item.prompt === prompt).id}`, {});
+};
+const readBy = (app) => (fs.existsSync(path.join(app.dir, 'read.txt')) ? fs.readFileSync(path.join(app.dir, 'read.txt'), 'utf8').trim().split('\n') : []);
+
+test('"deliver now" hands one message to the run in progress, and the others still wait for its end', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  for (const prompt of ['first', 'now', 'plan only']) await app.add(prompt, prompt === 'plan only' ? { permissionMode: 'readonly' } : {});
+  assert.equal((await deliver(app, 'plan only')).status, 409, 'it must not work with more rights than were chosen for it');
+  assert.equal((await deliver(app, 'now')).status, 200);
+  const { queue } = await app.until((x) => x.queue.items[1].now);
+  assert.deepEqual(queue.items.map((item) => item.prompt), ['first', 'now', 'plan only']);
+  const target = `${API}/queue/${queue.items[1].id}`;
+  assert.equal((await app.call(target, {})).data.code, 'queue_gone', 'not twice');
+  assert.equal((await app.call(target, undefined, 'DELETE')).data.code, 'queue_gone', 'too late to take it back');
+  fs.writeFileSync(path.join(app.dir, 'read'), '');
+  const task = await app.until((x) => x.queue.items.length === 2);
+  assert.equal(task.liveRun.prompt, 'HOLD', 'the same run goes on');
+  assert.ok(task.liveRun.logs.some((line) => line.includes('실행 중 전달: now')));
+  app.go();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'plan only');
+  assert.deepEqual(app.texts(), ['HOLD', 'first', 'plan only']);
+  assert.deepEqual(readBy(app), ['now']);
+});
+
+test('a message that was not read before the answer keeps the run going and is not sent again', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('now ANSWER:last word');
+  await app.add('next');
+  await deliver(app, 'now ANSWER:last word');
+  app.go();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'next');
+  assert.deepEqual(app.texts(), ['HOLD', 'now ANSWER:last word', 'next']);
+  assert.ok(app.sent().every((x) => !x.overlap));
+});
+
+test('a message that may have been read before the run failed waits for the user', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD FAIL');
+  await app.add('now');
+  await deliver(app, 'now');
+  app.go();
+  const task = await app.until((x) => idle(x) && x.queue?.held === 'unsure');
+  assert.deepEqual(task.queue.items.map((x) => [x.prompt, x.now]), [['now', undefined]]);
+  assert.ok(task.liveRun.logs.some((line) => line.includes('읽었는지 확인하지 못해')));
+});
+
+for (const one of ['read', 'unread']) {
+  test(`the recovery journal remembers a delivery only if one may have arrived (the other was ${one})`, async (t) => {
+    const app = await startApp(t);
+    const steered = () => JSON.parse(fs.readFileSync(path.join(app.dir, 'data', 'recovery', 'runs.json'), 'utf8')).rows.at(-1).steered;
+    await app.start('HOLD');
+    await app.add('one');
+    await app.add('two');
+    await deliver(app, 'one');
+    assert.equal(steered(), true);
+    if (one === 'read') {
+      fs.writeFileSync(path.join(app.dir, 'read'), '');
+      await app.until((x) => x.queue.items.length === 1);
+      fs.rmSync(path.join(app.dir, 'read'));
+    }
+    await deliver(app, 'two');
+    await app.call(`${API}/stop`, {});
+    await app.until((x) => idle(x) && x.queue?.items.every((item) => !item.now));
+    assert.equal(steered(), one === 'read');
+  });
+}
+
+test('a stop that leaves open whether a message was read says so', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('now');
+  await deliver(app, 'now');
+  fs.writeFileSync(path.join(app.dir, 'mute'), '');
+  await app.call(`${API}/stop`, {});
+  const { queue } = await app.until((x) => idle(x) && !x.queue?.items[0].now);
+  assert.deepEqual([queue.held, queue.items.length], ['unsure', 1]);
+  assert.equal((await app.resume()).status, 200);
+});
+
+test('stopping takes an unread message back and holds it', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD');
+  await app.add('now');
+  await deliver(app, 'now');
+  await app.call(`${API}/stop`, {});
+  const { queue } = await app.until((x) => idle(x) && x.queue?.held === 'stopped' && !x.queue.items[0].now);
+  assert.equal(queue.items[0].prompt, 'now');
+  assert.deepEqual(readBy(app), []);
+});
+
+for (const signal of ['SIGTERM', 'SIGKILL']) {
+  test(`a restart (${signal}) before a delivered message was read keeps it, on hold`, async (t) => {
+    const app = await startApp(t);
+    await app.start('HOLD');
+    await app.add('now');
+    await deliver(app, 'now');
+    assert.equal(app.meta().queue.items[0].now, true);
+    await app.restart(signal);
+    const { queue } = await app.until((x) => x.queue);
+    assert.deepEqual([queue.items.length, queue.items[0].prompt, queue.items[0].now, Boolean(queue.held)], [1, 'now', undefined, true]);
+    app.go();
+  });
+}
+
+test('a one-shot run takes no message before it ends', async (t) => {
+  const app = await startApp(t, { resident: false });
+  await app.start('HOLD');
+  await app.add('now');
+  const task = await app.until((x) => x.queue);
+  assert.equal(task.liveRun.steerable, false);
+  assert.equal((await app.call(`${API}/queue/${task.queue.items[0].id}`, {})).status, 409);
+  assert.equal(app.meta().queue.items[0].now, undefined);
+  app.go();
+  await app.until((x) => idle(x) && x.liveRun?.prompt === 'now');
 });

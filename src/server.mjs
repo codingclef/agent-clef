@@ -30,7 +30,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered,
+  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered, checkDeliver, deliverNow,
 } from './runner.mjs';
 import {
   closePicker,
@@ -44,7 +44,7 @@ import {
   removeManagedWorktree,
 } from './system.mjs';
 import {
-  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, settleSending, takeFirst, writePending,
+  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, settleNow, settleSending, takeFirst, takeNow, writePending,
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
@@ -586,7 +586,24 @@ const isAdvancing = (taskId) => advancing.has(taskId) || getRunState(taskId)?.st
 
 const unavailable = { status: 409, data: { code: 'source_unavailable', error: '원본 세션을 확인할 수 없습니다.' } };
 
-/** Adds (no `itemId`), removes (no `body`) or, with the ID "resume", releases waiting messages: { status, data }. */
+/** Hands one waiting message to the run in progress instead of sending it afterwards. */
+function deliverQueued(taskId, itemId) {
+  checkDeliver(taskId, queueOf(taskId).items.find((item) => item.id === itemId) || {});
+  const message = takeNow(taskId, itemId);
+  const settle = (delivered) => {
+    // It may have been read or not, so only the user can decide whether to send it again.
+    if (delivered === null) tryHold(taskId, 'unsure');
+    try { settleNow(taskId, itemId, delivered === true); } catch (err) { console.error(`[queue] ${err.message}`); }
+  };
+  try {
+    deliverNow(taskId, message, (delivered) => { settle(delivered); refreshForRun(); });
+  } catch (err) {
+    settle(false);
+    throw err;
+  }
+}
+
+/** Adds (no `itemId`), removes (no `body`), releases (the ID "resume") or delivers waiting messages: { status, data }. */
 async function changeQueue(id, itemId, body) {
   // A window opened right after the start still asks with the temporary ID.
   const task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
@@ -602,7 +619,7 @@ async function changeQueue(id, itemId, body) {
     const force = releaseQueue(task.id, body, endedAt(task.id)) === 'external';
     if (!isAdvancing(task.id)) await advanceQueue(task.id, { force });
   } else if (itemId) {
-    return { status: 404, data: { error: 'Not Found' } };
+    deliverQueued(task.id, itemId);
   } else {
     if (task.id.startsWith('new:')) return refuse('아직 시작 중인 세션입니다. 잠시 뒤 다시 시도해 주세요.');
     const run = getRunState(task.id);

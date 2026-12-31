@@ -76,6 +76,10 @@ const claudeCut=o=>claudeUser(o) && o.message?.content?.length===1 &&
 const codexUser=o=>o.type==='event_msg' && (o.payload?.type==='user_message' || o.payload?.item?.type==='UserMessage');
 const userRecord=agent=>agent==='Claude'?claudeUser:agent==='Gemini'?agyUser:codexUser;
 
+const finished=(o,cli)=>cli==='claude' ? !o.isSidechain && !o.isApiErrorMessage && ((o.type==='assistant' && o.message?.stop_reason==='end_turn') || o.type==='result') :
+  cli==='agy' ? o.type==='PLANNER_RESPONSE' && o.status==='DONE' && !o.tool_calls?.length && !o.error :
+  o.type==='event_msg' && o.payload?.type==='task_complete';
+
 // Timestamp precision alone cannot prove delivery, especially for agy's
 // whole seconds. Remember the previous user step without copying its text.
 function deliveryAnchor(task,run) {
@@ -113,6 +117,8 @@ function evidence(task, row) {
   if (agy && typeof text === 'string') text = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? text;
   const at = time(prompt);
   if (row.ended && at > row.ended) return 'later';
+  // Messages added to the run hide where it began. Only its end can still be told.
+  if (row.steered) return entries.slice(index+1).some(o=>finished(o,agy?'agy':claude?'claude':'codex')) ? 'complete' : 'history';
   const previous=entries.slice(0,index).filter(user).at(-1);
   if (!tail.complete && !previous) return 'history';
   if (typeof text !== 'string') return 'history';
@@ -141,14 +147,13 @@ function evidence(task, row) {
         if (!disconnected(JSON.stringify(o.message || o.content))) unsafe=true;
         continue;
       }
-      if ((o.type==='assistant' && o.message?.stop_reason==='end_turn') || o.type==='result') return 'complete';
+      if (finished(o,'claude')) return 'complete';
       if (!commands.accept(o)) unsafe=true;
     } else if (agy) {
-      if (o.type==='PLANNER_RESPONSE' && o.status==='DONE' && !o.tool_calls?.length &&
-          !o.error && !commands.pending()) return 'complete';
+      if (finished(o,'agy') && !commands.pending()) return 'complete';
       if (!commands.accept(o)) unsafe=true;
     } else {
-      if (o.type==='event_msg' && p.type==='task_complete') return 'complete';
+      if (finished(o,'codex')) return 'complete';
       if (o.type==='event_msg' && p.type==='turn_aborted' && p.reason==='interrupted') {
         // The same record follows a user stop and a lost server. A dashboard stop is
         // saved before it is sent, and attach() skips it. Another Codex process cannot
@@ -354,6 +359,7 @@ export class Recovery {
       },
       pending: pending=>safe({pending}),
       permission: mode=>safe({mode}),
+      steered: value=>safe({steered:value}),
       stop: ()=>{
         row.userStop=true;
         safe({userStop:true});

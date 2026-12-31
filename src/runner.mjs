@@ -157,12 +157,16 @@ export function shutdown() {
 }
 
 const oneShotOnly = new Set(); // commands whose CLI lacks the needed options
+let claudeReplays = false; // without this option nobody can tell when Claude has read a message
 async function canStay(cmd) {
   if (!supported.has(cmd)) {
     const claude = cmd === 'claude';
     supported.set(cmd, execFileAsync(cmd, claude ? ['--help'] : ['app-server','--help'])
-      .then(({stdout}) => claude ? stdout.includes('--input-format') && stdout.includes('--permission-prompt-tool')
-        : stdout.includes('stdio://')).catch(() => false)
+      .then(({stdout}) => {
+        if (claude) claudeReplays = stdout.includes('--replay-user-messages');
+        return claude ? stdout.includes('--input-format') && stdout.includes('--permission-prompt-tool')
+        : stdout.includes('stdio://');
+      }).catch(() => false)
       .then(ok => { if (!ok) oneShotOnly.add(cmd); return ok; }));
   }
   return supported.get(cmd);
@@ -268,6 +272,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     checkedFolder(record.cwd);
     const previous = pool.find(record.taskId);
     if (previous?.file && (previous.stamp === 'unavailable' || previous.stamp !== transcriptStamp(previous.file))) previous.dirty = true;
+    spec.replay = cmd === 'claude' && claudeReplays && !record.schedule;
     if (resident) return pool.run(turn);
     if (confined && previous) {
       await pool.retire(previous);
@@ -535,6 +540,7 @@ export function serializeRun(record) {
     temporaryId: record.isNewTask ? record.taskId : null,
     handoffFrom: record.handoffFrom,
     permissionMode: record.permissionMode,
+    steerable: record.status === 'running' && pool.canSteer(record.resident),
     model: record.model,
     reasoningEffort: record.reasoningEffort,
     approval: record.approval || null,
@@ -1015,6 +1021,40 @@ export async function startNewTask(
   return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
     onSessionBound, onUpdate, onComplete, permissionMode, owned: true, journal,
   });
+}
+
+/** Refuses a message that the run in progress cannot take. It would work with the permission of that run. */
+export function checkDeliver(taskId, { permissionMode = 'default' }) {
+  const record = runs.get(taskId);
+  if (record?.status !== 'running' || record.approval || !pool.canSteer(record.resident)) {
+    throw conflict('지금은 실행 중인 작업에 전달할 수 없습니다.');
+  }
+  if (permissionMode !== record.permissionMode) throw conflict('실행 중인 작업과 권한이 달라 지금 전달할 수 없습니다.');
+  return record;
+}
+
+/** Hands a message to the run in progress. For `onSettled` see SessionManager.steer. */
+export function deliverNow(taskId, message, onSettled) {
+  const record = checkDeliver(taskId, message);
+  const images = sanitizeImagePaths(message.images);
+  // Saved first, for a crash right after sending. A message that certainly did not arrive changes nothing.
+  record.steers = (record.steers || 0) + 1;
+  record.journal?.steered(true);
+  const undo = () => { if (!--record.steers) record.journal?.steered(false); };
+  try {
+    pool.steer(record.resident, { text: buildFinalPrompt(message.prompt, record.agent, images), images }, (delivered) => {
+      if (delivered) pushLog(record, `👤 실행 중 전달: ${message.prompt}`);
+      else if (delivered === null) pushLog(record, '↩ 전달한 메시지를 읽었는지 확인하지 못해 대기열에 남겼습니다.');
+      else {
+        undo();
+        if (!record.stoppedByUser) pushLog(record, '↩ 메시지를 전달하지 못해 대기열에 남겼습니다.');
+      }
+      onSettled(delivered);
+    });
+  } catch (err) {
+    undo();
+    throw err;
+  }
 }
 
 /** `hold` marks a stop by the user. It runs once the stop is saved and before the CLI hears of it. */

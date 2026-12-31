@@ -561,6 +561,46 @@ test('a follow-up to a running task waits in the queue, and the run can be stopp
   assert.equal(page.sent('POST', '/prompt').length, 1, 'without a run it is sent at once');
 });
 
+test('"deliver now" sends one waiting message to the run, and only when the run can take it', async (t) => {
+  const id = 'claude:a';
+  const queue = waiting(null, 'one', 'two', 'three');
+  queue.items.forEach((item, i) => { item.permissionMode = i === 2 ? 'readonly' : 'default'; });
+  const show = (live, over = {}) => {
+    const shown = runningTask(id, { queue: { ...queue, ...over } });
+    Object.assign(shown.liveRun, { steerable: true }, live);
+    return snap([shown]);
+  };
+  const buttons = () => page.$$('[data-queue-now]').map((el) => el.disabled);
+  const note = () => page.text('#drawer-queue .queue-head .muted');
+  const page = await openPage(t, { snapshot: show(), routes: { [`POST ${url(id, '/queue/q2')}`]: { ok: true } } });
+  await page.click(card(id));
+  assert.deepEqual(buttons(), [false, false, true], 'another permission waits for the end');
+  const order = note();
+  await page.click('[data-queue-now="q2"]');
+  assert.equal(page.sent('POST', url(id, '/queue/q2')).length, 1);
+
+  await page.push(show({}, { items: queue.items.map((item, i) => (i === 1 ? { ...item, now: true } : item)) }));
+  const going = page.$('#drawer-queue .is-going');
+  assert.match(going.textContent, /two/);
+  assert.equal(going.querySelectorAll('button').length, 0, 'nothing more can be done with it');
+  assert.equal(buttons().length, 2);
+  assert.notEqual(note(), order);
+
+  const notes = new Set([order, note()]);
+  for (const kind of [undefined, 'question']) {
+    await page.push(show({ approval: { kind, detail: 'ls', token: 'x', questions: kind && [{ question: 'Which?', options: [{ label: 'A' }] }] } }));
+    assert.deepEqual(buttons(), [true, true, true]);
+    assert.equal(page.$('[data-queue-edit="q1"]').disabled, false);
+    notes.add(note());
+  }
+  assert.equal(notes.size, 4, 'each state says why');
+
+  await page.push(show({ steerable: false }));
+  assert.deepEqual(buttons(), []);
+  await page.push(show({}, { held: 'stopped' }));
+  assert.deepEqual(buttons(), []);
+});
+
 test('a scheduled run still takes no follow-up', async (t) => {
   const id = 'claude:a';
   const running = runningTask(id);
@@ -609,11 +649,11 @@ test('held messages say why, let the question be answered first and go on when a
   await page.click(card(id));
   assert.ok(page.$('#drawer-queue').classList.contains('is-held'));
   const reasons = new Set();
-  for (const held of ['question', 'stopped', 'error', 'restart', 'external', 'refused']) {
+  for (const held of ['question', 'stopped', 'error', 'restart', 'external', 'unsure', 'refused']) {
     await page.push(snap([task(id, { status: 'attention', queue: { ...waiting(held, 'go ahead'), error: held === 'refused' ? 'WHY' : '' } })]));
     reasons.add(page.text('#drawer-queue .queue-reason'));
   }
-  assert.equal(reasons.size, 6);
+  assert.equal(reasons.size, 7);
   assert.match([...reasons].at(-1), /WHY/);
   await page.type('#drawer-prompt-input', 'the answer');
   await page.click('#btn-send-prompt');
