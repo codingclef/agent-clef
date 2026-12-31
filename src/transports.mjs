@@ -9,16 +9,30 @@ export function codexTransport(io) {
   let threadId, turnId;
   let cancelled = false; // the user declined with `cancel`, which also interrupts the turn
   const asked = new Set(); // approval requests of this turn
-  function rpc(method, params, resolve) {
-    requests.set(++seq, resolve);
+  let joining = []; // messages for the running turn that are not part of the conversation yet
+  let opening = null; // the turn's own prompt, until it is part of the conversation
+  let ended = null; // how the turn ended while Codex still owed an answer to one of them
+  function rpc(method, params, resolve, reject) {
+    requests.set(++seq, { resolve, reject });
     io.write({ id: seq, method, params });
   }
+  // Codex may refuse a message only after the turn has ended, so its answer is waited for.
+  function finishTurn(late) {
+    if (!ended || (!late && joining.some(entry => !entry.accepted))) return;
+    const end = ended;
+    ended = null;
+    joining = [];
+    io.finish(...end);
+  }
+  const inputOf = (text, images) => [{ type: 'text', text }, ...images.map(path => ({ type: 'localImage', path }))];
   function start({ text, images, model, reasoningEffort, permissionMode, schedule }) {
     turnId = null;
     cancelled = false;
+    joining = [];
+    opening = text;
+    ended = null;
     asked.clear();
-    const input = [{ type: 'text', text }, ...images.map(path => ({ type: 'localImage', path }))];
-    const params = { threadId, input };
+    const params = { threadId, input: inputOf(text, images) };
     if (model) params.model = model;
     if (reasoningEffort) params.effort = reasoningEffort;
     // A scheduled thread keeps the permission profile it started with.
@@ -70,13 +84,30 @@ export function codexTransport(io) {
       rpc('turn/interrupt', { threadId, turnId }, () => {});
       return true;
     },
+    canSteer: () => Boolean(turnId),
+    /** Adds a message to the running turn. Codex refuses it once the turn is over. */
+    steer({ text, images }, settle) {
+      const entry = { text, settle, accepted: false };
+      const answered = accepted => {
+        if (!joining.includes(entry)) return;
+        entry.accepted = accepted;
+        if (!accepted) {
+          joining = joining.filter(other => other !== entry);
+          settle(false);
+        }
+        finishTurn();
+      };
+      rpc('turn/steer', { threadId, expectedTurnId: turnId, input: inputOf(text, images) }, () => answered(true), () => answered(false));
+      joining.push(entry);
+    },
     receive({ id, method, params: p = {}, result, error }) {
       if (!method) {
-        const resolve = requests.get(id);
-        if (!resolve) return;
+        const request = requests.get(id);
+        if (!request) return;
         requests.delete(id);
-        if (error) throw new Error(error.message);
-        resolve(result);
+        if (!error) request.resolve(result);
+        else if (request.reject) request.reject();
+        else throw new Error(error.message);
         return;
       }
       if (method === 'serverRequest/resolved') return io.clear(p.requestId);
@@ -110,11 +141,23 @@ export function codexTransport(io) {
         io.changes.set(item.id, JSON.stringify(item.changes, null, 2));
       }
       if (method === 'item/started' && item.type === 'commandExecution') io.log(item.command);
+      // An accepted message can still be lost. As an item it is saved with the conversation, even if the CLI dies.
+      if (method === 'item/completed' && item.type === 'userMessage') {
+        const says = text => item.content?.some(part => part.text === text);
+        const entry = joining.find(({ text }) => says(text));
+        if (opening !== null && says(opening)) opening = null; // a message with the same words comes after it
+        else if (entry) {
+          joining = joining.filter(other => other !== entry);
+          entry.settle(true);
+        }
+      }
       if (method === 'item/completed' && item.type === 'agentMessage') io.log(item.text, true);
       if (method === 'turn/completed') {
         turnId = null;
-        if (cancelled && p.turn.status === 'interrupted') return io.finish(null, 'declined');
-        io.finish(p.turn.status === 'completed' ? null : p.turn.error?.message || p.turn.status);
+        ended = cancelled && p.turn.status === 'interrupted' ? [null, 'declined']
+          : [p.turn.status === 'completed' ? null : p.turn.error?.message || p.turn.status];
+        if (joining.some(entry => !entry.accepted)) io.expect(() => finishTurn(true));
+        finishTurn();
       }
     },
   };
@@ -127,24 +170,57 @@ export function claudeTransport(io) {
   let expected = initId;
   let pending;
   let endedByUser = false;
+  let replay = false; // the CLI repeats each message when it reads it
+  let interrupted = false;
+  const unread = new Map(); // message ID -> tells what became of a message for the running turn
+  const withdrawn = new Map(); // request ID -> ID of the message it takes back
   function start(spec) {
     endedByUser = false;
+    interrupted = false;
+    unread.clear();
+    withdrawn.clear();
     io.write({ type: 'user', session_id: spec.rawId || '', parent_tool_use_id: null,
       message: { role: 'user', content: spec.text } });
   }
   return {
     init(spec) {
       pending = spec;
+      replay = Boolean(spec.replay);
       io.write({ type: 'control_request', request_id: initId, request: { subtype: 'initialize' } });
     },
     start,
     interrupt() {
       if (pending) return false;
+      interrupted = true;
+      // The CLI goes on with unread messages after an interrupt, so they are taken back first.
+      for (const uuid of unread.keys()) {
+        const id = randomUUID();
+        withdrawn.set(id, uuid);
+        io.write({ type: 'control_request', request_id: id, request: { subtype: 'cancel_async_message', message_uuid: uuid } });
+      }
       io.write({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'interrupt' } });
       return true;
     },
+    canSteer: () => replay && !pending && !interrupted,
+    /** Adds a message, which the CLI reads after the command in progress or else in a turn of its own. */
+    steer({ text }, settle) {
+      const uuid = randomUUID();
+      io.add({ type: 'user', session_id: '', parent_tool_use_id: null, uuid, message: { role: 'user', content: text } });
+      unread.set(uuid, settle);
+    },
     receive(msg) {
+      const answered = (uuid, delivered) => {
+        const settle = unread.get(uuid);
+        unread.delete(uuid);
+        settle?.(delivered);
+      };
+      if (msg.type === 'user' && msg.isReplay) return answered(msg.uuid, true);
       if (msg.type === 'control_response') {
+        const uuid = withdrawn.get(msg.response.request_id);
+        if (uuid) {
+          if (msg.response.response?.cancelled === true) answered(uuid, false);
+          return;
+        }
         if (pending && msg.response.request_id === expected) {
           if (msg.response.subtype !== 'success') throw new Error(msg.response.error);
           if (pending.schedule) {
@@ -211,8 +287,14 @@ export function claudeTransport(io) {
       }
       // Keeping the plan interrupts the turn, which the CLI reports as an aborted, failed result.
       // Any other result is a real outcome and must stay visible.
-      if (msg.type === 'result' && endedByUser && msg.subtype === 'error_during_execution' &&
-          /^(aborted|$)/.test(msg.terminal_reason || '')) return io.finish(null);
+      const kept = msg.type === 'result' && endedByUser && msg.subtype === 'error_during_execution' &&
+          /^(aborted|$)/.test(msg.terminal_reason || '');
+      // An unread message starts the next turn by itself, so this run is not over yet.
+      if (msg.type === 'result' && unread.size && !interrupted && (kept || !msg.is_error)) {
+        endedByUser = false;
+        return io.expect();
+      }
+      if (kept) return io.finish(null);
       io.claude(msg);
       if (msg.type === 'result') io.finish(msg.is_error ? msg.result || msg.subtype : null);
     },

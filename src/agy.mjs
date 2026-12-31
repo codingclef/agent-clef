@@ -56,12 +56,17 @@ export function agyTransport(io) {
   let seq = 0, sessionId, active = false, cancelling = false, text = '';
   let prefix = '', afterTool = false, refused = null, declined = false;
   let since = ''; // written after the last declined or cancelled request
+  let steered = false; // this run took another message
+  let stuck = false; // agy may have stopped answering
+  let prompts = 0, last = null; // unanswered prompts of this run, and the latest answer to one
+  let joining = []; // messages for the running turn that the agent has not read yet
+  const tools = new Set(); // tool calls in progress
   const pending = new Map();
   const send = data => io.write({ jsonrpc: '2.0', ...data });
-  function rpc(method, params, done) {
+  function rpc(method, params, done, { failed, write = send } = {}) {
     const id = ++seq;
-    pending.set(id, done);
-    send({ id, method, params });
+    pending.set(id, { done, failed });
+    write({ id, method, params });
   }
   function start(spec) {
     active = true;
@@ -72,20 +77,62 @@ export function agyTransport(io) {
     refused = null;
     declined = false;
     since = '';
+    prompts = 1;
+    steered = false;
+    stuck = false;
+    last = null;
+    joining = [];
+    tools.clear();
     io.started();
     io.sent();
-    rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: spec.text }] }, result => {
-      active = false;
-      const reason = result.stopReason;
-      if (text) io.log(text, true);
-      if (/^\s*⚠\s*(?:Individual )?quota reached/i.test(prefix)) io.finish('Antigravity CLI 사용량 한도에 도달했습니다.');
-      // After such a request the CLI may end without a word. What it wrote before that is not the result.
-      else if (refused && !cancelling && (reason === 'cancelled' || (reason === 'end_turn' && !stripCutTags(since)))) io.finish(refused);
-      else if (declined && !cancelling && !stripCutTags(since) && ['end_turn', 'cancelled'].includes(reason)) io.finish(null, 'declined');
-      else if (reason === 'end_turn') io.finish(null, 'done');
-      else if (reason === 'cancelled') io.finish(null, 'stopped');
-      else io.finish('Antigravity 응답이 완료되지 않았습니다.');
+    rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: spec.text }] }, answered);
+  }
+  // A message for the running turn ends the prompt before it at once, while the work goes on.
+  // Only the answer to the last prompt ends the run.
+  function answered(result) {
+    prompts--;
+    last = result;
+    if (!prompts || (cancelling && result.stopReason === 'cancelled')) return end(result);
+    const next = joining.find(entry => !entry.accepted);
+    if (next) next.accepted = true;
+  }
+  // The CLI drops an accepted message when it is stopped or dies before the agent's next step. That step
+  // is certain once the agent goes on after its last tool. Without tools, only the end of the run tells.
+  function goesOn() {
+    if (stuck) io.started();
+    stuck = false;
+    const read = joining.filter(entry => entry.due);
+    joining = joining.filter(entry => !entry.due);
+    for (const { settle } of read) settle(true);
+  }
+  // After a refusal agy ends the turn. With an unread message it instead never answers again, not even to a
+  // cancel, so that session is given up.
+  function refusedWithMessages() {
+    if (!joining.length) return;
+    stuck = true;
+    io.expect(() => {
+      if (tools.size) return refusedWithMessages();
+      io.giveUp();
+      end({ stopReason: 'end_turn' });
     });
+  }
+  function end(result) {
+    active = false;
+    const reason = result.stopReason;
+    const unanswered = (refused || declined) && !stripCutTags(since);
+    // Ending without a word after a refusal says nothing about the messages, so they stay in doubt.
+    if (reason === 'end_turn' && !cancelling && !unanswered) for (const { settle } of joining) settle(true);
+    joining = [];
+    if (text) io.log(text, true);
+    // The answer to a message can be a quota notice of its own, which then ends the text.
+    if (/^\s*⚠\s*(?:Individual )?quota reached/i.test(prefix) ||
+        (steered && /⚠\s*(?:Individual )?quota reached[^\n]{0,200}\s*$/i.test(text))) io.finish('Antigravity CLI 사용량 한도에 도달했습니다.');
+    // After such a request the CLI may end without a word. What it wrote before that is not the result.
+    else if (refused && !cancelling && (reason === 'cancelled' || (reason === 'end_turn' && !stripCutTags(since)))) io.finish(refused);
+    else if (declined && !cancelling && !stripCutTags(since) && ['end_turn', 'cancelled'].includes(reason)) io.finish(null, 'declined');
+    else if (reason === 'end_turn') io.finish(null, 'done');
+    else if (reason === 'cancelled') io.finish(null, 'stopped');
+    else io.finish('Antigravity 응답이 완료되지 않았습니다.');
   }
   function init(spec) {
     rpc('initialize', { protocolVersion: 1, clientCapabilities: {},
@@ -123,6 +170,7 @@ export function agyTransport(io) {
       since = '';
       io.log(why);
       cancel();
+      refusedWithMessages();
     };
     const unclear = '승인 내용을 확인할 수 없어 자동으로 취소했습니다. 터미널에서 이어서 진행해 주세요.';
     if (!Array.isArray(p.options) || p.options.some(o => typeof o?.optionId !== 'string' || !o.optionId.trim()) ||
@@ -139,8 +187,9 @@ export function agyTransport(io) {
       const optionId = decision ? allow : deny;
       declined = !decision;
       if (declined) since = '';
-      if (!optionId) return cancel();
-      send({id,result:{outcome:{outcome:'selected', optionId}}});
+      if (optionId) send({id,result:{outcome:{outcome:'selected', optionId}}});
+      else cancel();
+      if (declined) refusedWithMessages();
     }, cancel);
   }
   return {
@@ -151,19 +200,36 @@ export function agyTransport(io) {
       send({method:'session/cancel',params:{sessionId}});
       return true;
     },
+    canSteer: () => active && !cancelling,
+    steer({ text: message }, settle) {
+      const entry = { settle };
+      rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: message }] }, result => {
+        entry.accepted = true;
+        answered(result);
+      }, { write: data => io.add({ jsonrpc: '2.0', ...data }), failed: () => {
+        settle(false);
+        joining = joining.filter(other => other !== entry);
+        prompts--;
+        if (!prompts) end(last);
+      } });
+      prompts++;
+      steered = true;
+      joining.push(entry);
+    },
     receive(msg) {
       if (msg.jsonrpc !== '2.0') throw new Error('ACP protocol error');
       if (msg.method && msg.id != null) return request(msg);
       if (!msg.method) {
-        const done = pending.get(msg.id);
-        if (!done) return;
+        const call = pending.get(msg.id);
+        if (!call) return;
         pending.delete(msg.id);
         if (msg.error) {
+          if (call.failed) return call.failed();
           const reason = { '-32000':'Antigravity CLI 로그인이 필요합니다.', '-32002':'Antigravity CLI 대화를 찾을 수 없습니다.' };
           throw new Error(reason[msg.error.code] || 'Antigravity ACP 요청 실패');
         }
         if (!msg.result) throw new Error('Antigravity ACP 응답 오류');
-        return done(msg.result);
+        return call.done(msg.result);
       }
       if (msg.method !== 'session/update' || !sessionId || msg.params?.sessionId !== sessionId) return;
       const u = msg.params.update;
@@ -173,6 +239,12 @@ export function agyTransport(io) {
         throw new Error('Antigravity 권한 모드가 변경되었습니다.');
       }
       if (!active || cancelling) return;
+      // A new tool may belong to the step before the message, so only thoughts and text count as going on.
+      if (['agent_message_chunk', 'agent_thought_chunk'].includes(u.sessionUpdate)) goesOn();
+      if (/^tool_call/.test(u.sessionUpdate) && u.toolCallId) {
+        if (['pending', 'in_progress'].includes(u.status)) tools.add(u.toolCallId);
+        else if (['completed', 'failed'].includes(u.status) && tools.delete(u.toolCallId) && !tools.size) for (const entry of joining) entry.due = entry.accepted;
+      }
       if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
         if (prefix.length < 128) prefix = (prefix + u.content.text).slice(0, 128);
         // Answers before and after a tool are separate messages.

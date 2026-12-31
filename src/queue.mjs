@@ -7,6 +7,7 @@ export const MAX_QUEUED = 5;
 const SHOWN_CHARS = 500;
 
 const refuse = (message, code) => Object.assign(new Error(message), { statusCode: 409, code });
+const waiting = ({ now, ...item }) => item; // `now` marks a message on its way to the run in progress
 const usable = (item) => typeof item?.id === 'string' && typeof item.prompt === 'string';
 const unsaved = new Map(); // taskId -> { held, error }: holds that could not be written yet
 const inFlight = new Map(); // taskId -> ID of the message that is on its way to the CLI
@@ -20,7 +21,8 @@ let leftoversHeld = false;
 function readQueue(meta) {
   const { items, held = null, error = '', sending } = meta?.queue || {};
   // Another server on the same folder may have taken a message on its way for one left behind.
-  const all = (Array.isArray(items) ? items : []).filter((item) => !outcomes.get(item?.id)?.delivered);
+  const all = (Array.isArray(items) ? items : []).filter((item) => !outcomes.get(item?.id)?.delivered)
+    .map((item) => (item?.now && outcomes.has(item.id) ? waiting(item) : item));
   const queue = { items: all.filter(usable), unusable: all.filter((item) => !usable(item)), held, error, sending: usable(sending) ? sending : null };
   if (queue.sending && outcomes.has(sending.id)) {
     if (!outcomes.get(sending.id).delivered) queue.items.unshift(sending);
@@ -43,12 +45,13 @@ function writeQueue(store, taskId, { unusable, sending, ...queue }) {
  */
 export function holdLeftovers() {
   if (leftoversHeld) return;
-  const waits = ({ items, held, sending }) => sending || (items.length && !held);
+  const waits = ({ items, held, sending }) => sending || (items.length && !held) || items.some((item) => item.now);
   if (Object.values(loadStore().taskMeta).some((meta) => waits(readQueue(meta)))) {
     mutateStore((store) => {
       for (const [taskId, meta] of Object.entries(store.taskMeta)) {
         const queue = readQueue(meta);
         if (!waits(queue)) continue;
+        queue.items = queue.items.map(waiting);
         if (queue.sending) queue.items.unshift(queue.sending);
         writeQueue(store, taskId, { ...queue, sending: null, held: queue.held || 'restart' });
       }
@@ -62,7 +65,8 @@ function change(taskId, edit) {
   const result = mutateStore((store) => {
     const meta = store.taskMeta[taskId];
     const queue = readQueue(meta);
-    if (queue.items.length && !queue.held) Object.assign(queue, unsaved.get(taskId));
+    const hold = unsaved.get(taskId);
+    if (queue.items.length && (!queue.held || hold?.held === 'unsure')) Object.assign(queue, hold);
     const answer = edit(queue);
     writeQueue(store, taskId, queue);
     return answer;
@@ -95,7 +99,7 @@ export function addToQueue(taskId, message) {
 /** Removes one message and returns it, so it can be edited. It fails for one that was just sent. */
 export function removeFromQueue(taskId, itemId) {
   return change(taskId, (queue) => {
-    const at = queue.items.findIndex((item) => item.id === itemId);
+    const at = queue.items.findIndex((item) => item.id === itemId && !item.now);
     if (at < 0) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
     return queue.items.splice(at, 1)[0];
   });
@@ -121,14 +125,34 @@ export function settleSending(taskId, delivered) {
   change(taskId, () => {});
 }
 
+/** Marks a waiting message as on its way to the run in progress and returns it. settleNow has to follow. */
+export function takeNow(taskId, itemId) {
+  return change(taskId, (queue) => {
+    const item = queue.items.find((entry) => entry.id === itemId && !entry.now);
+    if (!item) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
+    if (queue.held) throw refuse('대기열이 바뀌었습니다.', 'queue_changed');
+    const message = { ...item };
+    item.now = true;
+    return message;
+  });
+}
+
+/** The run in progress took the message, or it waits again in its place. This counts even when it throws. */
+export function settleNow(taskId, itemId, delivered) {
+  outcomes.set(itemId, { taskId, delivered });
+  change(taskId, () => {});
+}
+
 /**
- * Keeps the messages from being sent until the user releases them. An earlier reason stays.
+ * Keeps the messages from being sent until the user releases them. An earlier reason stays, except that a
+ * message that may have been read ('unsure') has to be told in any case.
  * It holds even when this throws because the store could not be written.
  */
 export function holdQueue(taskId, held, error = '') {
-  if (!unsaved.has(taskId)) unsaved.set(taskId, { held, error });
+  const unsure = held === 'unsure';
+  if (unsure || !unsaved.has(taskId)) unsaved.set(taskId, { held, error });
   const { items, held: saved } = readQueue(loadStore().taskMeta[taskId]);
-  if (items.length && !saved) change(taskId, () => {});
+  if (items.length && (!saved || (unsure && saved !== held))) change(taskId, () => {});
   else unsaved.delete(taskId);
 }
 
@@ -154,8 +178,8 @@ export function queueView(taskId, meta, active, ended) {
   if (!items.length) return null;
   return {
     held: held || (active ? null : 'restart'), ended, error: error || '', max: MAX_QUEUED,
-    items: items.map(({ id, prompt, images }) => ({
-      id, prompt: prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+    items: items.map(({ id, prompt, images, permissionMode, now }) => ({
+      id, permissionMode, now, prompt: prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
     })),
   };
 }
