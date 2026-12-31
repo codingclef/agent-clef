@@ -131,8 +131,12 @@ export function judge(node, { me, rule = null, fallback = 2, seen = 0, before = 
   };
 }
 
-/** What is new about a pull request since it was last looked at, and what to remember for the next time. */
-export function changesSince(pr, before = {}) {
+/**
+ * What is new about a pull request since it was last looked at, and what to remember for the next time.
+ * `gappy` is its answer when GitHub left something out of it. What came is told as usual; what did not
+ * reads as "none", so it keeps what was already told and is not told again when it is back.
+ */
+export function changesSince(pr, before = {}, gappy = null) {
   const events = [];
   const changes = [...pr.changesBy].sort().join(',') || (pr.changesRequested ? 'requested' : '');
   if (pr.ready && !before.ready) events.push('머지 가능');
@@ -142,5 +146,13 @@ export function changesSince(pr, before = {}) {
   // A check that runs again keeps its failure until there is a result, so it is not told twice.
   const failed = pr.checks.failed.length > 0 || (pr.checks.pending > 0 && Boolean(before.failed));
   if (pr.checks.failed.length && !before.failed) events.push('CI 실패');
-  return { events, record: { ready: pr.ready, latest: Math.max(pr.latest, before.latest || 0), changes, conflict: pr.conflict, failed } };
+  const record = { ready: pr.ready, latest: Math.max(pr.latest, before.latest || 0), changes, conflict: pr.conflict, failed };
+  if (!gappy) return { events, record };
+  const reviewed = gappy.latestOpinionatedReviews && gappy.reviewRequests;
+  record.ready = Boolean(before.ready);
+  if (!reviewed) record.changes = before.changes || '';
+  if (!gappy.mergeable) record.conflict = Boolean(before.conflict);
+  if (!gappy.commits?.nodes?.[0]?.commit?.statusCheckRollup) record.failed = Boolean(before.failed);
+  // Whether it can be merged is not said from half an answer.
+  return { events: events.filter((event) => event !== '머지 가능' && (reviewed || event !== '변경 요청')), record };
 }

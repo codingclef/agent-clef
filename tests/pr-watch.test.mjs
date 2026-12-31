@@ -243,6 +243,61 @@ test('a partial answer keeps paging, and what it left out is not told again', as
   assert.deepEqual(notes.filter(([number]) => number === 1), [[1, '머지 가능']]);
 });
 
+// The pull request at index 1, behind a null node, has its checks left out.
+function damage(w, state) {
+  const full = w.gh;
+  w.gh = async (args) => {
+    if (args[1] !== 'graphql') return full(args);
+    const [damaged, ...rest] = state.answers;
+    const nodes = [null, { ...damaged, commits: null }, ...rest];
+    const answer = { data: { viewer: { login: me, pullRequests: { pageInfo: { hasNextPage: false }, nodes } } },
+      errors: [{ path: ['viewer', 'pullRequests', 'nodes', 1, 'commits'] }] };
+    throw Object.assign(new Error('x'), { kind: 'failed', stdout: JSON.stringify(answer) });
+  };
+  return () => { w.gh = full; };
+}
+
+test('a lasting partial error does not silence what did arrive', async (t) => {
+  const { w, state, notes } = watch(t, [node()]);
+  await on(w);
+  damage(w, state);
+  state.answers = [node({ comments: [said('a', 3)], mergeable: 'CONFLICTING' }), node({ n: 2, mergeable: 'CONFLICTING' })];
+  await w.check();
+  await w.check();
+  assert.deepEqual(notes, [[1, '새 리뷰 코멘트', '충돌'], [2, '충돌']]);
+});
+
+test('a first check with gaps still only takes note, then tells what is new', async (t) => {
+  const failing = [{ __typename: 'CheckRun', name: 'x', status: 'COMPLETED', conclusion: 'FAILURE' }];
+  const old = node({ comments: [said('a', 3)], checks: failing });
+  const { w, state, notes } = watch(t, [old]);
+  const whole = damage(w, state);
+  await on(w);
+  whole();
+  await w.check();
+  assert.deepEqual(notes, []);
+  state.answers = [{ ...old, mergeable: 'CONFLICTING' }];
+  await w.check();
+  assert.deepEqual(notes, [[1, '충돌']]);
+});
+
+test('seen in a partial answer, a pull request is no longer counted as missed', async (t) => {
+  const there = node({ comments: [said('a', 3)] });
+  const { w, state, notes } = watch(t, [there]);
+  await on(w);
+  state.answers = [];
+  await w.check();
+  state.answers = [there];
+  const whole = damage(w, state);
+  await w.check();
+  whole();
+  state.answers = [];
+  await w.check();
+  state.answers = [there];
+  await w.check();
+  assert.deepEqual(notes, []);
+});
+
 test('only one of two watchers on a folder asks and notifies; stopping ends the check under way', async (t) => {
   const { w, again, calls, notes, state } = watch(t, [node()]);
   await on(w);

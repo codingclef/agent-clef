@@ -251,12 +251,16 @@ export class PrWatch {
         rule: this.rules.get(`${node.repository?.nameWithOwner} ${node.baseRefName}`)?.count ?? null,
       });
       pr.unread = pr.newCount > 0 || (pr.ready && !seen?.ready);
-      // What was left out reads as "none", and would be told again when it is back.
-      if (announce && !unsure.has(node.url)) {
-        const next = changesSince(pr, known[node.url]);
+      if (announce) {
+        const before = known[node.url];
+        const gappy = unsure.has(node.url);
+        const next = changesSince(pr, before, gappy ? node : null);
+        // The first check after turning it on only takes note. Where that one had gaps, so does the
+        // first whole answer.
+        const noting = !data.known || (before?.gaps && !gappy);
+        if (gappy && (!data.known || before?.gaps)) next.record.gaps = true;
         known[node.url] = next.record;
-        // The first check after turning it on only takes note.
-        if (data.known && next.events.length) events.push({ pr, events: next.events });
+        if (!noting && next.events.length) events.push({ pr, events: next.events });
       }
       return pr;
     });
