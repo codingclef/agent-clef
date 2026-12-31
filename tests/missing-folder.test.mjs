@@ -197,6 +197,28 @@ test('pressing the button again keeps what was changed in the open window', asyn
   assert.equal(page.document.activeElement, page.$('#btn-missing-new-task'), 'the keyboard goes on where it was');
 });
 
+test('a click beside the window closes it while it holds only what came from the session', async (t) => {
+  const page = await openPage(t, { snapshot: snapshot([task({ lastSettings: { model: '', reasoningEffort: '', permissionMode: 'readonly' } })]) });
+  await page.click('[data-task-id="claude:a"]');
+  await page.type('#drawer-prompt-input', 'as typed');
+  const open = () => page.click('#btn-missing-new-task');
+  const closes = async () => {
+    await page.click('#new-task-backdrop');
+    return !page.isVisible('#new-task-modal');
+  };
+  await open();
+  assert.ok(await closes(), 'it is all still in the details');
+  assert.equal(page.$('#drawer-prompt-input').value, 'as typed');
+  await open();
+  await page.click('[data-new-agent="Codex"]');
+  assert.equal(await closes(), false, 'this agent would not be chosen again');
+  await page.click('[data-new-agent="Claude"]');
+  assert.ok(await closes());
+  await open();
+  await page.type('#new-task-prompt', '');
+  assert.equal(await closes(), false, 'removing the text is a change too');
+});
+
 test('an image that is still uploading goes along, unless the user moved on', async (t) => {
   const image = [{ name: 'a.png', type: 'image/png', content: 'AAAA' }];
   let finish;

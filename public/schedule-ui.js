@@ -1,6 +1,6 @@
 import { nextTimes } from './schedule-clock.js';
 import { state } from './app/state.js';
-import { api, escapeHtml, showToast, t } from './app/common.js';
+import { api, escapeHtml, fieldValues, showToast, t } from './app/common.js';
 import {
   effortLabel, FALLBACK_MODELS, findListedModel, getModelCatalog, getModelEfforts, loadModelCatalog,
 } from './app/controls.js';
@@ -131,10 +131,11 @@ function runs(more) {
     }).join('')+hint(tr('응답 완료는 에이전트가 답변을 마쳤다는 뜻입니다. 결과는 Task에서 확인하세요.','Review completed responses in the Task.','応答完了後は Task で結果を確認してください。'));
 }
 // An automatic refresh replaces the content only, so a notice stays and is not read out again.
-async function refresh(auto=false) {
-  const n=++epoch;
+// With `keep`, for Esc, whatever the user does while the answer is on its way comes first.
+async function refresh(auto=false,keep=false) {
+  const n=keep?epoch:++epoch;
   const [d,h]=await Promise.all([api(base),view==='history'?api(base+'/history?'+new URLSearchParams({job:jobId,status:filter,offset})):null]);
-  if(n!==epoch) return;
+  if(n!==epoch || (keep && edited())) return;
   data=d;history=h?.rows||[];
   const body=(data.problem?status(data.problem):'')+(view==='list'?list():runs(h.more));
   if(!auto) return display(label(),body);
@@ -152,8 +153,10 @@ async function environment() {
 }
 
 let original,projectInfo;
+let opened; // the fields as the editor filled them in
 const el=name=>pane.querySelector('[name="'+name+'"]');
 const info=id=>pane.querySelector('#schedule-'+id);
+const edited=()=>Boolean(info('form')) && JSON.stringify(fieldValues(info('form')))!==JSON.stringify(opened);
 const nameLabel=()=>tr('예약 이름','Schedule name','予約名');
 const folderLabel=()=>tr('프로젝트 · 브랜치','Project · branch','プロジェクト・ブランチ');
 const zoneLabel=()=>tr('시간대','Time zone','タイムゾーン');
@@ -255,6 +258,7 @@ async function editor(id,duplicate=false) {
   ].join('');
   display(original.id?tr('예약 수정','Edit schedule','予約を編集'):word('new'),'<form id="schedule-form">'+form+'</form>',true);
   modelOptions(j.reasoningEffort||''); preview();
+  opened=fieldValues(info('form'));
   loadModelCatalog(el('agent').value);
   if(cwd) await projectCheck();
 }
@@ -354,9 +358,21 @@ export function initSchedules() {
     if(e.target.name==='filter'){filter=e.target.value;offset=0;guard(refresh);}
   });
   pane.addEventListener('cancel',e=>{
-    if(pane.classList.contains('editor')) {e.preventDefault();guard(refresh);}
+    if(pane.classList.contains('editor')) {
+      e.preventDefault();
+      const n=epoch;
+      if(!edited() && !busy)refresh(false,true).catch(err=>{if(n===epoch)error(err);});
+    }
   });
-  document.addEventListener('modelcatalog',()=>{if(info('form'))modelOptions();});
+  // After a few Esc, Chrome closes the window whatever `cancel` says, so the key itself is stopped.
+  document.addEventListener('keydown',e=>{if(e.key==='Escape' && edited())e.preventDefault();});
+  document.addEventListener('modelcatalog',()=>{
+    if(!info('form'))return;
+    // An effort that the new list drops is no change by the user.
+    const untouched=el('reasoningEffort').value===opened.reasoningEffort;
+    modelOptions();
+    if(untouched)opened.reasoningEffort=el('reasoningEffort').value;
+  });
   pane.addEventListener('close',()=>{epoch++;pane.replaceChildren();});
   let offline='';
   setInterval(()=>{

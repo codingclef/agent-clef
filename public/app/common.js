@@ -195,3 +195,8 @@ export async function trySave(path, options) {
     return false;
   }
 }
+
+/** What the fields of a form hold now, by name or ID, to tell later whether the user changed any. */
+export const fieldValues = (form) => Object.fromEntries([...form.querySelectorAll('input, select, textarea')]
+  .filter((el) => el.type !== 'file')
+  .map((el) => [el.name || el.id, el.type === 'checkbox' ? el.checked : el.value.trim()]));

@@ -2230,3 +2230,113 @@ test('deleted cards show a badge and no prompt, restored cards regain their own 
     await page.push(deleted);
   }
 });
+
+test('a click beside the new task window closes it only while nothing was changed', async (t) => {
+  let finish;
+  const page = await openPage(t, { snapshot: snap([], { epics: [{ id: 'e1', name: 'One' }],
+    adapters: { Gemini: { cli: { available: true, version: '1.2.3' } } },
+    knownRepos: [{ repo: 'shop', branch: 'main', cwd: '/work/shop' }, { repo: 'api', branch: 'main', cwd: '/work/api' }] }),
+  routes: { 'POST /api/uploads': () => new Promise((resolve) => { finish = resolve; }) } });
+  const closes = async () => {
+    await page.click('#new-task-backdrop');
+    return !page.isVisible('#new-task-modal');
+  };
+  for (const agent of ['Codex', 'Claude', 'Antigravity']) {
+    await page.click('#btn-new-task');
+    await page.click(`[data-new-agent="${agent}"]`);
+    assert.ok(await closes(), `${agent}: the agent alone is kept for next time`);
+    await page.click('#btn-new-task');
+    assert.ok(page.$(`[data-new-agent="${agent}"]`).classList.contains('active'));
+    await page.type('#new-task-prompt', 'do it');
+    assert.equal(await closes(), false, agent);
+    assert.equal(page.$('#new-task-prompt').value, 'do it');
+    await page.type('#new-task-prompt', ' ');
+    assert.ok(await closes(), 'nothing is written any more');
+
+    for (const change of [
+      () => page.type('#new-task-title', 'Short'),
+      () => page.choose('#new-task-repo-select', '/work/api'),
+      () => page.choose('#new-task-epic', 'e1'),
+      () => page.click('#new-task-worktree'),
+      ...(agent === 'Antigravity' ? [] : [() => page.choose('#new-task-permission', 'readonly'),
+        () => page.choose('#new-task-model', '__custom__')]),
+    ]) {
+      await page.click('#btn-new-task');
+      await change();
+      assert.equal(await closes(), false, `${agent}: ${change}`);
+      await page.click('#btn-cancel-new-task');
+      assert.equal(page.isVisible('#new-task-modal'), false, 'the button still closes');
+    }
+  }
+
+  await page.click('#btn-new-task');
+  await page.click('[data-new-agent="Claude"]');
+  await page.attach('#new-task-image-file', [{ name: 'a.png', type: 'image/png', content: 'AAAA' }]);
+  assert.equal(await closes(), false, 'the image is on its way');
+  finish({ name: 'a.png', path: '/uploads/a.png' });
+  await page.settle();
+  assert.equal(await closes(), false);
+  await page.click('#new-task-image-list .image-chip-remove');
+  assert.ok(await closes());
+});
+
+test('a click beside the epic window closes it only while nothing is written', async (t) => {
+  const page = await openPage(t, { snapshot: snap([]) });
+  const closes = async () => {
+    await page.click('#epic-modal-backdrop');
+    return !page.isVisible('#epic-modal');
+  };
+  await page.click('#btn-new-epic');
+  const color = page.$$('.color-swatch')[2];
+  await page.click(color);
+  assert.ok(await closes());
+  await page.click('#btn-new-epic');
+  assert.ok(page.$$('.color-swatch')[2].classList.contains('selected'), 'the color is kept for next time');
+  for (const id of ['#epic-name', '#epic-desc']) {
+    await page.type(id, 'Billing');
+    assert.equal(await closes(), false, id);
+    assert.equal(page.$(id).value, 'Billing');
+    await page.type(id, '');
+  }
+  assert.ok(await closes());
+  for (const button of ['#btn-close-epic-modal', '#btn-cancel-epic']) {
+    await page.click('#btn-new-epic');
+    await page.type('#epic-name', 'Billing');
+    await page.click(button);
+    assert.equal(page.isVisible('#epic-modal'), false);
+  }
+});
+
+test('a folder being picked keeps the new task window open, and never reaches another opening of it', async (t) => {
+  let finish;
+  const page = await openPage(t, { snapshot: snap([], { knownRepos: [] }),
+    routes: { 'POST /api/pick-folder': () => new Promise((resolve) => { finish = (path) => resolve({ path }); }) } });
+  const open = () => page.isVisible('#new-task-modal');
+  const answer = async (path) => { finish(path); await page.settle(); };
+  await page.click('#btn-new-task');
+  await page.click('#btn-pick-folder');
+  await page.click('#new-task-backdrop');
+  assert.ok(open());
+  await answer('');
+  await page.click('#new-task-backdrop');
+  assert.equal(open(), false, 'nothing was picked');
+
+  await page.click('#btn-new-task');
+  await page.click('#btn-pick-folder');
+  await page.click('#new-task-backdrop');
+  await answer('/work/picked');
+  assert.equal(page.$('#new-task-cwd-custom').value, '/work/picked');
+  await page.click('#new-task-backdrop');
+  assert.ok(open(), 'the folder is a change');
+  await page.click('#btn-cancel-new-task');
+
+  await page.click('#btn-new-task');
+  await page.click('#btn-pick-folder');
+  await page.click('#btn-cancel-new-task');
+  await page.click('#btn-new-task');
+  await answer('/work/old');
+  assert.equal(page.$('#new-task-cwd-custom').value, '');
+  assert.equal(page.$('#btn-pick-folder').disabled, false);
+  await page.click('#new-task-backdrop');
+  assert.equal(open(), false);
+});
