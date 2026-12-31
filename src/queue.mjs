@@ -12,6 +12,7 @@ const usable = (item) => typeof item?.id === 'string' && typeof item.prompt === 
 const unsaved = new Map(); // taskId -> { held, error }: holds that could not be written yet
 const inFlight = new Map(); // taskId -> ID of the message that is on its way to the CLI
 const outcomes = new Map(); // message ID -> { taskId, delivered }, until that is written
+const returned = new Set(); // attempts to put a message back that succeeded: their answer may get lost
 let leftoversHeld = false;
 
 /**
@@ -107,18 +108,22 @@ export function removeFromQueue(taskId, itemId) {
 
 /**
  * Puts back a message that was taken out to be edited, in its old place and even into a full queue. It then
- * waits for the user, also when messages can be sent again. A second call for the same one changes nothing.
+ * waits for the user, also when messages can be sent again. `open` says that the page has a text box for it
+ * instead. The same attempt again changes nothing, whatever became of the message since.
  */
-export function returnToQueue(taskId, { id, at, prompt, images, permissionMode, model, reasoningEffort }) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort }, open) {
+  if (returned.has(attempt)) return;
   const message = { id, at: Number(at) || 0, prompt, images, permissionMode, model, reasoningEffort };
   if (!usable(message) || !id || !prompt.trim()) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
   message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   change(taskId, (queue) => {
     if (queue.sending?.id === id || queue.items.some((item) => item.id === id)) return;
+    if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
     const next = queue.items.findIndex((item) => item.at > message.at);
     queue.items.splice(next < 0 ? queue.items.length : next, 0, message);
     queue.held ||= 'restart';
   });
+  if (attempt) returned.add(attempt);
 }
 
 /**

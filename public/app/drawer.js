@@ -193,7 +193,7 @@ async function pressQueueButton(button) {
 }
 
 // What is written or attached but not sent stays with its task while another one is open.
-// `from` is the waiting message that the text began as, if any.
+// `from` is the waiting message that the text began as, if any, with the choices the user changed since.
 const drafts = new Map(); // taskId -> { text, images, choices, from }
 let shownFrom = null; // the same for the text in the box
 const STRICTEST_FIRST = ['readonly', 'default', 'auto', 'workspace_auto'];
@@ -209,7 +209,11 @@ function joinDraft(draft, item) {
   images.push(...(item.images || []).map((path) => ({ path, name: path.split('/').pop() })));
   if (images.length > 4) showToast(t('toast_image_limit'));
   images.splice(4);
-  return { choices, from: draft.from || item, text: draft.text.trim() ? `${draft.text.trimEnd()}\n${item.prompt}` : item.prompt, images };
+  // Joined to another text, it goes back as one message too, with the strictest permission of all.
+  const written = draft.text.trim();
+  const base = (written && draft.from) || item;
+  const from = { ...base, permissionMode: STRICTEST_FIRST.find((mode) => [base.permissionMode, permissionMode, written && draft.choices.permissionMode].includes(mode)) };
+  return { choices, from, text: draft.text.trim() ? `${draft.text.trimEnd()}\n${item.prompt}` : item.prompt, images };
 }
 
 function readDraft() {
@@ -234,6 +238,12 @@ function showDraft(task, { text = '', images = [], choices, from = null } = {}) 
   renderSendButton();
 }
 
+// Only what the user chooses replaces a choice of the message: the controls cannot show each one it may have.
+function noteChoice(...names) {
+  const { choices } = readDraft();
+  if (shownFrom) for (const name of names) shownFrom[name] = choices[name];
+}
+
 function keepDraft() {
   if (!state.selectedTaskId) return;
   const draft = readDraft();
@@ -246,7 +256,7 @@ const taskOf = (id) => state.tasks.find((task) => task.id === id)
   || state.tasks.find((task) => task.liveRun?.temporaryId === id || task.formerIds?.includes(id));
 
 // The message has left the queue, so it must end up in the box even if another task was opened meanwhile.
-function returnToInput(id, item) {
+function returnToInput(id, item, { focus = true } = {}) {
   const task = taskOf(id);
   const taskId = task?.id ?? id;
   if (cannotSend(task)) return sendBack(taskId, item);
@@ -255,20 +265,39 @@ function returnToInput(id, item) {
     return;
   }
   showDraft(task, joinDraft(readDraft(), item));
-  document.getElementById('drawer-prompt-input').focus();
+  if (focus) document.getElementById('drawer-prompt-input').focus();
+}
+
+// Messages on their way back to the queue. A reload goes on with them.
+const RETURNING = 'agentclef_returning'; // attempt -> { id, item }
+function returning(edit = () => {}) {
+  let all = {};
+  try {
+    all = JSON.parse(localStorage.getItem(RETURNING)) || {};
+    edit(all);
+    if (Object.keys(all).length) localStorage.setItem(RETURNING, JSON.stringify(all));
+    else localStorage.removeItem(RETURNING);
+  } catch { /* storage is full or blocked: this page still has them */ }
+  return all;
 }
 
 /** Tries until the server has the message in its queue again, or both sides say that the box is back. */
-async function sendBack(id, item) {
+async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   let told = false;
+  returning((all) => { all[attempt] = { id, item }; });
+  const done = () => returning((all) => { delete all[attempt]; });
   for (;;) {
     const task = taskOf(id);
     try {
-      return await api(`/api/tasks/${encodeURIComponent(task?.id ?? id)}/queue/return`, { method: 'POST', body: JSON.stringify(item) });
+      await api(`/api/tasks/${encodeURIComponent(task?.id ?? id)}/queue/return`, { method: 'POST', body: JSON.stringify({ ...item, attempt }) });
+      return done();
     } catch (err) {
       if (err.code === 'queue_open') {
         const now = taskOf(id);
-        if (now && !cannotSend(now)) return returnToInput(id, item);
+        if (now && !cannotSend(now)) {
+          done();
+          return returnToInput(id, item, { focus: false }); // the user may be typing elsewhere by now
+        }
       } else if (err.original && !told) {
         told = true;
         showToast(err.message);
@@ -278,12 +307,7 @@ async function sendBack(id, item) {
   }
 }
 
-function draftToQueue(id, { text, images, choices, from }) {
-  const item = { ...from, prompt: text, images: images.map((image) => image.path) };
-  // The choices are hidden for Antigravity CLI. One that is still open stays what it was.
-  if (!id.startsWith('agy:')) Object.assign(item, choices, { permissionMode: choices.permissionMode || from.permissionMode });
-  sendBack(id, item);
-}
+const draftToQueue = (id, { text, images, from }) => sendBack(id, { ...from, prompt: text, images: images.map((image) => image.path) });
 
 /** Without a text box, a waiting message that was being edited goes back to the list, with what was changed. */
 async function returnEdited() {
@@ -1209,7 +1233,9 @@ export function initDrawer() {
     submitFollowUpPrompt();
   });
 
+  for (const [id, saved] of Object.entries(returning())) sendBack(saved.id, saved.item, id);
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
+    noteChoice('permissionMode');
     renderPromptHint();
     renderPermissionNote();
     renderSendButton();
@@ -1283,10 +1309,20 @@ export function initDrawer() {
     customInput.classList.toggle('hidden', !isCustom);
     handleModelChange('drawer-model');
     if (isCustom) customInput.focus();
+    noteChoice('model', 'reasoningEffort');
   });
-  document.getElementById('drawer-model-custom').addEventListener('input', () => renderModelNote('drawer-model'));
-  document.getElementById('drawer-model-custom').addEventListener('change', () => handleModelChange('drawer-model'));
-  document.getElementById('drawer-effort').addEventListener('change', () => renderModelNote('drawer-model'));
+  document.getElementById('drawer-model-custom').addEventListener('input', () => {
+    renderModelNote('drawer-model');
+    noteChoice('model');
+  });
+  document.getElementById('drawer-model-custom').addEventListener('change', () => {
+    handleModelChange('drawer-model');
+    noteChoice('model', 'reasoningEffort');
+  });
+  document.getElementById('drawer-effort').addEventListener('change', () => {
+    renderModelNote('drawer-model');
+    noteChoice('reasoningEffort');
+  });
 
   bindImageInputHandlers({
     textareaId: 'drawer-prompt-input',

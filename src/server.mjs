@@ -727,9 +727,7 @@ async function changeQueue(id, itemId, body) {
     if (!itemId) return { status: 405, data: { error: 'Method Not Allowed' } };
     data = { item: removeFromQueue(task.id, itemId) };
   } else if (itemId === 'return') {
-    // Only where the page has no text box for it. Asked again after a lost answer, it is there already.
-    if (!task.recoveryOnly && !task.sourceDeleted && !queueOf(task.id).items.some((item) => item.id === body.id)) return refuse('대기열이 바뀌었습니다.', 'queue_open');
-    returnToQueue(task.id, body);
+    returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted);
   } else if (itemId === 'resume') {
     // The notice said that it seems to run elsewhere, and the user goes on: the same choice as for a direct message.
     const force = releaseQueue(task.id, body, endedAt(task.id)) === 'external';

@@ -295,7 +295,7 @@ test('a message taken out for editing goes back to its place in a queue that can
   const items = ['a', 'b', 'c', 'd', 'e'].map((id, i) => ({ id, at: i + 1, prompt: id.repeat(3), images: [], permissionMode: 'readonly', model: 'opus', reasoningEffort: 'high' }));
   const app = await startApp(t, { store: { queue: { held: 'stopped', items } } });
   const take = async (id) => (await app.call(`${API}/queue/${id}`, undefined, 'DELETE')).data.item;
-  const back = (item) => app.call(`${API}/queue/return`, item);
+  const back = (item, attempt) => app.call(`${API}/queue/return`, { ...item, attempt });
   const b = { ...(await take('b')), prompt: 'changed' };
   assert.deepEqual([(await back(b)).data.code, (await back(b)).status], ['queue_open', 409], 'the text box is still there');
 
@@ -318,7 +318,13 @@ test('a message taken out for editing goes back to its place in a queue that can
   await app.until((x) => x.sourceDeleted, 30_000);
   assert.equal((await back(c)).status, 200, 'a restart in between changes nothing');
   assert.deepEqual(app.meta().queue.items, all);
-  for (const { id } of items) await take(id);
+  const a = await take('a');
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await back(a, 'x')).status, 200);
+    if (!i) await take('a');
+  }
+  assert.deepEqual(app.meta().queue.items, all.slice(1), 'a late second try does not bring back what was deleted since');
+  for (const { id } of items.slice(1)) await take(id);
   assert.equal(app.meta().queue, undefined);
   assert.equal((await back(b)).status, 200);
   assert.equal((await app.until((x) => x.queue)).queue.held, 'restart', 'also a queue of its own waits for the user');

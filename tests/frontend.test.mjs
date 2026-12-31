@@ -859,7 +859,7 @@ for (const { id, kind, over, item } of EDITED) {
     let answer;
     const page = await openPage(t, { snapshot: alive(waiting('stopped', 'one', 'two')), routes: { [back]: { ok: true },
       [`DELETE ${url(id, '/queue/q1')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
-    const returned = () => page.sent('POST', '/queue/return').map((request) => request.body);
+    const returned = () => page.sent('POST', '/queue/return').map(({ body: { attempt, ...message } }) => message);
     const input = () => page.$('#drawer-prompt-input').value;
     const edit = async () => { await page.click('[data-queue-edit="q1"]'); answer({ item }); await page.settle(); };
 
@@ -918,14 +918,66 @@ test('a message that could not go back is kept and tried again until the server 
   await page.advance(3000);
   assert.equal(page.$('#drawer-prompt-input').value, '');
   await page.push(alive);
+  page.$('#drawer-note').focus();
   await page.advance(3000);
   assert.equal(page.$('#drawer-prompt-input').value, 'mine');
+  assert.equal(page.document.activeElement.id, 'drawer-note', 'the user goes on where they are');
   page.routes[back] = { ok: true };
   await page.push(gone);
   assert.equal(tries().length, 5);
   assert.ok(tries().every((body) => body.id === 'q1' && body.prompt === 'mine' && body.images.length === 1));
+  assert.deepEqual(new Set(tries().map((body) => body.attempt)).size, 2, 'trying again is the same attempt, a later change of the card is not');
   await page.advance(9000);
   assert.equal(tries().length, 5);
+});
+
+test('a reload goes on with a message that could not go back', async (t) => {
+  const id = 'claude:a';
+  const { item } = EDITED[0];
+  const local = {};
+  const gone = snap([task(id, GONE.sourceDeleted)]);
+  const routes = { [`DELETE ${url(id, '/queue/q1')}`]: { item }, [`POST ${url(id, '/queue/return')}`]: new Error('disk full') };
+  const page = await openPage(t, { snapshot: snap([task(id, { queue: waiting('stopped', 'one') })]), local, routes });
+  await page.click(card(id));
+  await page.click('[data-queue-edit="q1"]');
+  await page.type('#drawer-prompt-input', 'mine');
+  await page.push(gone);
+  const [{ body }] = page.sent('POST', '/queue/return');
+  const again = await openPage(t, { snapshot: gone, local, routes: { ...routes, [`POST ${url(id, '/queue/return')}`]: { ok: true } } });
+  assert.deepEqual(again.sent('POST', '/queue/return').map((request) => request.body), [body], 'the same attempt');
+  assert.equal(body.prompt, 'mine');
+  assert.equal('agentclef_returning' in local, false);
+});
+
+test('a message goes back as itself: its choices unless changed, the strictest permission, its own place', async (t) => {
+  const id = 'codex:a';
+  const over = { agent: 'Codex', lastSettings: { permissionMode: '', unknown: true } };
+  const items = { q1: { id: 'q1', at: 1, prompt: 'one', images: [], permissionMode: 'workspace_auto', model: 'odd', reasoningEffort: 'max' },
+    q2: { id: 'q2', at: 2, prompt: 'two', images: [], permissionMode: 'readonly', model: '', reasoningEffort: '' } };
+  const alive = snap([task(id, { ...over, queue: waiting('stopped', 'one', 'two') })]);
+  const gone = snap([task(id, { ...over, ...GONE.sourceDeleted })]);
+  const page = await openPage(t, { snapshot: alive, routes: { [`POST ${url(id, '/queue/return')}`]: { ok: true },
+    ...Object.fromEntries(Object.values(items).map((item) => [`DELETE ${url(id, `/queue/${item.id}`)}`, () => ({ item })])) } });
+  const back = async () => {
+    await page.push(gone);
+    const { attempt, ...message } = page.sent('POST', '/queue/return').at(-1).body;
+    await page.push(alive);
+    return message;
+  };
+  const edit = (name) => page.click(`[data-queue-edit="${name}"]`);
+  await page.click(card(id));
+  await edit('q1');
+  assert.deepEqual(await back(), items.q1, 'nothing was changed');
+  await edit('q1');
+  await page.choose('#drawer-permission-mode', 'readonly');
+  assert.deepEqual(await back(), { ...items.q1, permissionMode: 'readonly' });
+  await edit('q1');
+  await edit('q2');
+  assert.deepEqual(await back(), { ...items.q1, prompt: 'one\ntwo', permissionMode: 'readonly' });
+  await edit('q1');
+  await page.type('#drawer-prompt-input', '');
+  await edit('q2');
+  assert.deepEqual(await back(), items.q2, 'not in the place of the one that was dropped');
 });
 
 test('what is being sent, was sent or was never in the queue does not go back to it', async (t) => {
