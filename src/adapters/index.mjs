@@ -55,6 +55,10 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
       actionHighlight: useLocalMessage ? summary : record?.actionHighlight || summary,
       // How a run from here ended is known without the transcript.
       statusBasis: newer || (finished && !suspect) ? record.statusBasis : null,
+      // No hooks of agy arrive here, so only what was written after our run tells of a turn in a terminal.
+      // A session handed over to the terminal is refused by that mark, and taking it back says the terminal is done.
+      turnActive: Boolean(record && !a.handed && newerAgyTranscript(record.updatedAt, Math.max(a.time, a.reclaimedAt || 0)) &&
+        (record.asking || (record.status === 'running' && now - record.updatedAt < 30 * 60 * 1000))),
       logs:record?.logs || [], recentTurns:record?.recentTurns || [], prLinks:record?.prLinks || [],
     });
   }

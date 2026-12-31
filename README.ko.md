@@ -150,14 +150,34 @@ AgentClef는 실행 중인 Codex·Claude·Antigravity CLI(agy)의 대화 파일 
 
 ### 2. Claude Code / Codex 네이티브 Hook 연동 (즉시 감지)
 
-- **Claude Code** (`~/.claude/settings.json`의 `PermissionRequest`, `Stop`, `Notification` 훅):
-  ```bash
-  node /path/to/agent-clef/scripts/clef-hook.mjs claude
+훅은 선택 사항입니다. `UserPromptSubmit`을 연결하면 터미널이나 앱에서 이어 간 세션을 메시지를 보낸 즉시 다른 곳에서 실행 중으로 표시합니다. 연결하지 않으면 대화 기록이 바뀐 뒤에 알아챕니다. 이미 쓰는 훅이 있으면 그대로 두고 추가하세요.
+
+- **Claude Code** (`~/.claude/settings.json`):
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "Notification": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "Stop": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }]
+    }
+  }
   ```
-- **Codex** (`~/.codex/config.toml`):
+- **Codex** (`~/.codex/config.toml`): `notify`는 턴이 끝날 때만 알리므로 시작과 승인 요청에는 훅이 필요합니다. `notify`는 모든 `[테이블]`보다 위에 두세요.
   ```toml
   notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
+
+  [[hooks.UserPromptSubmit]]
+  [[hooks.UserPromptSubmit.hooks]]
+  type = "command"
+  command = "node /path/to/agent-clef/scripts/clef-hook.mjs codex"
+
+  [[hooks.PermissionRequest]]
+  [[hooks.PermissionRequest.hooks]]
+  type = "command"
+  command = "node /path/to/agent-clef/scripts/clef-hook.mjs codex"
   ```
+  Codex는 새로 추가하거나 바꾼 훅을 신뢰하기 전까지 실행하지 않습니다. Codex를 시작할 때 나오는 `Review hooks`를 고르거나 `/hooks`를 실행해 확인하세요.
 
 ### 3. 상태 판정 방식
 

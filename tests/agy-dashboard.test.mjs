@@ -211,6 +211,42 @@ test('a CLI task runs, continues in the same conversation and reports a reached 
     ['initialize', 'session/new', 'session/prompt', 'session/prompt']);
 });
 
+test('a CLI task that goes on in a terminal is seen from its transcript, as no hooks of agy arrive here', { skip }, async (t) => {
+  const s = await startServer(t);
+  const card = (check) => s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && check(x)));
+  const calls = () => fs.readFileSync(s.file('calls'), 'utf8');
+  const logs = s.file('.gemini/antigravity-cli/brain/abc/.system_generated/logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const write = (...lines) => fs.writeFileSync(path.join(logs, 'transcript.jsonl'), lines.map((line, i) =>
+    JSON.stringify({ created_at: new Date().toISOString(), step_index: i, cwd: s.dir, ...line })).join('\n') + '\n');
+  const asked = { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'please' };
+  const said = { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'answer' };
+  await s.create({ prompt: 'html' });
+  await s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && x.liveRun?.lastMessage));
+  await s.call('/api/tasks/agy%3Aabc/stop', {});
+  await card((x) => x.liveRun?.status === 'stopped');
+  write(asked); // the unfinished turn that our stopped run leaves behind
+  for (const agent of ['Antigravity', 'agy', 'Gemini']) for (const event of ['UserPromptSubmit', 'PermissionRequest']) {
+    assert.equal((await s.call('/api/hook', { agent, sessionId: 'abc', event })).applied, null);
+  }
+  const stopped = await card(() => true);
+  assert.deepEqual([stopped.status, stopped.externalActive], ['done', false]);
+
+  await sleep(3500); // the CLI may still write its own last lines until then
+  write(asked, said, asked);
+  assert.equal((await card((x) => x.status === 'running')).externalActive, true);
+  const before = calls();
+  const refused = await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' });
+  assert.deepEqual([refused.status, refused.code, calls()], [409, 'external_active', before]);
+  // A question there waits for its answer in the terminal.
+  write(asked, said, asked, { source: 'MODEL', type: 'PLANNER_RESPONSE', content: '', tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Which one?' }] } }] });
+  assert.equal((await card((x) => x.status === 'attention')).externalActive, true);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).code, 'external_active');
+  write(asked, said, asked, said);
+  assert.equal((await card((x) => x.actionType === 'review')).externalActive, false);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).status, 202);
+});
+
 test('a schedule that starts while agy is being checked still blocks the CLI task', { skip }, async (t) => {
   const s = await startServer(t);
   await s.create();
@@ -319,6 +355,32 @@ test('a task can be taken back from the terminal after its folder is gone', { sk
   assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).status, 409);
 });
 
+test('what a terminal left unfinished does not block a CLI task that was taken back', { skip }, async (t) => {
+  const s = await startServer(t);
+  await s.create();
+  const card = (check) => s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && check(x)));
+  await card((x) => x.liveRun?.status === 'done');
+  const store = JSON.parse(fs.readFileSync(s.file('data/store.json'), 'utf8'));
+  Object.assign(store.taskMeta['agy:abc'].agy, { handed: true, handedAt: Date.now(), time: Date.now() - 60_000 });
+  fs.writeFileSync(s.file('data/store.json'), JSON.stringify(store));
+  const logs = s.file('.gemini/antigravity-cli/brain/abc/.system_generated/logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const write = () => fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'please' },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: '', tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Which one?' }] } }] }]
+    .map((line, i) => JSON.stringify({ created_at: new Date().toISOString(), step_index: i, cwd: s.dir, ...line })).join('\n') + '\n');
+  await sleep(1500); // later than the end of our run
+  write();
+  await card((x) => x.handed && x.actionType === 'decision');
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/open', { target: 'reclaim' })).status, 200);
+  assert.equal((await card((x) => !x.handed)).externalActive, false);
+  // A terminal that is still open after all shows itself by what it writes from now on.
+  await sleep(3500);
+  write();
+  await card((x) => x.externalActive);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).code, 'external_active');
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again', force: true })).status, 202);
+});
+
 const HOUR = 3600_000;
 const merged = (agy, record, now = Date.now()) => mergeAgyTasks(
   { taskMeta: { 'agy:a': { origin: 'agent-clef', agy: { cwd: '/w', ...agy } } } }, record ? [{ rawId: 'a', ...record }] : [], 14, now)[0];
@@ -335,6 +397,18 @@ test('a run cut off with the server stays unconfirmed, whatever its transcript s
     assert.equal(handed(now - 40_000).summary, 'Let me look first.');
     assert.match(handed(now - 20_000).summary, /결과 미확인/);
   }
+});
+
+test('only a turn written after our run and not long ago counts as active in a terminal', () => {
+  const now = Date.now();
+  const active = (agy, record) => merged({ state: 'done', time: now - 60_000, ...agy }, { status: 'running', updatedAt: now - 30_000, ...record }).turnActive;
+  assert.deepEqual([active(), active({ state: 'stopped' }), active({ state: 'declined' }), active({}, { statusBasis: 'estimate' }),
+    // After a crash nobody knows whether it is our orphan or a terminal that writes. Either is a reason to ask first.
+    active({ state: 'running' }), active({ time: now - 3 * HOUR }, { status: 'attention', asking: true, updatedAt: now - 2 * HOUR })],
+  [true, true, true, true, true, true]);
+  assert.deepEqual([active({}, { status: 'attention' }), active({}, { updatedAt: now - 58_000 }), active({ handed: true, handedAt: now - 60_000 }),
+    active({ state: 'running' }, { updatedAt: now - 58_000 }), active({ time: now - HOUR }, { updatedAt: now - HOUR / 2 - 1000 }), merged({ state: 'done', time: now }).turnActive],
+  [false, false, false, false, false, false]);
 });
 
 test('a finished CLI task follows its transcript and leaves "my turn" after a day', () => {
@@ -383,6 +457,18 @@ test('CLI tasks take plain follow-ups; other cards open as before', async (t) =>
   assert.equal(page.isVisible('#drawer-prompt-form'), false);
   assert.equal(page.isVisible('#btn-open-resume'), false);
   assert.equal(page.sent('GET', 'agent=Gemini').length + page.sent('GET', 'agent=Antigravity').length, 0);
+});
+
+test('a CLI task that seems to run elsewhere can still be sent to after asking', { skip }, async (t) => {
+  const page = await openPage(t, { snapshot: snap([task('agy:a', { source: 'agy' })]) });
+  page.routes['POST /api/tasks/agy%3Aa/prompt'] = (body) => (body.force ? {} : Object.assign(new Error('busy'), { code: 'external_active' }));
+  await page.click('[data-task-id="agy:a"]');
+  await page.type('#drawer-prompt-input', 'go on');
+  await page.click('#btn-send-prompt');
+  assert.equal(page.isVisible('#drawer-external'), true);
+  await page.click('#btn-external-send');
+  assert.equal(page.isVisible('#drawer-external'), false);
+  assert.deepEqual(page.sent('POST', '/prompt').map((r) => r.body), [{ prompt: 'go on' }, { prompt: 'go on', force: true }]);
 });
 
 test('the details of a CLI task show nothing left over', async (t) => {

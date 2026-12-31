@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.17.2',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: 'AgentClef에서 끝난 작업을 터미널이나 앱에서 이어 가도 ‘다른 곳에서 실행 중’으로 늦게 바뀌어, 그 사이 후속 지시가 확인 없이 전송될 수 있던 문제 수정. 코덱스와 클로드에서 바로 알아채려면 README의 훅 설정에 UserPromptSubmit을 추가해야 함',
+        ja: 'AgentClefで終わったタスクをターミナルやアプリで続けても「別の場所で実行中」への切り替わりが遅れ、その間に追加の指示が確認なしで送信されることがある問題を修正。CodexとClaudeですぐに検知するには、READMEのフック設定にUserPromptSubmitを追加してください',
+        en: 'A finished task that goes on in a terminal or an app is now recognized sooner as running elsewhere, so a follow-up is no longer sent without asking in the meantime. For Codex and Claude to be recognized at once, add UserPromptSubmit to your hooks as shown in the README',
+      },
+      {
+        type: 'fix',
+        ko: '터미널에서 이어 간 안티그래비티 CLI 작업에 후속 지시가 확인 없이 전송되던 문제 수정',
+        ja: 'ターミナルで続けているAntigravity CLIのタスクに、追加の指示が確認なしで送信される問題を修正',
+        en: 'A follow-up to an Antigravity CLI task that goes on in a terminal is no longer sent without asking',
+      },
+    ],
+  },
+  {
     version: '0.17.1',
     date: '2026-12-31',
     changes: [

@@ -842,6 +842,53 @@ test('a run from the dashboard settles older hooks and leaves nothing to confirm
   assert.equal((await s.prompt()).status, 202);
 });
 
+// "claude agents" may be missing, or may not list the session of another program.
+for (const agents of [undefined, []]) {
+  test(`a Claude session that goes on elsewhere after our run is seen from its hook alone${agents ? ', also when the CLI does not list it' : ''}`, async (t) => {
+    const s = await serve(t, { agents, records: RUNNING });
+    const sent = () => s.calls().filter(isRun).length;
+    for (const [event, status] of [['UserPromptSubmit', 'running'], ['PermissionRequest', 'attention']]) {
+      const before = sent();
+      assert.equal((await s.prompt({ force: true })).status, 202);
+      let task;
+      for (let i = 0; i < 100 && !(task = await s.task()).liveRun?.endedAt; i++) await sleep(50);
+      assert.deepEqual([task.liveRun.status, task.externalActive], ['done', false]);
+      await s.hook(event, 'Bash');
+      assert.equal((await s.task()).externalActive, false, 'the last hook of our own run');
+      await sleep(1100);
+      await s.hook(event, 'Bash');
+      task = await s.task();
+      assert.deepEqual([task.externalActive, task.status], [true, status]);
+      const refused = await s.prompt();
+      assert.deepEqual([refused.status, refused.body.code, sent()], [409, 'external_active', before + 1]);
+      await s.hook('Stop');
+      assert.equal((await s.task()).externalActive, false);
+    }
+  });
+}
+
+test('a notification that asks for an approval keeps the request open', async (t) => {
+  const s = await serve(t, { records: RUNNING });
+  for (const message of ['Claude needs your permission to use Bash', 'Claude Code needs your approval for the plan']) {
+    await s.hook('PermissionRequest', 'ExitPlanMode');
+    await s.post('/api/hook', { agent: 'claude', sessionId: 's', event: 'Notification', message });
+    const task = await s.task();
+    assert.deepEqual([task.status, task.actionType, task.externalActive], ['attention', 'decision', true], message);
+  }
+});
+
+test('an approval hook of a terminal that is gone does not block the session for a day', async (t) => {
+  const s = await serve(t, { records: [user('시작'), reply('끝')] });
+  assert.equal((await s.prompt()).status, 202);
+  for (let i = 0; i < 100 && !(await s.task()).liveRun?.endedAt; i++) await sleep(50);
+  await sleep(1100);
+  await s.hook('PermissionRequest', 'Bash');
+  const at = async (minutes) => { s.advance(minutes * 60_000); await s.poll(); const task = await s.task(); return [task.externalActive, task.status]; };
+  assert.deepEqual(await at(25), [true, 'attention']);
+  assert.deepEqual(await at(35), [false, 'attention'], 'the request itself stays on the card');
+  assert.equal((await s.prompt()).status, 202);
+});
+
 test('only processes started by the dashboard count as its own', { skip: process.platform === 'win32' }, async (t) => {
   const dir = tempDir(t);
   // Like an npm launcher: the CLI that reports its pid is a child of the process we started.

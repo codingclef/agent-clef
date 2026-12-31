@@ -8,7 +8,10 @@
  *   (reads Claude hook JSON from stdin)
  * - Codex (~/.codex/config.toml notify):
  *     notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
- *   (reads Codex notify JSON from argv[3])
+ *   (reads Codex notify JSON from argv[3], at the end of a turn)
+ * - Codex hooks (~/.codex/config.toml [[hooks.UserPromptSubmit]], [[hooks.PermissionRequest]]):
+ *     node /path/to/agent-clef/scripts/clef-hook.mjs codex
+ *   (reads Codex hook JSON from stdin)
  *
  * Always exits 0 silently if AgentClef is not running so it never disrupts the agent.
  */

@@ -112,7 +112,7 @@ function applyHookEvent({ agent, sessionId, event, message = '', toolName = '' }
     return { taskId, signal: open };
   }
 
-  if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approve|허용|승인/i.test(message))) {
+  if (ev === 'permissionrequest' || ev === 'permission_request' || (ev === 'notification' && /permission|approv|허용|승인/i.test(message))) {
     const signal = {
       status: 'attention',
       actionType: 'decision',
@@ -150,7 +150,8 @@ function isHookCurrent(hook, task, liveRun) {
   if (!hook || (task.updatedAt || 0) > hook.receivedAt + 3000) return false;
   if (task.cli && task.cli.checkedAt > hook.receivedAt + 3000) return false;
   // Our own run answers for itself: its approvals arrive directly, and its end settles them.
-  if (liveRun?.endedAt >= hook.receivedAt || (liveRun?.status === 'running' && hasResident(task.id))) return false;
+  // A hook is a program of its own, so the last one of a run can arrive just after its end.
+  if (liveRun?.endedAt + 1000 >= hook.receivedAt || (liveRun?.status === 'running' && hasResident(task.id))) return false;
   const age = Date.now() - hook.receivedAt;
   // The CLI no longer lists a session it knew: it was closed. One it never listed may just be unlisted.
   if (task.cliAbsent?.closed && task.cliAbsent.checkedAt > hook.receivedAt + 3000) return false;
@@ -175,9 +176,12 @@ function keepRefusal({ taskId, declined, endedAt }) {
 }
 
 // Is another program (a terminal or a desktop app) in the middle of a turn in this session?
-function isActiveElsewhere(task, liveRun) {
+function isActiveElsewhere(task, liveRun, hook) {
   if (!task.turnActive || liveRun?.status === 'running') return false;
   if (task.cli) return !ownsProcesses(task.id, task.cli.pids);
+  // A current hook is newer than our run and comes before the transcript goes on. A terminal that was
+  // killed never takes its request back, so without a word in the transcript this holds only for a while.
+  if (hook && Date.now() - hook.receivedAt < 30 * 60 * 1000) return true;
   // A stopped dashboard run can leave an unfinished turn behind in the transcript.
   return !(liveRun?.endedAt && task.updatedAt <= liveRun.endedAt + 1000);
 }
@@ -327,7 +331,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
-    const externalActive = isActiveElsewhere(next, run);
+    const externalActive = isActiveElsewhere(next, run, hookIsCurrent && hook);
     const agy = task.source === 'agy';
     // Something newer than our run is in the transcript, so the run no longer describes the task.
     if (!run || (agy && run.endedAt != null && newerAgyTranscript(task.updatedAt, run.endedAt))) {
@@ -351,7 +355,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
         actionHighlight: '실행 승인 대기 중: ' + run.approval.detail.slice(0, 120) };
     } else if (run.status === 'running' && !asks) {
       next = { ...next, status: 'running', statusBasis: null };
-    } else if (!next.statusOverride && next.updatedAt <= run.endedAt + 1000
+    } else if (!hookIsCurrent && !next.statusOverride && next.updatedAt <= run.endedAt + 1000
         && (run.status === 'error' || run.cutOff || next.status === 'running') && !(run.status === 'unknown' && next.cli)) {
       if (next.acknowledgedAt >= run.endedAt) {
         // The transcript still looks unfinished, but the user has already seen how the run ended.

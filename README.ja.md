@@ -148,14 +148,34 @@ Claude は呼び出し ID で結果を照合し、失敗やバックグラウン
 
 ### 2. Claude Code / Codex ネイティブHook連携（即時検知）
 
-- **Claude Code**（`~/.claude/settings.json` の `PermissionRequest`, `Stop`, `Notification` フック）:
-  ```bash
-  node /path/to/agent-clef/scripts/clef-hook.mjs claude
+フックは任意です。`UserPromptSubmit` を連携すると、ターミナルやアプリで続けたセッションを、メッセージの送信直後に別の場所で実行中と表示します。連携しない場合は、会話の記録が変わった後に検知します。既存のフックがある場合は、残したまま追加してください。
+
+- **Claude Code**（`~/.claude/settings.json`）:
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "Notification": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "Stop": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }]
+    }
+  }
   ```
-- **Codex**（`~/.codex/config.toml`）:
+- **Codex**（`~/.codex/config.toml`）: `notify` はターンの終了時にしか通知しないため、開始と承認要求にはフックが必要です。`notify` はすべての `[テーブル]` より上に置いてください。
   ```toml
   notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
+
+  [[hooks.UserPromptSubmit]]
+  [[hooks.UserPromptSubmit.hooks]]
+  type = "command"
+  command = "node /path/to/agent-clef/scripts/clef-hook.mjs codex"
+
+  [[hooks.PermissionRequest]]
+  [[hooks.PermissionRequest.hooks]]
+  type = "command"
+  command = "node /path/to/agent-clef/scripts/clef-hook.mjs codex"
   ```
+  Codex は、新しく追加または変更したフックを信頼するまで実行しません。Codex の起動時に表示される `Review hooks` を選ぶか、`/hooks` を実行して確認してください。
 
 ### 3. 状態の判定方法
 
