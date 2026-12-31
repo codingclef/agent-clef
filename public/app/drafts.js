@@ -77,7 +77,7 @@ function find(taskId) {
 /** The text that this page itself has for a task, not one that another tab wrote. */
 export function ownDraft(taskId) {
   const mine = open.get(taskId);
-  return mine && (unsaved(mine) ? mine.draft : followDraft(taskId));
+  return mine && (unsaved(mine) || !changedElsewhere(taskId) ? mine.draft : followDraft(taskId));
 }
 
 /** Whose session a text was written for. It only looks: the text does not become one of this page. */
@@ -122,6 +122,17 @@ export function saveDraft(taskId, draft) {
   } catch { /* full or blocked: this page still has it */ }
   open.set(taskId, mine);
   if (first) changed();
+}
+
+/** Keeps a text next to the one the task has already. False if storage has no room for it. */
+export function addDraft(taskId, draft) {
+  try {
+    localStorage.setItem(`${PREFIX}${random()}/${taskId}`, JSON.stringify({ ...JSON.parse(content(draft)), at: Date.now(), tab }));
+  } catch {
+    return false;
+  }
+  changed();
+  return true;
 }
 
 /** Forgets the text that this page has for a task: it was sent, moved or cleared. */

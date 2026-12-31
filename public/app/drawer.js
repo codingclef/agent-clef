@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
 } from './controls.js';
-import { agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -280,18 +280,24 @@ function keepDraft() {
   // An image on its way has no path yet, so the draft cannot hold it. It finds its box again by the list.
   const box = { taskId: state.selectedTaskId, draft: readDraft() };
   boxOf.set(state.drawerImages, box);
-  for (const list of leftBoxes.keys()) if (!isUploadingTo(list)) leftBoxes.delete(list);
   if (isUploading('drawerImages')) leftBoxes.set(state.drawerImages, box);
+  for (const [list, left] of leftBoxes) {
+    if (!isUploadingTo(list)) leftBoxes.delete(list);
+    else if (left.taskId === box.taskId) { // the latest choices count for it too
+      leftBoxes.set(list, box);
+      boxOf.set(list, box);
+    }
+  }
   saveDraft(state.selectedTaskId, readDraft());
 }
 
 // What the box says about choices counts when nothing else was written.
-const restOf = ({ draft }, images = []) => ({ ...draft, text: '', from: null, images });
+const restOf = ({ draft }) => ({ ...draft, text: '', from: null, images: [] });
 
-/** The box that was left empty but for an image on its way: it goes on with the same list. */
+/** What was picked in a box that was left empty but for an image on its way. What its list has by now may have been sent. */
 function leftBox(taskId) {
-  const [list, box] = [...leftBoxes].find(([list, box]) => taskOf(box.taskId)?.id === taskId && isUploadingTo(list)) || [];
-  return box && restOf(box, list);
+  const [, box] = [...leftBoxes].find(([list, box]) => taskOf(box.taskId)?.id === taskId && isUploadingTo(list)) || [];
+  return box && restOf(box);
 }
 
 /** An image is ready. The user may have closed its box, or be in another one. */
@@ -399,6 +405,9 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
           // In the box it is an ordinary text, which may be changed: the ID of the attempt must not come along.
           const { sendId, sentImages, ...text } = item;
           if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !sentImages.includes(image)) });
+          // Together they may have more images than one message takes. Then it stays a text of its own.
+          const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
+          if (there.length + (text.images?.length || 0) > 4 && addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent })) return;
           return returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
         }
       } else if (err.original && !told) {

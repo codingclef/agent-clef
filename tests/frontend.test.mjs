@@ -427,6 +427,28 @@ test('an image on its way is kept when its details are closed or its message is 
   assert.equal(chips(), 0);
   await finish(page, '4.png');
   assert.deepEqual([chips(), page.$('#drawer-prompt-input').value], [1, '']);
+  // Another tab sent what was there already. Only the image on its way comes, and the others keep their previews.
+  const both = {};
+  const [left, right] = [await openPage(t, { snapshot, local: both, routes }), await openPage(t, { snapshot, local: both })];
+  await left.click(card('claude:a'));
+  await left.type('#drawer-prompt-input', 'hello');
+  await left.attach('#drawer-image-file', image);
+  await finish(left, 'x.png');
+  await left.attach('#drawer-image-file', image);
+  await left.click('#btn-close-drawer');
+  await right.click(card('claude:a'));
+  await right.click('#btn-send-prompt');
+  assert.deepEqual(right.sent('POST', '/prompt')[0].body.images, ['/uploads/x.png']);
+  await left.storageChanged();
+  await left.click(card('claude:a'));
+  assert.equal(chips(left), 0);
+  await finish(left, 'late.png');
+  assert.deepEqual([chips(left), left.$('#drawer-prompt-input').value], [1, '']);
+  await left.attach('#drawer-image-file', image);
+  await left.click('#btn-close-drawer');
+  await finish(left, 'later.png');
+  await left.click(card('claude:a'));
+  assert.equal(left.$$('#drawer-image-list .image-chip img').length, 2);
   // The box never holds more than four.
   for (let i = 0; i < 3; i++) { await page.attach('#drawer-image-file', image); await finish(page, `x${i}.png`); }
   assert.equal(chips(), 4);
@@ -1458,6 +1480,17 @@ for (const [id, over] of [['claude:a'], ['codex:b', { agent: 'Codex' }], ['agy:c
       await page.push(snap([gone], SOURCES));
       assert.deepEqual([returned()[1].prompt, returned()[1].images.length, returned()[1].sendId, returned()[1].sentImages], ['rewritten', images, undefined, undefined]);
     }
+    // More images than one message takes: nothing is dropped.
+    const draft = (text, names) => JSON.stringify({ text, at: 1, agent: usual.agent, images: names.map((name) => ({ name, path: `/uploads/${name}.png` })) });
+    const local = { [`agentclef_draft/x/${id}`]: draft('do it', ['a', 'b']) };
+    let refuse;
+    const page = await openPage(t, { snapshot: snap([usual], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: () => new Promise((resolve, reject) => { refuse = reject; }) } });
+    await page.push(snap([gone], SOURCES));
+    local[`agentclef_draft/y/${id}`] = draft('other', ['c', 'd', 'e']);
+    await page.push(snap([usual], SOURCES));
+    refuse(Object.assign(new Error('open'), { code: 'queue_open' }));
+    await page.settle();
+    assert.deepEqual(draftKeys(local).map((key) => JSON.parse(local[key])).map((entry) => [entry.text, entry.images.length]).sort(), [['do it', 2], ['other', 3]]);
   });
 }
 
