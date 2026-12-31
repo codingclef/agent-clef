@@ -118,12 +118,10 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   if (!usable(message) || !id || !prompt.trim()) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
   message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   change(taskId, (queue) => {
-    const find = (wanted) => [queue.sending, ...queue.items].find((item) => item?.id === wanted);
-    const text = (item) => JSON.stringify([id, item.prompt, item.images || []]);
-    const there = find(id);
-    const other = crypto.createHash('sha256').update(text(message)).digest('hex').slice(0, 12);
-    if (find(other) || (there && text(there) === text(message))) return;
-    if (there) message.id = other;
+    const all = [queue.sending, ...queue.items].filter(Boolean);
+    const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
+    if (all.some((item) => content(item) === content(message))) return;
+    if (all.some((item) => item.id === id)) message.id = crypto.randomBytes(6).toString('hex');
     if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
     const next = queue.items.findIndex((item) => item.at > message.at);
     queue.items.splice(next < 0 ? queue.items.length : next, 0, message);

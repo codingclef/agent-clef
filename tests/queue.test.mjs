@@ -327,6 +327,12 @@ test('a message taken out for editing goes back to its place in a queue that can
   assert.equal(app.meta().queue.items.filter((item) => item.prompt === 'from another tab').length, 1, 'also when the first one is gone');
   assert.equal((await back(own, 'own')).status, 200);
   await take(other[0].id);
+  assert.equal((await back({ ...other[0], prompt: 'changed again' }, 'tab 3')).status, 200);
+  assert.equal((await back({ ...c, prompt: 'from another tab' }, 'tab 4')).status, 200);
+  const third = app.meta().queue.items.find((item) => item.prompt === 'from another tab');
+  assert.ok(third && app.meta().queue.items.some((item) => item.prompt === 'changed again'), 'an edited second text does not stand for the first one');
+  await take(third.id);
+  await take(other[0].id);
   assert.deepEqual(app.meta().queue.items, all);
   const a = await take('a');
   for (let i = 0; i < 2; i++) {
