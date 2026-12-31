@@ -231,3 +231,40 @@ test('what is written after Esc, before the list is there, stays', async t => {
   await page.settle();
   assert.equal(page.$$('#schedule-form').length, 0, 'the button leaves whatever is written');
 });
+
+test('the buttons and the branch check go on working while the list is loading after Esc', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  const answer = page.routes['GET /api/schedules'];
+  const project = page.routes['POST /api/schedules/project'];
+  const waiting = [];
+  const slow = () => { page.routes['GET /api/schedules'] = () => new Promise(resolve => waiting.push(() => resolve(answer))); };
+  const finish = async () => { waiting.splice(0).forEach(done => done()); await page.settle(); };
+  const editing = () => page.$$('#schedule-form').length === 1;
+  for (const button of ['cancel', 'close']) {
+    slow();
+    await escape(page);
+    await page.type(field('prompt'), 'typed');
+    await page.click(`#schedules [data-action="${button}"]`);
+    await finish();
+    assert.equal(editing(), false, button);
+    await page.click('#schedules [data-action="edit:job-1"]');
+  }
+
+  // The folder was changed and changed back, so its branch is still being checked.
+  let checked;
+  page.routes['POST /api/schedules/project'] = () => new Promise(resolve => { checked = () => resolve(project); });
+  page.$(field('cwd')).dispatchEvent({ type: 'change', bubbles: true });
+  await page.settle();
+  await escape(page);
+  await page.type(field('prompt'), 'typed');
+  page.routes['POST /api/schedules/project'] = project;
+  checked();
+  await page.settle();
+  assert.match(page.text('#schedule-branch'), /main/);
+  page.routes['PUT /api/schedules/job-1'] = {};
+  page.$('#schedule-form').requestSubmit();
+  await page.settle();
+  assert.deepEqual(page.sent('PUT', '/api/schedules/job-1').map(r => r.body.prompt), ['typed'], 'saved at the first press');
+  await finish();
+  assert.equal(editing(), false);
+});
