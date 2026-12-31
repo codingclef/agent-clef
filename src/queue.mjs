@@ -214,8 +214,8 @@ export function queueView(taskId, meta, active, ended, full = false) {
   if (!items.length) return null;
   return {
     held: held || (active ? null : 'restart'), ended, error: error || '', max: MAX_QUEUED,
-    items: items.map(({ id, prompt, images, permissionMode, now }) => ({
-      id, permissionMode, now, prompt: !full && prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+    items: items.map(({ id, prompt, images, permissionMode, now, sendId }) => ({
+      id, permissionMode, now, sendId, prompt: !full && prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
       ...(full && images?.length && { pictures: listPictures('', '', images.map((path) => ({ path }))) }),
     })),
   };

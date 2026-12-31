@@ -155,12 +155,13 @@ for (const resident of [true, false]) {
     assert.equal((await app.add('too early')).data.code, 'queue_idle');
     await app.start('HOLD 1');
     assert.equal((await app.add('two', { permissionMode: 'readonly' })).status, 202);
-    assert.equal((await app.add('three')).status, 202);
+    assert.equal((await app.add('three', { sendId: 'send-3' })).status, 202);
     const shown = await app.until((x) => x.queue?.items.length === 2);
+    assert.deepEqual(shown.queue.items.map((item) => item.sendId), [undefined, 'send-3']);
     assert.equal(shown.queue.held, null);
     assert.deepEqual(app.texts(), ['HOLD 1'], 'nothing reaches the run in progress');
     app.go();
-    await app.until((x) => idle(x) && x.liveRun?.prompt === 'three');
+    assert.equal((await app.until((x) => idle(x) && x.liveRun?.prompt === 'three')).liveRun.sendId, 'send-3');
     assert.deepEqual(app.texts(), ['HOLD 1', 'two', 'three']);
     assert.ok(app.sent().every((x) => !x.overlap));
     if (!resident) {

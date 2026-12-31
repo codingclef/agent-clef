@@ -223,6 +223,11 @@ test('what was put away before 0.18.3 stays away, and a text that comes later sh
     for (const name of ['skipped', 'archived', 'back']) meta[`${agent}:${name}`] = { queue: queue('one'), ...(name === 'archived' && { archived: true }) };
     for (const name of ['skipped', 'back']) row(`${agent}:${name}`, { closed: now - 60_000, reason: 'dismissed' });
     row(`${agent}:archived`);
+    meta[`${agent}:empty`] = { archived: true }; // nothing waited when it was archived
+    row(`${agent}:empty`);
+    // Its messages were on a card in the archive, so dismissing the run did not put them away.
+    meta[`${agent}:deleted`] = { queue: queue('one'), sourceRecord: { owner: 'x', deleted: true, card: { id: `${agent}:deleted`, agent: NAMES[agent], title: 'T', status: 'done', updatedAt: old } } };
+    row(`${agent}:deleted`, { closed: now - 15 * DAY, reason: 'dismissed' });
     meta[`${agent}:healthy`] = { queue: queue('one'), putAwayAt: now, ...(agent === 'agy' && agyMeta(app, old)) };
     app.session[agent]('healthy', old);
     app.session[agent]('back', now);
@@ -242,16 +247,37 @@ test('what was put away before 0.18.3 stays away, and a text that comes later sh
   const hidden = [...ids('skipped'), ...ids('archived'), ...ids('healthy')];
   assert.deepEqual(tasks.filter((task) => hidden.includes(task.id)).map(({ id }) => id), []);
   assert.ok(ids('back').every((id) => by(tasks, id) && !by(tasks, id).kept));
-  for (const id of [...ids('skipped'), ...ids('archived')]) assert.ok(app.store()[id].putAwayAt > 1, 'known after the journal forgot it');
+  for (const id of [...ids('skipped'), ...ids('archived')]) assert.ok(app.store()[id].putAwayAt >= 1, 'known after the journal forgot it');
 
   // Written before the card was put away, but it only arrives now.
   for (const id of ids('skipped')) {
     assert.equal((await app.call(url(id, '/queue/return'), item('d1', 'draft', { at: now - 70_000 }))).status, 200);
     assert.deepEqual(by((await app.call('/api/state')).data.tasks, id)?.queue.items.map(({ prompt }) => prompt), ['one', 'draft'], id);
   }
+  for (const id of [...ids('empty'), ...ids('archived')]) {
+    assert.equal((await app.call(url(id, '/queue/return'), item('d1', 'draft', { at: now - 70_000 }))).status, 200);
+    await app.call(url('claude:other'), { note: id }, 'PATCH'); // one more refresh, which writes down what was put away
+    const shown = by((await app.call('/api/state')).data.tasks, id);
+    assert.deepEqual([shown?.kept, shown?.queue.items.at(-1).prompt], [true, 'draft'], id);
+  }
+  assert.ok(ids('deleted').every((id) => by(tasks, id)?.sourceDeleted && by(tasks, id).queue.items.length === 1));
   // Shown on its usual card since, so it is not hidden when the record goes again.
   fs.rmSync(path.join(app.dir, '.claude/projects/p/back.jsonl'));
   await app.until((all) => by(all, 'claude:back')?.kept);
   for (const images of ['abc', [5]]) assert.equal((await app.call(url('claude:bad', '/queue/return'), item('d2', '', { images }))).status, 400);
   assert.equal(app.calls(), '');
+});
+
+test('a run and a waiting message show the ID that the page gave the attempt', { skip: process.platform === 'win32' }, async (t) => {
+  const app = makeHome(t);
+  const now = Date.now();
+  for (const agent of AGENTS) app.session[agent]('s1', now);
+  await app.start({ 'agy:s1': agyMeta(app, now) });
+  await app.until((all) => AGENTS.every((agent) => by(all, `${agent}:s1`)));
+  for (const agent of AGENTS) {
+    const id = `${agent}:s1`;
+    const answer = await app.call(url(id, '/prompt'), { prompt: 'go', sendId: `send-${agent}`, force: true, skipLockCheck: true });
+    assert.equal(answer.status, 202, JSON.stringify(answer.data));
+    await app.until((all) => by(all, id).liveRun?.sendId === `send-${agent}`);
+  }
 });

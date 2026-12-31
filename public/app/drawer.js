@@ -242,9 +242,7 @@ const readChoices = () => ({
 });
 
 function readDraft() {
-  const choices = readChoices();
-  return { text: document.getElementById('drawer-prompt-input').value, images: state.drawerImages, from: shownFrom, agent: taskOf(state.selectedTaskId)?.agent, choices,
-    picked: Object.keys(choices).filter((name) => shownPicked.includes(name) || choices[name] !== usualChoices[name]) };
+  return { text: document.getElementById('drawer-prompt-input').value, images: state.drawerImages, from: shownFrom, agent: taskOf(state.selectedTaskId)?.agent, choices: readChoices(), picked: shownPicked };
 }
 
 function showDraft(task, { text = '', images = [], choices, picked = Object.keys(choices || {}), from = null } = {}) {
@@ -254,7 +252,10 @@ function showDraft(task, { text = '', images = [], choices, picked = Object.keys
   state.drawerImages = images;
   renderImageChips('drawerImages', 'drawer-image-list');
   if (!choices || !task || task.source === 'agy') return;
-  choices = Object.fromEntries(Object.keys(choices).map((name) => [name, picked.includes(name) ? choices[name] : usualChoices[name]]));
+  // Reasoning goes with its model. A permission that nobody picked must not turn into one that allows more.
+  const kept = (name) => picked.includes(name) || (name === 'reasoningEffort' && picked.includes('model'));
+  const strictest = STRICTEST_FIRST.find((mode) => [choices.permissionMode, usualChoices.permissionMode].includes(mode)) || '';
+  choices = Object.fromEntries(Object.keys(choices).map((name) => [name, kept(name) ? choices[name] : name === 'permissionMode' ? strictest : usualChoices[name]]));
   const permission = document.getElementById('drawer-permission-mode');
   // Where the user still has to say which permission counts, a kept text does not answer that.
   if (!needsPermission() && [...permission.options].some((option) => option.value === choices.permissionMode)) permission.value = choices.permissionMode;
@@ -266,6 +267,7 @@ function showDraft(task, { text = '', images = [], choices, picked = Object.keys
 
 // Only what the user chooses replaces a choice of the message: the controls cannot show each one it may have.
 function noteChoice(...names) {
+  shownPicked = [...new Set([...shownPicked, ...names])];
   const { choices } = readDraft();
   if (shownFrom) for (const name of names) shownFrom[name] = choices[name];
 }
@@ -284,20 +286,11 @@ export function followBox() {
   if (draft !== null) showDraft(taskOf(id), draft);
 }
 
-// A reload while a message was on its way leaves its text here. What the session shows now tells whether it arrived.
-const sentMark = (task) => ({ run: task?.liveRun?.startedAt ?? null, queue: (task?.queue?.items || []).map(({ id }) => id) });
+// A reload while a message was on its way leaves its text here. The run or the queue shows the ID of what arrived.
 function forgetArrived() {
-  // The server shortens a long text, on one line in part, and ends it with "…".
-  const flat = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
   for (const id of draftTasks()) {
     const task = taskOf(id);
-    if (!task || sendingPrompts.has(id)) continue;
-    forgetSent(id, ({ text, sending }) => {
-      const { liveRun, queue } = task;
-      const same = (shown) => flat(shown) === flat(text) || (shown?.length > 400 && shown.endsWith('…') && flat(text).startsWith(flat(shown.slice(0, -1))));
-      return (liveRun && liveRun.startedAt !== sending.run && same(liveRun.prompt)) ||
-        queue?.items.some((item) => !sending.queue.includes(item.id) && same(item.prompt));
-    });
+    if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.queue?.items || []).map((item) => item.sendId)]);
   }
   followBox();
 }
@@ -1074,7 +1067,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const images = [...state.drawerImages];
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
-  saveDraft(taskId, { ...readDraft(), sending: sentMark(taskOf(taskId)) });
+  const sendId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  saveDraft(taskId, { ...readDraft(), sending: sendId });
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
   renderSendBlock();
@@ -1082,8 +1076,9 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/${queueing ? 'queue' : 'prompt'}`, {
       method: 'POST',
-      body: JSON.stringify(agy ? { prompt, ...(force && { force }), ...(skipHandoffCheck && { skipHandoffCheck }) } : {
+      body: JSON.stringify(agy ? { prompt, sendId, ...(force && { force }), ...(skipHandoffCheck && { skipHandoffCheck }) } : {
         prompt,
+        sendId,
         ...(skipHandoffCheck && { skipHandoffCheck }),
         force,
         skipLockCheck,
@@ -1117,8 +1112,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         ...(err.code === 'handoff_active' && { peer: peerOf(taskId, err) }) } : null);
     }
     failed = selected;
-    if (selected) keepDraft();
-    else if (draftOf(taskId)?.sending) saveDraft(taskId, { ...draftOf(taskId), sending: undefined });
+    if (selected) saveDraft(taskId, { ...readDraft(), sending: null });
+    else if (draftOf(taskId)?.sending) saveDraft(taskId, { ...draftOf(taskId), sending: null });
   } finally {
     sendingPrompts.delete(taskId);
     if (failed || queueing) renderSendButton();

@@ -539,6 +539,7 @@ export function serializeRun(record) {
     agent: record.agent,
     scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
+    sendId: record.sendId,
     handoffFrom: record.handoffFrom,
     permissionMode: record.permissionMode,
     steerable: record.status === 'running' && pool.canSteer(record.resident),
@@ -841,7 +842,7 @@ export function checkFollowUp(task, { prompt, images = [], permissionMode = 'def
 export function startFollowUp(
   task,
   prompt,
-  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, owned = false } = {}
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, sendId, owned = false } = {}
 ) {
   if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
@@ -888,6 +889,7 @@ export function startFollowUp(
 
   const record = {
     taskId: task.id,
+    sendId,
     agy,
     title: task.title,
     repo: task.repo,

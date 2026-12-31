@@ -375,12 +375,14 @@ function retryPending(write = writePending) {
 
 /**
  * Until when the user put the waiting messages of a task away together with a card that only offered to resume.
- * Before 0.18.3 only the journal, or the archived mark on such a card, tells that.
+ * Before 0.18.3 only the journal, or the archived mark on such a card, tells that. It can only mean messages from then,
+ * which have no `came`, and never those of a deleted session: its card is in the archive.
  */
 function putAwayTime(id, meta, rows) {
   if (meta.putAwayAt !== undefined) return meta.putAwayAt || 0;
+  if (meta.sourceRecord?.deleted) return 0;
   const own = rows.filter((row) => row.task === id && !row.guard && !row.userStop);
-  if (meta.archived && own.some((row) => !row.closed)) return Date.now();
+  if (meta.archived && own.some((row) => !row.closed)) return Math.max(0, ...waitingIn(meta).map((item) => (item.came ? 0 : item.at || 0)));
   return Math.max(0, ...own.filter((row) => row.reason === 'dismissed').map((row) => row.closed));
 }
 function journalRows() {
@@ -440,7 +442,7 @@ function addKept(tasks, store) {
     const card = validRecord(meta.sourceRecord, id) ? { ...meta.sourceRecord.card }
       : agy ? { cwd: agy.cwd, repo: agy.repo, branch: agy.branch, createdAt: agy.createdAt, updatedAt: agy.time } : {};
     // A former ID can be a session of its own again. Its card is not this one.
-    if (card.formerIds) card.formerIds = card.formerIds.filter((former) => !shown.has(former));
+    if (card.formerIds) card.formerIds = card.formerIds.filter((former) => !shown.has(former) && !waiting.has(former));
     const at = card.updatedAt || items.at(-1).at || 0;
     tasks.push({
       ...applyTaskMeta({ agent, title: `${agent} · ${rawId.slice(0, 8)}`, repo: '-', branch: '-', cwd: '', createdAt: at, updatedAt: at, ...card,
@@ -833,11 +835,14 @@ async function changeQueue(id, itemId, body) {
     if (run?.status === 'running' && run.scheduleRunId) return refuse('예약 실행 중');
     // It may just have ended. Sending now is the user's choice: the answer may hold a question.
     if (!isAdvancing(task.id)) return refuse('작업이 방금 끝나 대기열에 넣지 않았습니다. 결과를 확인한 뒤 전송해 주세요.', 'queue_idle');
-    addToQueue(task.id, checkFollowUp(task, body));
+    addToQueue(task.id, { ...checkFollowUp(task, body), sendId: sendIdOf(body) });
   }
   await refreshState();
   return { status: body && !itemId ? 202 : 200, data };
 }
+
+/** The page's own ID of one attempt to send. The run or the waiting message shows it, so the page can tell that it arrived. */
+const sendIdOf = (body) => (typeof body.sendId === 'string' && /^[\w-]{1,64}$/.test(body.sendId) ? body.sendId : undefined);
 
 /**
  * Sends a follow-up after every check that applies right now: { status, data }. `take` runs once nothing
@@ -919,6 +924,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
           !loadStore().taskMeta[task.id]?.archived,
       } : undefined,
       agy,
+      sendId: sendIdOf(body),
       owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
       images: body.images || [],
       permissionMode: body.permissionMode || 'default',

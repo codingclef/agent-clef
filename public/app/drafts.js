@@ -89,6 +89,10 @@ export function saveDraft(taskId, draft) {
   let mine = open.get(taskId);
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
+  // The same text is still the one on its way, whatever box it is read from. Null says that it did not arrive.
+  const same = ({ text, images }) => JSON.stringify([text, images.map(({ path }) => path)]);
+  if (draft.sending === undefined && mine?.draft.sending && same(mine.draft) === same(draft)) draft.sending = mine.draft.sending;
+  draft.sending ||= undefined;
   if (mine && !unsaved(mine) && content(parse(mine.raw)) === content(draft)) {
     mine.draft = Object.assign(draft, { at: mine.draft.at });
     return;
@@ -120,11 +124,11 @@ export function saveOpenDrafts() {
   for (const [taskId, mine] of [...open]) if (!changedElsewhere(taskId) || unsaved(mine)) saveDraft(taskId, mine.draft);
 }
 
-/** A reload hid the answer to a message. Forgets it once `wasSent` finds that it did arrive. */
-export function forgetSent(taskId, wasSent) {
+/** A reload hid the answer to a message. Forgets it once the session shows that it did arrive. */
+export function forgetSent(taskId, arrived) {
   for (const key of storedKeys().filter((key) => taskIn(key) === taskId)) {
     const draft = parse(read(key));
-    if (draft?.sending && wasSent(draft)) try { localStorage.removeItem(key); } catch { /* blocked */ }
+    if (draft?.sending && arrived.includes(draft.sending)) try { localStorage.removeItem(key); } catch { /* blocked */ }
   }
 }
 
@@ -149,6 +153,7 @@ export function takeDrafts(taskId, take) {
       done.then(() => {
         moving.delete(key);
         if (read(key) === stored) try { localStorage.removeItem(key); } catch { /* blocked */ }
+        saveOpenDrafts(); // it may be back in the box, and there is room for it now
       });
       open.delete(taskId);
       changed();
