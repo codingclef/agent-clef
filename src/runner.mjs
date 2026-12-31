@@ -539,7 +539,7 @@ export function serializeRun(record) {
     agent: record.agent,
     scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
-    sendId: record.sendId,
+    sendId: record.delivered ? record.sendId : undefined, // it tells the page that the message arrived
     handoffFrom: record.handoffFrom,
     permissionMode: record.permissionMode,
     steerable: record.status === 'running' && pool.canSteer(record.resident),

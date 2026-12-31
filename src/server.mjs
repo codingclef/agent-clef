@@ -15,6 +15,7 @@ import {
   deleteEpic,
   markDeclined,
   markStarted,
+  markSent,
   updateTaskMeta,
   putAway,
   markStopped,
@@ -825,7 +826,7 @@ async function changeQueue(id, itemId, body) {
     if (!itemId) return { status: 405, data: { error: 'Method Not Allowed' } };
     data = { item: removeFromQueue(task.id, itemId) };
   } else if (itemId === 'return') {
-    returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted);
+    returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted, task.formerIds);
     if (gone) absentSince.set(id, 0);
   } else if (itemId === 'resume') {
     // The notice said that it seems to run elsewhere, and the user goes on: the same choice as for a direct message.
@@ -946,14 +947,20 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
         broadcastSse(latestSnapshot);
       },
       onComplete: (run) => endRun(run, settle),
-      onDelivered: () => settle?.(true, { assumed: true }),
+      onDelivered: () => {
+        settle?.(true, { assumed: true });
+        const sendId = sendIdOf(body);
+        // Without the note the run still tells it, until the next one.
+        if (sendId) try { markSent(taskId, sendId); } catch (err) { console.error(`[sent] ${err.message}`); }
+        if (sendId) refreshForRun();
+      },
     });
   } catch (err) {
     settle?.(false);
     throw err;
   }
 
-  markStarted(taskId, sendIdOf(body));
+  markStarted(taskId);
   prevStatuses.set(taskId, 'running');
   await refreshState({ notifyTransitions: false });
   return answer(202, { run });

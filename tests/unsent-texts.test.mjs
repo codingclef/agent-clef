@@ -16,6 +16,18 @@ const AGENTS = ['codex', 'claude', 'agy'];
 const NAMES = { codex: 'Codex', claude: 'Claude', agy: 'Gemini' };
 const CLI = '#!/bin/sh\ncase "$*" in --version) echo 1.2.3;; "acp --help") echo "--disable-telemetry --stdio";; *--help*|*agents*) exit 1;; *) echo "$0 $*" >> "$HOME/calls"; exit 1;; esac\n';
 
+// One that takes a prompt and answers nothing. The others end before that.
+const AGY = `#!${process.execPath}
+const args = process.argv.slice(2).join(' ');
+if (args === '--version') console.log('1.2.3');
+else if (args === 'acp --help') console.log('--disable-telemetry --stdio');
+else (await import('node:readline')).createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  const result = { initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } }, 'session/prompt': { stopReason: 'end_turn' } }[method] || {};
+  if (id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});
+`;
+
 const item = (id, prompt, over) => ({ id, at: 1, prompt, images: [], permissionMode: 'default', model: '', reasoningEffort: '', ...over });
 const queue = (...prompts) => ({ held: 'stopped', error: '', items: prompts.map((prompt, i) => item(`q${i + 1}`, prompt)) });
 
@@ -276,6 +288,7 @@ test('what was put away before 0.18.5 stays away, and a text that comes later sh
 test('a run and a waiting message show the ID that the page gave the attempt', { skip: process.platform === 'win32' }, async (t) => {
   const app = makeHome(t);
   const now = Date.now();
+  fs.writeFileSync(path.join(app.dir, 'bin/agy'), AGY, { mode: 0o755 });
   for (const agent of AGENTS) app.session[agent]('s1', now);
   await app.start({ 'agy:s1': agyMeta(app, now) });
   await app.until((all) => AGENTS.every((agent) => by(all, `${agent}:s1`)));
@@ -292,7 +305,7 @@ test('a run and a waiting message show the ID that the page gave the attempt', {
   for (const agent of AGENTS) {
     const id = `${agent}:s1`;
     assert.deepEqual([by(tasks, id).liveRun ?? null, by(tasks, id).sentIds], [null, [`send-${agent}`]]);
-    const back = (sendId) => app.call(url(id, '/queue/return'), { ...item('entry', 'go'), attempt: `${agent}-${sendId}`, sendId });
+    const back = (sendId) => app.call(url(id, '/queue/return'), { ...item('entry', 'go'), attempt: `${agent}-${sendId}`, sendId, sentImages: [] });
     assert.equal((await back('other')).data.code, 'queue_open');
     assert.equal((await back(`send-${agent}`)).status, 200);
     assert.equal(app.store()[id].queue, undefined, 'what arrived does not wait again');
@@ -302,5 +315,35 @@ test('a run and a waiting message show the ID that the page gave the attempt', {
     const rest = { ...item('late', 'go', { images: ['/a.png', '/b.png'] }), attempt: `${agent}-late`, sendId: 'x', sentImages: ['/a.png'] };
     assert.equal((await app.call(url(kept, '/queue/return'), rest)).status, 200);
     assert.deepEqual(app.store()[kept].queue.items.map((entry) => [entry.prompt, entry.images]), [['', ['/b.png']]]);
+    // One that was taken out to be edited never left, also when an older page still has its ID.
+    const edited = `${agent}:gone2`;
+    const file = path.join(app.dir, 'data/store.json');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...stored, taskMeta: { ...stored.taskMeta, [edited]: { sent: ['q'], queue: { items: [item('q1', 'one', { sendId: 'q' })], held: 'stopped', error: '' } } } }));
+    await app.until((all) => by(all, edited));
+    const { data } = await app.call(url(edited, '/queue/q1'), undefined, 'DELETE');
+    assert.deepEqual([data.item.prompt, data.item.sendId], ['one', undefined]);
+    assert.equal((await app.call(url(edited, '/queue/return'), { ...data.item, sendId: 'q', prompt: 'one EDITED', attempt: `${agent}-edit` })).status, 200);
+    assert.deepEqual(app.store()[edited].queue.items.map((entry) => entry.prompt), ['one EDITED']);
   }
+});
+
+test('a message that the CLI never got does not count as one that arrived', { skip: process.platform === 'win32' }, async (t) => {
+  const app = makeHome(t);
+  const now = Date.now();
+  for (const agent of AGENTS) app.session[agent]('s1', now);
+  await app.start({ 'agy:s1': agyMeta(app, now) });
+  await app.until((all) => AGENTS.every((agent) => by(all, `${agent}:s1`)));
+  for (const name of ['codex', 'claude']) fs.rmSync(path.join(app.dir, 'bin', name));
+  for (const agent of AGENTS) {
+    const id = `${agent}:s1`;
+    const answer = await app.call(url(id, '/prompt'), { prompt: 'go', sendId: 'lost', force: true, skipLockCheck: true });
+    assert.equal(answer.status, 202, JSON.stringify(answer.data));
+    const task = by(await app.until((all) => by(all, id).liveRun?.status === 'error'), id);
+    assert.deepEqual([task.liveRun.sendId, task.sentIds, app.store()[id].sent], [undefined, undefined, undefined], id);
+    assert.equal((await app.call(url(id, '/queue/return'), { ...item('entry', 'go'), attempt: agent, sendId: 'lost', sentImages: [] })).data.code, 'queue_open');
+  }
+  // The page cannot say so either.
+  await app.call(url('claude:s1'), { sendId: 'fake', note: 'x' }, 'PATCH');
+  assert.deepEqual([app.store()['claude:s1'].note, app.store()['claude:s1'].sent], ['x', undefined]);
 });

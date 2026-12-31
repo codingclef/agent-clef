@@ -102,12 +102,13 @@ export function addToQueue(taskId, message) {
   });
 }
 
-/** Removes one message and returns it, so it can be edited. It fails for one that was just sent. */
+/** Removes one message and returns it, so it can be edited: from then on it is not one that arrived. It fails for one that was just sent. */
 export function removeFromQueue(taskId, itemId) {
   return change(taskId, (queue) => {
     const at = queue.items.findIndex((item) => item.id === itemId && !item.now);
     if (at < 0) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
-    return queue.items.splice(at, 1)[0];
+    const [{ sendId, ...item }] = queue.items.splice(at, 1);
+    return item;
   });
 }
 
@@ -117,7 +118,7 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, sentImages }, open) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, sentImages }, open, formerIds = []) {
   if (returned.has(attempt)) return;
   const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
@@ -126,8 +127,9 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   // The ID of a session that never got its real one does not tell whose it was.
   if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
   change(taskId, (queue, store) => {
-    if (sendId && sentIn(store.taskMeta[taskId]).includes(sendId)) { // it did arrive, only the page never heard
-      const left = Array.isArray(sentImages) ? pictures.filter((image) => !sentImages.includes(image)) : [];
+    // It did arrive, only the page never heard. Without `sentImages` the ID is one that an edited message still had.
+    if (sendId && Array.isArray(sentImages) && [taskId, ...formerIds].some((former) => sentIn(store.taskMeta[former]).includes(sendId))) {
+      const left = pictures.filter((image) => !sentImages.includes(image));
       if (!left.length) return;
       Object.assign(message, { prompt: '', images: left }); // these were added after it had left
     }
