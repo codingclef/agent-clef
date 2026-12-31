@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.15.9',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '작업 상세 창에서 긴 작업 폴더 경로가 잘리던 문제 수정. 칸을 가로 전체로 넓혀 끝까지 표시',
+        ja: 'タスク詳細で長い作業フォルダのパスが途切れる問題を修正。欄を横幅いっぱいに広げ、最後まで表示します',
+        en: 'A long working folder path is no longer cut off in the task details; it now uses the full width and shows in full',
+      },
+    ],
+  },
+  {
     version: '0.15.8',
     date: '2026-12-30',
     changes: [
