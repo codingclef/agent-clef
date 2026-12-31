@@ -715,6 +715,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       lastUserPrompt,
       recentTurns: recentTurns.slice(-6),
       status,
+      asking: Boolean(pendingQuestion) && status === 'attention' && !isUnreadable,
       readFailed: Boolean(isUnreadable && tail.failed),
       statusBasis: isSuspect ? 'suspect' : status === 'running' && isQuietTool && !isWaitingSubagent ? 'estimate' : null,
       repo: gitInfo.repo,

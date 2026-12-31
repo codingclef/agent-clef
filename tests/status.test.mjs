@@ -867,6 +867,18 @@ for (const agents of [undefined, []]) {
   });
 }
 
+test('an approval hook of a terminal that is gone does not block the session for a day', async (t) => {
+  const s = await serve(t, { records: [user('시작'), reply('끝')] });
+  assert.equal((await s.prompt()).status, 202);
+  for (let i = 0; i < 100 && !(await s.task()).liveRun?.endedAt; i++) await sleep(50);
+  await sleep(1100);
+  await s.hook('PermissionRequest', 'Bash');
+  const at = async (minutes) => { s.advance(minutes * 60_000); await s.poll(); const task = await s.task(); return [task.externalActive, task.status]; };
+  assert.deepEqual(await at(25), [true, 'attention']);
+  assert.deepEqual(await at(35), [false, 'attention'], 'the request itself stays on the card');
+  assert.equal((await s.prompt()).status, 202);
+});
+
 test('only processes started by the dashboard count as its own', { skip: process.platform === 'win32' }, async (t) => {
   const dir = tempDir(t);
   // Like an npm launcher: the CLI that reports its pid is a child of the process we started.

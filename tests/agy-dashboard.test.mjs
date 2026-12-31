@@ -238,8 +238,12 @@ test('a CLI task that goes on in a terminal is seen from its transcript, as no h
   const before = calls();
   const refused = await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' });
   assert.deepEqual([refused.status, refused.code, calls()], [409, 'external_active', before]);
+  // A question there waits for its answer in the terminal.
+  write(asked, said, asked, { source: 'MODEL', type: 'PLANNER_RESPONSE', content: '', tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Which one?' }] } }] });
+  assert.equal((await card((x) => x.status === 'attention')).externalActive, true);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).code, 'external_active');
   write(asked, said, asked, said);
-  assert.equal((await card((x) => x.status !== 'running')).externalActive, false);
+  assert.equal((await card((x) => x.actionType === 'review')).externalActive, false);
   assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again' })).status, 202);
 });
 
@@ -372,9 +376,12 @@ test('a run cut off with the server stays unconfirmed, whatever its transcript s
 test('only a turn written after our run and not long ago counts as active in a terminal', () => {
   const now = Date.now();
   const active = (agy, record) => merged({ state: 'done', time: now - 60_000, ...agy }, { status: 'running', updatedAt: now - 30_000, ...record }).turnActive;
-  assert.deepEqual([active(), active({ state: 'stopped' }), active({ state: 'declined' }), active({}, { statusBasis: 'estimate' })], [true, true, true, true]);
+  assert.deepEqual([active(), active({ state: 'stopped' }), active({ state: 'declined' }), active({}, { statusBasis: 'estimate' }),
+    // After a crash nobody knows whether it is our orphan or a terminal that writes. Either is a reason to ask first.
+    active({ state: 'running' }), active({ time: now - 3 * HOUR }, { status: 'attention', asking: true, updatedAt: now - 2 * HOUR })],
+  [true, true, true, true, true, true]);
   assert.deepEqual([active({}, { status: 'attention' }), active({}, { updatedAt: now - 58_000 }), active({ handed: true, handedAt: now - 60_000 }),
-    active({ state: 'running' }), active({ time: now - HOUR }, { updatedAt: now - HOUR / 2 - 1000 }), merged({ state: 'done', time: now }).turnActive],
+    active({ state: 'running' }, { updatedAt: now - 58_000 }), active({ time: now - HOUR }, { updatedAt: now - HOUR / 2 - 1000 }), merged({ state: 'done', time: now }).turnActive],
   [false, false, false, false, false, false]);
 });
 

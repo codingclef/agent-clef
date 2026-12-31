@@ -176,10 +176,12 @@ function keepRefusal({ taskId, declined, endedAt }) {
 }
 
 // Is another program (a terminal or a desktop app) in the middle of a turn in this session?
-function isActiveElsewhere(task, liveRun, hookIsCurrent) {
+function isActiveElsewhere(task, liveRun, hook) {
   if (!task.turnActive || liveRun?.status === 'running') return false;
   if (task.cli) return !ownsProcesses(task.id, task.cli.pids);
-  if (hookIsCurrent) return true; // newer than our run, and it comes before the transcript goes on
+  // A current hook is newer than our run and comes before the transcript goes on. A terminal that was
+  // killed never takes its request back, so without a word in the transcript this holds only for a while.
+  if (hook && Date.now() - hook.receivedAt < 30 * 60 * 1000) return true;
   // A stopped dashboard run can leave an unfinished turn behind in the transcript.
   return !(liveRun?.endedAt && task.updatedAt <= liveRun.endedAt + 1000);
 }
@@ -329,7 +331,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
       hookSignals.delete(task.id);
     }
 
-    const externalActive = isActiveElsewhere(next, run, hookIsCurrent);
+    const externalActive = isActiveElsewhere(next, run, hookIsCurrent && hook);
     const agy = task.source === 'agy';
     // Something newer than our run is in the transcript, so the run no longer describes the task.
     if (!run || (agy && run.endedAt != null && newerAgyTranscript(task.updatedAt, run.endedAt))) {
