@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.4',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '터미널에서 작업 중 끊긴 Antigravity CLI 대화를 다시 연결한 뒤에도 카드가 계속 진행 중으로 남아, 다른 에이전트에게 넘길 수 없던 문제 수정',
+        ja: 'ターミナルで作業の途中に切れたAntigravity CLIの会話を再接続しても、カードが進行中のまま残り、別のエージェントに引き継げない問題を修正',
+        en: 'An Antigravity CLI conversation that broke off mid-task in a terminal no longer stays in progress after you reconnect it, so you can hand it off to another agent',
+      },
+    ],
+  },
+  {
     version: '0.18.3',
     date: '2026-12-31',
     changes: [
