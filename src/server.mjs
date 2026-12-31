@@ -593,7 +593,7 @@ async function launchNewTask(options, { agy, handoffFrom, settle, bound }) {
         broadcastSse(latestSnapshot);
       } else refreshForRun();
     },
-    onDelivered: (assumed) => settle?.(true, { assumed }),
+    onDelivered: () => settle?.(true, { assumed: true }),
     onComplete: (run) => endRun(run, settle),
   });
 
@@ -842,7 +842,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
         broadcastSse(latestSnapshot);
       },
       onComplete: (run) => endRun(run, settle),
-      onDelivered: (assumed) => settle?.(true, { assumed }),
+      onDelivered: () => settle?.(true, { assumed: true }),
     });
   } catch (err) {
     settle?.(false);

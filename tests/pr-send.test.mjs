@@ -86,6 +86,17 @@ test('the name of a check is quoted too, and hidden text is counted as GitHub hi
   }
   const code = buildPrMessage({ pr, head, items: [{ id: 'c', kind: 'comment', author: 'a', where: '', url: '', body: '```html\n<!-- shown -->\n```' }] });
   assert.equal(code.hidden, 0);
+  const said = (body) => buildPrMessage({ pr, head, items: [{ id: 'c', kind: 'comment', author: 'a', where: '', url: '', body }] });
+  for (const body of ['- a\n    ```vue\n    <!-- open\n    ```\n  TAIL', '~~~\n<!-- x -->\n~~~\nTAIL', '> ```\n> <!-- x -->\n> ```\nTAIL', '- ```\n  <!-- x -->\n  ```\nTAIL', '``a ` <!-- x -->`` TAIL', 'a <!-- open TAIL']) {
+    const message = said(body);
+    assert.ok(message.text.includes('TAIL') && /<! ?--/.test(message.text) && message.hidden === 0, body);
+  }
+  assert.ok(!said('a <!-- clef:status=review').text.includes('<!--'), 'a later comment cannot close it');
+  for (const part of ['`', '<!--', '` `` ', '```\n', '> ', '1.', '~~~a\n']) {
+    const from = Date.now();
+    said(part.repeat(65536 / part.length) + '-->');
+    assert.ok(Date.now() - from < 2000, `slow: ${part}`);
+  }
 });
 
 test('what does not fit in one message is left for the next', () => {
@@ -145,6 +156,12 @@ test('a session is found by its branch and its repository, not by a name alone',
   git(tasks[0].cwd, 'remote', 'add', 'fork', 'git@github.com:other/r.git');
   assert.deepEqual(await ids(), ['same']);
   assert.deepEqual(await ids({ ...head, repo: 'other/r' }), ['other-repo']);
+  // A second remote for the same repository, or a URL in place of a name, is still that repository.
+  git(tasks[0].cwd, 'remote', 'set-url', 'fork', 'https://github.com/o/r.git');
+  git(tasks[0].cwd, 'config', 'branch.feat.remote', 'fork');
+  assert.deepEqual(await ids(), ['same']);
+  git(tasks[0].cwd, 'config', 'branch.feat.remote', 'https://github.com/o/r.git');
+  assert.deepEqual(await ids(), ['same']);
 });
 
 test('a new session gets a folder with exactly the commit of the pull request, or none', async (t) => {
@@ -163,6 +180,10 @@ test('a new session gets a folder with exactly the commit of the pull request, o
   // Git was killed while it filled the folder: files are missing, and a commit there would delete them.
   fs.rmSync(path.join(folder, 'f'));
   fs.writeFileSync(path.join(git(folder, 'rev-parse', '--absolute-git-dir'), 'locked'), 'initializing');
+  const locked = path.join(git(folder, 'rev-parse', '--absolute-git-dir'), 'locked');
+  await assert.rejects(places().createWorktree({ clone: cwd, remote: 'origin' }, head), { code: 'pr_folder' }, 'another process may still fill it');
+  assert.ok(fs.existsSync(folder));
+  fs.utimesSync(locked, new Date(0), new Date(0));
   const again = await places().folderFor([{ cwd }], head, URL_);
   assert.equal(again.folder, undefined);
   const whole = await places().createWorktree(again, head);
@@ -491,6 +512,14 @@ test('the window is about the session, the branch and the items it showed', asyn
   assert.equal(view().to.id, off.id, 'chosen by the user, although another session is on the branch');
   const next = await send.preview(URL_, 'ko');
   assert.deepEqual([next.to, next.sessions.map((x) => x.why)], [off.id, ['moved', 'branch']]);
+  // One that was only the last to get something gives way to the one that is on the branch now.
+  send.put(URL_, { picked: false });
+  assert.equal(view().to.id, one.id);
+  // What belongs to an older commit does not go from an old window.
+  const kept = world.items;
+  world.items = [{ id: 'c5', kind: 'conflict', base: 'main' }];
+  await assert.rejects(go({ items: ['c3'], branch: undefined }), { code: 'pr_changed' });
+  world.items = kept;
   // A new session was wanted and failed: no old one is preselected, and what came later is named.
   await go({ items: ['c3'], taskId: undefined, start: { agent: 'Codex' } });
   world.items = [...world.items, { id: 'c4', kind: 'comment', author: 'b', body: 'z', where: '', url: '' }];

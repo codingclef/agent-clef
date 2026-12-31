@@ -14,7 +14,7 @@ function countText({ comments, conflict, failed }) {
 }
 
 function reason({ state: at, code, error }) {
-  if (at === 'unsure') return t('send_why_unsure');
+  if (at === 'unsure') return t(code === 'unread' ? 'send_why_unread' : 'send_why_unsure');
   if (code === 'codex_locked') return t('send_why_locked');
   if (['busy', 'here', 'ask', 'queue', 'schedule', 'unchecked', 'gone', 'branch', 'ended', 'restart', 'folder'].includes(code)) return t(`send_why_${code}`);
   return serverText(error) || (at === 'failed' ? t('send_why_undelivered') : '');

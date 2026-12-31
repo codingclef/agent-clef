@@ -13,13 +13,13 @@ function git(cwd, args, timeout = 10_000) {
   return new Promise((resolve, reject) => {
     // SIGTERM lets git remove what it was making.
     const child = execFile('git', args, { cwd, timeout, killSignal: args[0] === 'worktree' ? 'SIGTERM' : 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } },
+      env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } },
     (err, stdout, stderr) => (err ? reject(Object.assign(err, { stderr })) : resolve(stdout)));
     child.stdin?.end();
   });
 }
 
-/** The checkout a folder is in: { root, common, branch }, read without starting git. Null outside of one. */
+/** The checkout a folder is in: { root, dir, common, branch }, read without starting git. Null outside of one. */
 export function checkoutOf(cwd) {
   if (!cwd || !path.isAbsolute(cwd)) return null;
   for (let root = cwd; ; root = path.dirname(root)) {
@@ -30,7 +30,7 @@ export function checkoutOf(cwd) {
       const head = fs.readFileSync(path.join(dir, 'HEAD'), 'utf8').trim();
       let common = dir;
       try { common = path.resolve(dir, fs.readFileSync(path.join(dir, 'commondir'), 'utf8').trim()); } catch { /* not a worktree */ }
-      return { root, common: fs.realpathSync(common), branch: head.startsWith('ref: refs/heads/') ? head.slice(16) : '' };
+      return { root, common: fs.realpathSync(common), dir, branch: head.startsWith('ref: refs/heads/') ? head.slice(16) : '' };
     } catch (err) {
       if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') return null;
     }
@@ -81,12 +81,13 @@ export class PrPlaces {
   /** Is this checkout on that very branch? With several remotes, the same name can be the branch of another one. */
   async isOn(place, head, url) {
     if (!head.branch || place?.branch !== head.branch) return false;
-    const remote = await this.remoteFor(place, head, url);
-    if (!remote) return false;
-    if ((await this.remotesOf(place)).length < 2) return true;
+    if (!await this.remoteFor(place, head, url)) return false;
+    const remotes = await this.remotesOf(place);
+    if (remotes.length < 2) return true;
     const tracks = await this.tracksOf(place);
     const from = tracks.get(`${head.branch}.remote`);
-    return !from || from === remote.name || tracks.get(`${head.branch}.merge`) !== `refs/heads/${head.branch}`;
+    const source = remotes.find((remote) => remote.name === from)?.url || from; // git also takes a URL there
+    return !from || repoOfRemote(source, new URL(url).hostname) === head.repo.toLowerCase() || tracks.get(`${head.branch}.merge`) !== `refs/heads/${head.branch}`;
   }
 
   /** The tasks whose folder is on the branch of the pull request right now. `places` saves reading a folder again. */
@@ -156,8 +157,9 @@ export class PrPlaces {
     }
     const drop = (dir) => here('worktree', 'remove', '--force', '--force', dir).catch(() => {});
     const half = await this.worktreeOn(clone, branch, true);
-    // One of ours that nobody is making any more. No session has ever been in it.
-    if (half?.startsWith(fs.realpathSync(path.dirname(this.base)) + path.sep) && !this.making.has(half)) await drop(half);
+    // One of ours that nobody can be making any more, here or in another process. No session has ever been in it.
+    if (half?.startsWith(fs.realpathSync(path.dirname(this.base)) + path.sep) && !this.making.has(half)
+      && Date.now() - fs.statSync(path.join(checkoutOf(half).dir, 'locked')).mtimeMs > CHECKOUT_MS) await drop(half);
     let folder = this.targetOf(clone, branch);
     fs.mkdirSync(path.dirname(folder), { recursive: true });
     folder = path.join(fs.realpathSync(path.dirname(folder)), path.basename(folder));

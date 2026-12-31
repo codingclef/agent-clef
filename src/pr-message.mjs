@@ -61,10 +61,17 @@ const unlink = (text) => text.replace(/(^|[^\w`])@(?=["'~./\\]|[^\s@]*[/\\.:])/g
 const line = (text) => unlink(defuse(visible(text))).replace(/\s+/g, ' ').trim().slice(0, 300);
 const link = (url) => (/^https?:\/\/\S+$/.test(url || '') ? line(url) : '');
 
+// Code where GitHub shows even an HTML comment: a fence, also in a list or a quote, and between equal backticks.
+const CODE = /^(?:[ \t>*+-]|\d+[.)])*(?<fence>`{3,}|~{3,})[^`\n]*$[\s\S]*?(?:^[ \t>]*\k<fence>|(?![\s\S]))|(?<!`)(?<ticks>`+)(?!`)[^\n]*?(?<!`)\k<ticks>(?!`)/;
+const PARTS = new RegExp(`(\\\\[\`<]|${CODE.source})|<!--[\\s\\S]*?-->`, 'gm');
+
 /** GitHub does not show HTML comments, except in code. Returns the text without them and how many there were. */
 function shown(body) {
   let hidden = 0;
-  const text = visible(body).replace(/(\\[`<]|^ {0,3}```[\s\S]*?(?:^ {0,3}```|(?![\s\S]))|`[^`\n]*`)|<!--[\s\S]*?(?:-->|(?![\s\S]))/gm, (_, code) => {
+  const all = visible(body);
+  // After the last end of a comment there is none. An open one stays readable, but must not swallow what follows.
+  const end = Math.max(0, all.lastIndexOf('-->'));
+  const text = (all.slice(0, end) + all.slice(end).replaceAll('<!--', '<! --')).replace(PARTS, (_, code) => {
     if (code === undefined) hidden++;
     return code ?? '';
   });

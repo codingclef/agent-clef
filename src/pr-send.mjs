@@ -59,7 +59,7 @@ export class PrSend {
     this.locked = new Map(); // delivery ID -> since when Codex keeps the conversation
     this.doubts = new Map(); // delivery ID -> until when its transcript is looked at
     this.looking = new Map(); // delivery ID -> the look that is under way
-    this.shown = new Map(); // url -> what the last window listed, which may be closed on GitHub by now
+    this.shown = new Map(); // url -> the comments the last window had, which may be closed on GitHub by now
   }
 
   /** Reads the file once this server owns it. False while it does not, or while it cannot be read. */
@@ -161,11 +161,15 @@ export class PrSend {
     }
   }
 
-  /** The session the user gave this pull request to, else the only one on its branch, else undefined. */
+  /**
+   * The session the user picked although its folder is elsewhere. Else the one on the branch: the last one, or the only
+   * one. Else, with nobody on the branch, the last one.
+   */
   ownerOf(url) {
     const ids = this.found.get(url)?.ids || [];
     const chosen = this.taskOf(this.rec(url).taskId);
-    return chosen && canReceive(chosen) ? chosen.id : ids.length === 1 ? ids[0] : undefined;
+    if (chosen && canReceive(chosen) && (this.rec(url).picked || !ids.length || ids.includes(chosen.id))) return chosen.id;
+    return ids.length === 1 ? ids[0] : undefined;
   }
 
   /** What the card says about sending: { state, counts, to, ... } or null when there is nothing to say. */
@@ -212,7 +216,7 @@ export class PrSend {
     const message = out
       ? { text: out.prompt, tasks: buildPrMessage({ pr, head, lang, items: items.filter((item) => out.items.includes(item.id)) }).tasks, ids: out.items, quoted: out.counts.comments > 0 || out.counts.failed > 0, hidden: 0, rest: 0 }
       : buildPrMessage({ pr, head, items: fresh, lang });
-    this.shown.set(url, new Map(items.map((item) => [item.id, item])));
+    this.shown.set(url, new Map(items.filter((item) => item.kind === 'comment').map((item) => [item.id, item])));
     return {
       ...message, partial, newer: out ? fresh.filter((item) => !out.items.includes(item.id)).length : 0, replaces: out?.id || null,
       counts: out ? out.counts : countsOf(items.filter((item) => message.ids.includes(item.id))),
@@ -248,7 +252,7 @@ export class PrSend {
       counts: ids.every((id) => open.has(id)) ? countsOf(ids.map((id) => open.get(id))) : old.counts,
       permissionMode: checked.permissionMode, model: checked.model, reasoningEffort: checked.reasoningEffort,
       ...(start ? { start: { agent: start.agent }, to: { agent: start.agent === 'Antigravity' ? 'Gemini' : start.agent, title: this.watch.details(url).pr.title } }
-        : { taskId: task.id, branch: now, to: { agent: task.agent, title: task.title } }),
+        : { taskId: task.id, branch: now, picked: now !== this.watch.details(url).head.branch, to: { agent: task.agent, title: task.title } }),
     };
     const before = this.data[url];
     this.put(url, { out, me: this.watch.me });
@@ -294,7 +298,7 @@ export class PrSend {
   settled(url, out) {
     const rec = this.rec(url);
     this.doubts.delete(out.id);
-    this.put(url, { sent: [...new Set([...rec.sent, ...out.items])], taskId: out.taskId || rec.taskId,
+    this.put(url, { sent: [...new Set([...rec.sent, ...out.items])], taskId: out.taskId || rec.taskId, picked: Boolean(out.picked),
       last: { at: out.sentAt || this.now(), taskId: out.taskId, to: out.to, counts: out.counts } });
     this.drop(url);
     this.trySave();
@@ -348,7 +352,7 @@ export class PrSend {
       } catch { /* unreadable */ }
       if (this.outOf(url) !== out) return;
       this.doubts.set(out.id, this.now() + DOUBT_MS);
-      this.set(out, { state: 'unsure' });
+      this.set(out, { state: 'unsure', code: 'unread' });
     };
     return settle;
   }

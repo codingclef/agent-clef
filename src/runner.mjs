@@ -222,10 +222,10 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     record.journal?.finish(record, record.terminal);
     onComplete?.(serializeRun(record));
   }
-  // `assumed`: the CLI was started with it, but nothing says yet that it has read it.
-  function deliver(assumed = false) {
+  // The CLI gets it now. Nothing says yet that it has read it.
+  function deliver() {
     record.delivered = true;
-    onDelivered?.(assumed);
+    onDelivered?.();
   }
   function once() {
     checkedFolder(record.cwd);
@@ -235,7 +235,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     child.stdin.on('error', e => { record.error = e.message; });
     try { record.journal?.beforeSend(child.pid); }
     catch (err) { child.stdin.end(); terminate(child,'SIGTERM'); throw err; }
-    if (child.pid) deliver(true);
+    if (child.pid) deliver();
     child.stdin.end(text);
   }
   const turn = {
@@ -250,7 +250,7 @@ function launch(record, cmd, args, imagePaths, options, callbacks) {
     answered: token => { record.answered.push(token); },
     chunk: text => { record.lastMessage = text; update(); },
     sent: () => { record.sent = true; },
-    delivered: () => deliver(),
+    delivered: deliver,
     log: (line, final) => {
       if (final) record.lastMessage = line;
       pushLog(record, final ? stripCutTags(line) : line);
