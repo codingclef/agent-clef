@@ -162,7 +162,86 @@ test('a damaged record is kept aside and a merged pull request is forgotten', as
   w.see(w.view().items[0].url, 0);
   state.answers = [];
   await w.check();
+  await w.check();
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { seen: {}, known: {} });
+});
+
+test('a comment drafted before what was read, but submitted after it, is new and told', async (t) => {
+  const thread = (comments) => ({ isResolved: false, path: 'a.ts', line: 1, comments: { nodes: comments } });
+  const early = { ...said('bob', 5), publishedAt: at(20) };
+  const { w, state, notes } = watch(t, [node()]);
+  await on(w);
+  state.answers = [node({ comments: [said('alice', 10)] })];
+  await w.check();
+  w.see(w.view().items[0].url, w.view().items[0].latest);
+  state.answers = [node({ comments: [said('alice', 10)], threads: [thread([early])],
+    reviews: [{ ...said('carol', 6), submittedAt: at(21) }] })];
+  await w.check();
+  assert.equal(w.view().items[0].newCount, 2);
+  assert.deepEqual(notes, [[1, '새 리뷰 코멘트'], [1, '새 리뷰 코멘트']]);
+  // Nor does my reply hide what was published after it.
+  assert.equal(judge(node({ threads: [thread([early, { ...said(me, 10), publishedAt: at(10) }])] }), { me }).newCount, 1);
+});
+
+test('a re-requested review waits for the reviewer, and a merge queue or a lost approval is not ready', () => {
+  const again = { reviewRequests: { nodes: [{ requestedReviewer: { login: 'c' } }] }, reviewDecision: 'CHANGES_REQUESTED' };
+  assert.equal(judge(node({ changes: ['c'], ...again }), { me }).group, 'waiting');
+  assert.equal(judge(node({ approvals: ['a', 'b'], isInMergeQueue: true }), { me }).ready, false);
+  const unknown = { mergeable: 'UNKNOWN', before: true };
+  for (const lost of [node({ mergeable: 'UNKNOWN' }), node({ approvals: ['a', 'b'], mergeable: 'UNKNOWN', isDraft: true })]) {
+    assert.equal(judge(lost, { me, before: { ready: unknown.before } }).ready, false);
+  }
+  assert.equal(judge(node(), { me, rule: 0 }).ready, true, 'a ruleset that asks for no approval');
+  const rollup = { commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [] } } } }] } };
+  assert.deepEqual(judge(node(rollup), { me }).checks.failed, ['CI']);
+});
+
+test('one listing without a pull request does not forget it', async (t) => {
+  const { w, state, notes } = watch(t, [node({ comments: [said('a', 3)] })]);
+  await on(w);
+  const all = state.answers;
+  state.answers = [];
+  await w.check();
+  state.answers = all;
+  await w.check();
+  assert.deepEqual(notes, []);
+});
+
+test('a partial answer is shown as partial and forgets nothing', async (t) => {
+  const { w, state, file } = watch(t, [node()]);
+  await on(w);
+  const answer = { data: { viewer: { login: me, pullRequests: { pageInfo: { hasNextPage: false }, nodes: [null] } } } };
+  w.gh = async () => { throw Object.assign(new Error('x'), { kind: 'failed', stdout: JSON.stringify(answer) }); };
+  await w.check();
+  await w.check();
+  assert.equal(w.view().error, 'partial');
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).known).length, 1);
+  assert.equal(state.fail, null);
+});
+
+test('only one of two watchers on a folder asks and notifies; stopping ends the check under way', async (t) => {
+  const { w, again, calls, notes, state } = watch(t, [node()]);
+  await on(w);
+  const second = again();
+  await second.check();
+  assert.equal(second.view().error, 'locked');
+  const asked = calls.length;
+  let signal;
+  w.gh = (args, given) => new Promise((resolve, reject) => {
+    signal = given;
+    given.addEventListener('abort', () => reject(Object.assign(new Error('x'), { kind: 'failed' })));
+  });
+  const under = w.check();
+  w.stop();
+  await under;
+  assert.equal(signal.aborted, true);
+  await w.check();
+  assert.equal(calls.length, asked);
+  assert.deepEqual(notes, []);
+  state.answers = [node({ mergeable: 'CONFLICTING' })];
+  await second.check();
+  assert.deepEqual(notes, [[1, '충돌']]);
+  second.stop();
 });
 
 test('turning it off drops what was read and turning it on again is quiet', async (t) => {

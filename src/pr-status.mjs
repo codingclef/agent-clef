@@ -6,16 +6,17 @@ export const PR_QUERY = `query($cursor: String) {
     pullRequests(states: OPEN, first: 25, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url isDraft updatedAt headRefName baseRefName reviewDecision mergeable mergeStateStatus
+        number title url isDraft isInMergeQueue updatedAt headRefName baseRefName reviewDecision mergeable mergeStateStatus
         repository { name nameWithOwner }
         baseRef { refUpdateRule { requiredApprovingReviewCount } }
         latestOpinionatedReviews(first: 30, writersOnly: true) { nodes { state author { login } } }
-        reviews(last: 30) { nodes { author { login __typename } body createdAt } }
-        comments(last: 30) { nodes { author { login __typename } body createdAt } }
+        reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { login } } } }
+        reviews(last: 50) { nodes { author { login __typename } body createdAt submittedAt } }
+        comments(last: 60) { nodes { author { login __typename } body createdAt } }
         reviewThreads(last: 50) {
-          nodes { isResolved path line comments(last: 20) { nodes { author { login } body createdAt } } }
+          nodes { isResolved path line comments(last: 20) { nodes { author { login } body createdAt publishedAt } } }
         }
-        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
           __typename
           ... on CheckRun { name status conclusion }
           ... on StatusContext { context state }
@@ -32,6 +33,9 @@ const clip = (text) => {
   return line.length > 140 ? `${line.slice(0, 139)}…` : line;
 };
 
+// When others could first read it. A comment of a review is drafted long before the review is submitted.
+const shownAt = (entry) => stamp(entry.submittedAt || entry.publishedAt || entry.createdAt);
+
 /**
  * What others wrote and nobody has answered: open review threads after my last word in them, the text of
  * reviews, and the conversation. Bots' conversation comments (previews, coverage) are not review comments.
@@ -40,14 +44,15 @@ function othersComments(node, me) {
   const found = [];
   const add = (comment, where = '') => {
     if (!comment.body?.trim() || comment.author?.login === me) return;
-    found.push({ author: comment.author?.login || 'ghost', where, text: clip(comment.body), at: stamp(comment.createdAt) });
+    found.push({ author: comment.author?.login || 'ghost', where, text: clip(comment.body), at: shownAt(comment) });
   };
   for (const thread of node.reviewThreads?.nodes || []) {
     if (thread.isResolved) continue;
     const comments = thread.comments?.nodes || [];
-    const mine = Math.max(0, ...comments.filter((c) => c.author?.login === me).map((c) => stamp(c.createdAt)));
+    // A reply of mine that is still in a pending review has answered nothing yet.
+    const mine = Math.max(0, ...comments.filter((c) => c.author?.login === me && c.publishedAt !== null).map(shownAt));
     const where = thread.path ? `${thread.path.split('/').pop()}${thread.line ? `:${thread.line}` : ''}` : '';
-    for (const comment of comments) if (stamp(comment.createdAt) > mine) add(comment, where);
+    for (const comment of comments) if (shownAt(comment) > mine) add(comment, where);
   }
   for (const review of node.reviews?.nodes || []) add(review);
   for (const comment of node.comments?.nodes || []) if (comment.author?.__typename !== 'Bot') add(comment);
@@ -55,7 +60,8 @@ function othersComments(node, me) {
 }
 
 function checksOf(node) {
-  const contexts = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes || [];
+  const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+  const contexts = rollup?.contexts?.nodes || [];
   const failed = [];
   let pending = 0;
   for (const c of contexts) {
@@ -64,6 +70,9 @@ function checksOf(node) {
     if (run ? c.status !== 'COMPLETED' : result === 'PENDING' || result === 'EXPECTED') pending++;
     else if (FAILED.has(result)) failed.push(run ? c.name : c.context);
   }
+  // Only the first 100 are listed. The state of them all says whether one further down failed or runs.
+  if (!failed.length && (rollup?.state === 'FAILURE' || rollup?.state === 'ERROR')) failed.push('CI');
+  if (!pending && (rollup?.state === 'PENDING' || rollup?.state === 'EXPECTED')) pending = 1;
   return { failed, pending, total: contexts.length };
 }
 
@@ -72,25 +81,28 @@ function checksOf(node) {
  * `before` is what was last known of this pull request: GitHub answers UNKNOWN while it works out a merge,
  * and that must not take a conflict or "ready" away and bring it back.
  */
-export function judge(node, { me, rule = 0, fallback = 2, seen = 0, before = {} }) {
+export function judge(node, { me, rule = null, fallback = 2, seen = 0, before = {} }) {
   const reviews = node.latestOpinionatedReviews?.nodes || [];
   const approvedBy = reviews.filter((r) => r.state === 'APPROVED').map((r) => r.author?.login || 'ghost');
-  const changesBy = reviews.filter((r) => r.state === 'CHANGES_REQUESTED').map((r) => r.author?.login || 'ghost');
+  const objected = reviews.filter((r) => r.state === 'CHANGES_REQUESTED').map((r) => r.author?.login || 'ghost');
+  // Asked to look again: the next move is theirs.
+  const askedAgain = new Set((node.reviewRequests?.nodes || []).map((r) => r.requestedReviewer?.login).filter(Boolean));
+  const changesBy = objected.filter((login) => !askedAgain.has(login));
   const approvals = approvedBy.length;
-  const asked = Math.max(rule, node.baseRef?.refUpdateRule?.requiredApprovingReviewCount || 0);
-  // Without a readable rule, GitHub's own APPROVED is enough; otherwise the user's number counts.
-  const required = asked || (node.reviewDecision === 'APPROVED' ? approvals : fallback);
+  const asked = Math.max(rule || 0, node.baseRef?.refUpdateRule?.requiredApprovingReviewCount || 0);
+  // A ruleset may ask for none. Without a readable rule, GitHub's APPROVED is enough, else the user's number.
+  const required = asked || (rule === 0 ? 0 : node.reviewDecision === 'APPROVED' ? approvals : fallback);
   const checks = checksOf(node);
   const unknown = node.mergeable === 'UNKNOWN';
   const conflict = unknown ? Boolean(before.conflict) : node.mergeable === 'CONFLICTING';
   const behind = node.mergeStateStatus === 'BEHIND';
-  const changesRequested = changesBy.length > 0 || node.reviewDecision === 'CHANGES_REQUESTED';
+  const changesRequested = changesBy.length > 0 || (!objected.length && node.reviewDecision === 'CHANGES_REQUESTED');
   const comments = othersComments(node, me);
   const fresh = comments.filter((c) => c.at > seen);
-  const ready = unknown ? Boolean(before.ready) && !changesRequested && !checks.failed.length && !checks.pending
-    : !node.isDraft && node.mergeable === 'MERGEABLE' && ['CLEAN', 'HAS_HOOKS', 'UNSTABLE'].includes(node.mergeStateStatus)
-      && !checks.failed.length && !checks.pending && !changesRequested && node.reviewDecision !== 'REVIEW_REQUIRED'
-      && approvals >= required;
+  const passes = !node.isDraft && !node.isInMergeQueue && !checks.failed.length && !checks.pending && !objected.length
+    && !['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(node.reviewDecision) && approvals >= required;
+  const ready = passes && (unknown ? Boolean(before.ready)
+    : node.mergeable === 'MERGEABLE' && ['CLEAN', 'HAS_HOOKS', 'UNSTABLE'].includes(node.mergeStateStatus));
   const action = fresh.length > 0 || changesRequested || conflict || behind || checks.failed.length > 0;
   return {
     url: node.url,
@@ -107,6 +119,7 @@ export function judge(node, { me, rule = 0, fallback = 2, seen = 0, before = {} 
     required,
     changesBy,
     changesRequested,
+    queued: Boolean(node.isInMergeQueue),
     checks,
     conflict,
     behind,

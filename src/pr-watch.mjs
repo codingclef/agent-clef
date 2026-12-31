@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { changesSince, judge, PR_QUERY } from './pr-status.mjs';
+import { ownFile } from './schedule-store.mjs';
 import { loadStore, updateSettings } from './store.mjs';
 
 const FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data/pr-watch.json');
@@ -18,16 +19,17 @@ const settingsOf = (settings) => {
   return { enabled: enabled === true, approvals: Number.isInteger(approvals) && approvals >= 0 && approvals <= 4 ? approvals : 2 };
 };
 
-function runGh(args) {
+function runGh(args, signal) {
   return new Promise((resolve, reject) => {
     execFile('gh', args, {
-      timeout: MINUTE, maxBuffer: 32 * 1024 * 1024,
+      timeout: MINUTE, maxBuffer: 32 * 1024 * 1024, signal,
       env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' },
     }, (err, stdout, stderr) => {
       if (!err) return resolve(stdout);
       // gh's own words may quote private names, so only the kind of failure goes on.
       const login = err.code === 4 || /gh auth login|HTTP 401|Bad credentials/i.test(stderr);
-      reject(Object.assign(new Error('gh failed'), { kind: err.code === 'ENOENT' ? 'missing' : login ? 'login' : 'failed' }));
+      // With errors for a part of the answer, gh fails and still prints the rest.
+      reject(Object.assign(new Error('gh failed'), { kind: err.code === 'ENOENT' ? 'missing' : login ? 'login' : 'failed', stdout }));
     });
   });
 }
@@ -38,7 +40,10 @@ export class PrWatch {
     Object.assign(this, { gh, file, notify, change, mayAct, now, load, save });
     this.prs = [];
     this.checkedAt = 0;
-    this.error = null; // missing | login | failed | storage
+    this.error = null; // missing | login | failed | partial | locked | storage
+    this.release = null; // of the lock that makes this server the one that watches this folder
+    this.abort = new AbortController();
+    this.stopped = false;
     this.busy = null;
     this.generation = 0;
     this.rules = new Map(); // "owner/repo branch" -> { count, at }
@@ -65,8 +70,21 @@ export class PrWatch {
     return this.check();
   }
 
+  /** Ends what is under way, so that nothing is saved or notified after it and the server can exit. */
   stop() {
+    this.stopped = true;
+    this.generation++;
     clearInterval(this.timer);
+    this.abort.abort();
+    this.release?.();
+    this.release = null;
+  }
+
+  /** Two servers on one data folder would both notify, and overwrite each other's record. */
+  owns() {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    this.release ||= ownFile(`${this.file}.lock`);
+    return Boolean(this.release);
   }
 
   /** What was seen and notified. A file that cannot be read is left alone; a damaged one is kept aside. */
@@ -80,6 +98,8 @@ export class PrWatch {
     }
     try {
       const { seen = {}, known = null } = JSON.parse(raw);
+      const object = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+      if (!object(seen) || !(known === null || object(known))) throw new Error('unexpected shape');
       return { seen, known };
     } catch {
       fs.renameSync(this.file, `${this.file}.corrupt-${this.now()}`);
@@ -131,14 +151,26 @@ export class PrWatch {
   check() {
     let enabled;
     try { enabled = this.settings().enabled; } catch { return Promise.resolve(); }
-    if (!enabled || !this.mayAct()) return Promise.resolve();
+    if (!enabled || this.stopped || !this.mayAct()) return Promise.resolve();
     if (this.busy) return this.busy;
+    try {
+      if (!this.owns()) {
+        this.error = 'locked';
+        this.change();
+        return Promise.resolve();
+      }
+    } catch {
+      this.error = 'storage';
+      this.change();
+      return Promise.resolve();
+    }
     const generation = this.generation;
     const work = this.collect().then(async ({ nodes, me, complete }) => {
       await this.readRules(nodes);
       if (generation !== this.generation) return;
-      Object.assign(this, { nodes, me, error: null, checkedAt: this.now() });
+      this.me = me;
       this.apply(nodes, { announce: true, complete });
+      Object.assign(this, { nodes, error: complete === null ? 'partial' : null, checkedAt: this.now() });
     }).catch((err) => {
       if (generation === this.generation) this.error = err.kind || 'storage'; // the last list stays
     }).finally(() => {
@@ -157,7 +189,15 @@ export class PrWatch {
     for (let page = 0; page < MAX_PAGES; page++) {
       const args = ['api', 'graphql', '-f', `query=${PR_QUERY}`];
       if (cursor) args.push('-f', `cursor=${cursor}`);
-      const out = await this.gh(args);
+      let out;
+      let partial = false;
+      try {
+        out = await this.gh(args, this.abort.signal);
+      } catch (err) {
+        if (err.kind !== 'failed' || !err.stdout) throw err;
+        out = err.stdout;
+        partial = true;
+      }
       let found;
       try {
         const { viewer } = JSON.parse(out).data;
@@ -167,6 +207,8 @@ export class PrWatch {
       } catch {
         throw Object.assign(new Error('unexpected answer'), { kind: 'failed' });
       }
+      // `complete` is null when GitHub left a part out: nothing may be taken as gone then.
+      if (partial) return { nodes, me, complete: null };
       if (!found.pageInfo.hasNextPage) return { nodes, me, complete: true };
       cursor = found.pageInfo.endCursor;
     }
@@ -178,12 +220,13 @@ export class PrWatch {
     for (const node of nodes) {
       const repo = node.repository?.nameWithOwner;
       const key = `${repo} ${node.baseRefName}`;
-      if (!repo || this.now() - (this.rules.get(key)?.at ?? -Infinity) < RULE_TTL_MS) continue;
-      let count = 0;
+      if (!repo || this.stopped || this.now() - (this.rules.get(key)?.at ?? -Infinity) < RULE_TTL_MS) continue;
+      let count = this.rules.get(key)?.count ?? null; // a failed request keeps what was known
       try {
-        const rules = JSON.parse(await this.gh(['api', `repos/${repo}/rules/branches/${encodeURIComponent(node.baseRefName)}`]));
-        count = Math.max(0, ...rules.filter((r) => r.type === 'pull_request')
-          .map((r) => r.parameters?.required_approving_review_count || 0));
+        const args = ['api', `repos/${repo}/rules/branches/${encodeURIComponent(node.baseRefName)}`];
+        const asked = JSON.parse(await this.gh(args, this.abort.signal)).filter((r) => r.type === 'pull_request')
+          .map((r) => r.parameters?.required_approving_review_count || 0);
+        count = asked.length ? Math.max(...asked) : null;
       } catch { /* asked again in an hour */ }
       this.rules.set(key, { count, at: this.now() });
     }
@@ -198,7 +241,7 @@ export class PrWatch {
       const seen = data.seen[node.url];
       const pr = judge(node, {
         me: this.me, fallback: approvals, seen: seen?.at || 0, before: known[node.url],
-        rule: this.rules.get(`${node.repository?.nameWithOwner} ${node.baseRefName}`)?.count || 0,
+        rule: this.rules.get(`${node.repository?.nameWithOwner} ${node.baseRefName}`)?.count ?? null,
       });
       pr.unread = pr.newCount > 0 || (pr.ready && !seen?.ready);
       if (announce) {
@@ -216,9 +259,18 @@ export class PrWatch {
       // "Ready" was read once. If it is lost and comes back, it is news again.
       const pr = this.prs.find((item) => item.url === url);
       if (pr && !pr.ready && mark.ready) seen[url] = { ...mark, ready: false };
-      if (complete && !open.has(url)) delete seen[url];
     }
-    if (complete) for (const url of Object.keys(known)) if (!open.has(url)) delete known[url];
+    // Pages move while they are read, so one miss does not mean that it was merged or closed.
+    if (complete) {
+      for (const url of new Set([...Object.keys(known), ...Object.keys(seen)])) {
+        if (open.has(url)) continue;
+        if (known[url] && !known[url].missed) known[url] = { ...known[url], missed: true };
+        else {
+          delete known[url];
+          delete seen[url];
+        }
+      }
+    }
     // Saved first: a notification that cannot be remembered would repeat at every check.
     this.write({ seen, known });
     for (const event of events) this.notify(event);

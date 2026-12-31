@@ -114,6 +114,12 @@ function acquire(file, owner) {
 const owns = (file,owner) => fs.existsSync(file) && holder(file)?.token===owner.token;
 
 // Short synchronous mutations use a separate lock from the long-lived timer owner.
+/** Ownership that lasts while the process does: a lock left by a process that ended is taken over. */
+export function ownFile(file) {
+  const owner=newOwner();
+  return acquire(file,owner) ? () => {if (owns(file,owner)) release(file);} : null;
+}
+
 export function withFileLock(file, operation) {
   const owner=newOwner();
   // Another server holds this only for one write, so a brief wait is enough.

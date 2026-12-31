@@ -42,6 +42,7 @@ function callout(pr) {
     return text('blocked', t('pr_badge_changes'), pr.changesBy.length ? t('pr_changes_text', { names: names(pr.changesBy) }) : '');
   }
   if (pr.behind) return text('blocked', t('pr_blocked_label'), t('pr_behind_text', { base: pr.base }));
+  if (pr.queued) return text('waiting', t('pr_queued_label'), '');
   if (pr.group === 'ready') {
     return text('review', t('pr_ready_label'), pr.approvals ? t('pr_ready_text', { n: pr.approvals }) : t('pr_ready_text_none'));
   }
@@ -109,8 +110,10 @@ function body() {
     return notice(t(`pr_error_${prs.error}`), t(`pr_error_${prs.error}_text`), retry, prs.error === 'login' ? 'gh auth login' : '');
   }
   if (!prs.checkedAt) return notice(t('pr_checking'), '', '');
+  // A partial answer is new; after any other failure the list below is an earlier one.
+  const after = prs.error === 'partial' ? 'pr_error_partial_text' : 'pr_stale';
   const warning = prs.error
-    ? `<div class="source-banner" role="status">⚠️ ${escapeHtml(t(`pr_error_${prs.error}`))} · ${escapeHtml(t('pr_stale'))}</div>` : '';
+    ? `<div class="source-banner" role="status">⚠️ ${escapeHtml(t(`pr_error_${prs.error}`))} · ${escapeHtml(t(after))}</div>` : '';
   const query = state.search.trim().toLowerCase();
   const items = prs.items.filter((pr) => !query
     || [pr.title, pr.repoFull, pr.branch, `#${pr.number}`].join(' ').toLowerCase().includes(query));
@@ -159,8 +162,14 @@ export function renderPrView(root) {
   // Updates arrive every few seconds. Redrawing the same cards would take the focus and a click with it.
   const html = body();
   if (root.prHtml !== html || root.children[0] !== root.prFirst) {
+    // The times on the cards change every minute. The focused button or link gets the focus back.
+    const focusable = () => [...root.querySelectorAll('button, a')];
+    const mark = (el) => [el.className, el.getAttribute('href'), el.getAttribute('data-pr-seen')].join(' ');
+    const focused = focusable().find((el) => el === document.activeElement);
+    const wanted = focused && mark(focused);
     root.innerHTML = root.prHtml = html;
     root.prFirst = root.children[0];
+    if (wanted) focusable().find((el) => mark(el) === wanted)?.focus();
   }
   return true;
 }
