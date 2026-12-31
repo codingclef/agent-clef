@@ -3,7 +3,7 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
-    version: '0.18.4',
+    version: '0.18.5',
     date: '2026-12-31',
     changes: [
       {
@@ -17,6 +17,18 @@ window.AGENTCLEF_CHANGELOG = [
         ko: '대화 기록이 사라졌거나 오래된 세션의 대기 메시지를 볼 수 없던 문제 수정. 직접 보내거나 지울 때까지 카드가 남고, 첨부한 이미지도 볼 수 있음. 자동으로 전송되지 않음 (코덱스·클로드·안티그래비티 CLI)',
         ja: '会話の記録がなくなったセッションや古いセッションの待機メッセージが見られない問題を修正。送信または削除するまでカードが残り、添付した画像も確認できます。自動では送信されません（Codex・Claude・Antigravity CLI）',
         en: 'Waiting messages of a session that is old or has lost its conversation record can be seen again. The card stays until you send or delete them, and shows the attached images too. Nothing is sent by itself (Codex, Claude and Antigravity CLI)',
+      },
+    ],
+  },
+  {
+    version: '0.18.4',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '터미널에서 작업 중 끊긴 Antigravity CLI 대화를 다시 연결한 뒤에도 카드가 계속 진행 중으로 남아, 다른 에이전트에게 넘길 수 없던 문제 수정',
+        ja: 'ターミナルで作業の途中に切れたAntigravity CLIの会話を再接続しても、カードが進行中のまま残り、別のエージェントに引き継げない問題を修正',
+        en: 'An Antigravity CLI conversation that broke off mid-task in a terminal no longer stays in progress after you reconnect it, so you can hand it off to another agent',
       },
     ],
   },

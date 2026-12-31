@@ -209,7 +209,7 @@ test('messages put away with a card that only offers to resume do not come back'
   assert.equal(by((await app.call('/api/state')).data.tasks, 'claude:skip').kept, true);
 });
 
-test('what was put away before 0.18.4 stays away, and a text that comes later shows', { skip: process.platform === 'win32' }, async (t) => {
+test('what was put away before 0.18.5 stays away, and a text that comes later shows', { skip: process.platform === 'win32' }, async (t) => {
   const app = makeHome(t);
   const now = Date.now();
   const old = now - 20 * DAY;
