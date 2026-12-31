@@ -156,3 +156,59 @@ test('the open list keeps refreshing under a notice, and only a refresh error cl
   assert.equal(notice(), '');
   assert.equal(page.$('#schedules [data-action="run:job-1"]').disabled, true);
 });
+
+/** Esc as a browser reports it: the key first, and `cancel` only if the key was not stopped. */
+async function escape(page) {
+  const event = (type, extra) => ({ type, bubbles: true, preventDefault() { this.defaultPrevented = true; }, ...extra });
+  const key = event('keydown', { key: 'Escape' });
+  page.document.dispatchEvent(key);
+  const cancel = event('cancel', { bubbles: false });
+  page.$('#schedules').dispatchEvent(cancel);
+  await page.settle();
+  // Chrome lets `cancel` be stopped once, and closes on the next Esc. Only a stopped key prevents that.
+  assert.ok(cancel.defaultPrevented);
+  return { stopped: Boolean(key.defaultPrevented), editing: page.$$('#schedule-form').length === 1 };
+}
+const stays = { stopped: true, editing: true };
+const leaves = { stopped: false, editing: false };
+
+test('Esc leaves the editor of a new or a saved schedule only while nothing was changed', async t => {
+  for (const jobs of [[], [job]]) {
+    const page = await openEditor(t, { codex: list(model('saved', ['low', 'high'])), jobs });
+    const reopen = () => page.click(`#schedules [data-action="${jobs.length ? 'edit:job-1' : 'new'}"]`);
+    assert.deepEqual(await escape(page), leaves);
+    await reopen();
+    const before = page.$(field('prompt')).value;
+    await page.type(field('prompt'), 'Look at the logs');
+    assert.deepEqual(await escape(page), stays);
+    assert.deepEqual(await escape(page), stays, 'also a second time');
+    assert.equal(page.$(field('prompt')).value, 'Look at the logs');
+    await page.type(field('prompt'), before);
+    assert.deepEqual(await escape(page), leaves, 'nothing is changed any more');
+
+    for (const [name, value] of [['agent', 'Claude'], ['repeat', 'monthly'], ['reasoningEffort', 'low']]) {
+      await reopen();
+      await page.choose(field(name), value);
+      assert.deepEqual(await escape(page), stays, name);
+      await page.click('#schedules [data-action="cancel"]');
+      assert.equal(page.$$('#schedule-form').length, 0, 'the button still leaves');
+    }
+    await reopen();
+    await page.click(field('enabled'));
+    assert.deepEqual(await escape(page), stays);
+    await page.click('#schedules [data-action="close"]');
+    assert.equal(page.$$('#schedule-form').length, 0);
+  }
+});
+
+test('an effort dropped by a late model list does not count as a change, a chosen one does', async t => {
+  for (const choose of [false, true]) {
+    let answer;
+    const page = await openEditor(t, { codex: () => new Promise(resolve => { answer = resolve; }), jobs: [job] });
+    if (choose) await page.choose(field('reasoningEffort'), 'low');
+    answer(list(model('saved', ['low'])));
+    await page.settle();
+    assert.equal(page.$(field('reasoningEffort')).value, choose ? 'low' : '');
+    assert.deepEqual(await escape(page), choose ? stays : leaves);
+  }
+});

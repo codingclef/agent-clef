@@ -1,7 +1,7 @@
 import { applySnapshot, EPIC_COLORS, state } from './state.js';
-import { api, escapeHtml, showToast, t, trySave } from './common.js';
+import { api, escapeHtml, fieldValues, showToast, t, trySave } from './common.js';
 import {
-  bindImageInputHandlers, handleModelChange, populateAgentModelControls, readModelControlValue,
+  bindImageInputHandlers, handleModelChange, isUploading, populateAgentModelControls, readModelControlValue,
   renderImageChips, renderModelNote, uploadsDone,
 } from './controls.js';
 import { openDrawer } from './drawer.js';
@@ -62,6 +62,11 @@ function openEpicModal() {
 function closeEpicModal() {
   document.getElementById('epic-modal-backdrop').classList.add('hidden');
   document.getElementById('epic-modal').classList.add('hidden');
+}
+
+// A click that missed the window must not drop what was written in it. The color is still chosen next time.
+function leaveEpicModal() {
+  if (!Object.values(fieldValues(document.getElementById('epic-form'))).some(Boolean)) closeEpicModal();
 }
 
 // The window shows what was loaded when it was opened or refreshed. Live updates leave it alone,
@@ -150,6 +155,13 @@ function applyCarriedPermission() {
   if (carried && state.newTaskAgent !== 'Antigravity') document.getElementById('new-task-permission').value = carried.permission;
 }
 
+let openedWith = ''; // what the window held when it opened
+
+// Everything that is gone once the window closes. A plain new task keeps the chosen agent for next time.
+const newTaskContent = () => JSON.stringify([
+  fieldValues(document.getElementById('new-task-form')), state.newTaskImages.map((img) => img.path), carried && state.newTaskAgent,
+]);
+
 /** `from` is a session that cannot go on: { agent, prompt, images, permission }. The user then picks the folder, none is assumed. */
 function openNewTaskModal(from = null) {
   const repoSelect = document.getElementById('new-task-repo-select');
@@ -204,6 +216,7 @@ function openNewTaskModal(from = null) {
     preserveValue: false,
   });
   applyCarriedPermission();
+  openedWith = newTaskContent();
 
   document.getElementById('new-task-backdrop').classList.remove('hidden');
   document.getElementById('new-task-modal').classList.remove('hidden');
@@ -217,6 +230,11 @@ function closeNewTaskModal() {
   state.newTaskAgent = carried.plainAgent;
   carried = null;
   document.getElementById('btn-missing-new-task').focus();
+}
+
+// A click that missed the window must not drop what was changed in it.
+function leaveNewTaskModal() {
+  if (newTaskContent() === openedWith && !isUploading('newTaskImages')) closeNewTaskModal();
 }
 
 /** Goes on with what was typed for a session whose folder is gone. It stays there too, so cancelling loses nothing. */
@@ -336,7 +354,7 @@ export function initDialogs() {
   document.getElementById('btn-missing-new-task').addEventListener('click', continueAsNewTask);
   document.getElementById('btn-close-new-task').addEventListener('click', closeNewTaskModal);
   document.getElementById('btn-cancel-new-task').addEventListener('click', closeNewTaskModal);
-  document.getElementById('new-task-backdrop').addEventListener('click', closeNewTaskModal);
+  document.getElementById('new-task-backdrop').addEventListener('click', leaveNewTaskModal);
 
   document.querySelectorAll('[data-new-agent]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -421,7 +439,7 @@ export function initDialogs() {
   document.getElementById('btn-new-epic').addEventListener('click', openEpicModal);
   document.getElementById('btn-close-epic-modal').addEventListener('click', closeEpicModal);
   document.getElementById('btn-cancel-epic').addEventListener('click', closeEpicModal);
-  document.getElementById('epic-modal-backdrop').addEventListener('click', closeEpicModal);
+  document.getElementById('epic-modal-backdrop').addEventListener('click', leaveEpicModal);
 
   document.getElementById('epic-form').addEventListener('submit', async (e) => {
     e.preventDefault();
