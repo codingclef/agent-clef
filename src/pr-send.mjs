@@ -7,6 +7,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { currentIds, stripClefTags } from './adapters/utils.mjs';
 import { HANDOFF_PROMPT_CHARS } from './handoff.mjs';
@@ -17,6 +18,7 @@ const FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data
 const RETRY_MS = 10 * 1000; // between two full checks of a session that seems to be free
 const LOCK_MS = 60 * 1000; // Codex lets go of a conversation a moment after its turn
 const MISSED_MS = 4 * 60 * 1000; // two checks right after each other are no second look
+const LATE_MS = 1000; // a CLI may write its transcript a moment after the end of a run
 const DOUBT_MS = 2 * 60 * 1000; // a CLI that outlived the server may still write its transcript
 
 const refuse = (message, code, statusCode = 409) => Object.assign(new Error(message), { statusCode, code });
@@ -46,11 +48,12 @@ export class PrSend {
    * `probe(out, manual)` says whether the session can take a message now: { wait } or { fail } name what is in the
    * way. `recheck(out, manual)` is the part of it that needs no waiting. `deliver(out, { take })` sends to a session and
    * `launch(out, { place, head, take, bound })` to a new one. Both call `take()` right before the CLI gets the message, and what that
-   * returns with whether it did. `timesSaid(task, prompt)` counts it in the transcript.
+   * returns with whether it did. `timesSaid(task, prompt)` counts it in the transcript and
+   * throws when that cannot be read. `refresh()` brings `tasks()` up to date.
    */
-  constructor({ watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, timesSaid, closing = () => false,
+  constructor({ watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, timesSaid, refresh = async () => {}, closing = () => false,
     change = () => {}, file = FILE, now = Date.now }) {
-    Object.assign(this, { watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, timesSaid, closing, change, file, now });
+    Object.assign(this, { watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, timesSaid, refresh, closing, change, file, now });
     this.data = null; // url -> { sent, taskId, last, out, missed }; what is in memory counts once it was read
     this.unsaved = false;
     this.found = new Map(); // url -> { ids, app }: whose folder is on the branch now
@@ -182,7 +185,7 @@ export class PrSend {
     };
     if (rec.out) {
       const { id, state, code, error, counts, taskId, to } = rec.out;
-      return { id, state, code: code || '', error: error || '', counts, to: named(taskId, to) };
+      return { id, state, code: code || '', error: error || '', counts, to: named(taskId, to), start: Boolean(rec.out.start) };
     }
     const items = this.unsent(url);
     if (!items.length) return rec.last ? { state: 'sent', counts: rec.last.counts, at: rec.last.at, to: named(rec.last.taskId, rec.last.to) } : null;
@@ -252,7 +255,7 @@ export class PrSend {
       counts: ids.every((id) => open.has(id)) ? countsOf(ids.map((id) => open.get(id))) : old.counts,
       permissionMode: checked.permissionMode, model: checked.model, reasoningEffort: checked.reasoningEffort,
       ...(start ? { start: { agent: start.agent }, to: { agent: start.agent === 'Antigravity' ? 'Gemini' : start.agent, title: this.watch.details(url).pr.title } }
-        : { taskId: task.id, branch: now, picked: now !== this.watch.details(url).head.branch, to: { agent: task.agent, title: task.title } }),
+        : { taskId: task.id, branch: now, picked: !(this.found.get(url)?.ids || []).includes(task.id), to: { agent: task.agent, title: task.title } }),
     };
     const before = this.data[url];
     this.put(url, { out, me: this.watch.me });
@@ -274,6 +277,7 @@ export class PrSend {
     const before = this.data[url];
     this.drop(url);
     this.saveOr(() => { this.data[url] = before; });
+    this.change();
   }
 
   drop(url) {
@@ -345,8 +349,12 @@ export class PrSend {
       if (this.closing()) return; // looked up at the next start
       try {
         await this.looking.get(out.id)?.catch(() => {});
-        await this.lookUp(url, out);
-        if (this.outOf(url) !== out) return;
+        for (const wait of [0, LATE_MS]) {
+          if (wait) await sleep(wait);
+          await this.refresh(); // the session may be so new that its transcript is not known yet
+          await this.lookUp(url, out);
+          if (this.outOf(url) !== out) return;
+        }
         // Only a transcript that could be read, before and after, tells that it is not there.
         if (out.said !== null && (!out.taskId || this.taskOf(out.taskId))) return this.fail(out, 'undelivered', run.error || '');
       } catch { /* unreadable */ }

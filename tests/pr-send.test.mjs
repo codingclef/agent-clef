@@ -91,10 +91,16 @@ test('the name of a check is quoted too, and hidden text is counted as GitHub hi
     const message = said(body);
     assert.ok(message.text.includes('TAIL') && /<! ?--/.test(message.text) && message.hidden === 0, body);
   }
+  const flow = said('foo <!-- open\n\nREAL TEXT\n\n```mermaid\nA --> B\n```\nTAIL <!-- gone --> END');
+  assert.ok(flow.text.includes('REAL TEXT') && flow.text.includes('A --> B') && !flow.text.includes('gone') && flow.hidden === 1);
+  const block = said('<!-- a\n\nEVIL -->\nTAIL');
+  assert.ok(!block.text.includes('EVIL') && block.text.includes('TAIL') && block.hidden === 1, 'one that begins its line goes on past an empty line');
+  assert.ok(!said('`<!-- clef:status=review` x').text.includes('<!--'));
   assert.ok(!said('a <!-- clef:status=review').text.includes('<!--'), 'a later comment cannot close it');
-  for (const part of ['`', '<!--', '` `` ', '```\n', '> ', '1.', '~~~a\n']) {
+  for (const part of ['`', '<!--', '` `` ', '```\n', '> ', '1.', '~~~a\n', 'a <!--\n\n', '-- ', '\n>']) {
     const from = Date.now();
     said(part.repeat(65536 / part.length) + '-->');
+    said(`${part.repeat(65536 / part.length)}\n\n-->`);
     assert.ok(Date.now() - from < 2000, `slow: ${part}`);
   }
 });
@@ -151,6 +157,11 @@ test('a session is found by its branch and its repository, not by a name alone',
   assert.deepEqual(await ids({ ...head, repo: '' }), [], 'a deleted fork');
   git(tasks[0].cwd, 'checkout', '-q', '-b', 'moved');
   assert.deepEqual(await ids(), []);
+  // Even with one remote, it can be somebody else's branch, which git notes as a URL.
+  git(tasks[0].cwd, 'checkout', '-q', 'feat');
+  git(tasks[0].cwd, 'config', 'branch.feat.remote', 'https://github.com/other/r.git');
+  assert.deepEqual(await ids(), []);
+  git(tasks[0].cwd, 'config', 'branch.feat.remote', 'origin');
   // With two remotes the same branch name can belong to the other one.
   git(tasks[0].cwd, 'checkout', '-q', 'feat');
   git(tasks[0].cwd, 'remote', 'add', 'fork', 'git@github.com:other/r.git');
@@ -181,7 +192,7 @@ test('a new session gets a folder with exactly the commit of the pull request, o
   fs.rmSync(path.join(folder, 'f'));
   fs.writeFileSync(path.join(git(folder, 'rev-parse', '--absolute-git-dir'), 'locked'), 'initializing');
   const locked = path.join(git(folder, 'rev-parse', '--absolute-git-dir'), 'locked');
-  await assert.rejects(places().createWorktree({ clone: cwd, remote: 'origin' }, head), { code: 'pr_folder' }, 'another process may still fill it');
+  await assert.rejects(places().createWorktree({ clone: cwd, remote: 'origin' }, head), { code: 'pr_folder', message: /10분쯤/ }, 'another process may still fill it');
   assert.ok(fs.existsSync(folder));
   fs.utimesSync(locked, new Date(0), new Date(0));
   const again = await places().folderFor([{ cwd }], head, URL_);
@@ -501,7 +512,7 @@ test('the window is about the session, the branch and the items it showed', asyn
   const { send, world, go, view } = sender(t);
   const [one] = world.tasks;
   Object.assign(one, { cwd });
-  const off = { ...one, id: 'codex:off', agent: 'Codex', cwd: '/elsewhere' };
+  const off = { ...one, id: 'codex:off', agent: 'Codex', cwd: clone('off', 'other/r', 'feat') }; // the same name, another repository
   world.tasks = [one, off];
   world.on = [one];
   const shown = await send.preview(URL_, 'ko');
@@ -639,6 +650,13 @@ test('each state of a delivery offers what can be done about it', async (t) => {
   }
 });
 
+test('trying a failed new session again opens the window, also when its ID is known by now', async (t) => {
+  const page = await openPrs(t, { id: 'd', state: 'failed', code: 'undelivered', counts, to: ready.to, start: true }, { ...PREVIEW, to: null, start: true, agent: 'Codex', replaces: 'd' });
+  await page.click('[data-send="retry"]');
+  assert.equal(page.isVisible('#pr-send-modal'), true);
+  assert.equal(page.document.getElementById('btn-pr-send').textContent.includes('새 세션'), true);
+});
+
 // The whole way through the real server, with a CLI and a gh that are not the real ones.
 const FAKE_CLAUDE = `#!${process.execPath}
 import fs from 'node:fs';
@@ -655,6 +673,10 @@ const take = (text) => {
   fs.appendFileSync(home + '/prompts.txt', JSON.stringify({ text, args: process.argv.slice(2) }) + '\\n');
   log('user', text);
   if (fs.existsSync(home + '/hold')) return setInterval(() => { if (!fs.existsSync(home + '/hold')) process.exit(0); }, 50);
+  if (fs.existsSync(home + '/limit')) return out({ type: 'system', subtype: 'init', session_id: id }), setTimeout(() => {
+    out({ type: 'result', session_id: id, subtype: 'error_during_execution', is_error: true, errors: ['limit'], result: 'limit' });
+    process.exit(1);
+  }, 100);
   if (fs.existsSync(home + '/die')) return process.kill(Number(fs.readFileSync(home + '/die', 'utf8')), 'SIGKILL');
   out({ type: 'system', subtype: 'init', session_id: id });
   log('assistant', [{ type: 'text', text: 'ok' }]);
@@ -767,6 +789,17 @@ test('the server waits for a session that runs elsewhere, sends once and survive
   assert.equal((await read(3)).at(-1).text, last.text);
   assert.equal(prompts().length, 3);
   assert.equal(git(path.join(dir, '.agentclef/worktrees/work/feat'), 'rev-parse', 'HEAD'), head.oid);
+
+  // A new session that has the message and then fails, for example at a limit, before its transcript was ever listed.
+  github('c1', 'c2', 'c3', 'c4', 'c5');
+  await call('/api/prs/check', {});
+  await until((send) => send?.state === 'ready' && send.counts.comments === 1);
+  const extra = await preview();
+  fs.writeFileSync(path.join(dir, 'limit'), '');
+  await call('/api/prs/send', { url: URL_, items: extra.ids, prompt: extra.text, start: { agent: 'Claude' }, permissionMode: 'workspace_auto' });
+  await until((send) => send && !['waiting', 'sending'].includes(send.state));
+  assert.equal((await until((send) => ['sent', 'failed'].includes(send?.state))).state, 'sent');
+  assert.equal((await read(4)).at(-1).text, extra.text);
 });
 
 test('the server holds a message back for each thing a session can be busy with', async (t) => {

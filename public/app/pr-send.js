@@ -241,7 +241,7 @@ async function act(action, url) {
   if (!send) return;
   if (action === 'open') return openDrawer(taskOf(send.to?.id)?.id);
   // A new session is chosen again: its folder may be another one by now.
-  if (action === 'window' || (action === 'retry' && !send.to?.id)) return openWindow(url);
+  if (action === 'window' || (action === 'retry' && (send.start || !send.to?.id))) return openWindow(url);
   try {
     const after = await post(`/${action}`, { url, id: send.id });
     if (action !== 'retry' || after.send?.state !== 'failed') return;

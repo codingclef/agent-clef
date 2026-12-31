@@ -63,19 +63,37 @@ const link = (url) => (/^https?:\/\/\S+$/.test(url || '') ? line(url) : '');
 
 // Code where GitHub shows even an HTML comment: a fence, also in a list or a quote, and between equal backticks.
 const CODE = /^(?:[ \t>*+-]|\d+[.)])*(?<fence>`{3,}|~{3,})[^`\n]*$[\s\S]*?(?:^[ \t>]*\k<fence>|(?![\s\S]))|(?<!`)(?<ticks>`+)(?!`)[^\n]*?(?<!`)\k<ticks>(?!`)/;
-const PARTS = new RegExp(`(\\\\[\`<]|${CODE.source})|<!--[\\s\\S]*?-->`, 'gm');
+const PARTS = new RegExp(`(\\\\[\`<]|${CODE.source})|<!--`, 'gm');
+const open = (text) => text.replaceAll('<!--', '<! --');
 
-/** GitHub does not show HTML comments, except in code. Returns the text without them and how many there were. */
+/**
+ * GitHub does not show HTML comments, except in code. Returns the text without them and how many there were. One
+ * without an end stays readable, but nothing that follows may close it, here or in the next item.
+ */
 function shown(body) {
-  let hidden = 0;
   const all = visible(body);
-  // After the last end of a comment there is none. An open one stays readable, but must not swallow what follows.
-  const end = Math.max(0, all.lastIndexOf('-->'));
-  const text = (all.slice(0, end) + all.slice(end).replaceAll('<!--', '<! --')).replace(PARTS, (_, code) => {
-    if (code === undefined) hidden++;
-    return code ?? '';
-  });
-  return { text: text.replace(/\n{3,}/g, '\n\n').trim(), hidden };
+  let text = '', from = 0, hidden = 0, close = 0, blank = 0;
+  const next = (known, look, at) => (known >= at ? known : look(at)); // looks each stretch over only once
+  for (const { 0: part, 1: code, index } of all.matchAll(PARTS)) {
+    if (index < from) continue;
+    text += all.slice(from, index);
+    from = index + part.length;
+    if (code !== undefined) {
+      const end = code.lastIndexOf('-->') + 1;
+      text += code.slice(0, end) + open(code.slice(end));
+      continue;
+    }
+    close = next(close, (at) => { const found = all.indexOf('-->', at); return found < 0 ? Infinity : found; }, from);
+    blank = next(blank, (at) => { const found = all.slice(at).search(/\n[ \t>]*\n/); return found < 0 ? Infinity : at + found; }, from);
+    // Only one that begins its line goes on past an empty line.
+    const block = /^(?:[ \t>*+-]|\d+[.)])*$/.test(all.slice(Math.max(all.lastIndexOf('\n', index - 1) + 1, index - 200), index));
+    if (close === Infinity || (close > blank && !block)) text += open(part);
+    else {
+      hidden++;
+      from = close + 3;
+    }
+  }
+  return { text: (text + all.slice(from)).replace(/\n{3,}/g, '\n\n').trim(), hidden };
 }
 
 function clip(text, max, cut) {

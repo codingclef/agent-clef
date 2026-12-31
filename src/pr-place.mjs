@@ -78,12 +78,11 @@ export class PrPlaces {
     return list;
   }
 
-  /** Is this checkout on that very branch? With several remotes, the same name can be the branch of another one. */
+  /** Is this checkout on that very branch? The same name can be the branch of another remote, or of somebody else's URL. */
   async isOn(place, head, url) {
     if (!head.branch || place?.branch !== head.branch) return false;
     if (!await this.remoteFor(place, head, url)) return false;
     const remotes = await this.remotesOf(place);
-    if (remotes.length < 2) return true;
     const tracks = await this.tracksOf(place);
     const from = tracks.get(`${head.branch}.remote`);
     const source = remotes.find((remote) => remote.name === from)?.url || from; // git also takes a URL there
@@ -158,8 +157,12 @@ export class PrPlaces {
     const drop = (dir) => here('worktree', 'remove', '--force', '--force', dir).catch(() => {});
     const half = await this.worktreeOn(clone, branch, true);
     // One of ours that nobody can be making any more, here or in another process. No session has ever been in it.
-    if (half?.startsWith(fs.realpathSync(path.dirname(this.base)) + path.sep) && !this.making.has(half)
-      && Date.now() - fs.statSync(path.join(checkoutOf(half).dir, 'locked')).mtimeMs > CHECKOUT_MS) await drop(half);
+    if (half?.startsWith(fs.realpathSync(path.dirname(this.base)) + path.sep)) {
+      let since = Date.now();
+      try { since = fs.statSync(path.join(checkoutOf(half).dir, 'locked')).mtimeMs; } catch { /* it has just been finished */ }
+      if (this.making.has(half) || Date.now() - since < CHECKOUT_MS) throw refuse('이 브랜치의 폴더를 만드는 작업이 아직 끝나지 않았거나 중간에 멈췄습니다. 10분쯤 뒤에 다시 시도해 주세요.');
+      await drop(half);
+    }
     let folder = this.targetOf(clone, branch);
     fs.mkdirSync(path.dirname(folder), { recursive: true });
     folder = path.join(fs.realpathSync(path.dirname(folder)), path.basename(folder));

@@ -1806,6 +1806,10 @@ window.AGENTCLEF_I18N = {
 // Messages the server sends, by their Korean text ({x} stands for a changing part).
 // tests/translations.test.mjs fails when the server gains a message that is missing here.
 window.AGENTCLEF_SERVER_TEXT = {
+  '이 브랜치의 폴더를 만드는 작업이 아직 끝나지 않았거나 중간에 멈췄습니다. 10분쯤 뒤에 다시 시도해 주세요.': {
+    ja: 'このブランチのフォルダーを作る処理がまだ終わっていないか、途中で止まっています。10分ほど後にもう一度お試しください。',
+    en: 'A folder for this branch is still being made, or that stopped halfway. Try again in about 10 minutes.',
+  },
   '작업 폴더의 브랜치가 바뀌었습니다. 창을 다시 열어 확인해 주세요.': {
     ja: '作業フォルダーのブランチが変わりました。ウィンドウを開き直して確認してください。',
     en: 'The folder is on another branch now. Open the window again to check.',

@@ -323,9 +323,11 @@ const prSend = new PrSend({
       throw err;
     }
   },
+  refresh: () => refreshState(),
   async timesSaid(task, prompt) {
-    // Without its run, whose prompt would stand in for a transcript that is not there yet.
-    const { turns, failed } = await readConversation({ ...task, liveRun: null }, { all: true });
+    // The card of a session that has just started has none. That says nothing about what the session got.
+    if (!task[Symbol.for('clef.transcript')]) throw new Error('no transcript yet');
+    const { turns, failed } = await readConversation(task, { all: true });
     if (failed) throw new Error(failed.reason || 'unreadable');
     return timesSaid(turns, prompt);
   },
