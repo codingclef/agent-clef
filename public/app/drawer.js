@@ -272,8 +272,14 @@ function returnToInput(id, item, { focus = true } = {}) {
 // Messages on their way back to the queue. A reload goes on with them.
 const RETURNING = 'agentclef_returning'; // attempt -> { id, item }
 function returning(edit = () => {}) {
-  let all;
-  try { all = JSON.parse(localStorage.getItem(RETURNING)); } catch { /* blocked or damaged */ }
+  let all, raw;
+  try {
+    raw = localStorage.getItem(RETURNING);
+    all = JSON.parse(raw);
+  } catch {
+    // Blocked or damaged. What cannot be read stays next to it.
+    try { if (raw) localStorage.setItem(`${RETURNING}_damaged`, raw); } catch { return {}; }
+  }
   if (!all || typeof all !== 'object' || Array.isArray(all)) all = {};
   edit(all);
   try {

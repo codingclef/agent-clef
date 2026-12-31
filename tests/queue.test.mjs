@@ -322,7 +322,12 @@ test('a message taken out for editing goes back to its place in a queue that can
   const other = app.meta().queue.items.filter((item) => item.prompt === 'from another tab');
   assert.equal(other.length, 1, 'another text for the same message is kept too, once');
   assert.deepEqual(app.meta().queue.items.filter((item) => item !== other[0]).filter((item) => item.id !== other[0].id), all);
+  const own = await take('c');
+  assert.equal((await back({ ...c, prompt: 'from another tab' }, 'tab 2')).status, 200);
+  assert.equal(app.meta().queue.items.filter((item) => item.prompt === 'from another tab').length, 1, 'also when the first one is gone');
+  assert.equal((await back(own, 'own')).status, 200);
   await take(other[0].id);
+  assert.deepEqual(app.meta().queue.items, all);
   const a = await take('a');
   for (let i = 0; i < 2; i++) {
     assert.equal((await back(a, 'x')).status, 200);

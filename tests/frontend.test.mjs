@@ -956,6 +956,7 @@ for (const damaged of ['not json', '5', '[]', '{"x":null}', '{"x":{}}', '{"x":5}
     const page = await openPage(t, { snapshot: snap([task(id, { queue: waiting('stopped', 'one') })]), local,
       routes: { [`DELETE ${url(id, '/queue/q1')}`]: { item: EDITED[0].item }, [`POST ${url(id, '/queue/return')}`]: new Error('disk full') } });
     assert.equal(page.sent('POST', '/queue/return').length, 0);
+    if (damaged === 'not json') assert.equal(local.agentclef_returning_damaged, damaged, 'it can still be looked at');
     await page.click(card(id));
     await page.click('[data-queue-edit="q1"]');
     await page.type('#drawer-prompt-input', 'mine');

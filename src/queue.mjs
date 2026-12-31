@@ -119,13 +119,11 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   change(taskId, (queue) => {
     const find = (wanted) => [queue.sending, ...queue.items].find((item) => item?.id === wanted);
+    const text = (item) => JSON.stringify([id, item.prompt, item.images || []]);
     const there = find(id);
-    if (there) {
-      const text = (item) => JSON.stringify([id, item.prompt, item.images || []]);
-      if (text(there) === text(message)) return;
-      message.id = crypto.createHash('sha256').update(text(message)).digest('hex').slice(0, 12);
-      if (find(message.id)) return;
-    }
+    const other = crypto.createHash('sha256').update(text(message)).digest('hex').slice(0, 12);
+    if (find(other) || (there && text(there) === text(message))) return;
+    if (there) message.id = other;
     if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
     const next = queue.items.findIndex((item) => item.at > message.at);
     queue.items.splice(next < 0 ? queue.items.length : next, 0, message);
