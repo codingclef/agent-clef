@@ -155,7 +155,7 @@ function applyCarriedPermission() {
   if (carried && state.newTaskAgent !== 'Antigravity') document.getElementById('new-task-permission').value = carried.permission;
 }
 
-let openedWith = ''; // what the window held when it opened
+let opened = {}; // this opening of the window: { content, picking }, what it held then and whether Finder is open for it
 
 // Everything that is gone once the window closes. A plain new task keeps the chosen agent for next time.
 const newTaskContent = () => JSON.stringify([
@@ -216,7 +216,7 @@ function openNewTaskModal(from = null) {
     preserveValue: false,
   });
   applyCarriedPermission();
-  openedWith = newTaskContent();
+  opened = { content: newTaskContent() };
 
   document.getElementById('new-task-backdrop').classList.remove('hidden');
   document.getElementById('new-task-modal').classList.remove('hidden');
@@ -234,7 +234,7 @@ function closeNewTaskModal() {
 
 // A click that missed the window must not drop what was changed in it.
 function leaveNewTaskModal() {
-  if (newTaskContent() === openedWith && !isUploading('newTaskImages')) closeNewTaskModal();
+  if (newTaskContent() === opened.content && !opened.picking && !isUploading('newTaskImages')) closeNewTaskModal();
 }
 
 /** Goes on with what was typed for a session whose folder is gone. It stays there too, so cancelling loses nothing. */
@@ -395,15 +395,16 @@ export function initDialogs() {
     const btn = e.currentTarget;
     const input = document.getElementById('new-task-cwd-custom');
     const before = input.value;
-    btn.disabled = true;
+    const own = opened;
+    btn.disabled = own.picking = true;
     try {
       const { path } = await api('/api/pick-folder', { method: 'POST' });
-      // A path typed while the dialog was open is newer than the answer.
-      if (path && (!input.value || input.value === before)) input.value = pickedFolder = path;
+      // A path typed while the dialog was open is newer than the answer, and so is another opening of the window.
+      if (path && own === opened && (!input.value || input.value === before)) input.value = pickedFolder = path;
     } catch {
       showToast(t('toast_pick_folder_failed'));
     } finally {
-      btn.disabled = false;
+      btn.disabled = own.picking = false;
       // Disabling the button dropped the focus. Leave it alone if the user has moved on.
       if (document.activeElement === document.body && !input.closest('.hidden')) input.focus();
     }

@@ -212,3 +212,22 @@ test('an effort dropped by a late model list does not count as a change, a chose
     assert.deepEqual(await escape(page), choose ? stays : leaves);
   }
 });
+
+test('what is written after Esc, before the list is there, stays', async t => {
+  const page = await openEditor(t, { codex: list(), jobs: [job] });
+  const answer = page.routes['GET /api/schedules'];
+  let finish;
+  page.routes['GET /api/schedules'] = () => new Promise(resolve => { finish = () => resolve(answer); });
+  await escape(page);
+  await page.type(field('prompt'), 'just in time');
+  finish();
+  await page.settle();
+  assert.equal(page.$(field('prompt')).value, 'just in time');
+  assert.deepEqual(await escape(page), stays);
+
+  await page.click('#schedules [data-action="cancel"]');
+  await page.type(field('prompt'), 'too late');
+  finish();
+  await page.settle();
+  assert.equal(page.$$('#schedule-form').length, 0, 'the button leaves whatever is written');
+});

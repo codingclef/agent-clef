@@ -131,10 +131,11 @@ function runs(more) {
     }).join('')+hint(tr('응답 완료는 에이전트가 답변을 마쳤다는 뜻입니다. 결과는 Task에서 확인하세요.','Review completed responses in the Task.','応答完了後は Task で結果を確認してください。'));
 }
 // An automatic refresh replaces the content only, so a notice stays and is not read out again.
-async function refresh(auto=false) {
+// With `keep`, what was written while the answer was on its way stays too.
+async function refresh(auto=false,keep=false) {
   const n=++epoch;
   const [d,h]=await Promise.all([api(base),view==='history'?api(base+'/history?'+new URLSearchParams({job:jobId,status:filter,offset})):null]);
-  if(n!==epoch) return;
+  if(n!==epoch || (keep && edited())) return;
   data=d;history=h?.rows||[];
   const body=(data.problem?status(data.problem):'')+(view==='list'?list():runs(h.more));
   if(!auto) return display(label(),body);
@@ -357,7 +358,7 @@ export function initSchedules() {
     if(e.target.name==='filter'){filter=e.target.value;offset=0;guard(refresh);}
   });
   pane.addEventListener('cancel',e=>{
-    if(pane.classList.contains('editor')) {e.preventDefault();if(!edited())guard(refresh);}
+    if(pane.classList.contains('editor')) {e.preventDefault();if(!edited())guard(()=>refresh(false,true));}
   });
   // Chrome closes the window on a second Esc in a row whatever `cancel` says, so the key itself is stopped.
   document.addEventListener('keydown',e=>{if(e.key==='Escape' && edited())e.preventDefault();});

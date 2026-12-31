@@ -2306,3 +2306,37 @@ test('a click beside the epic window closes it only while nothing is written', a
     assert.equal(page.isVisible('#epic-modal'), false);
   }
 });
+
+test('a folder being picked keeps the new task window open, and never reaches another opening of it', async (t) => {
+  let finish;
+  const page = await openPage(t, { snapshot: snap([], { knownRepos: [] }),
+    routes: { 'POST /api/pick-folder': () => new Promise((resolve) => { finish = (path) => resolve({ path }); }) } });
+  const open = () => page.isVisible('#new-task-modal');
+  const answer = async (path) => { finish(path); await page.settle(); };
+  await page.click('#btn-new-task');
+  await page.click('#btn-pick-folder');
+  await page.click('#new-task-backdrop');
+  assert.ok(open());
+  await answer('');
+  await page.click('#new-task-backdrop');
+  assert.equal(open(), false, 'nothing was picked');
+
+  await page.click('#btn-new-task');
+  await page.click('#btn-pick-folder');
+  await page.click('#new-task-backdrop');
+  await answer('/work/picked');
+  assert.equal(page.$('#new-task-cwd-custom').value, '/work/picked');
+  await page.click('#new-task-backdrop');
+  assert.ok(open(), 'the folder is a change');
+  await page.click('#btn-cancel-new-task');
+
+  await page.click('#btn-new-task');
+  await page.click('#btn-pick-folder');
+  await page.click('#btn-cancel-new-task');
+  await page.click('#btn-new-task');
+  await answer('/work/old');
+  assert.equal(page.$('#new-task-cwd-custom').value, '');
+  assert.equal(page.$('#btn-pick-folder').disabled, false);
+  await page.click('#new-task-backdrop');
+  assert.equal(open(), false);
+});
