@@ -89,7 +89,7 @@ import { nextTimes } from './schedule-clock.js';
       tasks: { report, reply }, ids: ['demo'], quoted: comments.length > 0, hidden: 0, rest: 0, partial: false, replaces: null, counts: pr.todo,
       sessions: on.map((task) => ({ id: task.id, why: 'branch', state: canSendTo(task) ? holdOf(task) || 'ready' : 'app' })),
       to: able.length === 1 ? able[0].id : null, start: false, agent: null,
-      folder: null, clone: db.knownRepos.find((known) => known.repo === pr.repo)?.cwd || null,
+      folder: `~/.agentclef/worktrees/${pr.repo}/${pr.branch.replaceAll('/', '_')}`, fresh: true, same: true, newer: 0,
     };
   }
 

@@ -192,7 +192,7 @@ export class PrWatch {
       this.unsure = unsure;
       this.apply(nodes, { announce: true, complete, unsure });
       Object.assign(this, { nodes, error: complete === null ? 'partial' : null, checkedAt: this.now() });
-      if (complete) this.checked(new Set(nodes.map((node) => node.url)));
+      if (complete) this.checked(new Set(nodes.map((node) => node.url)), me);
     }).catch((err) => {
       if (generation === this.generation) this.error = err.kind || 'storage'; // the last list stays
     }).finally(() => {

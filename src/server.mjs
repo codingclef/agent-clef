@@ -48,7 +48,7 @@ import {
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
-import { canReceive, holdsPrompt, PrSend } from './pr-send.mjs';
+import { canReceive, PrSend, timesSaid } from './pr-send.mjs';
 import { checkoutOf, PrPlaces } from './pr-place.mjs';
 import { modelCatalog } from './models.mjs';
 import { listPictures, readPicture } from './pictures.mjs';
@@ -234,7 +234,7 @@ const prWatch = new PrWatch({
     broadcastSse(latestSnapshot);
     prSend.locate().catch(() => {});
   },
-  checked: (open) => prSend.checked(open),
+  checked: (open, me) => prSend.checked(open, me),
   notify({ pr, events }) {
     if (dashboardStore().settings.notifyMacOS) {
       sendMacNotification({ title: `AgentClef · ${events.join(' · ')}`, subtitle: `${pr.repo} #${pr.number}`, message: pr.title });
@@ -319,13 +319,15 @@ const prSend = new PrSend({
         permissionMode: out.permissionMode, model: out.model, reasoningEffort: out.reasoningEffort,
       }, { agy, settle, bound });
     } catch (err) {
-      settle(false, err.message);
+      settle(false, { error: err.message });
       throw err;
     }
   },
-  async inTranscript(task, prompt) {
-    const { turns } = await readConversation(task, { all: true });
-    return holdsPrompt(turns, prompt);
+  async timesSaid(task, prompt) {
+    // Without its run, whose prompt would stand in for a transcript that is not there yet.
+    const { turns, failed } = await readConversation({ ...task, liveRun: null }, { all: true });
+    if (failed) throw new Error(failed.reason || 'unreadable');
+    return timesSaid(turns, prompt);
   },
 });
 const prView = () => {
@@ -591,11 +593,11 @@ async function launchNewTask(options, { agy, handoffFrom, settle, bound }) {
         broadcastSse(latestSnapshot);
       } else refreshForRun();
     },
-    onDelivered: () => settle?.(true),
+    onDelivered: (assumed) => settle?.(true, { assumed }),
     onComplete: (run) => endRun(run, settle),
   });
 
-  await refreshState({ notifyTransitions: false });
+  await refreshState({ notifyTransitions: false }).catch(() => {}); // it has started, whatever the list says
   return run;
 }
 
@@ -610,7 +612,8 @@ function tryHold(taskId, reason) {
 }
 
 function endRun(run, settle) {
-  if (neverDelivered(run.taskId)) settle?.(false, run.error);
+  if (neverDelivered(run.taskId)) settle?.(false, { error: run.error });
+  else settle?.ended?.(run);
   runEnded(run);
 }
 
@@ -839,7 +842,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
         broadcastSse(latestSnapshot);
       },
       onComplete: (run) => endRun(run, settle),
-      onDelivered: () => settle?.(true),
+      onDelivered: (assumed) => settle?.(true, { assumed }),
     });
   } catch (err) {
     settle?.(false);

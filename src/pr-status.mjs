@@ -87,12 +87,13 @@ function checksOf(node) {
 /**
  * What a session can be asked to work on, in full: { id, kind, from, ... }. An ID stays the same for as long
  * as the thing does, so a conflict or a failed check counts as new only after another commit.
- * What was read on the card is still listed. Only my own later word in the conversation answers what stands there.
+ * What was read on the card is still listed until I have said something later in the conversation. An approval that
+ * was read asks for nothing any more.
  */
 export function itemsOf(node, { me, seen = 0 }) {
   const mine = Math.max(0, ...(node.comments?.nodes || []).filter((c) => c?.author?.login === me).map(shownAt));
   const items = othersComments(node, me).reverse()
-    .filter(({ from, comment, at }) => comment.id && (from === 'threads' || at > seen || at > mine))
+    .filter(({ from, comment, at }) => comment.id && (from === 'threads' || at > seen || (at > mine && comment.state !== 'APPROVED')))
     .map(({ from, comment, author, path, at }) => ({
       id: comment.id, kind: 'comment', from, author, where: path, url: comment.url || '', body: comment.body, at,
       changes: (from === 'threads' ? comment.pullRequestReview?.state : comment.state) === 'CHANGES_REQUESTED',

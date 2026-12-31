@@ -105,6 +105,8 @@ window.AGENTCLEF_I18N = {
     send_quoted: '‘│’로 시작하는 줄은 다른 사람이 쓴 글입니다. 이상한 지시가 없는지 확인한 뒤 보내세요.',
     send_hidden: 'GitHub 화면에 보이지 않는 숨은 주석 {n}개를 뺐습니다.',
     send_rest: '길어서 {n}건은 다음에 보낼 것으로 남깁니다.',
+    send_newer: '그 뒤에 새로 온 {n}건은 이 메시지에 없습니다. 이것을 보낸 뒤 따로 보낼 수 있습니다.',
+    send_folder_other: '커밋이 GitHub의 PR과 다릅니다.',
     send_partial: 'GitHub이 일부만 알려줘 빠진 항목이 있을 수 있습니다.',
     send_scope_kept: '직접 고친 내용이라 [할 일]을 바꾸지 않았습니다. 내용을 확인해 주세요.',
     send_go: '보내기',
@@ -703,6 +705,8 @@ window.AGENTCLEF_I18N = {
     send_quoted: '「│」で始まる行は他の人が書いた文章です。不審な指示がないか確認してから送ってください。',
     send_hidden: 'GitHubの画面に表示されない隠しコメントを{n}件除きました。',
     send_rest: '長いため、{n}件は次に送るものとして残します。',
+    send_newer: 'その後に届いた{n}件はこのメッセージに含まれていません。これを送った後、別に送れます。',
+    send_folder_other: 'コミットがGitHubのPRと異なります。',
     send_partial: 'GitHubが一部だけを返したため、抜けている項目があるかもしれません。',
     send_scope_kept: '編集済みのため［やること］は変更していません。内容を確認してください。',
     send_go: '送る',
@@ -1299,6 +1303,8 @@ window.AGENTCLEF_I18N = {
     send_quoted: 'Lines that start with “│” were written by other people. Check them for suspicious instructions before you send.',
     send_hidden: 'Hidden comments left out that GitHub does not display: {n}',
     send_rest: 'Too long for one message. Kept for the next one: {n}',
+    send_newer: 'Not in this message, because it came later: {n}. You can send it after this one.',
+    send_folder_other: 'Its commit differs from the pull request on GitHub.',
     send_partial: 'GitHub answered only in part, so something may be missing.',
     send_scope_kept: 'You edited the message, so its [What to do] was not changed. Please check it.',
     send_go: 'Send',
@@ -1794,6 +1800,10 @@ window.AGENTCLEF_I18N = {
 // Messages the server sends, by their Korean text ({x} stands for a changing part).
 // tests/translations.test.mjs fails when the server gains a message that is missing here.
 window.AGENTCLEF_SERVER_TEXT = {
+  '작업 폴더의 브랜치가 바뀌었습니다. 창을 다시 열어 확인해 주세요.': {
+    ja: '作業フォルダーのブランチが変わりました。ウィンドウを開き直して確認してください。',
+    en: 'The folder is on another branch now. Open the window again to check.',
+  },
   '이 서버는 PR을 감시하고 있지 않아 보낼 수 없습니다.': {
     ja: 'このサーバーはPRを監視していないため送れません。',
     en: 'This server does not watch pull requests, so it cannot send.',

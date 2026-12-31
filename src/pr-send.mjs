@@ -16,6 +16,7 @@ import { checkoutOf } from './pr-place.mjs';
 const FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data/pr-send.json');
 const RETRY_MS = 10 * 1000; // between two full checks of a session that seems to be free
 const LOCK_MS = 60 * 1000; // Codex lets go of a conversation a moment after its turn
+const MISSED_MS = 4 * 60 * 1000; // two checks right after each other are no second look
 const DOUBT_MS = 2 * 60 * 1000; // a CLI that outlived the server may still write its transcript
 
 const refuse = (message, code, statusCode = 409) => Object.assign(new Error(message), { statusCode, code });
@@ -33,11 +34,11 @@ export const canReceive = (task) => (task.agent === 'Codex' || task.agent === 'C
 const mayOwn = (task) => canReceive(task) && !task.parentId && !task.scheduleRunId;
 const isApp = (task) => task.agent === 'Gemini' && task.source !== 'agy' && !task.archived && !task.sourceDeleted;
 
-/** Is this message among those the user sent in the conversation? Transcripts differ in white space only. */
-export function holdsPrompt(turns, prompt) {
+/** How often the user said this in the conversation. Transcripts differ in white space only. */
+export function timesSaid(turns, prompt) {
   const flat = (text) => stripClefTags(text).replace(/\s+/g, '');
   const wanted = flat(prompt);
-  return Boolean(wanted) && turns.some((turn) => turn.role === 'user' && flat(turn.text).includes(wanted));
+  return wanted ? turns.filter((turn) => turn.role === 'user' && flat(turn.text).includes(wanted)).length : 0;
 }
 
 export class PrSend {
@@ -45,11 +46,11 @@ export class PrSend {
    * `probe(out, manual)` says whether the session can take a message now: { wait } or { fail } name what is in the
    * way. `recheck(out, manual)` is the part of it that needs no waiting. `deliver(out, { take })` sends to a session and
    * `launch(out, { place, head, take, bound })` to a new one. Both call `take()` right before the CLI gets the message, and what that
-   * returns with whether it did.
+   * returns with whether it did. `timesSaid(task, prompt)` counts it in the transcript.
    */
-  constructor({ watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, inTranscript, closing = () => false,
+  constructor({ watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, timesSaid, closing = () => false,
     change = () => {}, file = FILE, now = Date.now }) {
-    Object.assign(this, { watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, inTranscript, closing, change, file, now });
+    Object.assign(this, { watch, places, tasks, probe, recheck, deliver, launch, check, stateOf, timesSaid, closing, change, file, now });
     this.data = null; // url -> { sent, taskId, last, out, missed }; what is in memory counts once it was read
     this.unsaved = false;
     this.found = new Map(); // url -> { ids, app }: whose folder is on the branch now
@@ -57,7 +58,8 @@ export class PrSend {
     this.next = new Map(); // delivery ID -> when to look at its session again
     this.locked = new Map(); // delivery ID -> since when Codex keeps the conversation
     this.doubts = new Map(); // delivery ID -> until when its transcript is looked at
-    this.looking = new Set();
+    this.looking = new Map(); // delivery ID -> the look that is under way
+    this.shown = new Map(); // url -> what the last window listed, which may be closed on GitHub by now
   }
 
   /** Reads the file once this server owns it. False while it does not, or while it cannot be read. */
@@ -73,7 +75,8 @@ export class PrSend {
     let data;
     try {
       data = JSON.parse(raw).prs ?? {};
-      if (!isObject(data) || !Object.values(data).every((rec) => isObject(rec) && Array.isArray(rec.sent ?? []))) throw new Error('unexpected shape');
+      if (!isObject(data) || !Object.values(data).every((rec) => isObject(rec) && Array.isArray(rec.sent ?? [])
+        && (!rec.out || (rec.out.id && isObject(rec.out.counts) && Array.isArray(rec.out.items))))) throw new Error('unexpected shape');
     } catch {
       try { fs.renameSync(this.file, `${this.file}.corrupt-${this.now()}`); } catch { return false; }
       data = {};
@@ -101,6 +104,14 @@ export class PrSend {
     try { this.save(); } catch (err) {
       this.unsaved = true; // tried again at every tick
       console.error(`[pr-send] ${err.message}`);
+    }
+  }
+
+  /** For what the user asked for: when it cannot be written, it did not happen. */
+  saveOr(undo) {
+    try { this.save(); } catch (err) {
+      undo();
+      throw err;
     }
   }
 
@@ -135,10 +146,11 @@ export class PrSend {
     try {
       const tasks = this.tasks();
       const found = new Map();
+      const places = new Map();
       for (const { url } of this.watch.prs) {
         if (!this.unsent(url).length) continue;
         const { head } = this.watch.details(url);
-        const on = await this.places.tasksOn(tasks.filter((task) => mayOwn(task) || isApp(task)), head, url);
+        const on = await this.places.tasksOn(tasks.filter((task) => mayOwn(task) || isApp(task)), head, url, places);
         found.set(url, { ids: on.filter(mayOwn).map((task) => task.id), app: on.some(isApp) });
       }
       const changed = JSON.stringify([...found]) !== JSON.stringify([...this.found]);
@@ -149,11 +161,11 @@ export class PrSend {
     }
   }
 
-  /** The one session this pull request belongs to, or undefined when that is not certain. */
+  /** The session the user gave this pull request to, else the only one on its branch, else undefined. */
   ownerOf(url) {
     const ids = this.found.get(url)?.ids || [];
-    const chosen = this.taskOf(this.rec(url).taskId)?.id;
-    return ids.includes(chosen) ? chosen : ids.length === 1 ? ids[0] : undefined;
+    const chosen = this.taskOf(this.rec(url).taskId);
+    return chosen && canReceive(chosen) ? chosen.id : ids.length === 1 ? ids[0] : undefined;
   }
 
   /** What the card says about sending: { state, counts, to, ... } or null when there is nothing to say. */
@@ -195,22 +207,23 @@ export class PrSend {
     const place = await this.places.folderFor(known, head, url).catch(() => null);
     this.found.set(url, { ids: on.filter(mayOwn).map((task) => task.id), app: on.some(isApp) });
     const chosen = this.taskOf(out ? out.taskId : this.rec(url).taskId);
-    const listed = on.map((task) => ({ id: task.id, why: 'branch', state: mayOwn(task) ? this.stateOf(task) : 'app' }));
-    if (chosen && canReceive(chosen) && !on.includes(chosen)) listed.unshift({ id: chosen.id, why: 'moved', state: this.stateOf(chosen) });
+    const listed = on.map((task) => ({ id: task.id, why: 'branch', state: mayOwn(task) ? this.stateOf(task) : 'app', branch: head.branch }));
+    if (chosen && canReceive(chosen) && !on.includes(chosen)) listed.unshift({ id: chosen.id, why: 'moved', state: this.stateOf(chosen), branch: checkoutOf(chosen.cwd)?.branch || '' });
     const message = out
-      ? { text: out.prompt, tasks: buildPrMessage({ pr, head, lang, items: items.filter((item) => out.items.includes(item.id)) }).tasks, ids: out.items, quoted: out.counts.comments > 0, hidden: 0, rest: 0 }
+      ? { text: out.prompt, tasks: buildPrMessage({ pr, head, lang, items: items.filter((item) => out.items.includes(item.id)) }).tasks, ids: out.items, quoted: out.counts.comments > 0 || out.counts.failed > 0, hidden: 0, rest: 0 }
       : buildPrMessage({ pr, head, items: fresh, lang });
+    this.shown.set(url, new Map(items.map((item) => [item.id, item])));
     return {
-      ...message, partial, replaces: out?.id || null,
+      ...message, partial, newer: out ? fresh.filter((item) => !out.items.includes(item.id)).length : 0, replaces: out?.id || null,
       counts: out ? out.counts : countsOf(items.filter((item) => message.ids.includes(item.id))),
-      sessions: listed, to: (out && chosen && canReceive(chosen) ? chosen.id : this.ownerOf(url)) || null,
+      sessions: listed, to: (out?.start ? null : out && chosen && canReceive(chosen) ? chosen.id : this.ownerOf(url)) || null,
       start: Boolean(out?.start), agent: out?.start?.agent || null,
-      folder: place?.folder || null, clone: place?.clone || null,
+      folder: place?.folder || place?.target || null, fresh: Boolean(place?.target), same: place?.same !== false,
     };
   }
 
   /** Keeps what the user approved and sends it as soon as the session can take it. */
-  async submit({ url, items, prompt, taskId, start, replaces = null, ...options }) {
+  async submit({ url, items, prompt, taskId, branch, start, replaces = null, ...options }) {
     this.demand(url);
     const text = String(prompt ?? '').trim();
     if (text.length > HANDOFF_PROMPT_CHARS) throw refuse('보낼 내용이 너무 깁니다. 내용을 줄여 주세요.', 'pr_long', 413);
@@ -221,8 +234,11 @@ export class PrSend {
     const rec = this.rec(url);
     const old = rec.out;
     if ((old?.id ?? null) !== replaces || (old && !['failed', 'unsure'].includes(old.state))) throw refuse('보내기 상태가 바뀌었습니다. 다시 확인해 주세요.', 'pr_changed');
+    const now = task && (checkoutOf(task.cwd)?.branch || '');
+    // `branch` is the one the window showed for this session.
+    if (task && branch !== undefined && branch !== now) throw refuse('작업 폴더의 브랜치가 바뀌었습니다. 창을 다시 열어 확인해 주세요.', 'pr_changed');
     // The user read a text about exactly these, and none of them may go twice.
-    const open = new Map(this.unsent(url).map((item) => [item.id, item]));
+    const open = new Map([...(this.shown.get(url) || []), ...this.unsent(url).map((item) => [item.id, item])]);
     const ids = Array.isArray(items) ? [...new Set(items)] : [];
     if (!ids.length || !ids.every((id) => (open.has(id) || old?.items.includes(id)) && !rec.sent.includes(id))) {
       throw refuse('PR 내용이 바뀌었습니다. 다시 확인해 주세요.', 'pr_changed');
@@ -232,14 +248,11 @@ export class PrSend {
       counts: ids.every((id) => open.has(id)) ? countsOf(ids.map((id) => open.get(id))) : old.counts,
       permissionMode: checked.permissionMode, model: checked.model, reasoningEffort: checked.reasoningEffort,
       ...(start ? { start: { agent: start.agent }, to: { agent: start.agent === 'Antigravity' ? 'Gemini' : start.agent, title: this.watch.details(url).pr.title } }
-        : { taskId: task.id, branch: checkoutOf(task.cwd)?.branch || '', to: { agent: task.agent, title: task.title } }),
+        : { taskId: task.id, branch: now, to: { agent: task.agent, title: task.title } }),
     };
     const before = this.data[url];
-    this.put(url, { out });
-    try { this.save(); } catch (err) {
-      if (before) this.data[url] = before; else delete this.data[url];
-      throw err;
-    }
+    this.put(url, { out, me: this.watch.me });
+    this.saveOr(() => { if (before) this.data[url] = before; else delete this.data[url]; });
     this.change();
     return { run: await this.attempt(url, true) };
   }
@@ -254,8 +267,9 @@ export class PrSend {
 
   cancel(url, id) {
     this.current(url, id, ['waiting', 'failed']);
+    const before = this.data[url];
     this.drop(url);
-    this.save();
+    this.saveOr(() => { this.data[url] = before; });
   }
 
   drop(url) {
@@ -266,8 +280,9 @@ export class PrSend {
   async retry(url, id) {
     const out = this.current(url, id, ['failed']);
     if (out.start) throw refuse('받을 세션을 다시 골라 주세요.', 'pr_session');
+    const before = { ...out };
     Object.assign(out, { state: 'waiting', code: '', error: '', at: this.now() });
-    this.save();
+    this.saveOr(() => Object.assign(out, before));
     await this.attempt(url, true);
   }
 
@@ -293,7 +308,10 @@ export class PrSend {
     this.change();
   }
 
-  fail(out, code, error = '') { this.set(out, { state: 'failed', code, error }); }
+  fail(out, code, error = '') {
+    this.doubts.delete(out.id);
+    this.set(out, { state: 'failed', code, error });
+  }
 
   /** The step after which the message may arrive. It throws when it must not go after all. */
   take(url, out, manual) {
@@ -306,13 +324,33 @@ export class PrSend {
       throw err;
     }
     let done = false;
-    return (delivered, error = '') => {
+    const settle = (delivered, { assumed = false, error = '' } = {}) => {
       if (done) return;
+      // Started with it is not read: the transcript or the end of the run tells. Until then a crash leaves a doubt.
+      if (delivered && assumed) return this.doubts.set(out.id, Infinity);
       done = true;
       if (delivered) this.settled(url, out);
       else if (this.closing()) this.set(out, { state: 'waiting' });
       else this.fail(out, 'undelivered', error);
     };
+    settle.ended = async (run) => {
+      if (done) return;
+      done = true;
+      if (this.outOf(url) !== out) return;
+      if (run.status === 'done') return this.settled(url, out);
+      if (this.closing()) return; // looked up at the next start
+      try {
+        await this.looking.get(out.id)?.catch(() => {});
+        await this.lookUp(url, out);
+        if (this.outOf(url) !== out) return;
+        // Only a transcript that could be read, before and after, tells that it is not there.
+        if (out.said !== null && (!out.taskId || this.taskOf(out.taskId))) return this.fail(out, 'undelivered', run.error || '');
+      } catch { /* unreadable */ }
+      if (this.outOf(url) !== out) return;
+      this.doubts.set(out.id, this.now() + DOUBT_MS);
+      this.set(out, { state: 'unsure' });
+    };
+    return settle;
   }
 
   async attempt(url, manual = false) {
@@ -338,6 +376,8 @@ export class PrSend {
       if (this.outOf(url) !== out) return null;
       if (fail) return this.fail(out, fail);
       if (wait) return this.set(out, { code: wait });
+      // The same words may stand there from an earlier time. Null: unreadable, so it can never settle a doubt.
+      out.said = await this.timesSaid(this.taskOf(out.taskId), out.prompt).catch(() => null);
       const { status, data } = await this.deliver(out, { take: () => this.take(url, out, manual) });
       if (status === 202 || this.outOf(url) !== out) return null;
       const locked = data.code === 'codex_locked';
@@ -347,7 +387,7 @@ export class PrSend {
       else if (!manual && locked && this.now() - this.locked.get(out.id) < LOCK_MS) this.set(out, { code: 'busy' });
       else this.fail(out, data.code || 'refused', data.error);
     } catch (err) {
-      if (err.code === 'pr_gone' || this.outOf(url) !== out) return null;
+      if (err.code === 'pr_gone' || this.outOf(url) !== out || out.state === 'sending') return null;
       if (err.wait) this.set(out, { code: err.wait });
       else this.fail(out, err.fail || err.code || 'refused', err.fail ? '' : err.message);
     } finally {
@@ -367,7 +407,7 @@ export class PrSend {
     if (this.unsaved) this.trySave();
     for (const [url, { out }] of Object.entries(this.data)) {
       if (!out || this.trying.has(url)) continue;
-      if (out.state === 'unsure') this.lookUp(url, out).catch(() => {});
+      if (this.doubts.has(out.id) && !this.looking.has(out.id)) this.lookUp(url, out).catch(() => {});
       if (out.state !== 'waiting' || !this.watch.details(url)) continue;
       const { wait } = this.recheck(out);
       if (wait) this.set(out, { code: wait });
@@ -375,36 +415,37 @@ export class PrSend {
     }
   }
 
-  async lookUp(url, out) {
-    const until = this.doubts.get(out.id);
-    if (!until || this.looking.has(out.id)) return;
-    if (this.now() > until) this.doubts.delete(out.id);
-    this.looking.add(out.id);
-    try {
-      const tasks = this.tasks();
-      const some = out.taskId ? [this.taskOf(out.taskId, tasks)].filter(Boolean)
-        : tasks.filter((task) => out.folder && task.cwd === out.folder && (task.updatedAt || 0) >= out.sentAt);
-      for (const task of some) {
-        if (!await this.inTranscript(task, out.prompt)) continue;
-        if (this.outOf(url) !== out || out.state !== 'unsure') return;
-        out.taskId = task.id;
-        return this.settled(url, out);
-      }
-    } finally {
-      this.looking.delete(out.id);
+  /** Settles a delivery that its session has in the transcript. */
+  lookUp(url, out) {
+    if (this.now() > this.doubts.get(out.id)) this.doubts.delete(out.id);
+    const look = this.find(url, out).finally(() => this.looking.delete(out.id));
+    this.looking.set(out.id, look);
+    return look;
+  }
+
+  async find(url, out) {
+    const tasks = this.tasks();
+    const some = out.taskId ? [this.taskOf(out.taskId, tasks)].filter(Boolean)
+      : tasks.filter((task) => out.folder && task.cwd === out.folder && (task.createdAt || task.updatedAt || 0) >= out.sentAt - 1000);
+    for (const task of some) {
+      if (out.said === null || await this.timesSaid(task, out.prompt) <= (out.said || 0)) continue;
+      if (this.outOf(url) !== out || !['sending', 'unsure'].includes(out.state)) return;
+      out.taskId = task.id;
+      return this.settled(url, out);
     }
   }
 
-  /** After a whole answer of GitHub: forgets what is no longer open, at the second time it is not there. */
-  checked(open) {
+  /** After a whole answer of GitHub for `me`: forgets what is no longer open, at the second time it is not there. */
+  checked(open, me) {
     if (!this.ready()) return;
     let changed = false;
     for (const [url, rec] of Object.entries(this.data)) {
-      if (open.has(url) ? !rec.missed : rec.out?.state === 'sending') continue;
+      if (rec.me !== me) continue; // another account does not see it
+      if (open.has(url) ? !rec.missed : rec.out?.state === 'sending' || this.now() - rec.missed < MISSED_MS) continue;
       changed = true;
       if (open.has(url)) delete rec.missed;
       else if (rec.missed) delete this.data[url];
-      else rec.missed = true;
+      else rec.missed = this.now();
     }
     if (changed) this.trySave();
   }

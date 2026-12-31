@@ -102,7 +102,7 @@ function renderPermission() {
 function renderButton() {
   const { data, to, sending } = view;
   const listed = data?.sessions.find((session) => session.id === to);
-  const ready = Boolean(data) && to && (to !== 'new' || data.folder || data.clone) && (!hasPermission() || view.permission) && $('pr-send-text').value.trim();
+  const ready = Boolean(data) && to && (to !== 'new' || data.folder) && (!hasPermission() || view.permission) && $('pr-send-text').value.trim();
   $('btn-pr-send').disabled = Boolean(!ready || sending);
   $('btn-pr-send').textContent = t(sending ? (to === 'new' ? 'btn_starting_task' : 'btn_sending')
     : data && !to ? 'send_choose' : to === 'new' ? 'send_go_new' : listed && listed.state !== 'ready' ? 'send_go_wait' : 'send_go');
@@ -118,7 +118,7 @@ export function renderPrSend() {
   const focused = document.activeElement?.closest?.('#pr-send-list, #pr-send-scopes') ? document.activeElement.value : null;
   $('pr-send-list').innerHTML = !data ? '' : sessions.map(sessionOption).join('')
     + option({ id: 'new', group: 'send-to', on: view.to === 'new', name: `＋ ${t('send_new')}`, lines: escapeHtml(t('send_new_why')) });
-  $('pr-send-remember').classList.toggle('hidden', sessions.filter((session) => session.state !== 'app').length < 2);
+  $('pr-send-remember').classList.toggle('hidden', sessions.filter((session) => session.state !== 'app').length < 2 && !view.picked);
   $('pr-send-new').classList.toggle('hidden', !data || view.to !== 'new');
   const cli = state.adapters?.Gemini?.cli;
   document.querySelectorAll('[data-send-agent]').forEach((btn) => {
@@ -128,14 +128,16 @@ export function renderPrSend() {
     btn.classList.toggle('hidden', !cli);
     btn.parentElement.style.gridTemplateColumns = cli ? '' : 'repeat(2, minmax(0, 1fr))';
   });
-  $('pr-send-cwd').textContent = homely(data?.folder || data?.clone || '-');
-  $('pr-send-cwd-note').textContent = !data ? '' : t(data.folder ? 'send_folder_note' : data.clone ? 'send_worktree_note' : 'send_why_folder');
+  $('pr-send-cwd').textContent = homely(data?.folder || '-');
+  $('pr-send-cwd-note').textContent = !data ? '' : !data.folder ? t('send_why_folder') : data.fresh ? t('send_worktree_note')
+    : [t('send_folder_note'), !data.same && t('send_folder_other')].filter(Boolean).join(' ');
   const reply = data?.counts.comments ? 'send_reply' : 'send_push';
   $('pr-send-scope').classList.toggle('hidden', !data?.tasks || !view.scope);
   $('pr-send-scopes').innerHTML = !data ? '' : option({ id: 'report', group: 'send-scope', on: view.scope === 'report', name: t('send_report'),
     lines: escapeHtml(t(data.counts.comments ? 'send_report_why' : 'send_report_only')) })
     + option({ id: 'reply', group: 'send-scope', on: view.scope === 'reply', off: hasPermission() && view.permission === 'readonly', name: t(reply), lines: escapeHtml(t(`${reply}_why`)) });
-  const notes = !data ? [] : [data.quoted && t('send_quoted'), data.hidden && t('send_hidden', { n: data.hidden }), data.rest && t('send_rest', { n: data.rest }), data.partial && t('send_partial')];
+  const notes = !data ? [] : [data.quoted && t('send_quoted'), data.hidden && t('send_hidden', { n: data.hidden }), data.rest && t('send_rest', { n: data.rest }), data.newer && t('send_newer', { n: data.newer }),
+    view.kept && t('send_scope_kept'), data.partial && t('send_partial')];
   $('pr-send-notes').innerHTML = notes.filter(Boolean).map(escapeHtml).join('<br>');
   renderPermission();
   renderButton();
@@ -148,7 +150,10 @@ function chooseScope(scope) {
   const box = $('pr-send-text');
   if (scope === view.scope) return;
   if (box.value.includes(tasks[view.scope])) box.value = box.value.replace(tasks[view.scope], () => tasks[scope]);
-  else showToast(t('send_scope_kept'));
+  else {
+    view.kept = true;
+    showToast(t('send_scope_kept'));
+  }
   view.scope = scope;
 }
 
@@ -219,7 +224,7 @@ async function submit() {
   try {
     const { send } = await post('', {
       url, items: data.ids, replaces: data.replaces, prompt: $('pr-send-text').value,
-      ...(to === 'new' ? { start: { agent } } : { taskId: to }),
+      ...(to === 'new' ? { start: { agent } } : { taskId: to, branch: data.sessions.find((session) => session.id === to)?.branch }),
       ...(hasPermission() && { permissionMode: current.permission, model: used().model || '', reasoningEffort: used().reasoningEffort || '' }),
     });
     if (view === current) closeWindow();
@@ -283,6 +288,7 @@ export function initPrSend(render) {
     const busy = task.liveRun?.status === 'running' || task.externalActive || task.status === 'running';
     view.data.sessions.push({ id: task.id, why: 'chosen', state: task.status === 'attention' && task.actionType === 'decision' ? 'ask' : busy ? 'busy' : 'ready' });
     $('pr-send-other').classList.add('hidden');
+    view.picked = true;
     chooseTarget(task.id);
     renderPrSend();
   });

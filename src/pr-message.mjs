@@ -54,7 +54,7 @@ const TEXT = {
 };
 
 // Characters nobody sees when reading the message through: control, direction, zero-width and tag characters.
-const UNSEEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e0fff}]/gu;
+const UNSEEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\u115f\u1160\u3164\uffa0\ufe00-\ufe0f\ufff9-\ufffb\u{e0000}-\u{e0fff}]/gu;
 const visible = (text) => String(text ?? '').replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n').replace(UNSEEN, '');
 // The CLIs attach the file that "@path" names without asking, so a comment must not name one that way.
 const unlink = (text) => text.replace(/(^|[^\w`])@(?=["'~./\\]|[^\s@]*[/\\.:])/gm, '$1@ ');
@@ -64,7 +64,7 @@ const link = (url) => (/^https?:\/\/\S+$/.test(url || '') ? line(url) : '');
 /** GitHub does not show HTML comments, except in code. Returns the text without them and how many there were. */
 function shown(body) {
   let hidden = 0;
-  const text = visible(body).replace(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)|<!--[\s\S]*?(?:-->|$)/g, (_, code) => {
+  const text = visible(body).replace(/(\\[`<]|^ {0,3}```[\s\S]*?(?:^ {0,3}```|(?![\s\S]))|`[^`\n]*`)|<!--[\s\S]*?(?:-->|(?![\s\S]))/gm, (_, code) => {
     if (code === undefined) hidden++;
     return code ?? '';
   });
@@ -100,7 +100,7 @@ export function buildPrMessage({ pr, head, items, lang = 'ko' }) {
       ];
       part.size = body.length + 400;
     } else if (item.kind === 'conflict') part = () => [`[${text.conflict}] ${text.clash(line(item.base))}`];
-    else part = () => [`[${text.check}] ${line(item.name)}`, link(item.url)];
+    else part = () => [`[${text.check}]`, ...[line(item.name), link(item.url)].filter(Boolean).map((row) => `│ ${row}`)];
     // At least one always goes, else nothing after it ever would.
     if (used.length && size + (part.size || 400) > ITEMS_CHARS) continue;
     size += part.size || 400;
@@ -112,15 +112,16 @@ export function buildPrMessage({ pr, head, items, lang = 'ko' }) {
   let n = 0;
   const body = parts.map((part, i) => part(used[i].kind === 'comment' ? ++n : 0, comments).filter(Boolean).join('\n')).join('\n\n');
   const kinds = [...new Set(used.map((item) => item.kind))];
+  const quoted = kinds.some((kind) => kind !== 'conflict'); // whoever can report a check chooses its name
   const bullets = (rows) => rows.map((row) => `- ${row}`).join('\n');
   const tasks = { report: bullets(text.report(comments)), reply: bullets(text.reply(comments)) };
   const from = head.repo && head.repo.toLowerCase() !== pr.repoFull.toLowerCase() ? `${line(head.repo)}:` : '';
   return {
     text: [
       `${text.intro(kinds.map((kind) => text.kinds[kind]).join(', '), kinds.at(-1))}\nPR: ${link(pr.url)}\n${text.place}: ${line(pr.repoFull)} · ${from}${line(head.branch)} → ${line(pr.base)}`,
-      `[${text.todo}]\n- ${text.judge}\n${tasks.report}${comments ? `\n- ${text.quoted}` : ''}`,
+      `[${text.todo}]\n- ${text.judge}\n${tasks.report}${quoted ? `\n- ${text.quoted}` : ''}`,
       body,
     ].join('\n\n'),
-    tasks, ids: used.map((item) => item.id), quoted: comments > 0, hidden, rest: items.length - used.length,
+    tasks, ids: used.map((item) => item.id), quoted, hidden, rest: items.length - used.length,
   };
 }
