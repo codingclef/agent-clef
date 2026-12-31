@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fetchAntigravityTasks } from '../src/adapters/antigravity.mjs';
 import { mergeAgyTasks, readConversation } from '../src/adapters/index.mjs';
+import { isBusy } from '../src/handoff.mjs';
 import { openPage } from './helpers/page.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -409,6 +410,20 @@ test('only a turn written after our run and not long ago counts as active in a t
   assert.deepEqual([active({}, { status: 'attention' }), active({}, { updatedAt: now - 58_000 }), active({ handed: true, handedAt: now - 60_000 }),
     active({ state: 'running' }, { updatedAt: now - 58_000 }), active({ time: now - HOUR }, { updatedAt: now - HOUR / 2 - 1000 }), merged({ state: 'done', time: now }).turnActive],
   [false, false, false, false, false, false]);
+});
+
+test('a turn that a terminal broke off does not keep a session busy after it was taken back', () => {
+  const now = Date.now();
+  const written = now - 10 * 60_000;
+  const card = (agy, over) => merged({ state: 'done', time: now - HOUR, ...agy },
+    { status: 'running', actionType: null, actionHighlight: 'sleep 60', summary: 'Let me run it.', statusBasis: 'estimate', updatedAt: written, ...over }, now);
+  const back = card({ reclaimedAt: now });
+  assert.deepEqual([back.status, back.actionType, back.actionHighlight, back.statusBasis, isBusy(back)], ['attention', 'review', 'Let me run it.', null, false]);
+  assert.equal(card({ reclaimedAt: now }, { statusBasis: 'suspect' }).statusBasis, 'suspect');
+  // Still in the terminal, never handed over, or gone on there after it was taken back.
+  assert.deepEqual([{ handed: true, handedAt: now - HOUR, reclaimedAt: now }, {}, { reclaimedAt: written - 60_000 }].map((agy) => isBusy(card(agy))), [true, true, true]);
+  // A question that was still open stays one.
+  assert.equal(card({ reclaimedAt: now }, { status: 'attention', actionType: 'decision', asking: true }).actionType, 'decision');
 });
 
 test('a finished CLI task follows its transcript and leaves "my turn" after a day', () => {

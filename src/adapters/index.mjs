@@ -25,7 +25,12 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
   for (const [id, meta] of Object.entries(store.taskMeta || {})) {
     if (!id.startsWith('agy:') || !validAgyId(id.slice(4)) || meta?.origin !== 'agent-clef' || !meta.agy) continue;
     const a = meta.agy;
-    const record = tasks.get(id);
+    let record = tasks.get(id);
+    // Taking the session back says the terminal is done, so a turn it broke off does not go on any more.
+    if (record?.status === 'running' && !a.handed && a.reclaimedAt && !newerAgyTranscript(record.updatedAt, a.reclaimedAt)) {
+      record = { ...record, status: 'attention', actionType: 'review', actionHighlight: record.summary,
+        statusBasis: record.statusBasis === 'suspect' ? 'suspect' : null };
+    }
     const updatedAt = Math.max(record?.updatedAt || 0, a.time);
     if (!a.handed && a.state !== 'running' && now - updatedAt > days * 86400000) continue;
     // Still "running" here: the server went away in the middle, so what was written later is no result.
