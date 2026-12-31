@@ -109,7 +109,8 @@ export function removeFromQueue(taskId, itemId) {
 /**
  * Puts back a message that was taken out to be edited, in its old place and even into a full queue. It then
  * waits for the user, also when messages can be sent again. `open` says that the page has a text box for it
- * instead. The same attempt again changes nothing, whatever became of the message since.
+ * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
+ * same message with different texts: both are kept.
  */
 export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort }, open) {
   if (returned.has(attempt)) return;
@@ -117,7 +118,14 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   if (!usable(message) || !id || !prompt.trim()) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
   message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   change(taskId, (queue) => {
-    if (queue.sending?.id === id || queue.items.some((item) => item.id === id)) return;
+    const find = (wanted) => [queue.sending, ...queue.items].find((item) => item?.id === wanted);
+    const there = find(id);
+    if (there) {
+      const text = (item) => JSON.stringify([id, item.prompt, item.images || []]);
+      if (text(there) === text(message)) return;
+      message.id = crypto.createHash('sha256').update(text(message)).digest('hex').slice(0, 12);
+      if (find(message.id)) return;
+    }
     if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
     const next = queue.items.findIndex((item) => item.at > message.at);
     queue.items.splice(next < 0 ? queue.items.length : next, 0, message);

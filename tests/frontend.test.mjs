@@ -949,6 +949,21 @@ test('a reload goes on with a message that could not go back', async (t) => {
   assert.equal('agentclef_returning' in local, false);
 });
 
+for (const damaged of ['not json', '5', '[]', '{"x":null}', '{"x":{}}', '{"x":5}']) {
+  test(`a damaged record of messages on their way back stops nothing (${damaged})`, async (t) => {
+    const id = 'claude:a';
+    const local = { agentclef_returning: damaged };
+    const page = await openPage(t, { snapshot: snap([task(id, { queue: waiting('stopped', 'one') })]), local,
+      routes: { [`DELETE ${url(id, '/queue/q1')}`]: { item: EDITED[0].item }, [`POST ${url(id, '/queue/return')}`]: new Error('disk full') } });
+    assert.equal(page.sent('POST', '/queue/return').length, 0);
+    await page.click(card(id));
+    await page.click('[data-queue-edit="q1"]');
+    await page.type('#drawer-prompt-input', 'mine');
+    await page.push(snap([task(id, GONE.sourceDeleted)]));
+    assert.ok(local.agentclef_returning.includes('"mine"'), 'the next message is kept again');
+  });
+}
+
 test('a message goes back as itself: its choices unless changed, the strictest permission, its own place', async (t) => {
   const id = 'codex:a';
   const over = { agent: 'Codex', lastSettings: { permissionMode: '', unknown: true } };
@@ -978,6 +993,21 @@ test('a message goes back as itself: its choices unless changed, the strictest p
   await page.type('#drawer-prompt-input', '');
   await edit('q2');
   assert.deepEqual(await back(), items.q2, 'not in the place of the one that was dropped');
+});
+
+test('an attached image counts too: the stricter permission that is shown goes back with the message', async (t) => {
+  const id = 'claude:a';
+  const page = await openPage(t, { snapshot: snap([task(id, { queue: waiting('stopped', 'one') })]), routes: {
+    'POST /api/uploads': { name: 'mine.png', path: '/uploads/mine.png' }, [`POST ${url(id, '/queue/return')}`]: { ok: true },
+    [`DELETE ${url(id, '/queue/q1')}`]: { item: { id: 'q1', at: 1, prompt: 'one', images: [], permissionMode: 'workspace_auto' } } } });
+  await page.click(card(id));
+  await page.choose('#drawer-permission-mode', 'readonly');
+  await page.attach('#drawer-image-file', [{ name: 'mine.png', type: 'image/png' }]);
+  await page.click('[data-queue-edit="q1"]');
+  assert.equal(page.$('#drawer-permission-mode').value, 'readonly');
+  await page.push(snap([task(id, GONE.sourceDeleted)]));
+  const { body } = page.sent('POST', '/queue/return')[0];
+  assert.deepEqual([body.permissionMode, body.images], ['readonly', ['/uploads/mine.png']]);
 });
 
 test('what is being sent, was sent or was never in the queue does not go back to it', async (t) => {

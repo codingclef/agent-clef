@@ -201,7 +201,8 @@ const STRICTEST_FIRST = ['readonly', 'default', 'auto', 'workspace_auto'];
 function joinDraft(draft, item) {
   const { permissionMode, model, reasoningEffort } = item;
   // Two texts are sent as one, so the stricter permission counts. One that is still to be chosen stays open.
-  const choices = !draft.text.trim() && !draft.images.length ? { permissionMode, model, reasoningEffort } : { ...draft.choices,
+  const started = draft.text.trim() || draft.images.length;
+  const choices = !started ? { permissionMode, model, reasoningEffort } : { ...draft.choices,
     permissionMode: STRICTEST_FIRST.find((mode) => [draft.choices.permissionMode, permissionMode].includes(mode)) };
   if (draft.choices?.permissionMode === '') choices.permissionMode = '';
   // The same list goes on, as an upload that is on its way adds to it.
@@ -212,7 +213,7 @@ function joinDraft(draft, item) {
   // Joined to another text, it goes back as one message too, with the strictest permission of all.
   const written = draft.text.trim();
   const base = (written && draft.from) || item;
-  const from = { ...base, permissionMode: STRICTEST_FIRST.find((mode) => [base.permissionMode, permissionMode, written && draft.choices.permissionMode].includes(mode)) };
+  const from = { ...base, permissionMode: STRICTEST_FIRST.find((mode) => [base.permissionMode, permissionMode, started && draft.choices.permissionMode].includes(mode)) };
   return { choices, from, text: draft.text.trim() ? `${draft.text.trimEnd()}\n${item.prompt}` : item.prompt, images };
 }
 
@@ -271,10 +272,11 @@ function returnToInput(id, item, { focus = true } = {}) {
 // Messages on their way back to the queue. A reload goes on with them.
 const RETURNING = 'agentclef_returning'; // attempt -> { id, item }
 function returning(edit = () => {}) {
-  let all = {};
+  let all;
+  try { all = JSON.parse(localStorage.getItem(RETURNING)); } catch { /* blocked or damaged */ }
+  if (!all || typeof all !== 'object' || Array.isArray(all)) all = {};
+  edit(all);
   try {
-    all = JSON.parse(localStorage.getItem(RETURNING)) || {};
-    edit(all);
     if (Object.keys(all).length) localStorage.setItem(RETURNING, JSON.stringify(all));
     else localStorage.removeItem(RETURNING);
   } catch { /* storage is full or blocked: this page still has them */ }
@@ -1233,7 +1235,7 @@ export function initDrawer() {
     submitFollowUpPrompt();
   });
 
-  for (const [id, saved] of Object.entries(returning())) sendBack(saved.id, saved.item, id);
+  for (const [id, saved] of Object.entries(returning())) if (saved?.id && saved.item?.prompt) sendBack(saved.id, saved.item, id);
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
     noteChoice('permissionMode');
     renderPromptHint();

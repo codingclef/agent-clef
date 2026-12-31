@@ -310,7 +310,7 @@ test('a message taken out for editing goes back to its place in a queue that can
   assert.equal((await back({ ...b, prompt: ' ' })).status, 400);
   assert.equal((await back({ prompt: 'no id' })).status, 400);
   assert.equal((await back(b)).status, 200);
-  assert.equal((await back({ ...b, prompt: 'twice' })).status, 200, 'an answer that got lost is asked for again');
+  assert.equal((await back(b)).status, 200, 'an answer that got lost is asked for again');
   const all = items.map((item) => (item.id === 'b' ? b : item));
   assert.deepEqual(app.meta().queue.items, all, 'in its place, with all its choices');
   const c = await take('c');
@@ -318,6 +318,11 @@ test('a message taken out for editing goes back to its place in a queue that can
   await app.until((x) => x.sourceDeleted, 30_000);
   assert.equal((await back(c)).status, 200, 'a restart in between changes nothing');
   assert.deepEqual(app.meta().queue.items, all);
+  for (let i = 0; i < 2; i++) assert.equal((await back({ ...c, prompt: 'from another tab' }, `tab ${i}`)).status, 200);
+  const other = app.meta().queue.items.filter((item) => item.prompt === 'from another tab');
+  assert.equal(other.length, 1, 'another text for the same message is kept too, once');
+  assert.deepEqual(app.meta().queue.items.filter((item) => item !== other[0]).filter((item) => item.id !== other[0].id), all);
+  await take(other[0].id);
   const a = await take('a');
   for (let i = 0; i < 2; i++) {
     assert.equal((await back(a, 'x')).status, 200);
