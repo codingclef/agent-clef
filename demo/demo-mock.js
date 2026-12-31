@@ -820,7 +820,7 @@ import { nextTimes } from './schedule-clock.js';
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   }
 
-  function simulateRun(task, prompt, isNewTask = false, { model = '', reasoningEffort = '' } = {}) {
+  function simulateRun(task, prompt, isNewTask = false, { model = '', reasoningEffort = '', permissionMode = 'default' } = {}) {
     if (activeTimers.has(task.id)) {
       activeTimers.get(task.id).forEach((id) => clearTimeout(id));
     }
@@ -849,6 +849,8 @@ import { nextTimes } from './schedule-clock.js';
     task.updatedAt = Date.now();
     task.liveRun = {
       status: 'running',
+      steerable: true,
+      permissionMode,
       prompt,
       logs: [`[${nowClock()}] $ ${cliCmd}`, `[${nowClock()}] 컨텍스트 및 변경 파일 분석 중...`],
     };
@@ -1170,7 +1172,7 @@ import { nextTimes } from './schedule-clock.js';
       return jsonResponse({ ok: true });
     }
 
-    // POST /api/tasks/:id/queue, POST .../queue/resume, DELETE .../queue/:itemId
+    // POST /api/tasks/:id/queue, POST .../queue/resume, POST or DELETE .../queue/:itemId
     const queueMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/queue(?:\/([^/]+))?$/);
     if (queueMatch) {
       const task = db.tasks.find((t) => t.id === decodeURIComponent(queueMatch[1]));
@@ -1184,6 +1186,10 @@ import { nextTimes } from './schedule-clock.js';
         if (task.queue) task.queue.held = null;
         const next = !running && task.queue && takeQueued(task, task.queue.items[0].id);
         if (next) simulateRun(task, next.prompt, false, next);
+      } else if (queueMatch[2]) {
+        const now = running && task.liveRun.steerable && takeQueued(task, queueMatch[2]);
+        if (!now) return jsonResponse({ error: '지금은 실행 중인 작업에 전달할 수 없습니다.' }, 409);
+        task.liveRun.logs.push(`[${nowClock()}] 👤 실행 중 전달: ${now.prompt}`);
       } else {
         if (!running) return jsonResponse({ error: '작업이 방금 끝나 대기열에 넣지 않았습니다. 결과를 확인한 뒤 전송해 주세요.', code: 'queue_idle' }, 409);
         if (task.queue?.items.length >= 5) return jsonResponse({ error: '대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.', code: 'queue_full' }, 409);

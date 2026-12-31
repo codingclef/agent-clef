@@ -73,7 +73,7 @@ export class SessionManager {
   open(spec, key) {
     const claude = spec.agent === 'Claude';
     const args = spec.agy ? ['acp', '--disable-telemetry'] : claude ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--verbose', '--permission-prompt-tool', 'stdio', ...spec.options,
+      '--verbose', '--permission-prompt-tool', 'stdio', ...(spec.replay ? ['--replay-user-messages'] : []), ...spec.options,
       ...(spec.rawId ? ['--resume', spec.rawId] : [])] : ['app-server', '--listen', 'stdio://'];
     const policy = spec.schedule?.policy;
     const launchArgs = !policy ? args : claude ? [...args, ...policy.args] : policy.args;
@@ -81,7 +81,7 @@ export class SessionManager {
       env: policy?.env,
       cwd: spec.cwd, stdio: 'pipe', detached: process.platform !== 'win32',
     });
-    const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), rawId: spec.rawId };
+    const s = { child, key, id: spec.id, cwd: spec.cwd, approvals: new Map(), steers: new Set(), rawId: spec.rawId };
     this.sessions.add(s);
     s.closed = new Promise(resolve => {
       child.once('close', () => {
@@ -118,7 +118,19 @@ export class SessionManager {
         }
         child.stdin.write(JSON.stringify(msg) + '\n');
       },
+      // One more message for the run in progress. It is no new run for the journal or the queue.
+      add: msg => {
+        if (!child.stdin.writable || s.retiring) throw new Error('CLI 연결이 닫혔습니다.');
+        child.stdin.write(JSON.stringify(msg) + '\n');
+      },
+      // The CLI owes an answer or a new turn. Without one, the run must not seem to go on forever.
+      expect: (late = () => this.retire(s, 'CLI 응답 시간 초과')) => {
+        clearTimeout(s.initTimer);
+        s.initTimer = setTimeout(late, this.timeout);
+      },
       started: () => clearTimeout(s.initTimer),
+      // The CLI process cannot be used again after this turn.
+      giveUp: () => { s.transient = true; },
       sent: () => s.turn.sent?.(),
       bind: id => {
         if (!id || (s.rawId && id !== s.rawId)) throw new Error('세션 ID가 일치하지 않습니다.');
@@ -213,11 +225,30 @@ export class SessionManager {
     this.publish(s);
   }
 
+  canSteer(s) {
+    return Boolean(s?.turn && !s.turn.spec.schedule && !s.retiring && !s.stopTimer && !s.turn.stopped() && s.transport.canSteer());
+  }
+
+  /**
+   * Hands a message to the run in progress. `settle` is called once: true when the CLI took it, false when
+   * it certainly did not, null when nobody can tell. If this throws, nothing was sent.
+   */
+  steer(s, message, settle) {
+    if (!this.canSteer(s) || s.approvals.size) throw conflict('지금은 실행 중인 작업에 전달할 수 없습니다.');
+    const once = delivered => { if (s.steers.delete(once)) settle(delivered); };
+    s.steers.add(once);
+    try { s.transport.steer(message, once); } catch (err) {
+      s.steers.delete(once);
+      throw err;
+    }
+  }
+
   complete(s, error, status) {
     clearTimeout(s.initTimer);
     clearTimeout(s.stopTimer);
     s.approvals.clear();
     s.io.changes.clear();
+    for (const settle of [...s.steers]) settle(null);
     const turn = s.turn;
     s.turn = null;
     s.last = Date.now();

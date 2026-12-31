@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.16.0',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'add',
+        ko: '전송 대기 메시지를 작업을 멈추지 않고 실행 중인 작업에 바로 넣는 ‘지금 전달’ 추가 (코덱스·클로드·안티그래비티)',
+        ja: '待機中のメッセージを、作業を止めずに実行中の作業へ渡せる「今すぐ渡す」を追加（Codex・Claude・Antigravity）',
+        en: 'Added “Deliver now”, which hands a waiting message to the run in progress without stopping it (Codex, Claude and Antigravity)',
+      },
+    ],
+  },
+  {
     version: '0.15.8',
     date: '2026-12-30',
     changes: [
