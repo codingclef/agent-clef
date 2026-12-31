@@ -315,6 +315,15 @@ test('a run and a waiting message show the ID that the page gave the attempt', {
     const rest = { ...item('late', 'go', { images: ['/a.png', '/b.png'] }), attempt: `${agent}-late`, sendId: 'x', sentImages: ['/a.png'] };
     assert.equal((await app.call(url(kept, '/queue/return'), rest)).status, 200);
     assert.deepEqual(app.store()[kept].queue.items.map((entry) => [entry.prompt, entry.images]), [['', ['/b.png']]]);
+    // The box is there again: only that image goes back to it.
+    const open = { ...rest, attempt: `${agent}-open`, sendId: `send-${agent}` };
+    assert.equal((await app.call(url(id, '/queue/return'), open)).data.code, 'queue_open_sent');
+    // It arrived under a former ID of a session that has no card.
+    const store = JSON.parse(fs.readFileSync(path.join(app.dir, 'data/store.json'), 'utf8'));
+    store.taskMeta[`${agent}:gone3`] = { sourceRecord: { card: { formerIds: [kept] } } };
+    fs.writeFileSync(path.join(app.dir, 'data/store.json'), JSON.stringify(store));
+    assert.equal((await app.call(url(`${agent}:gone3`, '/queue/return'), { ...rest, images: [], attempt: `${agent}-former` })).status, 200);
+    assert.equal(app.store()[`${agent}:gone3`].queue, undefined);
     // One that was taken out to be edited never left, also when an older page still has its ID.
     const edited = `${agent}:gone2`;
     const file = path.join(app.dir, 'data/store.json');

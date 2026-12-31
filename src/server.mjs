@@ -817,7 +817,7 @@ async function changeQueue(id, itemId, body) {
   let task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
   // The page has a text for a session whose card is gone. It has waited for the card already, so the text shows at once.
   const gone = !task && itemId === 'return' && body && Object.keys(latestSnapshot.adapters).length && /^(codex|claude|agy|new):[\w.-]{1,200}$/.test(id);
-  if (gone) task = { id, recoveryOnly: true };
+  if (gone) task = { id, recoveryOnly: true, formerIds: [loadStore().taskMeta[id]?.sourceRecord?.card?.formerIds || []].flat() };
   if (!task) return { status: 404, data: { error: 'Task not found' } };
   const refuse = (error, code) => ({ status: 409, data: { error, code } });
   if (body && task.sourceUnavailable && itemId !== 'return') return unavailable;

@@ -232,7 +232,7 @@ function joinDraft(draft, item) {
   const written = draft.text.trim();
   const base = (written && draft.from) || item;
   const from = { ...base, permissionMode: STRICTEST_FIRST.find((mode) => [base.permissionMode, permissionMode, started && draft.choices.permissionMode].includes(mode)) };
-  return { choices, from, text: draft.text.trim() ? `${draft.text.trimEnd()}\n${item.prompt}` : item.prompt, images };
+  return { choices, from, text: [written && draft.text.trimEnd(), item.prompt].filter(Boolean).join('\n'), images };
 }
 
 const readChoices = () => ({
@@ -392,11 +392,14 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
       await api(`/api/tasks/${encodeURIComponent(task?.id ?? id)}/queue/return`, { method: 'POST', body: JSON.stringify({ ...item, attempt }) });
       return done();
     } catch (err) {
-      if (err.code === 'queue_open') {
+      if (['queue_open', 'queue_open_sent'].includes(err.code)) {
         const now = taskOf(id);
         if (now && !cannotSend(now)) {
           done();
-          return returnToInput(id, item, { focus: false }); // the user may be typing elsewhere by now
+          // In the box it is an ordinary text, which may be changed: the ID of the attempt must not come along.
+          const { sendId, sentImages, ...text } = item;
+          if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !sentImages.includes(image)) });
+          return returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
         }
       } else if (err.original && !told) {
         told = true;
@@ -1105,7 +1108,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
 
   const sendBtn = document.getElementById('btn-send-prompt');
   const pressed = document.activeElement?.closest('.external-box') ? document.activeElement : null;
-  const images = [...state.drawerImages];
+  const list = state.drawerImages;
+  const images = [...list];
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
   const sendId = Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -1129,6 +1133,10 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         images: images.map((img) => img.path),
       }),
     });
+    // The same list goes on, as an upload that is on its way adds to it. Its box may be closed, or open again with another list.
+    for (const shown of new Set([list, ...(state.selectedTaskId === taskId ? [state.drawerImages] : [])])) {
+      shown.splice(0, Infinity, ...shown.filter(({ path }) => !images.some((image) => image.path === path)));
+    }
     if (state.selectedTaskId === taskId) {
       setSendBlock(null);
       // Keep what was typed or attached while it was being sent.
@@ -1136,8 +1144,6 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         input.value = '';
         shownFrom = null;
       }
-      // The same list goes on, as an upload that is on its way adds to it.
-      state.drawerImages.splice(0, Infinity, ...state.drawerImages.filter((img) => !images.includes(img)));
       renderImageChips('drawerImages', 'drawer-image-list');
       keepDraft();
     } else if (draftOf(taskId)?.text.trim() === prompt) { // an image that was added meanwhile waits for the next one

@@ -415,6 +415,18 @@ test('an image on its way is kept when its details are closed or its message is 
     if (leave) await page.click(card('claude:a'));
     assert.deepEqual([chips(), page.$('#drawer-prompt-input').value], [1, ''], String(leave));
   }
+  // An image that left with the message does not come back with the one that is still on its way.
+  await page.type('#drawer-prompt-input', 'go');
+  await page.attach('#drawer-image-file', image);
+  await page.click('#btn-send-prompt');
+  await page.click('#btn-close-drawer');
+  answer({ ok: true });
+  await page.settle();
+  await page.push(snapshot);
+  await page.click(card('claude:a'));
+  assert.equal(chips(), 0);
+  await finish(page, '4.png');
+  assert.deepEqual([chips(), page.$('#drawer-prompt-input').value], [1, '']);
   // The box never holds more than four.
   for (let i = 0; i < 3; i++) { await page.attach('#drawer-image-file', image); await finish(page, `x${i}.png`); }
   assert.equal(chips(), 4);
@@ -1424,6 +1436,30 @@ test('the list tells of a scheduled task what waits and what arrived, but not it
   await page.click('.view-tab[data-view="archive"]');
   assert.match(page.text(card('claude:a')), /보내지 못한 글 2건/);
 });
+
+for (const [id, over] of [['claude:a'], ['codex:b', { agent: 'Codex' }], ['agy:c', { agent: 'Gemini', source: 'agy' }]]) {
+  test(`a text that comes back to its box can be changed and is kept again (${id})`, async (t) => {
+    const usual = task(id, over);
+    const gone = { ...usual, ...GONE.sourceDeleted };
+    for (const [code, text, images] of [['queue_open', 'do it', 2], ['queue_open_sent', '', 1]]) {
+      const local = { [`agentclef_draft/x/${id}`]: JSON.stringify({ text: 'do it', at: 1, agent: usual.agent, sending: 'X', sentImages: ['/uploads/a.png'],
+        images: ['a', 'b'].map((name) => ({ name, path: `/uploads/${name}.png` })) }) };
+      let answer;
+      const page = await openPage(t, { snapshot: snap([usual], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }) } });
+      const returned = () => page.sent('POST', '/queue/return').map((request) => request.body);
+      await page.push(snap([gone], SOURCES));
+      assert.deepEqual([returned()[0].sendId, returned()[0].sentImages], ['X', ['/uploads/a.png']]);
+      await page.push(snap([usual], SOURCES));
+      answer.reject(Object.assign(new Error('open'), { code }));
+      await page.settle();
+      await page.click(card(id));
+      assert.deepEqual([page.$('#drawer-prompt-input').value, page.$$('#drawer-image-list .image-chip').length], [text, images], code);
+      await page.type('#drawer-prompt-input', 'rewritten');
+      await page.push(snap([gone], SOURCES));
+      assert.deepEqual([returned()[1].prompt, returned()[1].images.length, returned()[1].sendId, returned()[1].sentImages], ['rewritten', images, undefined, undefined]);
+    }
+  });
+}
 
 test('the choices stay picked when another tab sends the text', async (t) => {
   const id = 'claude:a';

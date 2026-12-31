@@ -132,6 +132,7 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
       const left = pictures.filter((image) => !sentImages.includes(image));
       if (!left.length) return;
       Object.assign(message, { prompt: '', images: left }); // these were added after it had left
+      if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open_sent'); // only these go back to the box
     }
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
