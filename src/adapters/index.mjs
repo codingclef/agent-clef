@@ -14,6 +14,8 @@ export function newerAgyTranscript(updatedAt, runTime) {
   return updatedAt > runTime + 3000;
 }
 
+const lastWritten = ({ updatedAt, workers = [] }) => Math.max(updatedAt || 0, ...workers.map(lastWritten));
+
 // Keep the legacy Gemini filter, but never infer control rights from a badge or a file.
 export function mergeAgyTasks(store, records, days, now = Date.now()) {
   const tasks = new Map();
@@ -27,7 +29,9 @@ export function mergeAgyTasks(store, records, days, now = Date.now()) {
     const a = meta.agy;
     let record = tasks.get(id);
     // Taking the session back says the terminal is done, so a turn it broke off does not go on any more.
-    if (record?.status === 'running' && !a.handed && a.reclaimedAt && !newerAgyTranscript(record.updatedAt, a.reclaimedAt)) {
+    // While subagents work, only their own transcripts tell that the terminal is still open after all.
+    if (record?.status === 'running' && !a.handed && a.reclaimedAt &&
+        !newerAgyTranscript(lastWritten(record), a.reclaimedAt)) {
       record = { ...record, status: 'attention', actionType: 'review', actionHighlight: record.summary,
         statusBasis: record.statusBasis === 'suspect' ? 'suspect' : null };
     }

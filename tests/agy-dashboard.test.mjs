@@ -160,7 +160,7 @@ if (!/--version|--help/.test(process.argv.join())) require('node:readline').crea
   send({ id, result: { stopReason: 'end_turn' } });
 });`;
 
-async function startServer(t, { agy = true, hold = false } = {}) {
+async function startServer(t, { agy = true, hold = false, notes = false } = {}) {
   const dir = tempDir(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   // Stands for a schedule that takes the folder: "protect" can appear at any moment.
@@ -171,12 +171,14 @@ Scheduler.prototype.protectedTask = function (...args) { return fs.existsSync(pr
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
   if (agy) fs.writeFileSync(path.join(bin, 'agy'), FAKE_AGY, { mode: 0o755 });
+  // Notifications go to a file instead of the notification center.
+  fs.writeFileSync(path.join(bin, 'osascript'), '#!/bin/sh\nprintf "%s\\n" "$2" >> "$HOME/notes"\n', { mode: 0o755 });
   const probe = net.createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
-    env: { AGENTCLEF_NOTIFY: 'off', HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
+    env: { ...(notes ? { AGENTCLEF_POLL_MS: '500' } : { AGENTCLEF_NOTIFY: 'off' }), HOME: dir, PORT: String(port), PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':') } });
   servers.set(dir, child);
   const call = async (target, body) => {
     const res = await fetch(`http://127.0.0.1:${port}${target}`, body && { method: 'POST',
@@ -382,6 +384,34 @@ test('what a terminal left unfinished does not block a CLI task that was taken b
   assert.equal((await s.call('/api/tasks/agy%3Aabc/prompt', { prompt: 'again', force: true })).status, 202);
 });
 
+test('a session whose terminal was killed in the middle of a tool can be handed over once it is taken back', { skip }, async (t) => {
+  const s = await startServer(t, { notes: true });
+  await s.create();
+  const card = (check) => s.until((state) => state.tasks.find((x) => x.id === 'agy:abc' && check(x)));
+  await card((x) => x.liveRun?.status === 'done');
+  const logs = s.file('.gemini/antigravity-cli/brain/abc/.system_generated/logs');
+  fs.mkdirSync(logs, { recursive: true });
+  await sleep(3500); // later than the end of our run
+  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'please' },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Let me run it.', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 60' } }] }]
+    .map((line, i) => JSON.stringify({ created_at: new Date().toISOString(), step_index: i, cwd: s.dir, ...line })).join('\n') + '\n');
+  const store = JSON.parse(fs.readFileSync(s.file('data/store.json'), 'utf8'));
+  Object.assign(store.taskMeta['agy:abc'].agy, { handed: true, handedAt: Date.now() - 60_000, time: Date.now() - 120_000 });
+  store.settings = { ...store.settings, notifyMacOS: true };
+  fs.writeFileSync(s.file('data/store.json'), JSON.stringify(store));
+  await card((x) => x.handed && x.status === 'running');
+  await sleep(1200); // a poll has seen it running
+  const notes = () => (fs.existsSync(s.file('notes')) ? fs.readFileSync(s.file('notes'), 'utf8') : '');
+  const before = notes();
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/handoff')).code, 'handoff_running');
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/open', { target: 'reclaim' })).status, 200);
+  const back = await card((x) => !x.handed);
+  assert.deepEqual([back.status, back.actionType, back.externalActive], ['attention', 'review', false]);
+  assert.equal((await s.call('/api/tasks/agy%3Aabc/handoff')).status, 200);
+  await sleep(1500);
+  assert.equal(notes(), before, 'what the user has just done is no news');
+});
+
 const HOUR = 3600_000;
 const merged = (agy, record, now = Date.now()) => mergeAgyTasks(
   { taskMeta: { 'agy:a': { origin: 'agent-clef', agy: { cwd: '/w', ...agy } } } }, record ? [{ rawId: 'a', ...record }] : [], 14, now)[0];
@@ -422,6 +452,10 @@ test('a turn that a terminal broke off does not keep a session busy after it was
   assert.equal(card({ reclaimedAt: now }, { statusBasis: 'suspect' }).statusBasis, 'suspect');
   // Still in the terminal, never handed over, or gone on there after it was taken back.
   assert.deepEqual([{ handed: true, handedAt: now - HOUR, reclaimedAt: now }, {}, { reclaimedAt: written - 60_000 }].map((agy) => isBusy(card(agy))), [true, true, true]);
+  // While a subagent works, only its own transcript goes on.
+  const busy = (...workers) => isBusy(card({ reclaimedAt: now - 60_000 }, { workers }));
+  const child = (updatedAt, workers) => ({ status: 'running', updatedAt, workers });
+  assert.deepEqual([busy(child(), child(now - 5000)), busy(child(written, [child(now - 5000)])), busy(child(), child(written, [child(written)]))], [true, true, false]);
   // A question that was still open stays one.
   assert.equal(card({ reclaimedAt: now }, { status: 'attention', actionType: 'decision', asking: true }).actionType, 'decision');
 });
