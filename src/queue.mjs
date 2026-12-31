@@ -118,15 +118,20 @@ export function removeFromQueue(taskId, itemId) {
  */
 export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent }, open) {
   if (returned.has(attempt)) return;
-  const message = { id, at: Number(at) || 0, prompt, images, permissionMode, model, reasoningEffort };
-  if (!usable(message) || !id || (!prompt.trim() && !images?.length)) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
-  message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
+  const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
+  // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
+  const message = { id, at: Number(at) || 0, came: Date.now(), prompt, images: pictures, permissionMode, model, reasoningEffort };
+  if (!usable(message) || !id || (!prompt.trim() && !pictures.length)) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
   // The ID of a session that never got its real one does not tell whose it was.
   if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
   change(taskId, (queue) => {
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
-    if (all.some((item) => content(item) === content(message))) return;
+    const same = all.find((item) => content(item) === content(message));
+    if (same) {
+      same.came = message.came;
+      return;
+    }
     if (all.some((item) => item.id === id)) message.id = crypto.randomBytes(6).toString('hex');
     if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
     const next = queue.items.findIndex((item) => item.at > message.at);

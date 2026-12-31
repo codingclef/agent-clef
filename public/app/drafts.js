@@ -13,17 +13,20 @@ try {
 
 // Task ID -> { key, draft, raw, stored }: the entry this page uses for a task. `raw` is the text of this page
 // and `stored` what it last wrote or read. They differ only while storage is full or blocked.
+// Only a text that was shown or written here is in it: an empty box says nothing about one it never had.
 const open = new Map();
+const unsaved = (mine) => mine.raw !== mine.stored;
+const moving = new Set(); // entries on their way to the queue that storage has no other note of
 let changed = () => {};
 
 const read = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const taskIn = (key) => key.slice(key.indexOf('/', PREFIX.length) + 1);
-const content = ({ text, images, choices, from, agent }) => JSON.stringify({ text, choices, from, agent,
+const content = ({ text, images, choices, picked, from, agent, sending }) => JSON.stringify({ text, choices, picked, from, agent, sending,
   images: images.map(({ path, name }) => ({ path, name })) }); // a preview can be megabytes
 
 function storedKeys() {
   try {
-    return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((key) => key?.startsWith(PREFIX));
+    return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((key) => key?.startsWith(PREFIX) && !moving.has(key));
   } catch {
     return [];
   }
@@ -42,11 +45,18 @@ function parse(raw) {
 /** Has another tab changed, sent or moved the text that this page has for a task? */
 export function changedElsewhere(taskId) {
   const mine = open.get(taskId);
-  return Boolean(mine) && read(mine.key) !== mine.stored;
+  if (!mine) return false;
+  if (mine.stored !== null && read(mine.key) === null) {
+    // Another tab may have learned the real ID of the session first: the same entry goes on under it.
+    const entry = mine.key.slice(0, mine.key.indexOf('/', PREFIX.length) + 1);
+    mine.key = storedKeys().find((key) => key.startsWith(entry)) || mine.key;
+  }
+  return read(mine.key) !== mine.stored;
 }
 
-/** The same text as another tab left it, or nothing if it is gone. */
+/** The same text as another tab left it, or nothing if it is gone. Null: this page has one that is saved nowhere else. */
 export function followDraft(taskId) {
+  if (unsaved(open.get(taskId))) return null;
   const { key } = open.get(taskId);
   const raw = read(key);
   const draft = parse(raw);
@@ -55,14 +65,22 @@ export function followDraft(taskId) {
   return draft || undefined;
 }
 
-/** The text for a task: the one of this page, otherwise what a page before it or another tab left. */
-export function draftOf(taskId) {
-  if (open.has(taskId) && !changedElsewhere(taskId)) return open.get(taskId).draft;
-  open.delete(taskId);
-  const [next] = storedKeys().filter((key) => taskIn(key) === taskId).map((key) => ({ key, raw: read(key) }))
+function find(taskId) {
+  const mine = open.get(taskId);
+  if (mine && (!changedElsewhere(taskId) || unsaved(mine))) return mine;
+  return storedKeys().filter((key) => taskIn(key) === taskId).map((key) => ({ key, raw: read(key) }))
     .map(({ key, raw }) => ({ key, raw, stored: raw, draft: parse(raw) })).filter(({ draft }) => draft)
-    .sort((a, b) => (b.draft.tab === tab) - (a.draft.tab === tab) || b.draft.at - a.draft.at);
+    .sort((a, b) => (b.draft.tab === tab) - (a.draft.tab === tab) || b.draft.at - a.draft.at)[0];
+}
+
+/** Whose session a text was written for. It only looks: the text does not become one of this page. */
+export const agentOf = (taskId) => find(taskId)?.draft.agent;
+
+/** The text to show for a task: the one of this page, otherwise what a page before it or another tab left. */
+export function draftOf(taskId) {
+  const next = find(taskId);
   if (next) open.set(taskId, next);
+  else open.delete(taskId);
   return next?.draft;
 }
 
@@ -71,7 +89,7 @@ export function saveDraft(taskId, draft) {
   let mine = open.get(taskId);
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
-  if (mine && mine.raw === mine.stored && content(parse(mine.raw)) === content(draft)) {
+  if (mine && !unsaved(mine) && content(parse(mine.raw)) === content(draft)) {
     mine.draft = Object.assign(draft, { at: mine.draft.at });
     return;
   }
@@ -99,25 +117,47 @@ export function dropDraft(taskId) {
 
 /** Saves what changed without the box, such as by an upload that ended after the details were closed. */
 export function saveOpenDrafts() {
-  for (const [taskId, { draft }] of [...open]) if (!changedElsewhere(taskId)) saveDraft(taskId, draft);
+  for (const [taskId, mine] of [...open]) if (!changedElsewhere(taskId) || unsaved(mine)) saveDraft(taskId, mine.draft);
 }
 
-/** Every task that has a text. */
-export const draftTasks = () => new Set([...storedKeys().map(taskIn),
-  ...[...open].filter(([, mine]) => mine.raw !== mine.stored).map(([taskId]) => taskId)]);
+/** A reload hid the answer to a message. Forgets it once `wasSent` finds that it did arrive. */
+export function forgetSent(taskId, wasSent) {
+  for (const key of storedKeys().filter((key) => taskIn(key) === taskId)) {
+    const draft = parse(read(key));
+    if (draft?.sending && wasSent(draft)) try { localStorage.removeItem(key); } catch { /* blocked */ }
+  }
+}
+
+/** Every task that has a text. One that cannot be read does not count: nothing could show it. */
+export const draftTasks = () => new Set([...storedKeys().filter((key) => parse(read(key))).map(taskIn),
+  ...[...open].filter(([, mine]) => unsaved(mine)).map(([taskId]) => taskId)]);
 const hasDraft = (taskId) => draftTasks().has(taskId);
 
-/** Hands over every text of a task, one by one, and forgets it. `id` is the same in every tab. */
+/**
+ * Hands over every text of a task, one by one, and forgets it. `id` is the same in every tab. `take` returns a
+ * promise if a reload would lose what it took: then the entry stays until that is done.
+ */
 export function takeDrafts(taskId, take) {
   const taken = new Set();
   for (let draft = draftOf(taskId); draft; draft = draftOf(taskId)) {
-    const { key } = open.get(taskId);
-    if (taken.has(key)) return; // storage does not let go of it
-    taken.add(key);
-    take(draft, key.slice(PREFIX.length).split('/')[0]);
-    dropDraft(taskId);
+    const { key, raw, stored } = open.get(taskId);
+    if (taken.has(key + raw)) return; // storage does not let go of it
+    taken.add(key + raw);
+    const done = take(draft, key.slice(PREFIX.length).split('/')[0]);
+    if (done && stored !== null && read(key) === stored) {
+      moving.add(key);
+      done.then(() => {
+        moving.delete(key);
+        if (read(key) === stored) try { localStorage.removeItem(key); } catch { /* blocked */ }
+      });
+      open.delete(taskId);
+      changed();
+    } else dropDraft(taskId);
   }
 }
+
+/** The tasks whose text this page has, wherever it is stored by now. */
+export const openTasks = () => [...open.keys()];
 
 /** The session goes on under another ID, and its texts with it. */
 export function renameDrafts(from, to) {

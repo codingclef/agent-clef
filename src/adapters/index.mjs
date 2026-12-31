@@ -27,7 +27,8 @@ export function mergeAgyTasks(store, records, days, now = Date.now(), keepIds = 
     const a = meta.agy;
     const record = tasks.get(id);
     const updatedAt = Math.max(record?.updatedAt || 0, a.time);
-    if (!a.handed && a.state !== 'running' && !keepIds.has(id) && now - updatedAt > days * 86400000) continue;
+    // Past that, only a conversation that is still there keeps its usual card.
+    if (!a.handed && a.state !== 'running' && !(record && keepIds.has(id)) && now - updatedAt > days * 86400000) continue;
     // Still "running" here: the server went away in the middle, so what was written later is no result.
     // Only what the terminal wrote after a hand-off counts again.
     const newer = record && newerAgyTranscript(record.updatedAt, a.time) &&

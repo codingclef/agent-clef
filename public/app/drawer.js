@@ -6,9 +6,9 @@ import {
 } from './common.js';
 import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
-  renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
+  isUploading, renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
 } from './controls.js';
-import { changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, renameDrafts, saveDraft, saveOpenDrafts, takeDrafts } from './drafts.js';
+import { agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, renameDrafts, saveDraft, saveOpenDrafts, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -208,9 +208,12 @@ async function pressQueueButton(button) {
   }
 }
 
-// What is written or attached but not sent stays with its task as { text, images, choices, from, agent }: see drafts.js.
+// What is written or attached but not sent stays with its task as { text, images, choices, picked, from, agent, sending }: see drafts.js.
+// `picked` names the choices that the user made. The others follow the last run of the session, which may change.
 // `from` is the waiting message that the text began as, if any, with the choices the user changed since.
 let shownFrom = null; // the same for the text in the box
+let shownPicked = [];
+let usualChoices = {}; // what the controls say for this task when nothing is picked
 const STRICTEST_FIRST = ['readonly', 'default', 'auto', 'workspace_auto'];
 
 function joinDraft(draft, item) {
@@ -232,25 +235,32 @@ function joinDraft(draft, item) {
   return { choices, from, text: draft.text.trim() ? `${draft.text.trimEnd()}\n${item.prompt}` : item.prompt, images };
 }
 
+const readChoices = () => ({
+  permissionMode: document.getElementById('drawer-permission-mode').value,
+  model: readModelControlValue('drawer-model', 'drawer-model-custom'),
+  reasoningEffort: document.getElementById('drawer-effort').value,
+});
+
 function readDraft() {
-  return { text: document.getElementById('drawer-prompt-input').value, images: state.drawerImages, from: shownFrom, agent: taskOf(state.selectedTaskId)?.agent, choices: {
-    permissionMode: document.getElementById('drawer-permission-mode').value,
-    model: readModelControlValue('drawer-model', 'drawer-model-custom'),
-    reasoningEffort: document.getElementById('drawer-effort').value,
-  } };
+  const choices = readChoices();
+  return { text: document.getElementById('drawer-prompt-input').value, images: state.drawerImages, from: shownFrom, agent: taskOf(state.selectedTaskId)?.agent, choices,
+    picked: Object.keys(choices).filter((name) => shownPicked.includes(name) || choices[name] !== usualChoices[name]) };
 }
 
-function showDraft(task, { text = '', images = [], choices, from = null } = {}) {
+function showDraft(task, { text = '', images = [], choices, picked = Object.keys(choices || {}), from = null } = {}) {
   shownFrom = from;
+  shownPicked = picked;
   document.getElementById('drawer-prompt-input').value = text;
   state.drawerImages = images;
   renderImageChips('drawerImages', 'drawer-image-list');
   if (!choices || !task || task.source === 'agy') return;
+  choices = Object.fromEntries(Object.keys(choices).map((name) => [name, picked.includes(name) ? choices[name] : usualChoices[name]]));
   const permission = document.getElementById('drawer-permission-mode');
   // Where the user still has to say which permission counts, a kept text does not answer that.
   if (!needsPermission() && [...permission.options].some((option) => option.value === choices.permissionMode)) permission.value = choices.permissionMode;
   renderPermissionNote();
-  showModelChoice(task.agent, choices);
+  const now = readChoices();
+  if (['model', 'reasoningEffort'].some((name) => choices[name] !== now[name])) showModelChoice(task.agent, choices);
   renderSendButton();
 }
 
@@ -267,11 +277,33 @@ function keepDraft() {
 /** Another tab changed, sent or moved the text that is in the box. */
 export function followBox() {
   const id = state.selectedTaskId;
-  if (id && !sendingPrompts.has(id) && changedElsewhere(id)) showDraft(taskOf(id), followDraft(id));
+  if (!id || sendingPrompts.has(id) || !changedElsewhere(id)) return;
+  // An image on its way belongs to the text in this box. Once it is here, both become a text of their own.
+  if (isUploading('drawerImages')) return void uploadsDone('drawerImages').then(followBox);
+  const draft = followDraft(id);
+  if (draft !== null) showDraft(taskOf(id), draft);
+}
+
+// A reload while a message was on its way leaves its text here. What the session shows now tells whether it arrived.
+const sentMark = (task) => ({ run: task?.liveRun?.startedAt ?? null, queue: (task?.queue?.items || []).map(({ id }) => id) });
+function forgetArrived() {
+  // The server shortens a long text, on one line in part, and ends it with "…".
+  const flat = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+  for (const id of draftTasks()) {
+    const task = taskOf(id);
+    if (!task || sendingPrompts.has(id)) continue;
+    forgetSent(id, ({ text, sending }) => {
+      const { liveRun, queue } = task;
+      const same = (shown) => flat(shown) === flat(text) || (shown?.length > 400 && shown.endsWith('…') && flat(text).startsWith(flat(shown.slice(0, -1))));
+      return (liveRun && liveRun.startedAt !== sending.run && same(liveRun.prompt)) ||
+        queue?.items.some((item) => !sending.queue.includes(item.id) && same(item.prompt));
+    });
+  }
+  followBox();
 }
 
 function carryDrafts() {
-  for (const id of draftTasks()) {
+  for (const id of new Set([...draftTasks(), ...openTasks()])) {
     const task = taskOf(id);
     if (task && task.id !== id) renameDrafts(id, task.id);
   }
@@ -345,8 +377,12 @@ function draftToQueue(id, { text, images, choices, from, agent, at }, entry) {
   // A permission that was still to be chosen must not turn into one that allows more. The Antigravity CLI has no choices.
   const chosen = agent === 'Gemini' ? { permissionMode: 'default', model: '', reasoningEffort: '' }
     : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
-  sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
-    ...(id.startsWith('new:') && { agent }), prompt: text, images: images.map((image) => image.path) });
+  const attempt = `${Date.now()}-${Math.random()}`;
+  const done = sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
+    ...(id.startsWith('new:') && { agent }), prompt: text, images: images.map((image) => image.path) }, attempt);
+  let noted = false;
+  try { noted = Boolean(JSON.parse(localStorage.getItem(RETURNING))?.[attempt]); } catch { /* blocked */ }
+  return noted ? null : done;
 }
 
 // A card can be missing for a moment. Its text only moves once it stays away.
@@ -354,7 +390,7 @@ const GONE_AFTER_MS = 10 * 1000;
 const missing = new Map(); // task ID -> { timer, gone }
 
 function isGone(id) {
-  const source = state.adapters[draftOf(id)?.agent];
+  const source = state.adapters[agentOf(id)];
   if (taskOf(id) || !source || source.state === 'error') {
     clearTimeout(missing.get(id)?.timer);
     missing.delete(id);
@@ -372,6 +408,7 @@ function isGone(id) {
 async function returnDrafts() {
   const stuck = (id) => !sendingPrompts.has(id) && (cannotSend(taskOf(id)) || isGone(id));
   carryDrafts();
+  forgetArrived();
   for (const id of draftTasks()) {
     if (!stuck(id)) continue;
     if (id === state.selectedTaskId) {
@@ -829,7 +866,11 @@ export async function openDrawer(taskId) {
   }
   if (!task) return;
   const isDifferentTask = state.selectedTaskId !== taskId;
-  if (isDifferentTask) keepDraft();
+  if (isDifferentTask) {
+    keepDraft();
+    carryDrafts();
+    forgetArrived();
+  }
   state.selectedTaskId = taskId;
 
   renderDrawerIdentity(task);
@@ -850,7 +891,7 @@ export async function openDrawer(taskId) {
     } else {
       renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
     }
-    carryDrafts();
+    usualChoices = readChoices();
     showDraft(task, draftOf(taskId));
   }
 
@@ -1033,6 +1074,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const images = [...state.drawerImages];
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
+  saveDraft(taskId, { ...readDraft(), sending: sentMark(taskOf(taskId)) });
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
   renderSendBlock();
@@ -1075,6 +1117,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         ...(err.code === 'handoff_active' && { peer: peerOf(taskId, err) }) } : null);
     }
     failed = selected;
+    if (selected) keepDraft();
+    else if (draftOf(taskId)?.sending) saveDraft(taskId, { ...draftOf(taskId), sending: undefined });
   } finally {
     sendingPrompts.delete(taskId);
     if (failed || queueing) renderSendButton();

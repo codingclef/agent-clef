@@ -208,3 +208,50 @@ test('messages put away with a card that only offers to resume do not come back'
   await app.call(url('claude:skip', '/queue/return'), { ...item('d1', 'later'), at: Date.now() });
   assert.equal(by((await app.call('/api/state')).data.tasks, 'claude:skip').kept, true);
 });
+
+test('what was put away before 0.18.3 stays away, and a text that comes later shows', { skip: process.platform === 'win32' }, async (t) => {
+  const app = makeHome(t);
+  const now = Date.now();
+  const old = now - 20 * DAY;
+  app.session.claude('other', now);
+  const meta = {};
+  const rows = [];
+  const row = (id, over) => rows.push({ id: `run-${id}`, task: id, agent: NAMES[id.split(':')[0]], cwd: app.cwd,
+    owner: { pid: 999999, token: 'x', started: 'x' }, pid: 999998, start: now - 90_000, sent: now - 90_000, ended: now - 80_000, mode: 'default', reason: 'lost', ...over });
+  const ids = (name) => AGENTS.map((agent) => `${agent}:${name}`);
+  for (const agent of AGENTS) {
+    for (const name of ['skipped', 'archived', 'back']) meta[`${agent}:${name}`] = { queue: queue('one'), ...(name === 'archived' && { archived: true }) };
+    for (const name of ['skipped', 'back']) row(`${agent}:${name}`, { closed: now - 60_000, reason: 'dismissed' });
+    row(`${agent}:archived`);
+    meta[`${agent}:healthy`] = { queue: queue('one'), putAwayAt: now, ...(agent === 'agy' && agyMeta(app, old)) };
+    app.session[agent]('healthy', old);
+    app.session[agent]('back', now);
+    if (agent === 'agy') meta['agy:back'] = { ...meta['agy:back'], ...agyMeta(app, now) };
+  }
+  meta['claude:marker'] = { queue: { ...queue('one'), items: [{ ...item('q1', 'one'), at: undefined }] } }; // nobody put this away
+  meta['agy:norecord'] = { ...agyMeta(app, old), queue: queue('one') };
+  // Damaged, or with the ID of a session that has a card of its own.
+  const card = { id: 'claude:bad', agent: 'Claude', title: 'T', status: 'done', updatedAt: now };
+  meta['claude:bad'] = { queue: queue('one'), sourceRecord: { owner: 'x', card: { ...card, formerIds: {} } } };
+  meta['claude:former'] = { queue: queue('one'), sourceRecord: { owner: 'x', card: { ...card, id: 'claude:former', formerIds: ['claude:other', 'claude:none'] } } };
+  await app.start(meta, rows);
+  const tasks = await app.until((all) => ['claude:marker', 'claude:bad', 'claude:former', 'agy:norecord'].every((id) => by(all, id)?.kept));
+  assert.deepEqual(by(tasks, 'claude:former').formerIds, ['claude:none']);
+  assert.deepEqual([by(tasks, 'agy:norecord').repo, by(tasks, 'agy:norecord').recoveryOnly], ['work', true]);
+  assert.equal((await app.call(url('agy:norecord', '/prompt'), { prompt: 'x' })).status, 409);
+  const hidden = [...ids('skipped'), ...ids('archived'), ...ids('healthy')];
+  assert.deepEqual(tasks.filter((task) => hidden.includes(task.id)).map(({ id }) => id), []);
+  assert.ok(ids('back').every((id) => by(tasks, id) && !by(tasks, id).kept));
+  for (const id of [...ids('skipped'), ...ids('archived')]) assert.ok(app.store()[id].putAwayAt > 1, 'known after the journal forgot it');
+
+  // Written before the card was put away, but it only arrives now.
+  for (const id of ids('skipped')) {
+    assert.equal((await app.call(url(id, '/queue/return'), item('d1', 'draft', { at: now - 70_000 }))).status, 200);
+    assert.deepEqual(by((await app.call('/api/state')).data.tasks, id)?.queue.items.map(({ prompt }) => prompt), ['one', 'draft'], id);
+  }
+  // Shown on its usual card since, so it is not hidden when the record goes again.
+  fs.rmSync(path.join(app.dir, '.claude/projects/p/back.jsonl'));
+  await app.until((all) => by(all, 'claude:back')?.kept);
+  for (const images of ['abc', [5]]) assert.equal((await app.call(url('claude:bad', '/queue/return'), item('d2', '', { images }))).status, 400);
+  assert.equal(app.calls(), '');
+});

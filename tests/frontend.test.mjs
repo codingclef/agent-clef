@@ -1163,6 +1163,148 @@ test('texts work without storage, and a damaged one is left alone', async (t) =>
   assert.equal(local['agentclef_draft/x/claude:a'], 'not json');
 });
 
+for (const [id, over] of WRITERS) {
+  test(`an empty box never touches the text that another tab has for the task (${id})`, async (t) => {
+    const alive = snap([task(id, over), task('claude:z')], SOURCES);
+    for (const act of ['close', 'other', 'type', 'gone']) {
+      const local = {};
+      const routes = { [`POST ${url(id, '/queue/return')}`]: { ok: true } };
+      const [a, b] = [await openPage(t, { snapshot: alive, local, routes }), await openPage(t, { snapshot: alive, local, routes })];
+      for (const page of [a, b]) await page.click(card(id));
+      await b.type('#drawer-prompt-input', 'precious');
+      await a.storageChanged();
+      for (const page of [a, b]) await page.push(alive);
+      if (act === 'close') await a.click('#btn-close-drawer');
+      if (act === 'other') await a.click(card('claude:z'));
+      if (act === 'type') await a.type('#drawer-prompt-input', 'mine');
+      if (act === 'gone') {
+        for (const page of [a, b]) await page.push(snap([task('claude:z')], SOURCES));
+        await a.advance(10_000);
+        await b.storageChanged();
+        await b.advance(10_000);
+        assert.deepEqual([a, b].flatMap((page) => page.sent('POST', '/queue/return').map((request) => request.body.prompt)), ['precious']);
+        continue;
+      }
+      await b.storageChanged();
+      assert.equal(b.$('#drawer-prompt-input').value, 'precious', act);
+      assert.equal(draftKeys(local).length, act === 'type' ? 2 : 1, act);
+    }
+  });
+
+  test(`a reload while a message is being sent does not offer it again once it arrived (${id})`, async (t) => {
+    const before = task(id, { ...over, liveRun: { status: 'done', prompt: 'do it', startedAt: 5, endedAt: 6, logs: [] } });
+    const long = 'do it\n'.repeat(500).trim();
+    const running = (prompt, startedAt = 9) => task(id, { ...over, status: 'running', liveRun: { status: 'running', prompt, startedAt, logs: [] } });
+    for (const [text, after, kept] of [['do it', before, true], ['do it', running('do it'), false], ['do it', running('something else'), true],
+      [long, running(`${long.replaceAll('\n', ' ').slice(0, 1999)}…`), false], ['do it', { ...running('x', 5), queue: waiting(null, 'do it') }, false]]) {
+      const local = {};
+      const page = await openPage(t, { snapshot: snap([before], SOURCES), local, routes: { [`POST ${url(id, '/prompt')}`]: () => new Promise(() => {}) } });
+      await page.click(card(id));
+      await page.type('#drawer-prompt-input', text);
+      await page.click('#btn-send-prompt');
+      const next = await openPage(t, { snapshot: snap([before], SOURCES), local });
+      await next.click(card(id));
+      assert.equal(next.$('#drawer-prompt-input').value, text, 'nothing tells yet');
+      await next.push(snap([after], SOURCES));
+      assert.deepEqual([next.$('#drawer-prompt-input').value, draftKeys(local).length], kept ? [text, 1] : ['', 0]);
+    }
+    // One that failed is an ordinary text again, also when the same words run later.
+    const local = {};
+    const page = await openPage(t, { snapshot: snap([before], SOURCES), local, routes: { [`POST ${url(id, '/prompt')}`]: new Error('refused') } });
+    await page.click(card(id));
+    await page.type('#drawer-prompt-input', 'do it');
+    await page.click('#btn-send-prompt');
+    await page.push(snap([running('do it')], SOURCES));
+    assert.equal(page.$('#drawer-prompt-input').value, 'do it');
+  });
+
+  test(`the only copy stays until the server has it when storage is full (${id})`, async (t) => {
+    const local = {};
+    let refuse = true;
+    const page = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local,
+      routes: { [`POST ${url(id, '/queue/return')}`]: () => (refuse ? new Error('no') : { ok: true }) } });
+    await page.click(card(id));
+    await page.type('#drawer-prompt-input', 'mine');
+    page.storageFull = true;
+    const gone = snap([task(id, { ...over, ...GONE.sourceDeleted })], SOURCES);
+    await page.push(gone);
+    await page.push(gone);
+    assert.equal(draftKeys(local).length, 1);
+    assert.equal(page.sent('POST', '/queue/return').length, 1, 'one attempt at a time');
+    refuse = false;
+    await page.advance(3000);
+    assert.deepEqual([page.sent('POST', '/queue/return').length, draftKeys(local).length], [2, 0]);
+  });
+}
+
+test('a kept text brings back only the choices that the user made', async (t) => {
+  for (const [id, over] of WRITERS.slice(0, 2)) {
+    const ran = (permissionMode) => snap([task(id, { ...over, lastSettings: { permissionMode, model: '', reasoningEffort: '' } })], SOURCES);
+    for (const [picked, expected] of [[null, 'readonly'], ['workspace_auto', 'workspace_auto']]) {
+      const local = {};
+      let page = await openPage(t, { snapshot: ran('default'), local });
+      await page.click(card(id));
+      if (picked) await page.choose('#drawer-permission-mode', picked);
+      await page.type('#drawer-prompt-input', 'text');
+      for (let i = 0; i < 2; i++) { // what was not picked stays so when the text goes on
+        page = await openPage(t, { snapshot: ran('readonly'), local });
+        await page.click(card(id));
+        assert.equal(page.$('#drawer-permission-mode').value, expected, id);
+        await page.type('#drawer-prompt-input', `text ${i}`);
+      }
+    }
+  }
+});
+
+test('another tab does not replace a text that could not be saved, or an image on its way', async (t) => {
+  const id = 'claude:a';
+  const local = {};
+  const snapshot = snap([task(id)], SOURCES);
+  const first = await openPage(t, { snapshot, local });
+  await first.click(card(id));
+  await first.type('#drawer-prompt-input', 'text');
+  let uploaded;
+  const [a, b] = [await openPage(t, { snapshot, local }),
+    await openPage(t, { snapshot, local, routes: { 'POST /api/uploads': () => new Promise((resolve) => { uploaded = resolve; }) } })];
+  for (const page of [a, b]) await page.click(card(id));
+  b.storageFull = true;
+  await b.type('#drawer-prompt-input', 'text that is much longer');
+  await a.type('#drawer-prompt-input', 'txt');
+  await b.storageChanged();
+  assert.equal(b.$('#drawer-prompt-input').value, 'text that is much longer');
+  b.storageFull = false;
+  await b.type('#drawer-prompt-input', 'text that is much longer.');
+  assert.equal(draftKeys(local).length, 2);
+
+  const c = await openPage(t, { snapshot, local });
+  await c.click(card(id));
+  await b.attach('#drawer-image-file', [{ name: 'a.png', type: 'image/png', content: 'x' }]);
+  const same = c.$('#drawer-prompt-input').value === 'txt' ? a : c;
+  await same.type('#drawer-prompt-input', 'changed');
+  await b.storageChanged();
+  uploaded({ name: 'a.png', path: '/uploads/a.png' });
+  await b.settle();
+  assert.ok(Object.values(local).some((raw) => raw.includes('/uploads/a.png') && raw.includes('much longer.')), 'the text goes on with its image');
+});
+
+test('a text stays in the box when another tab learns the real ID first, and a damaged entry has no badge', async (t) => {
+  const run = { status: 'running', prompt: 'p', logs: [], permissionMode: 'default', temporaryId: 'new:1' };
+  const local = { 'agentclef_draft/x/claude:z': 'not json' };
+  const [early, late] = [snap([task('new:1', { liveRun: run }), task('claude:z')], SOURCES), snap([task('claude:real', { liveRun: run }), task('claude:z')], SOURCES)];
+  const [a, b] = [await openPage(t, { snapshot: early, local }), await openPage(t, { snapshot: early, local })];
+  assert.equal(a.$$('.badge-draft').length, 0);
+  await b.click(card('new:1'));
+  await b.type('#drawer-prompt-input', 'next');
+  await a.push(late);
+  await b.storageChanged();
+  assert.equal(b.$('#drawer-prompt-input').value, 'next');
+  await b.type('#drawer-prompt-input', 'next one');
+  await b.push(late);
+  await b.click('#btn-close-drawer');
+  const texts = draftKeys(local).filter((key) => key.endsWith('claude:real')).map((key) => JSON.parse(local[key]).text);
+  assert.deepEqual(texts, ['next one']);
+});
+
 test('a text follows a new session to its real ID', async (t) => {
   const run = { status: 'running', prompt: 'p', logs: [], permissionMode: 'default', temporaryId: 'new:1' };
   const local = {};

@@ -58,7 +58,7 @@ function observe(index, previous, task, rawId, cache) {
   } catch { return 'unknown'; }
 }
 
-function validRecord(record, id) {
+export function validRecord(record, id) {
   const card = record?.card;
   return typeof record?.owner === 'string' && card?.id === id && Number.isFinite(card.updatedAt) &&
     typeof card.title === 'string' && typeof card.agent === 'string' && typeof card.status === 'string' &&

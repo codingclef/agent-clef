@@ -1,4 +1,4 @@
-import { reconcileSources } from './source-history.mjs';
+import { reconcileSources, validRecord } from './source-history.mjs';
 import { Recovery } from './recovery.mjs';
 import { Scheduler, scheduleApi, attachScheduledTasks, publicTask } from './scheduler.mjs';
 import { markResults, acknowledgeResults, undoResults } from './review-batch.mjs';
@@ -363,17 +363,51 @@ function dashboardStore() {
 let retryAfter = 0;
 
 // While another process keeps the store locked, one try blocks for more than half a second.
-function retryPending() {
+function retryPending(write = writePending) {
   const start = Date.now();
   if (start < retryAfter) return;
   try {
-    writePending();
+    write();
   } catch {
     retryAfter = Date.now() + 20 * (Date.now() - start);
   }
 }
 
-const waitingIds = (taskMeta) => new Set(Object.keys(taskMeta).filter((id) => waitingIn(taskMeta[id]).length));
+/**
+ * Until when the user put the waiting messages of a task away together with a card that only offered to resume.
+ * Before 0.18.3 only the journal, or the archived mark on such a card, tells that.
+ */
+function putAwayTime(id, meta, rows) {
+  if (meta.putAwayAt !== undefined) return meta.putAwayAt || 0;
+  const own = rows.filter((row) => row.task === id && !row.guard && !row.userStop);
+  if (meta.archived && own.some((row) => !row.closed)) return Date.now();
+  return Math.max(0, ...own.filter((row) => row.reason === 'dismissed').map((row) => row.closed));
+}
+function journalRows() {
+  try { return journal.read(); } catch { return []; }
+}
+
+/** The tasks with a message that waits and was not put away. */
+function waitingIds(taskMeta) {
+  const all = Object.keys(taskMeta).filter((id) => waitingIn(taskMeta[id]).length);
+  const rows = all.length ? journalRows() : [];
+  return new Set(all.filter((id) => {
+    const items = waitingIn(taskMeta[id]);
+    const until = putAwayTime(id, taskMeta[id], rows);
+    return !until || items.some((item) => (item.came || item.at || 0) > until);
+  }));
+}
+
+/** Writes down what putAwayTime found out, before the journal forgets it. A session that is back shows its messages again. */
+function keepPutAway(tasks, store) {
+  const usual = new Set(tasks.filter((task) => !task.recoveryOnly && !task.sourceUnavailable).map((task) => task.id));
+  const waiting = Object.entries(store.taskMeta).filter(([, meta]) => waitingIn(meta).length);
+  const rows = waiting.length ? journalRows() : [];
+  for (const [id, meta] of waiting) {
+    const until = putAwayTime(id, meta, rows);
+    if (until && (usual.has(id) || meta.putAwayAt === undefined)) putAway(id, usual.has(id) ? null : until);
+  }
+}
 
 // A record can be unreadable for a moment. Only one that stays away gets a card of its own.
 const GONE_AFTER_MS = 10 * 1000;
@@ -394,7 +428,6 @@ function addKept(tasks, store) {
     if (shown.has(id)) continue;
     const meta = store.taskMeta[id];
     const items = waitingIn(meta);
-    if (items.every((item) => (item.at || 0) <= (meta.putAwayAt || 0))) continue;
     if (!absentSince.has(id)) absentSince.set(id, now);
     if (now - absentSince.get(id) < GONE_AFTER_MS) {
       soon = true;
@@ -403,7 +436,11 @@ function addKept(tasks, store) {
     const [prefix] = id.split(':');
     const rawId = id.slice(prefix.length + 1);
     const agent = { codex: 'Codex', claude: 'Claude' }[prefix] || items.find((item) => item.agent)?.agent || 'Gemini';
-    const card = meta.sourceRecord?.card || {};
+    const { agy } = meta;
+    const card = validRecord(meta.sourceRecord, id) ? { ...meta.sourceRecord.card }
+      : agy ? { cwd: agy.cwd, repo: agy.repo, branch: agy.branch, createdAt: agy.createdAt, updatedAt: agy.time } : {};
+    // A former ID can be a session of its own again. Its card is not this one.
+    if (card.formerIds) card.formerIds = card.formerIds.filter((former) => !shown.has(former));
     const at = card.updatedAt || items.at(-1).at || 0;
     tasks.push({
       ...applyTaskMeta({ agent, title: `${agent} · ${rawId.slice(0, 8)}`, repo: '-', branch: '-', cwd: '', createdAt: at, updatedAt: at, ...card,
@@ -535,6 +572,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   // After the schedules: they add cards and live runs that decide what counts as a result.
   journal.attach(tasks,store,task=>task.scheduleRunId && scheduler.protectedTask(task,true));
   markResults(tasks, store);
+  if (server.listening && !store.settings.readOnly) retryPending(() => keepPutAway(tasks, store));
   addKept(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
@@ -1428,8 +1466,9 @@ const server = http.createServer(async (req, res) => {
       if ('archived' in body) {
         // Archiving a card that only offers to resume hides what waits for it too, as the card says.
         const shown = latestSnapshot.tasks.find((t) => t.id === taskId);
-        if (!body.archived) putAway(taskId, null);
-        else if (shown?.recoveryOnly && !shown.kept) putAway(taskId);
+        if (!body.archived) {
+          if (loadStore().taskMeta[taskId]?.putAwayAt) putAway(taskId, null);
+        } else if (shown?.recoveryOnly && !shown.kept) putAway(taskId);
       }
       const hook = hookSignals.get(taskId);
       if (hook && 'acknowledgedAt' in body) {

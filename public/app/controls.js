@@ -297,6 +297,8 @@ export const whenImagesChange = (listKey, run) => imagesChanged.set(listKey, run
 
 const uploading = new WeakMap(); // image list -> its uploads under way
 
+export const isUploading = (listKey) => Boolean(uploading.get(state[listKey])?.size);
+
 /** Resolves once the images attached to this list so far are uploaded, or have failed. */
 export const uploadsDone = (listKey) => Promise.all(uploading.get(state[listKey]) || []);
 
