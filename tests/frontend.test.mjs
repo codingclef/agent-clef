@@ -843,6 +843,118 @@ test('a message taken out for editing and unsent text survive opening another ta
   assert.equal(page.$('#drawer-prompt-input').value, 'draft\none');
 });
 
+// The record of a session can go away while one of its waiting messages is being edited.
+const GONE = { recoveryOnly: { status: 'attention', recoveryOnly: true, recovery: { id: 'r', ready: false, reason: 'history' } },
+  sourceDeleted: { archived: true, sourceDeleted: true, sourceUnavailable: true } };
+const EDITED = [['claude:a', { agent: 'Claude' }], ['codex:b', { agent: 'Codex' }], ['agy:c', { agent: 'Gemini', source: 'agy' }]]
+  .flatMap(([id, over]) => Object.keys(GONE).map((kind) => ({ id, kind, over, item: { id: 'q1', at: 5, prompt: 'one', permissionMode: 'default', model: '', reasoningEffort: '',
+    images: [], ...(over.source ? {} : { images: ['/uploads/a.png'], permissionMode: 'workspace_auto', model: 'model-a', reasoningEffort: 'high' }) } })));
+const AGY = { adapters: { Gemini: { available: true, cli: { available: true, terminal: true } } } };
+
+for (const { id, kind, over, item } of EDITED) {
+  test(`a message taken out of the queue goes back when its card can no longer send (${id}, ${kind})`, async (t) => {
+    const back = `POST ${url(id, '/queue/return')}`;
+    const alive = (queue) => snap([task(id, { ...over, queue }), task('claude:z')], AGY);
+    const gone = (queue) => snap([task(id, { ...over, ...(kind === 'recoveryOnly' && { source: undefined }), ...GONE[kind], queue }), task('claude:z')], AGY);
+    let answer;
+    const page = await openPage(t, { snapshot: alive(waiting('stopped', 'one', 'two')), routes: { [back]: { ok: true },
+      [`DELETE ${url(id, '/queue/q1')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
+    const returned = () => page.sent('POST', '/queue/return').map((request) => request.body);
+    const input = () => page.$('#drawer-prompt-input').value;
+    const edit = async () => { await page.click('[data-queue-edit="q1"]'); answer({ item }); await page.settle(); };
+
+    // The card changes before the answer.
+    await page.click(card(id));
+    await page.click('[data-queue-edit="q1"]');
+    await page.push(gone(waiting('stopped', 'one', 'two')));
+    answer({ item });
+    await page.settle();
+    assert.deepEqual(returned(), [item], 'exactly as it was');
+    assert.equal(input(), '');
+
+    // The card changes while the text is being changed.
+    await page.push(alive(waiting('stopped', 'one', 'two')));
+    await edit();
+    assert.equal(input(), 'one');
+    await page.type('#drawer-prompt-input', 'one, changed');
+    assert.equal(returned().length, 1);
+    await page.push(gone(waiting('stopped', 'two')));
+    assert.deepEqual(returned()[1], { ...item, prompt: 'one, changed' });
+    assert.equal(input(), '');
+    await page.push(gone(waiting('stopped', 'one, changed', 'two')));
+    assert.equal(returned().length, 2, 'once');
+
+    // The same while another task is open.
+    await page.push(alive(waiting('stopped', 'one', 'two')));
+    await edit();
+    await page.type('#drawer-prompt-input', 'again');
+    await page.click(card('claude:z'));
+    await page.push(gone(waiting('stopped', 'two')));
+    assert.deepEqual(returned()[2], { ...item, prompt: 'again' });
+    await page.push(alive(waiting('restart', 'again', 'two')));
+    await page.click(card(id));
+    assert.equal(input(), '', 'it is in the list now, not in both places');
+    assert.equal(page.sent('POST', '/prompt').length, 0);
+  });
+}
+
+test('a message that could not go back is kept and tried again until the server has it', async (t) => {
+  const id = 'claude:a';
+  const { item } = EDITED[0];
+  const back = `POST ${url(id, '/queue/return')}`;
+  const alive = snap([task(id, { queue: waiting('stopped', 'one') })]);
+  const gone = snap([task(id, GONE.sourceDeleted)]);
+  const page = await openPage(t, { snapshot: alive, routes: { [`DELETE ${url(id, '/queue/q1')}`]: { item }, [back]: new Error('disk full') } });
+  const tries = () => page.sent('POST', '/queue/return').map((request) => request.body);
+  await page.click(card(id));
+  await page.click('[data-queue-edit="q1"]');
+  await page.type('#drawer-prompt-input', 'mine');
+  await page.push(gone);
+  assert.match(page.text('#toast-container'), /disk full/);
+  await page.advance(3000);
+  assert.equal(tries().length, 2);
+  // The server says that messages can be sent again. The page follows once it has heard so too.
+  page.routes[back] = Object.assign(new Error('open'), { code: 'queue_open' });
+  await page.advance(3000);
+  assert.equal(page.$('#drawer-prompt-input').value, '');
+  await page.push(alive);
+  await page.advance(3000);
+  assert.equal(page.$('#drawer-prompt-input').value, 'mine');
+  page.routes[back] = { ok: true };
+  await page.push(gone);
+  assert.equal(tries().length, 5);
+  assert.ok(tries().every((body) => body.id === 'q1' && body.prompt === 'mine' && body.images.length === 1));
+  await page.advance(9000);
+  assert.equal(tries().length, 5);
+});
+
+test('what is being sent, was sent or was never in the queue does not go back to it', async (t) => {
+  const id = 'claude:a';
+  const { item } = EDITED[0];
+  let answer;
+  const alive = snap([task(id, { queue: waiting('stopped', 'one') })]);
+  const gone = snap([task(id, GONE.sourceDeleted)]);
+  const page = await openPage(t, { snapshot: alive, routes: { [`DELETE ${url(id, '/queue/q1')}`]: { item },
+    [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
+  const returned = () => page.sent('POST', '/queue/return').length;
+  await page.click(card(id));
+  await page.type('#drawer-prompt-input', 'never queued');
+  await page.push(gone);
+  assert.equal(returned(), 0);
+  await page.push(alive);
+  await page.type('#drawer-prompt-input', '');
+  for (const [result, count] of [[{ ok: true }, 0], [new Error('refused'), 1]]) {
+    await page.push(alive);
+    await page.click('[data-queue-edit="q1"]');
+    await page.click('#btn-send-prompt');
+    await page.push(gone);
+    assert.equal(returned(), 0, 'not while the answer is open');
+    answer(result);
+    await page.settle();
+    assert.equal(returned(), count);
+  }
+});
+
 test('an approval shows the command and sends one answer for that request', async (t) => {
   const id = 'claude:a';
   const waiting = (token, detail) => snap([task(id, {

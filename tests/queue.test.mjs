@@ -291,6 +291,45 @@ test('a session deleted in its app shows the messages whole and lets them be del
   assert.deepEqual(app.texts(), []);
 });
 
+test('a message taken out for editing goes back to its place in a queue that cannot be sent', async (t) => {
+  const items = ['a', 'b', 'c', 'd', 'e'].map((id, i) => ({ id, at: i + 1, prompt: id.repeat(3), images: [], permissionMode: 'readonly', model: 'opus', reasoningEffort: 'high' }));
+  const app = await startApp(t, { store: { queue: { held: 'stopped', items } } });
+  const take = async (id) => (await app.call(`${API}/queue/${id}`, undefined, 'DELETE')).data.item;
+  const back = (item) => app.call(`${API}/queue/return`, item);
+  const b = { ...(await take('b')), prompt: 'changed' };
+  assert.deepEqual([(await back(b)).data.code, (await back(b)).status], ['queue_open', 409], 'the text box is still there');
+
+  const transcript = path.join(app.dir, '.claude/projects/p/src1.jsonl');
+  const record = path.join(app.dir, 'Library/Application Support/Claude/claude-code-sessions/account/org/local_src1.json');
+  const text = fs.readFileSync(transcript);
+  fs.mkdirSync(path.dirname(record), { recursive: true });
+  fs.writeFileSync(record, JSON.stringify({ cliSessionId: 'src1', isArchived: false }));
+  for (let i = 0; i < 400 && !app.meta().sourceRecord; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  fs.unlinkSync(record);
+  await app.until((x) => x.sourceDeleted, 30_000);
+  assert.equal((await back({ ...b, prompt: ' ' })).status, 400);
+  assert.equal((await back({ prompt: 'no id' })).status, 400);
+  assert.equal((await back(b)).status, 200);
+  assert.equal((await back({ ...b, prompt: 'twice' })).status, 200, 'an answer that got lost is asked for again');
+  const all = items.map((item) => (item.id === 'b' ? b : item));
+  assert.deepEqual(app.meta().queue.items, all, 'in its place, with all its choices');
+  const c = await take('c');
+  await app.restart('SIGKILL');
+  await app.until((x) => x.sourceDeleted, 30_000);
+  assert.equal((await back(c)).status, 200, 'a restart in between changes nothing');
+  assert.deepEqual(app.meta().queue.items, all);
+  for (const { id } of items) await take(id);
+  assert.equal(app.meta().queue, undefined);
+  assert.equal((await back(b)).status, 200);
+  assert.equal((await app.until((x) => x.queue)).queue.held, 'restart', 'also a queue of its own waits for the user');
+  fs.writeFileSync(record, JSON.stringify({ cliSessionId: 'src1', isArchived: false }));
+  fs.writeFileSync(transcript, text);
+  await app.until((x) => !x.sourceDeleted && !x.sourceUnavailable, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(app.texts(), [], 'nothing is sent by itself');
+  assert.deepEqual(app.meta().queue.items, [b]);
+});
+
 test('a message that cannot be sent stays, with the reason', async (t) => {
   const app = await startApp(t, { resident: false });
   await app.start('HOLD');
