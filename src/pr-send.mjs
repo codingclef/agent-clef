@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { readConversation } from './adapters/index.mjs';
 import { currentIds, stripClefTags } from './adapters/utils.mjs';
 import { HANDOFF_PROMPT_CHARS } from './handoff.mjs';
 import { buildPrMessage } from './pr-message.mjs';
@@ -41,6 +42,16 @@ export function timesSaid(turns, prompt) {
   const flat = (text) => stripClefTags(text).replace(/\s+/g, '');
   const wanted = flat(prompt);
   return wanted ? turns.filter((turn) => turn.role === 'user' && flat(turn.text).includes(wanted)).length : 0;
+}
+
+/** The same for the transcript of a session. Throws when it cannot be read. */
+export async function saidInTranscript(task, prompt) {
+  // The card of a session that has just started has none. That says nothing about what the session got.
+  if (!task[Symbol.for('clef.transcript')]) throw new Error('no transcript yet');
+  // Without its run, whose prompt would stand in for a transcript that has no turns yet.
+  const { turns, failed } = await readConversation({ ...task, liveRun: null }, { all: true });
+  if (failed) throw new Error(failed.reason || 'unreadable');
+  return timesSaid(turns, prompt);
 }
 
 export class PrSend {
@@ -346,19 +357,19 @@ export class PrSend {
       done = true;
       if (this.outOf(url) !== out) return;
       if (run.status === 'done') return this.settled(url, out);
-      if (this.closing()) return; // looked up at the next start
       try {
         await this.looking.get(out.id)?.catch(() => {});
         for (const wait of [0, LATE_MS]) {
           if (wait) await sleep(wait);
+          if (this.closing()) return; // looked up at the next start
           await this.refresh(); // the session may be so new that its transcript is not known yet
           await this.lookUp(url, out);
-          if (this.outOf(url) !== out) return;
+          if (this.outOf(url) !== out || this.closing()) return;
         }
         // Only a transcript that could be read, before and after, tells that it is not there.
         if (out.said !== null && (!out.taskId || this.taskOf(out.taskId))) return this.fail(out, 'undelivered', run.error || '');
       } catch { /* unreadable */ }
-      if (this.outOf(url) !== out) return;
+      if (this.outOf(url) !== out || this.closing()) return;
       this.doubts.set(out.id, this.now() + DOUBT_MS);
       this.set(out, { state: 'unsure', code: 'unread' });
     };

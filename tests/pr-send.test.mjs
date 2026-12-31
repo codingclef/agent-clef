@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { gapsOf, itemsOf } from '../src/pr-status.mjs';
 import { buildPrMessage } from '../src/pr-message.mjs';
 import { checkoutOf, PrPlaces, repoOfRemote } from '../src/pr-place.mjs';
-import { canReceive, PrSend, timesSaid } from '../src/pr-send.mjs';
+import { canReceive, PrSend, saidInTranscript, timesSaid } from '../src/pr-send.mjs';
 import { PrWatch } from '../src/pr-watch.mjs';
 import { openPage } from './helpers/page.mjs';
 
@@ -95,6 +95,11 @@ test('the name of a check is quoted too, and hidden text is counted as GitHub hi
   assert.ok(flow.text.includes('REAL TEXT') && flow.text.includes('A --> B') && !flow.text.includes('gone') && flow.hidden === 1);
   const block = said('<!-- a\n\nEVIL -->\nTAIL');
   assert.ok(!block.text.includes('EVIL') && block.text.includes('TAIL') && block.hidden === 1, 'one that begins its line goes on past an empty line');
+  for (const body of ['<!-- ` --> text <!-- EVIL --> ` TAIL', '<!--\n```\n-->\nreal <!-- EVIL --> TAIL', '<!-- ` --> a <!-- b ` TAIL']) {
+    const message = said(body);
+    assert.ok(message.text.includes('TAIL') && !/EVIL|<!--/.test(message.text), `code cannot begin in a hidden comment: ${body}`);
+  }
+  assert.ok(said('<!--> shown\n\nREAL <!-- x --> TAIL').text.includes('REAL'));
   assert.ok(!said('`<!-- clef:status=review` x').text.includes('<!--'));
   assert.ok(!said('a <!-- clef:status=review').text.includes('<!--'), 'a later comment cannot close it');
   for (const part of ['`', '<!--', '` `` ', '```\n', '> ', '1.', '~~~a\n', 'a <!--\n\n', '-- ', '\n>']) {
@@ -441,6 +446,24 @@ test('a prompt is recognised in a transcript only among what the user said', () 
   assert.equal(timesSaid(turns, '  '), 0);
 });
 
+test('only a transcript tells what a session got, never our own copy of the prompt', async (t) => {
+  const file = path.join(tmp(t), 'transcript.jsonl');
+  const timestamp = new Date(T0).toISOString();
+  for (const [agent, start, said] of [
+    ['Claude', { type: 'system', uuid: 'a', timestamp }, { type: 'user', uuid: 'b', timestamp, message: { role: 'user', content: 'P' } }],
+    ['Codex', { type: 'session_meta', timestamp, payload: { id: 'x' } }, { type: 'event_msg', timestamp, payload: { type: 'user_message', message: 'P' } }],
+    ['Gemini', { type: 'CHECKPOINT', source: 'SYSTEM', created_at: timestamp }, { type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: timestamp, content: '<USER_REQUEST>P</USER_REQUEST>' }],
+  ]) {
+    const session = { id: 's', agent, liveRun: { prompt: 'P', startedAt: T0, status: 'error' } };
+    await assert.rejects(saidInTranscript(session, 'P'), `${agent}: no transcript is known yet`);
+    session[Symbol.for('clef.transcript')] = file;
+    fs.writeFileSync(file, `${JSON.stringify(start)}\n`);
+    assert.equal(await saidInTranscript(session, 'P'), 0, agent);
+    fs.appendFileSync(file, `${JSON.stringify(said)}\n`);
+    assert.equal(await saidInTranscript(session, 'P'), 1, agent);
+  }
+});
+
 test('a CLI that was only started has not got the message yet', async (t) => {
   for (const [run, found, state] of [
     [{ status: 'done' }, false, 'sent'], [{ status: 'error', error: 'no key' }, false, 'failed'], [{ status: 'error' }, true, 'sent'], [{ status: 'stopped' }, false, 'failed'],
@@ -462,6 +485,16 @@ test('a CLI that was only started has not got the message yet', async (t) => {
   one.send.tick();
   await sleep(10);
   assert.equal(one.view().state, 'sent');
+  // The server stops while it looks: what the next one writes stays.
+  const late = sender(t);
+  await late.go();
+  late.world.settle[0](true, { assumed: true });
+  const ended = late.world.settle[0].ended({ status: 'error' });
+  await sleep(50);
+  late.world.closing = true;
+  fs.writeFileSync(late.file, '{"prs":{}}');
+  await ended;
+  assert.equal(fs.readFileSync(late.file, 'utf8'), '{"prs":{}}');
   // The server stops with it: the next one has to find out.
   const two = sender(t);
   await two.go();

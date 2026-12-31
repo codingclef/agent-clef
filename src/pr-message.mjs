@@ -74,13 +74,19 @@ function shown(body) {
   const all = visible(body);
   let text = '', from = 0, hidden = 0, close = 0, blank = 0;
   const next = (known, look, at) => (known >= at ? known : look(at)); // looks each stretch over only once
-  for (const { 0: part, 1: code, index } of all.matchAll(PARTS)) {
-    if (index < from) continue;
+  const parts = new RegExp(PARTS);
+  for (let found; (parts.lastIndex = from, found = parts.exec(all));) {
+    const { 0: part, 1: code, index } = found;
     text += all.slice(from, index);
     from = index + part.length;
     if (code !== undefined) {
       const end = code.lastIndexOf('-->') + 1;
       text += code.slice(0, end) + open(code.slice(end));
+      continue;
+    }
+    const empty = /^-?>/.exec(all.slice(from, from + 2)); // "<!-->" is a whole comment
+    if (empty) {
+      from += empty[0].length;
       continue;
     }
     close = next(close, (at) => { const found = all.indexOf('-->', at); return found < 0 ? Infinity : found; }, from);

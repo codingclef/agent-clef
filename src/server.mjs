@@ -48,7 +48,7 @@ import {
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
-import { canReceive, PrSend, timesSaid } from './pr-send.mjs';
+import { canReceive, PrSend, saidInTranscript } from './pr-send.mjs';
 import { checkoutOf, PrPlaces } from './pr-place.mjs';
 import { modelCatalog } from './models.mjs';
 import { listPictures, readPicture } from './pictures.mjs';
@@ -324,13 +324,7 @@ const prSend = new PrSend({
     }
   },
   refresh: () => refreshState(),
-  async timesSaid(task, prompt) {
-    // The card of a session that has just started has none. That says nothing about what the session got.
-    if (!task[Symbol.for('clef.transcript')]) throw new Error('no transcript yet');
-    const { turns, failed } = await readConversation(task, { all: true });
-    if (failed) throw new Error(failed.reason || 'unreadable');
-    return timesSaid(turns, prompt);
-  },
+  timesSaid: saidInTranscript,
 });
 const prView = () => {
   const view = prWatch.view();
