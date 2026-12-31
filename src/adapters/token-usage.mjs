@@ -67,7 +67,7 @@ export function readTokenUsage(filePath, marker, extract, budget = tokenBudget()
 
 /**
  * The same for a conversation that went on in other transcripts. A response that was copied counts once,
- * with its highest usage, since a copy can lack it. Null as long as one of the transcripts is not known.
+ * with its highest usage, as within one transcript. Null as long as one of the transcripts is not known.
  */
 export function readJoinedUsage(filePaths, marker, extract, budget = tokenBudget()) {
   if (filePaths.length === 1) return readTokenUsage(filePaths[0], marker, extract, budget);

@@ -349,6 +349,11 @@ test('the tokens of a card are those of all its records, and what was copied cou
   // The app can also set the usage in its copies to zero.
   write('now', [ask(61), ...answer('kept', 0, 60, { blocks: 3, cached: 0 }), ...own]);
   assert.deepEqual(await tokens(), [414, 400]);
+  // Where the two differ, the higher one counts, whichever record has it.
+  for (const [out, cached, expected] of [[1, 50, [414, 400]], [6, 150, [468, 450]]]) {
+    write('now', [ask(61), ...answer('kept', out, 60, { cached }), ...own]);
+    assert.deepEqual(await tokens(), expected);
+  }
   // Without an ID of the response, that of the record tells.
   const nameless = answer('nameless', 5, 58, { id: null, blocks: 2 });
   write('old', [...early, ask(61), ...kept, ...nameless]);
@@ -361,6 +366,9 @@ test('the tokens of a card are those of all its records, and what was copied cou
   write('now', [ask(61), ...kept, ...mid, ...own]);
   goOn('old', 'mid');
   assert.deepEqual(await tokens(), [628, 600]);
+  const lower = answer('kept', 1, 60, { cached: 50 });
+  write('mid', [ask(61), ...lower, ask(31), ...mid]);
+  assert.deepEqual(await tokens(), [628, 600], 'the higher one stays when a lower one was read before');
   fs.appendFileSync(path.join(h.dir, 'now.jsonl'), answer('next', 9, 3).map((r) => JSON.stringify({ ...r, sessionId: 'now' }) + '\n').join(''));
   assert.deepEqual(await tokens(), [737, 700]);
 
