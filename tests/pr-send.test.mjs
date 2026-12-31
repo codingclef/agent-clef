@@ -359,6 +359,12 @@ test('every way a session can refuse keeps the message', async (t) => {
   await send.retry(URL_, view().id);
   world.settle[0](false, { error: 'gone' });
   assert.deepEqual([view().state, view().code, view().error], ['failed', 'undelivered', 'gone']);
+  // Discarding it gives its items back, together with what came later, and nothing goes by itself.
+  world.items = [...world.items, { id: 'c3', kind: 'comment', author: 'b', body: 'z', where: '', url: '' }];
+  const { length } = world.sent;
+  send.cancel(URL_, view().id);
+  send.tick();
+  assert.deepEqual([view().state, view().counts.comments, world.sent.length], ['ready', 3, length]);
 });
 
 test('without one certain session the user chooses, and only sessions that take messages can be chosen', async (t) => {
@@ -622,7 +628,7 @@ test('each state of a delivery offers what can be done about it', async (t) => {
   for (const [send, words, buttons] of [
     [{ id: 'd', state: 'waiting', code: 'ask', counts, to }, '세션이 내 답을 기다리고', ['open', 'cancel']],
     [{ id: 'd', state: 'sending', code: '', counts, to }, '보내는 중', ['open']],
-    [{ id: 'd', state: 'failed', code: 'codex_locked', counts, to }, '열어 두고', ['open', 'retry']],
+    [{ id: 'd', state: 'failed', code: 'codex_locked', counts, to }, '열어 두고', ['open', 'cancel', 'retry']],
     [{ id: 'd', state: 'unsure', code: '', counts, to }, '받았는지 확인', ['open', 'arrived', 'window']],
     [{ state: 'sent', at: Date.now(), counts, to }, '보냄', ['open', 'open']],
     [{ ...ready, to: null, hold: 'app' }, '앱 세션에는 보낼 수 없습니다', ['window']],

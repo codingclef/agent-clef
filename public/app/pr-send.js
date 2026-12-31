@@ -49,7 +49,7 @@ export function sendStrip(pr) {
     case 'sending': return box('queued', t('send_sending'), what, '', '');
     case 'sent': return box('sent', t('send_sent'), `${formatRelativeTime(send.at)} · ${what}`, '', send.to?.id ? button('open', 'send_open', 'btn-ghost') : '');
     case 'unsure': return box('hold', t('send_unsure'), what, reason(send), button('arrived', 'send_got', 'btn-ghost') + button('window', 'send_again', 'btn-ghost'));
-    default: return box('failed', t('send_failed'), what, reason(send), button('retry', 'send_retry', 'btn-primary'));
+    default: return box('failed', t('send_failed'), what, reason(send), button('cancel', 'send_discard', 'btn-ghost') + button('retry', 'send_retry', 'btn-primary'));
   }
 }
 
