@@ -1,5 +1,6 @@
 // The PR view: the open pull requests of the gh login, sorted by what they need from their author.
 import { state } from './state.js';
+import { initPrSend, sendStrip } from './pr-send.js';
 import { api, escapeHtml, formatRelativeTime, showToast, t } from './common.js';
 
 const GROUPS = [['action', 'attention'], ['ready', 'done'], ['waiting', 'waiting']];
@@ -79,6 +80,7 @@ function card(pr) {
           <div class="callout-header"><span class="callout-label">${escapeHtml(label)}</span></div>
           ${body ? `<p class="callout-text">${body}</p>` : ''}
         </div>
+        ${sendStrip(pr)}
       </div>
       <div class="card-footer">
         <span class="truncate muted" style="flex:1;min-width:0;">${escapeHtml(t('pr_approvals', { n: approvals }))} · ${t(ci)}</span>
@@ -165,7 +167,7 @@ export function renderPrView(root) {
   if (root.prHtml !== html || root.children[0] !== root.prFirst) {
     // The times on the cards change every minute. The focused button or link gets the focus back.
     const focusable = () => [...root.querySelectorAll('button, a')];
-    const mark = (el) => [el.className, el.getAttribute('href'), el.getAttribute('data-pr-seen')].join(' ');
+    const mark = (el) => [el.className, el.getAttribute('href'), el.getAttribute('data-pr-seen'), el.getAttribute('data-send'), el.getAttribute('data-url')].join(' ');
     const focused = focusable().find((el) => el === document.activeElement);
     const wanted = focused && mark(focused);
     root.innerHTML = root.prHtml = html;
@@ -176,6 +178,7 @@ export function renderPrView(root) {
 }
 
 export function initPrs(render) {
+  initPrSend(render);
   const send = async (path, data = {}) => {
     try {
       const answer = await api(`/api/prs/${path}`, { method: 'POST', body: JSON.stringify(data) });

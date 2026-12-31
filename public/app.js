@@ -13,6 +13,7 @@ import { initDocuments } from './app/documents.js';
 import { initHandoff, renderHandoff } from './app/handoff.js';
 import { initSchedules } from './schedule-ui.js';
 import { initPrs } from './app/prs.js';
+import { renderPrSend } from './app/pr-send.js';
 
 function applyStaticTranslations() {
   document.documentElement.lang = state.lang;
@@ -158,6 +159,7 @@ langSelect.addEventListener('change', (e) => {
     preserveValue: true,
   });
   renderHandoff();
+  renderPrSend();
   renderBoard();
   renderAgyAvailability();
   renderPermissionOptions(document.getElementById('drawer-permission-mode').value);

@@ -48,6 +48,8 @@ import {
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
+import { canReceive, holdsPrompt, PrSend } from './pr-send.mjs';
+import { checkoutOf, PrPlaces } from './pr-place.mjs';
 import { modelCatalog } from './models.mjs';
 import { listPictures, readPicture } from './pictures.mjs';
 import { readDocument, withDocuments } from './documents.mjs';
@@ -228,7 +230,11 @@ const scheduler = new Scheduler({
 const prWatch = new PrWatch({
   // Only the server that has the port may ask GitHub and notify, like the schedules.
   mayAct: () => server.listening,
-  change: () => broadcastSse(latestSnapshot),
+  change: () => {
+    broadcastSse(latestSnapshot);
+    prSend.locate().catch(() => {});
+  },
+  checked: (open) => prSend.checked(open),
   notify({ pr, events }) {
     if (dashboardStore().settings.notifyMacOS) {
       sendMacNotification({ title: `AgentClef · ${events.join(' · ')}`, subtitle: `${pr.repo} #${pr.number}`, message: pr.title });
@@ -236,9 +242,100 @@ const prWatch = new PrWatch({
   },
 });
 
+// Why a message about a pull request cannot go to this session now: { wait } or { fail }, or neither. `out` is
+// there only when it is sent later, while nobody is looking: then more has to be certain.
+function prBlock(task, out) {
+  const run = getRunState(task.id);
+  const seen = task.status === 'done';
+  const held = out && !run?.scheduleRunId ? whyHold(task.id) : '';
+  if (['error', 'stopped'].includes(held) && run.endedAt > out.at) return { fail: 'ended' };
+  // It would read as the answer to what the session has asked.
+  if (run?.approval || (task.status === 'attention' && task.actionType === 'decision') || (held === 'question' && !seen)) return { wait: 'ask' };
+  if (scheduler.protectedTask(task)) return { wait: 'schedule' };
+  if (run?.status === 'running' || isAdvancing(task.id)) return { wait: 'here' };
+  if (isBusy(task) || task.handoff?.busy) return { wait: 'busy' };
+  if (queueOf(task.id).items.length) return { wait: 'queue' };
+  return out && task.status === 'attention' && task.actionType === 'blocked' && task.updatedAt > out.at ? { fail: 'ended' } : {};
+}
+
+function prTarget(out) {
+  const task = prSend.taskOf(out.taskId);
+  if (task?.sourceUnavailable) return { wait: 'unchecked' };
+  if (!task || !canReceive(task)) return { fail: 'gone' };
+  // What was approved is about the branch the folder was on then.
+  return (checkoutOf(task.cwd)?.branch || '') === out.branch ? { task } : { fail: 'branch' };
+}
+
+const prPlaces = new PrPlaces();
+const prSend = new PrSend({
+  watch: prWatch,
+  places: prPlaces,
+  tasks: () => latestSnapshot.tasks,
+  closing: () => closing,
+  change: () => broadcastSse(latestSnapshot),
+  check: checkFollowUp,
+  stateOf: (task) => prBlock(task).wait || 'ready',
+  recheck(out, manual) {
+    if (dashboardStore().settings.readOnly) return { wait: 'unchecked' };
+    const { task, ...block } = prTarget(out);
+    return task ? prBlock(task, manual ? undefined : out) : block;
+  },
+  async probe(out, manual) {
+    const { task, ...block } = prTarget(out);
+    if (!task) return block;
+    if (task.agent === 'Claude') {
+      const sessions = await claudeAgents({ fresh: true, strict: !manual });
+      const cli = sessions?.get(task.rawId);
+      // Without an answer nobody knows that the session is free. A click counts as knowing.
+      if (!manual && (!sessions || (cli && !cli.status))) return { wait: 'unchecked' };
+      if (!manual && cli && cli.status !== 'idle') return { wait: cli.status === 'waiting' ? 'ask' : 'busy' };
+    }
+    await refreshState();
+    const { task: now, ...gone } = prTarget(out);
+    return now ? prBlock(now, manual ? undefined : out) : gone;
+  },
+  async deliver(out, { take }) {
+    const { id } = prSend.taskOf(out.taskId);
+    const { prompt, permissionMode, model, reasoningEffort } = out;
+    const answer = await sendPrompt(id, { prompt, permissionMode, model, reasoningEffort }, { take });
+    // A run that started meanwhile is waited for like any other.
+    if (answer.status === 409 && !answer.data.code && isAdvancing(id)) answer.data.wait = 'here';
+    return answer;
+  },
+  async launch(out, { place, head, take, bound }) {
+    const agy = out.start.agent === 'Antigravity' ? await requireAgy() : undefined;
+    const folder = place.folder || await prPlaces.createWorktree(place, head);
+    await claudeAgents({ fresh: true });
+    const { tasks } = await refreshState();
+    const refuse = (error) => { throw Object.assign(new Error(error), { statusCode: 409, code: 'pr_folder' }); };
+    if (scheduler.protectedTask({ id: '', cwd: folder })) refuse('예약 실행 중');
+    if (tasks.some((t) => isBusy(t) && checkoutOf(t.cwd)?.root === checkoutOf(folder)?.root)) refuse('이 폴더에서 다른 세션이 실행 중이라 시작하지 않았습니다.');
+    if (checkoutOf(folder)?.branch !== head.branch) refuse('작업 폴더의 브랜치가 바뀌어 시작하지 않았습니다.');
+    out.folder = folder;
+    const settle = take();
+    try {
+      return await launchNewTask({
+        agent: out.start.agent, prompt: out.prompt, cwd: folder, exactCwd: true, title: out.to.title,
+        permissionMode: out.permissionMode, model: out.model, reasoningEffort: out.reasoningEffort,
+      }, { agy, settle, bound });
+    } catch (err) {
+      settle(false, err.message);
+      throw err;
+    }
+  },
+  async inTranscript(task, prompt) {
+    const { turns } = await readConversation(task, { all: true });
+    return holdsPrompt(turns, prompt);
+  },
+});
+const prView = () => {
+  const view = prWatch.view();
+  return { ...view, items: view.items.map((pr) => ({ ...pr, send: prSend.view(pr.url) })) };
+};
+
 // If the metadata store is damaged, even apparently external sessions may be scheduled.
 const publicSnapshot = snap => ({
-  ...snap, schedules:true, prs:prWatch.view(), tasks:snap.tasks.map(task => shortPrompt(withPictures(publicTask(task, snap.settings?.readOnly)))),
+  ...snap, schedules:true, prs:prView(), tasks:snap.tasks.map(task => shortPrompt(withPictures(publicTask(task, snap.settings?.readOnly)))),
 });
 // A task whose content is hidden has no full summary, and so no pictures either.
 function withPictures(task) {
@@ -283,7 +380,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const generation = ++refreshNumber;
   const { settings, taskMeta } = dashboardStore();
   // Messages still wait under this ID, or it runs from here, so its card has to stay.
-  const inUse = (id) => Boolean(taskMeta[id]?.queue) || getRunState(id)?.status === 'running';
+  const inUse = (id) => Boolean(taskMeta[id]?.queue) || prSend.uses(id) || getRunState(id)?.status === 'running';
   const [{ tasks: collectedTasks, cliRecords, adapters, inventories }, system] = await Promise.all([
     collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse }),
     getSystemMetrics(),
@@ -447,6 +544,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   };
 
   broadcastSse(latestSnapshot);
+  prSend.locate().catch(() => {});
   return latestSnapshot;
 }
 
@@ -467,7 +565,7 @@ function refreshForRun() {
 }
 
 // Starts a new session and keeps its card up to date.
-async function launchNewTask(options, { agy, handoffFrom }) {
+async function launchNewTask(options, { agy, handoffFrom, settle, bound }) {
   const run = await startNewTask(options, {
     journal,
     agy,
@@ -483,6 +581,7 @@ async function launchNewTask(options, { agy, handoffFrom }) {
       }
       bindLocalTask(realTaskId, patch);
       prevStatuses.set(realTaskId, 'running');
+      bound?.(realTaskId);
       refreshState({ notifyTransitions: false }).catch(() => {});
     },
     onUpdate: run => {
@@ -492,7 +591,8 @@ async function launchNewTask(options, { agy, handoffFrom }) {
         broadcastSse(latestSnapshot);
       } else refreshForRun();
     },
-    onComplete: runEnded,
+    onDelivered: () => settle?.(true),
+    onComplete: (run) => endRun(run, settle),
   });
 
   await refreshState({ notifyTransitions: false });
@@ -507,6 +607,11 @@ function trySettle(taskId, delivered) {
 
 function tryHold(taskId, reason) {
   try { holdQueue(taskId, reason); } catch (err) { console.error(`[queue] ${err.message}`); }
+}
+
+function endRun(run, settle) {
+  if (neverDelivered(run.taskId)) settle?.(false, run.error);
+  runEnded(run);
 }
 
 // The next message goes out only from here and only after a run of ours, never from a poll.
@@ -733,7 +838,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
         latestSnapshot.updatedAt = Date.now();
         broadcastSse(latestSnapshot);
       },
-      onComplete: runEnded,
+      onComplete: (run) => endRun(run, settle),
       onDelivered: () => settle?.(true),
     });
   } catch (err) {
@@ -1278,15 +1383,25 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { settings });
     }
 
+    if (req.method === 'GET' && pathname === '/api/prs/send') {
+      return sendJson(res, 200, await prSend.preview(url.searchParams.get('url'), url.searchParams.get('lang')));
+    }
+
     if (req.method === 'POST' && pathname.startsWith('/api/prs/')) {
-      const body = await readJsonBody(req, 64 * 1024);
+      const body = await readJsonBody(req, 512 * 1024);
       if (dashboardStore().settings.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
       if (pathname === '/api/prs/settings') prWatch.configure(body || {});
       else if (pathname === '/api/prs/check') await prWatch.check();
       else if (pathname === '/api/prs/seen') {
         if (!prWatch.see(body?.url, body?.latest)) return sendJson(res, 404, { error: 'Not Found' });
-      } else return sendJson(res, 404, { error: 'Not Found' });
-      return sendJson(res, 200, { prs: prWatch.view() });
+      } else if (pathname === '/api/prs/send') {
+        const { run } = await prSend.submit(body || {});
+        return sendJson(res, 200, { prs: prView(), run });
+      } else if (pathname === '/api/prs/send/cancel') prSend.cancel(body?.url, body?.id);
+      else if (pathname === '/api/prs/send/retry') await prSend.retry(body?.url, body?.id);
+      else if (pathname === '/api/prs/send/arrived') prSend.arrived(body?.url, body?.id);
+      else return sendJson(res, 404, { error: 'Not Found' });
+      return sendJson(res, 200, { prs: prView() });
     }
 
     if (req.method === 'POST' && pathname === '/api/notify/test') {
@@ -1307,7 +1422,7 @@ const server = http.createServer(async (req, res) => {
     if (res.headersSent) return res.destroy();
     sendJson(res, err.statusCode || 500, {
       error: err.message || 'Internal Server Error',
-      code: err.code?.startsWith?.('queue_') ? err.code : undefined,
+      code: /^(queue|pr)_/.test(err.code) ? err.code : undefined,
       needsForce: Boolean(err.needsForce),
     });
   }
@@ -1340,6 +1455,7 @@ async function poll() {
 
 async function tick() {
   journal.retry(); // also while nothing else would be collected
+  prSend.tick();
   // A collection can outlast the interval when this Mac is busy. More of them at once would only slow it
   // further. One that hangs must not stop the updates for good.
   if (underway(polling)) return;
@@ -1383,7 +1499,7 @@ function cutStalled(socket) {
 function closeServer() {
   closing = true;
   clearInterval(pollTimer);
-  prWatch.stop();
+  prWatch.stop({ keepLock: true });
   server.close();
   // close() leaves kept connections open, and a page would reconnect to this server through them.
   // Ending a stream would also keep its connection, so it is cut. Other answers are finished first.
@@ -1405,7 +1521,7 @@ function closeServer() {
   modelCatalog.shutdown();
   closePicker();
   journal.retry(true); // the last chance to save what the disk refused; runs that end now save their own
-  Promise.all([scheduler.close(),shutdown()]).catch(console.error);
+  Promise.all([scheduler.close(),shutdown()]).catch(console.error).finally(() => prWatch.free());
 }
 
 // Ctrl+C under `npm start` arrives twice: from the terminal and, moments later, passed on by npm.

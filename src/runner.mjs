@@ -936,7 +936,7 @@ export async function startNewTask(
     model = '',
     reasoningEffort = '',
   },
-  { onSessionBound, onUpdate, onComplete, schedule, agy, handoffFrom, journal } = {}
+  { onSessionBound, onUpdate, onComplete, onDelivered, schedule, agy, handoffFrom, journal } = {}
 ) {
   if (agent === 'Antigravity') {
     checkAgyOptions(images, permissionMode, model, reasoningEffort);
@@ -1019,7 +1019,7 @@ export async function startNewTask(
   }
   pushLog(record, `▶ ${cmd} 새 세션 시작...${formatRunOptionsSuffix(modelOpt)}`);
   return launch(record, cmd, args, imagePaths, [...modelOpt.args, ...permArgs], {
-    onSessionBound, onUpdate, onComplete, permissionMode, owned: true, journal,
+    onSessionBound, onUpdate, onComplete, onDelivered, permissionMode, owned: true, journal,
   });
 }
 

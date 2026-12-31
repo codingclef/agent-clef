@@ -12,7 +12,7 @@ import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
 // What the task in the details last ran with: our own last run, otherwise its transcript.
-function usedSettings(task) {
+export function usedSettings(task) {
   if (task.liveRun) return task.liveRun;
   return task.lastSettings ? { ...task.lastSettings, recorded: true } : {};
 }

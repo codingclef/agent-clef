@@ -614,6 +614,66 @@
     </form>
   </div>
 
+  <!-- Send a pull request's comments to a session -->
+  <div id="pr-send-backdrop" class="backdrop conversation-backdrop hidden"></div>
+  <div id="pr-send-modal" class="modal modal-lg handoff-modal send-modal hidden" role="dialog" aria-modal="true" aria-labelledby="pr-send-title">
+    <div class="modal-header handoff-header">
+      <div class="conversation-heading">
+        <h2 id="pr-send-title" data-i18n="send_title">세션에 보내기</h2>
+        <div id="pr-send-subtitle" class="conversation-subtitle truncate"></div>
+      </div>
+      <button type="button" id="btn-close-pr-send" class="btn btn-ghost" data-i18n="btn_close">닫기</button>
+    </div>
+    <form id="pr-send-form" class="modal-body">
+      <div class="drawer-section">
+        <div class="field-label-row">
+          <span class="field-label" data-i18n="send_to">받을 세션</span>
+          <button type="button" id="btn-pr-send-other" class="link-btn" style="font-size:12px" data-i18n="send_other">다른 세션 고르기…</button>
+        </div>
+        <select id="pr-send-other" class="select-input hidden" aria-label="다른 세션 고르기…" data-i18n-label="send_other"></select>
+        <div id="pr-send-list" class="send-list" role="radiogroup" aria-label="받을 세션" data-i18n-label="send_to"></div>
+        <div id="pr-send-remember" class="muted handoff-small hidden" data-i18n="send_remember">고른 세션은 이 PR의 담당으로 기억합니다.</div>
+      </div>
+      <div id="pr-send-new" class="send-new hidden">
+        <div class="agent-toggle" role="group" aria-label="실행할 에이전트 선택" data-i18n-label="label_choose_agent">
+          <button type="button" class="agent-toggle-btn" data-send-agent="Codex">Codex CLI</button>
+          <button type="button" class="agent-toggle-btn" data-send-agent="Claude">Claude CLI</button>
+          <button type="button" class="agent-toggle-btn" data-send-agent="Antigravity">Antigravity CLI</button>
+        </div>
+        <div class="drawer-section">
+          <span class="field-label" data-i18n="meta_cwd">작업 폴더</span>
+          <div id="pr-send-cwd" class="mono handoff-cwd"></div>
+          <div id="pr-send-cwd-note" class="muted handoff-small"></div>
+        </div>
+      </div>
+      <div id="pr-send-scope" class="drawer-section">
+        <span class="field-label" data-i18n="send_scope">어디까지 맡길까요?</span>
+        <div id="pr-send-scopes" class="send-scope" role="radiogroup" aria-label="어디까지 맡길까요?" data-i18n-label="send_scope"></div>
+      </div>
+      <div id="pr-send-permission-box" class="drawer-section">
+        <label class="field-label" for="pr-send-permission" data-i18n="label_perm_mode">실행 권한 모드</label>
+        <select id="pr-send-permission" class="select-input"></select>
+        <div id="pr-send-permission-note" class="muted handoff-small hidden"></div>
+        <div id="pr-send-permission-unknown" class="external-box hidden" role="status">
+          <strong data-i18n="perm_unknown_title">⚠️ 전에 쓰던 권한을 알 수 없습니다</strong>
+          <div data-i18n="perm_unknown_desc">이 세션의 기록에서 권한을 확인하지 못했습니다. 이번에 쓸 권한을 고르면 보낼 수 있습니다.</div>
+        </div>
+      </div>
+      <div class="drawer-section">
+        <div class="field-label-row">
+          <label class="field-label" for="pr-send-text" data-i18n="send_message">보낼 내용 (고칠 수 있습니다)</label>
+          <span id="pr-send-size" class="mono muted" style="font-size:11px"></span>
+        </div>
+        <textarea id="pr-send-text" class="textarea-input mono send-text"></textarea>
+        <div id="pr-send-notes" class="muted handoff-small"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-pr-send" class="btn btn-ghost" data-i18n="btn_cancel">취소</button>
+        <button type="submit" id="btn-pr-send" class="btn btn-primary"></button>
+      </div>
+    </form>
+  </div>
+
   <!-- Release Notes Modal -->
   <div id="version-backdrop" class="backdrop hidden"></div>
   <div id="version-modal" class="modal modal-lg hidden" role="dialog" aria-modal="true" aria-labelledby="version-title">
