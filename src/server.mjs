@@ -44,7 +44,7 @@ import {
   removeManagedWorktree,
 } from './system.mjs';
 import {
-  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, settleNow, settleSending, takeFirst, takeNow, writePending,
+  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, returnToQueue, settleNow, settleSending, takeFirst, takeNow, writePending,
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
@@ -712,17 +712,22 @@ function deliverQueued(taskId, itemId) {
   }
 }
 
-/** Adds (no `itemId`), removes (no `body`), releases (the ID "resume") or delivers waiting messages: { status, data }. */
+/**
+ * Adds (no `itemId`), removes (no `body`), releases (the ID "resume"), puts back (the ID "return") or delivers
+ * waiting messages: { status, data }.
+ */
 async function changeQueue(id, itemId, body) {
   // A window opened right after the start still asks with the temporary ID.
   const task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
   if (!task) return { status: 404, data: { error: 'Task not found' } };
   const refuse = (error, code) => ({ status: 409, data: { error, code } });
-  if (body && task.sourceUnavailable) return unavailable;
+  if (body && task.sourceUnavailable && itemId !== 'return') return unavailable;
   let data = { ok: true };
   if (!body) {
     if (!itemId) return { status: 405, data: { error: 'Method Not Allowed' } };
     data = { item: removeFromQueue(task.id, itemId) };
+  } else if (itemId === 'return') {
+    returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted);
   } else if (itemId === 'resume') {
     // The notice said that it seems to run elsewhere, and the user goes on: the same choice as for a direct message.
     const force = releaseQueue(task.id, body, endedAt(task.id)) === 'external';

@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.1',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '넘기기 창과 PR 내용을 보내는 창에서 글을 고친 뒤 창 바깥을 누르면 고친 내용이 사라지던 문제 수정. 고친 내용이 있으면 창이 닫히지 않음',
+        ja: '引き継ぎの画面とPRの内容を送る画面で、文章を編集した後に画面の外側を押すと編集内容が消える問題を修正。編集した内容があるときは閉じません',
+        en: 'Clicking beside the hand-off window or the window that sends pull request items no longer drops what you wrote; with changes in it, the window stays open',
+      },
+      {
+        type: 'fix',
+        ko: '전송 대기 메시지를 수정하는 사이 대화 기록이 사라지거나 원본이 삭제되면 고친 글이 보이지 않게 되던 문제 수정. 고친 글은 대기 목록의 제자리로 돌아가 복사하거나 삭제할 수 있고, 자동으로 전송되지 않음 (코덱스·클로드·안티그래비티 CLI)',
+        ja: '待機メッセージの編集中に会話の記録がなくなったり元のセッションが削除されたりすると、編集した文章が見えなくなる問題を修正。文章は待機リストの元の位置に戻り、コピーまたは削除できます。自動では送信されません（Codex・Claude・Antigravity CLI）',
+        en: 'A waiting message you are editing no longer goes out of sight when its conversation record is gone or its original is deleted. It returns to its place in the waiting list with your changes, to be copied or deleted, and is never sent by itself (Codex, Claude and Antigravity CLI)',
+      },
+    ],
+  },
+  {
     version: '0.18.0',
     date: '2026-12-31',
     changes: [

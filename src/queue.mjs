@@ -12,6 +12,7 @@ const usable = (item) => typeof item?.id === 'string' && typeof item.prompt === 
 const unsaved = new Map(); // taskId -> { held, error }: holds that could not be written yet
 const inFlight = new Map(); // taskId -> ID of the message that is on its way to the CLI
 const outcomes = new Map(); // message ID -> { taskId, delivered }, until that is written
+const returned = new Set(); // attempts to put a message back that succeeded: their answer may get lost
 let leftoversHeld = false;
 
 /**
@@ -103,6 +104,30 @@ export function removeFromQueue(taskId, itemId) {
     if (at < 0) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
     return queue.items.splice(at, 1)[0];
   });
+}
+
+/**
+ * Puts back a message that was taken out to be edited, in its old place and even into a full queue. It then
+ * waits for the user, also when messages can be sent again. `open` says that the page has a text box for it
+ * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
+ * same message with different texts: both are kept.
+ */
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort }, open) {
+  if (returned.has(attempt)) return;
+  const message = { id, at: Number(at) || 0, prompt, images, permissionMode, model, reasoningEffort };
+  if (!usable(message) || !id || !prompt.trim()) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
+  message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
+  change(taskId, (queue) => {
+    const all = [queue.sending, ...queue.items].filter(Boolean);
+    const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
+    if (all.some((item) => content(item) === content(message))) return;
+    if (all.some((item) => item.id === id)) message.id = crypto.randomBytes(6).toString('hex');
+    if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
+    const next = queue.items.findIndex((item) => item.at > message.at);
+    queue.items.splice(next < 0 ? queue.items.length : next, 0, message);
+    queue.held ||= 'restart';
+  });
+  if (attempt) returned.add(attempt);
 }
 
 /**

@@ -181,7 +181,9 @@ async function startHandoff() {
 // Connects the controls of the window. app.js calls it once.
 export function initHandoff() {
   $('btn-open-handoff').addEventListener('click', openHandoff);
-  for (const id of ['btn-close-handoff', 'btn-cancel-handoff', 'handoff-backdrop']) $(id).addEventListener('click', closeHandoff);
+  for (const id of ['btn-close-handoff', 'btn-cancel-handoff']) $(id).addEventListener('click', closeHandoff);
+  // A click that missed the window must not drop what was written in it.
+  $('handoff-backdrop').addEventListener('click', () => { if (!$('handoff-instruction').value.trim()) closeHandoff(); });
   document.querySelectorAll('[data-handoff-agent]').forEach((btn) => {
     btn.addEventListener('click', () => chooseAgent(btn.dataset.handoffAgent));
   });

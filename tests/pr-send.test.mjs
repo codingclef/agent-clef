@@ -667,6 +667,40 @@ test('a wider permission does not carry over, an unknown one has to be chosen, a
   assert.equal(page.document.getElementById('pr-send-text').value, 'MINE');
 });
 
+test('a click beside the window closes it only while the message is as it was made', async (t) => {
+  const page = await openPrs(t, ready, PREVIEW);
+  const open = () => page.click('[data-send="window"]');
+  const shown = () => page.isVisible('#pr-send-modal');
+  await open();
+  await page.click('#pr-send-backdrop');
+  assert.equal(shown(), false);
+
+  await open();
+  await page.choose('#pr-send-permission', 'default');
+  await pick(page, '#pr-send-scopes input[value="reply"]');
+  await page.click('#pr-send-backdrop');
+  assert.equal(shown(), false, 'a choice changed the message, not the user');
+
+  await open();
+  await page.type('#pr-send-text', `${PREVIEW.text}\nMINE`);
+  await page.click('#pr-send-backdrop');
+  assert.equal(shown(), true);
+  assert.equal(page.$('#pr-send-text').value, `${PREVIEW.text}\nMINE`);
+  await page.choose('#pr-send-permission', 'default');
+  await pick(page, '#pr-send-scopes input[value="reply"]');
+  await page.click('#pr-send-backdrop');
+  assert.equal(shown(), true, 'still edited after another choice');
+  await page.type('#pr-send-text', 'INTRO\n- REPLY $& all\n│ x');
+  await page.click('#pr-send-backdrop');
+  assert.equal(shown(), false, 'the change was taken back');
+  for (const button of ['#btn-close-pr-send', '#btn-cancel-pr-send']) {
+    await open();
+    await page.type('#pr-send-text', 'MINE');
+    await page.click(button);
+    assert.equal(shown(), false, `${button} closes as before`);
+  }
+});
+
 test('each state of a delivery offers what can be done about it', async (t) => {
   const to = ready.to;
   for (const [send, words, buttons] of [

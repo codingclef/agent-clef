@@ -53,7 +53,8 @@ export function sendStrip(pr) {
   }
 }
 
-// The open window: { url, pr, data, to, agent, scope, permission, sending }. `to` is a task ID, 'new' or null.
+// The open window: { url, pr, data, text, to, agent, scope, permission, sending }. `to` is a task ID, 'new' or null.
+// `text` is the message as it was made for the chosen scope, before the user changes it.
 let view = null;
 let redraw = () => {};
 let request = 0;
@@ -149,6 +150,7 @@ function chooseScope(scope) {
   const { tasks } = view.data;
   const box = $('pr-send-text');
   if (scope === view.scope) return;
+  view.text = view.text.replace(tasks[view.scope], () => tasks[scope]);
   if (box.value.includes(tasks[view.scope])) box.value = box.value.replace(tasks[view.scope], () => tasks[scope]);
   else {
     view.kept = true;
@@ -169,7 +171,7 @@ function chooseTarget(to) {
 async function openWindow(url) {
   const pr = prOf(url);
   if (!pr) return;
-  view = { url, pr, data: null, to: null, agent: 'Codex', scope: 'report', permission: 'default', used: {} };
+  view = { url, pr, data: null, text: '', to: null, agent: 'Codex', scope: 'report', permission: 'default', used: {} };
   const current = view;
   const own = ++request;
   $('pr-send-text').value = '';
@@ -188,6 +190,7 @@ async function openWindow(url) {
   if (view !== current || own !== request) return;
   view.data = data;
   $('pr-send-text').value = data.text;
+  view.text = $('pr-send-text').value; // the browser changes line breaks
   $('pr-send-text').scrollTop = 0;
   // A message that did not go may have been written in another language or changed: then there is nothing to exchange.
   view.scope = ['report', 'reply'].find((scope) => data.tasks && data.text.includes(data.tasks[scope])) || null;
@@ -260,7 +263,9 @@ export function initPrSend(render) {
     const btn = e.target.closest('[data-send]');
     if (btn) act(btn.dataset.send, btn.dataset.url);
   });
-  for (const id of ['btn-close-pr-send', 'btn-cancel-pr-send', 'pr-send-backdrop']) $(id).addEventListener('click', closeWindow);
+  for (const id of ['btn-close-pr-send', 'btn-cancel-pr-send']) $(id).addEventListener('click', closeWindow);
+  // A click that missed the window must not drop what was changed in it.
+  $('pr-send-backdrop').addEventListener('click', () => { if ($('pr-send-text').value === view.text) closeWindow(); });
   $('pr-send-list').addEventListener('change', (e) => { chooseTarget(e.target.value); renderPrSend(); });
   $('pr-send-scopes').addEventListener('change', (e) => { chooseScope(e.target.value); renderPrSend(); });
   $('pr-send-permission').addEventListener('change', (e) => {
