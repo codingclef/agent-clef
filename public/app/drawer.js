@@ -6,9 +6,9 @@ import {
 } from './common.js';
 import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
-  isUploading, renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
+  isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
 } from './controls.js';
-import { agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
+import { agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -273,12 +273,25 @@ function noteChoice(...names) {
 }
 
 const boxOf = new WeakMap(); // image list -> the task and the draft it was last shown with
+const leftBoxes = new Map(); // the same, for lists with an image on its way
 
 function keepDraft() {
   if (!state.selectedTaskId) return;
   // An image on its way has no path yet, so the draft cannot hold it. It finds its box again by the list.
-  boxOf.set(state.drawerImages, { taskId: state.selectedTaskId, draft: readDraft() });
+  const box = { taskId: state.selectedTaskId, draft: readDraft() };
+  boxOf.set(state.drawerImages, box);
+  for (const list of leftBoxes.keys()) if (!isUploadingTo(list)) leftBoxes.delete(list);
+  if (isUploading('drawerImages')) leftBoxes.set(state.drawerImages, box);
   saveDraft(state.selectedTaskId, readDraft());
+}
+
+// What the box says about choices counts when nothing else was written.
+const restOf = ({ draft }, images = []) => ({ ...draft, text: '', from: null, images });
+
+/** The box that was left empty but for an image on its way: it goes on with the same list. */
+function leftBox(taskId) {
+  const [list, box] = [...leftBoxes].find(([list, box]) => taskOf(box.taskId)?.id === taskId && isUploadingTo(list)) || [];
+  return box && restOf(box, list);
 }
 
 /** An image is ready. The user may have closed its box, or be in another one. */
@@ -293,8 +306,7 @@ function keepImage(list, image) {
   }
   const shown = state.selectedTaskId === taskId;
   if (shown) keepDraft();
-  // What the box says about choices counts when nothing else was written.
-  const draft = draftOf(taskId) || { ...box.draft, text: '', from: null, images: [] };
+  const draft = (shown ? draftOf : ownDraft)(taskId) || restOf(box);
   if (draft.images.length >= 4) return showToast(t('toast_image_limit'));
   draft.images.push(image);
   saveDraft(taskId, draft);
@@ -395,13 +407,13 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   }
 }
 
-function draftToQueue(id, { text, images, choices, from, agent, at, sending }, entry) {
+function draftToQueue(id, { text, images, choices, from, agent, at, sending, sentImages }, entry) {
   // A permission that was still to be chosen must not turn into one that allows more. The Antigravity CLI has no choices.
   const chosen = agent === 'Gemini' ? { permissionMode: 'default', model: '', reasoningEffort: '' }
     : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
   const attempt = `${Date.now()}-${Math.random()}`;
   const done = sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
-    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending }), prompt: text, images: images.map((image) => image.path) }, attempt);
+    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages }), prompt: text, images: images.map((image) => image.path) }, attempt);
   let noted = false;
   try { noted = Boolean(JSON.parse(localStorage.getItem(RETURNING))?.[attempt]); } catch { /* blocked */ }
   return noted ? null : done;
@@ -914,7 +926,7 @@ export async function openDrawer(taskId) {
       renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
     }
     usualChoices = readChoices();
-    showDraft(task, draftOf(taskId));
+    showDraft(task, draftOf(taskId) || leftBox(taskId));
   }
 
   // Epic select

@@ -376,6 +376,21 @@ test('an image on its way is kept when its details are closed or its message is 
   const next = await openPage(t, { snapshot, local });
   await next.click(card('claude:a'));
   assert.deepEqual([chips(next), next.$('#drawer-permission-mode').value], [1, 'readonly']);
+  // Opened again before the image is there, the box still says what was picked, and another tab's text stays as it is.
+  const shared = {};
+  const [one, two] = [await openPage(t, { snapshot, local: shared, routes }), await openPage(t, { snapshot, local: shared })];
+  await one.click(card('claude:a'));
+  await one.choose('#drawer-permission-mode', 'readonly');
+  await one.attach('#drawer-image-file', image);
+  await one.click('#btn-close-drawer');
+  await one.click(card('claude:a'));
+  assert.equal(one.$('#drawer-permission-mode').value, 'readonly');
+  await one.click('#btn-close-drawer');
+  await two.click(card('claude:a'));
+  await two.type('#drawer-prompt-input', 'of two');
+  await finish(one, '0.png');
+  await two.storageChanged();
+  assert.deepEqual([chips(two), two.$('#drawer-prompt-input').value, draftKeys(shared).length], [0, 'of two', 2]);
   // Its box is open again, with a text that was written meanwhile.
   await page.click(card('claude:a'));
   await page.attach('#drawer-image-file', image);
@@ -1286,7 +1301,37 @@ for (const [id, over] of WRITERS) {
       await page.attach('#drawer-image-file', [{ name: 'late.png', type: 'image/png', content: 'x' }]);
       const next = await openPage(t, { snapshot: snap([run(page.sent('POST', '/prompt')[0].body.sendId)], SOURCES), local });
       await next.click(card(id));
-      assert.equal(next.$$('.image-chip').length, 1);
+      assert.deepEqual([next.$$('.image-chip').length, next.$('#drawer-prompt-input').value], [1, ''], 'only what was not sent');
+      // The same with the details closed, seen first by a reload, by another tab, or by nobody before the session is gone.
+      for (const seen of ['reload', 'tab', 'gone']) {
+        const shared = {};
+        let finish, answer;
+        const tab = await openPage(t, { snapshot: snap([before], SOURCES), local: shared, routes: { [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }),
+          'POST /api/uploads': () => new Promise((resolve) => { finish = resolve; }) } });
+        await tab.click(card(id));
+        await tab.type('#drawer-prompt-input', 'do it');
+        await tab.attach('#drawer-image-file', [{ name: 'late.png', type: 'image/png', content: 'x' }]);
+        await tab.click('#btn-send-prompt');
+        const { sendId, images } = tab.sent('POST', '/prompt')[0].body;
+        assert.deepEqual(images, []);
+        await tab.click('#btn-close-drawer');
+        finish({ name: 'late.png', path: '/uploads/late.png' });
+        await tab.settle();
+        const other = await openPage(t, { snapshot: snap([seen === 'gone' ? { ...before, ...GONE.sourceDeleted } : { ...before, sentIds: [sendId] }], SOURCES), local: shared });
+        await other.push(other.snapshot);
+        if (seen === 'gone') {
+          const { body } = other.sent('POST', '/queue/return')[0];
+          assert.deepEqual([body.sendId, body.sentImages, body.images], [sendId, [], ['/uploads/late.png']]);
+          continue;
+        }
+        if (seen === 'tab') {
+          answer({ ok: true });
+          await tab.settle();
+          assert.equal(draftKeys(shared).length, 1, 'one entry for one image');
+        }
+        await other.click(card(id));
+        assert.deepEqual([other.$$('.image-chip').length, other.$('#drawer-prompt-input').value], [1, ''], seen);
+      }
     }
     // A second tab with the same text closes while the first one sends it.
     const shared = {};

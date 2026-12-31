@@ -117,7 +117,7 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId }, open) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, sentImages }, open) {
   if (returned.has(attempt)) return;
   const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
@@ -126,7 +126,11 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   // The ID of a session that never got its real one does not tell whose it was.
   if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
   change(taskId, (queue, store) => {
-    if (sendId && sentIn(store.taskMeta[taskId]).includes(sendId)) return; // it did arrive, only the page never heard
+    if (sendId && sentIn(store.taskMeta[taskId]).includes(sendId)) { // it did arrive, only the page never heard
+      const left = Array.isArray(sentImages) ? pictures.filter((image) => !sentImages.includes(image)) : [];
+      if (!left.length) return;
+      Object.assign(message, { prompt: '', images: left }); // these were added after it had left
+    }
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
     const same = all.find((item) => content(item) === content(message));

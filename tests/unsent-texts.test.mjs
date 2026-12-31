@@ -296,5 +296,11 @@ test('a run and a waiting message show the ID that the page gave the attempt', {
     assert.equal((await back('other')).data.code, 'queue_open');
     assert.equal((await back(`send-${agent}`)).status, 200);
     assert.equal(app.store()[id].queue, undefined, 'what arrived does not wait again');
+    // An image that was added after it had left did not arrive.
+    const kept = `${agent}:gone1`;
+    fs.writeFileSync(path.join(app.dir, 'data/store.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(app.dir, 'data/store.json'), 'utf8')), taskMeta: { ...app.store(), [kept]: { sent: ['x'] } } }));
+    const rest = { ...item('late', 'go', { images: ['/a.png', '/b.png'] }), attempt: `${agent}-late`, sendId: 'x', sentImages: ['/a.png'] };
+    assert.equal((await app.call(url(kept, '/queue/return'), rest)).status, 200);
+    assert.deepEqual(app.store()[kept].queue.items.map((entry) => [entry.prompt, entry.images]), [['', ['/b.png']]]);
   }
 });

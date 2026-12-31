@@ -21,7 +21,8 @@ let changed = () => {};
 
 const read = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const taskIn = (key) => key.slice(key.indexOf('/', PREFIX.length) + 1);
-const content = ({ text, images, choices, picked, from, agent, sending }) => JSON.stringify({ text, choices, picked, from, agent, sending,
+const paths = (images) => images.map(({ path }) => path);
+const content = ({ text, images, choices, picked, from, agent, sending, sentImages }) => JSON.stringify({ text, choices, picked, from, agent, sending, sentImages,
   images: images.map(({ path, name }) => ({ path, name })) }); // a preview can be megabytes
 
 function storedKeys() {
@@ -73,6 +74,12 @@ function find(taskId) {
     .sort((a, b) => (b.draft.tab === tab) - (a.draft.tab === tab) || b.draft.at - a.draft.at)[0];
 }
 
+/** The text that this page itself has for a task, not one that another tab wrote. */
+export function ownDraft(taskId) {
+  const mine = open.get(taskId);
+  return mine && (unsaved(mine) ? mine.draft : followDraft(taskId));
+}
+
 /** Whose session a text was written for. It only looks: the text does not become one of this page. */
 export const agentOf = (taskId) => find(taskId)?.draft.agent;
 
@@ -90,16 +97,21 @@ export function saveDraft(taskId, draft) {
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
   // The same text is still the one on its way, whatever box it is read from. Null says that it did not arrive.
-  const same = ({ text, images }) => JSON.stringify([text, images.map(({ path }) => path)]);
-  // Compared with what was written down: the images of the box and of its text are the same list.
+  // An image that was added since did not leave with it, so what did is written down too. Compared with what is
+  // stored: the images of the box and of its text are the same list.
   const before = mine && parse(mine.raw);
-  if (draft.sending === undefined && before?.sending && same(before) === same(draft)) draft.sending = before.sending;
+  const left = before?.sending && (before.sentImages || paths(before.images));
+  if (draft.sending === undefined && left && before.text === draft.text && left.every((path) => paths(draft.images).includes(path))) draft.sending = before.sending;
   draft.sending ||= undefined;
+  draft.sentImages = draft.sending && (draft.sending === before?.sending ? left : paths(draft.images));
   if (mine && !unsaved(mine) && content(parse(mine.raw)) === content(draft)) {
     mine.draft = Object.assign(draft, { at: mine.draft.at });
     return;
   }
   const first = !hasDraft(taskId);
+  // Another tab saw first that the message arrived, and left the same rest.
+  const now = mine && !unsaved(mine) && changedElsewhere(taskId) && parse(read(mine.key));
+  if (now && content({ ...now, choices: 0, picked: 0 }) === content({ ...draft, choices: 0, picked: 0 })) mine.raw = mine.stored = read(mine.key);
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
   draft.at = Date.now();
@@ -126,11 +138,16 @@ function saveOpenDrafts() {
   for (const [taskId, mine] of [...open]) if (!changedElsewhere(taskId) || unsaved(mine)) saveDraft(taskId, mine.draft);
 }
 
-/** A reload hid the answer to a message. Forgets it once the session shows that it did arrive. */
+/** A reload hid the answer to a message. Forgets it once the session shows that it did arrive, but not what was added since. */
 export function forgetSent(taskId, arrived) {
   for (const key of storedKeys().filter((key) => taskIn(key) === taskId)) {
     const draft = parse(read(key));
-    if (draft?.sending && arrived.includes(draft.sending)) try { localStorage.removeItem(key); } catch { /* blocked */ }
+    if (!draft?.sending || !arrived.includes(draft.sending)) continue;
+    const images = draft.images.filter(({ path }) => !(draft.sentImages || paths(draft.images)).includes(path));
+    try {
+      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined }));
+      else localStorage.removeItem(key);
+    } catch { /* blocked */ }
   }
 }
 
