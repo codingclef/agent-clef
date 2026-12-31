@@ -12,6 +12,7 @@ export const state = {
   setup: null,
   setupBannerDismissed: sessionStorage.getItem('agentclef_setup_dismissed') === '1',
   settings: { notifyMacOS: true },
+  prs: { enabled: false, items: [] },
   view: localStorage.getItem('agentclef_view') || 'status',
   agentFilter: 'all',
   statusFilter: null,
@@ -34,6 +35,7 @@ export function applySnapshot(snap) {
   state.system = snap.system || null;
   state.setup = snap.setup || null;
   state.settings = snap.settings || { notifyMacOS: true };
+  state.prs = snap.prs || { enabled: false, items: [] };
 }
 
 export function childState(task) {

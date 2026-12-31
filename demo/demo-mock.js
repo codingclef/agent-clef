@@ -42,6 +42,16 @@ import { nextTimes } from './schedule-clock.js';
     return DEMO_BANNER_I18N[saved] ? saved : 'ko';
   }
 
+  // Sample pull requests for the PR view. Nothing is read from GitHub.
+  function demoPr(number, group, title, repo, branch, minutes, extra = {}) {
+    return {
+      url: `https://github.com/codingclef/agent-clef#demo-${number}`, number, group, title, repo, repoFull: `demo/${repo}`,
+      branch, base: 'main', draft: false, updatedAt: minsAgo(minutes), approvals: 0, approvedBy: [], required: 2,
+      changesBy: [], changesRequested: false, checks: { failed: [], pending: 0, total: 1 }, conflict: false,
+      behind: false, newCount: 0, comments: [], latest: 0, unread: false, ...extra,
+    };
+  }
+
   function minsAgo(m) {
     return Date.now() - m * 60 * 1000;
   }
@@ -696,6 +706,24 @@ import { nextTimes } from './schedule-clock.js';
       epics,
       knownRepos,
       gitByTask, jobs: [], runs: [],
+      prs: {
+        enabled: true, approvals: 2, interval: 300000, checkedAt: minsAgo(2), error: null, checking: false,
+        items: [
+          demoPr(142, 'action', '결제 웹훅 재시도 백오프 적용', 'payments-api', 'feat/webhook-retry', 6,
+            { changesRequested: true, changesBy: ['minsu'], newCount: 3, latest: minsAgo(6), unread: true, comments: [
+              { author: 'minsu', where: 'handler.ts:48', text: '재시도 상한을 설정값으로 빼 주세요.' },
+              { author: 'yuna', where: 'backoff.ts:12', text: 'jitter 범위 테스트가 필요해요.' }] }),
+          demoPr(139, 'action', '정산 조회 인덱스 추가', 'payments-api', 'fix/settlement-index', 60,
+            { approvals: 2, approvedBy: ['minsu', 'yuna'], conflict: true }),
+          demoPr(57, 'action', '다국어 라우팅 메타데이터 정리', 'portfolio-web', 'feat/i18n-seo', 22,
+            { approvals: 1, approvedBy: ['yuna'], checks: { failed: ['build / type-check'], pending: 0, total: 2 } }),
+          demoPr(88, 'ready', '관리자 권한 감사 로그', 'admin-console', 'feat/audit-log', 0,
+            { approvals: 2, approvedBy: ['minsu', 'yuna'], unread: true }),
+          demoPr(311, 'waiting', '검색 자동완성 응답 캐시', 'search-service', 'perf/suggest-cache', 180,
+            { approvals: 1, approvedBy: ['minsu'] }),
+          demoPr(91, 'waiting', '이미지 입력 임시 처리', 'admin-console', 'feat/ai-image-input', 1440, { draft: true }),
+        ],
+      },
       settings: { notifyMacOS: true, lookbackDays: 14 },
       setup: { missing: [], configured: ['Codex', 'Claude', 'Gemini'] },
       system: {
@@ -785,6 +813,7 @@ import { nextTimes } from './schedule-clock.js';
         Gemini: { cli: { available: true }, available: true, count: counts.Gemini, source: '~/.gemini/antigravity (Live Demo)' },
       },
       system: { ...db.system },
+      prs: { ...db.prs, items: db.prs.enabled ? db.prs.items.map((pr) => ({ ...pr })) : [] },
       setup: { ...db.setup },
       settings: { ...db.settings },
       host: 'demo-macbook-pro.local',
@@ -1011,6 +1040,21 @@ import { nextTimes } from './schedule-clock.js';
       return jsonResponse({ count: items.length });
     }
     if (pathname.startsWith('/api/schedules')) return schedule(url, method, body);
+
+    if (pathname.startsWith('/api/prs/') && method === 'POST') {
+      const prs = db.prs;
+      if (pathname === '/api/prs/settings') Object.assign(prs, body);
+      if (pathname === '/api/prs/seen') {
+        const pr = prs.items.find((item) => item.url === body.url);
+        if (pr) {
+          Object.assign(pr, { unread: false, newCount: 0, comments: [] });
+          if (pr.group === 'action' && !pr.conflict && !pr.changesRequested) pr.group = 'waiting';
+        }
+      }
+      prs.checkedAt = Date.now();
+      broadcast();
+      return jsonResponse({ prs: buildSnapshot().prs });
+    }
 
     // GET /api/state
     if (pathname === '/api/state' && method === 'GET') {

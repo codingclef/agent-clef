@@ -47,6 +47,7 @@ import {
   addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, settleSending, takeFirst, writePending,
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
+import { PrWatch } from './pr-watch.mjs';
 import { modelCatalog } from './models.mjs';
 import { listPictures, readPicture } from './pictures.mjs';
 import { readDocument, withDocuments } from './documents.mjs';
@@ -220,9 +221,20 @@ const scheduler = new Scheduler({
         expired:'승인 대기 시간 초과',timeout:'예약 실행 시간 초과',stopped:'실행 중지',done:'응답 완료'})[event] || '예약 실행 실패'});
   },
 });
+const prWatch = new PrWatch({
+  // Only the server that has the port may ask GitHub and notify, like the schedules.
+  mayAct: () => server.listening,
+  change: () => broadcastSse(latestSnapshot),
+  notify({ pr, events }) {
+    if (dashboardStore().settings.notifyMacOS) {
+      sendMacNotification({ title: `AgentClef · ${events.join(' · ')}`, subtitle: `${pr.repo} #${pr.number}`, message: pr.title });
+    }
+  },
+});
+
 // If the metadata store is damaged, even apparently external sessions may be scheduled.
 const publicSnapshot = snap => ({
-  ...snap, schedules:true, tasks:snap.tasks.map(task => shortPrompt(withPictures(publicTask(task, snap.settings?.readOnly)))),
+  ...snap, schedules:true, prs:prWatch.view(), tasks:snap.tasks.map(task => shortPrompt(withPictures(publicTask(task, snap.settings?.readOnly)))),
 });
 // A task whose content is hidden has no full summary, and so no pictures either.
 function withPictures(task) {
@@ -1244,6 +1256,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { settings });
     }
 
+    if (req.method === 'POST' && pathname.startsWith('/api/prs/')) {
+      const body = await readJsonBody(req, 64 * 1024);
+      if (dashboardStore().settings.readOnly) return sendJson(res, 503, { error: 'store.json 읽기 실패 · 읽기 전용 관제' });
+      if (pathname === '/api/prs/settings') prWatch.configure(body || {});
+      else if (pathname === '/api/prs/check') await prWatch.check();
+      else if (pathname === '/api/prs/seen') {
+        if (!prWatch.see(body?.url, body?.latest)) return sendJson(res, 404, { error: 'Not Found' });
+      } else return sendJson(res, 404, { error: 'Not Found' });
+      return sendJson(res, 200, { prs: prWatch.view() });
+    }
+
     if (req.method === 'POST' && pathname === '/api/notify/test') {
       const result = await sendMacNotification({
         title: 'AgentClef 알림 테스트',
@@ -1312,6 +1335,7 @@ server.listen(PORT, '127.0.0.1', async () => {
   if (dashboardStore().settings.readOnly) console.warn('store.json 읽기 실패 · 읽기 전용 관제');
   // Only the server that got the port may own the schedules. Then show their Tasks.
   scheduler.open();
+  prWatch.start();
   try { holdLeftovers(); } catch { /* tried again before anything is sent */ }
   await refreshState({notifyTransitions:false});
   console.log(`\n  🎼 AgentClef running at http://localhost:${PORT}`);
@@ -1337,6 +1361,7 @@ function cutStalled(socket) {
 function closeServer() {
   closing = true;
   clearInterval(pollTimer);
+  prWatch.stop();
   server.close();
   // close() leaves kept connections open, and a page would reconnect to this server through them.
   // Ending a stream would also keep its connection, so it is cut. Other answers are finished first.

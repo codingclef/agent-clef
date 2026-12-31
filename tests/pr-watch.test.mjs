@@ -1,0 +1,177 @@
+// The PR watch: what a pull request is judged to need, what is told once, and what is kept on disk.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { changesSince, judge } from '../src/pr-status.mjs';
+import { PrWatch } from '../src/pr-watch.mjs';
+
+const at = (minute) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+const said = (login, minute, body = '고쳐 주세요', type = 'User') => ({ author: { login, __typename: type }, body, createdAt: at(minute) });
+const check = (name, conclusion, status = 'COMPLETED') => ({ __typename: 'CheckRun', name, conclusion, status });
+
+function node({ n = 1, approvals = [], changes = [], threads = [], reviews = [], comments = [], checks = [], rule = null, ...rest } = {}) {
+  return {
+    number: n, title: `PR ${n}`, url: `https://github.com/o/r/pull/${n}`, isDraft: false, updatedAt: at(1),
+    headRefName: 'feat', baseRefName: 'main', reviewDecision: null, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    repository: { name: 'r', nameWithOwner: 'o/r' },
+    baseRef: { refUpdateRule: rule === null ? null : { requiredApprovingReviewCount: rule } },
+    latestOpinionatedReviews: { nodes: [
+      ...approvals.map((login) => ({ state: 'APPROVED', author: { login } })),
+      ...changes.map((login) => ({ state: 'CHANGES_REQUESTED', author: { login } })),
+    ] },
+    reviews: { nodes: reviews }, comments: { nodes: comments }, reviewThreads: { nodes: threads },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: checks } } } }] },
+    ...rest,
+  };
+}
+const me = 'me';
+
+test('two approvals make a pull request mergeable where two are asked for', () => {
+  const one = judge(node({ approvals: ['a'], rule: 2 }), { me });
+  assert.deepEqual([one.ready, one.group, one.approvals, one.required], [false, 'waiting', 1, 2]);
+  const two = judge(node({ approvals: ['a', 'b'], rule: 2 }), { me });
+  assert.deepEqual([two.ready, two.group], [true, 'ready']);
+  // A rule from a ruleset counts like one from branch protection.
+  assert.equal(judge(node({ approvals: ['a', 'b'] }), { me, rule: 3, fallback: 0 }).ready, false);
+});
+
+test('without a readable rule the chosen number counts, unless GitHub itself says approved', () => {
+  assert.equal(judge(node({ approvals: ['a'] }), { me }).ready, false);
+  assert.equal(judge(node({ approvals: ['a'] }), { me, fallback: 1 }).ready, true);
+  assert.equal(judge(node(), { me, fallback: 0 }).ready, true);
+  assert.equal(judge(node({ approvals: ['a'], reviewDecision: 'APPROVED' }), { me }).ready, true);
+  assert.equal(judge(node({ reviewDecision: 'REVIEW_REQUIRED' }), { me, fallback: 0 }).ready, false);
+});
+
+test('a draft, a blocked merge, running checks, a conflict or a failed check is not mergeable', () => {
+  const judged = (extra) => judge(node({ approvals: ['a', 'b'], ...extra }), { me });
+  assert.equal(judged({ isDraft: true }).group, 'waiting');
+  assert.equal(judged({ mergeStateStatus: 'BLOCKED' }).group, 'waiting');
+  assert.equal(judged({ checks: [check('t', null, 'IN_PROGRESS')] }).group, 'waiting');
+  assert.equal(judged({ mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }).group, 'action');
+  assert.equal(judged({ mergeStateStatus: 'BEHIND' }).group, 'action');
+  const failed = judged({ checks: [check('build', 'FAILURE'), { __typename: 'StatusContext', context: 'ci', state: 'ERROR' }] });
+  assert.deepEqual([failed.group, failed.checks.failed], ['action', ['build', 'ci']]);
+  assert.equal(judged({ changes: ['c'] }).group, 'action');
+});
+
+test('review comments of others are new until read or answered; bot chatter and my own are not', () => {
+  const thread = (comments, isResolved = false) => ({ isResolved, path: 'src/a.ts', line: 3, comments: { nodes: comments } });
+  const found = judge(node({
+    threads: [thread([said('a', 2)]), thread([said('a', 3)], true), thread([said('a', 4), said(me, 5)])],
+    reviews: [said('b', 6, ''), said('b', 7, '전반적으로 <!-- hidden --> 좋아요')],
+    comments: [said('bot', 8, 'preview ready', 'Bot'), said(me, 9)],
+  }), { me });
+  assert.equal(found.newCount, 2);
+  assert.deepEqual(found.comments, [
+    { author: 'b', where: '', text: '전반적으로 좋아요' },
+    { author: 'a', where: 'a.ts:3', text: '고쳐 주세요' },
+  ]);
+  assert.equal(found.group, 'action');
+  assert.equal(judge(node({ threads: [thread([said('a', 2)])] }), { me, seen: Date.parse(at(2)) }).newCount, 0);
+});
+
+test('an unknown merge state keeps what was known', () => {
+  const unknown = node({ approvals: ['a', 'b'], mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' });
+  assert.equal(judge(unknown, { me }).ready, false);
+  assert.equal(judge(unknown, { me, before: { ready: true } }).ready, true);
+  assert.equal(judge(unknown, { me, before: { conflict: true } }).conflict, true);
+});
+
+test('each change is told once, also when a failed check runs again', () => {
+  const failing = judge(node({ checks: [check('t', 'FAILURE')] }), { me });
+  const first = changesSince(failing, {});
+  assert.deepEqual(first.events, ['CI 실패']);
+  const running = changesSince(judge(node({ checks: [check('t', null, 'IN_PROGRESS')] }), { me }), first.record);
+  assert.deepEqual(changesSince(failing, running.record).events, []);
+});
+
+function watch(t, answers) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clef pr-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'pr-watch.json');
+  const store = { settings: {} };
+  const notes = [];
+  const calls = [];
+  const state = { answers, fail: null };
+  const gh = async (args) => {
+    calls.push(args);
+    if (state.fail) throw Object.assign(new Error('x'), { kind: state.fail });
+    if (args[1] !== 'graphql') return '[]';
+    return JSON.stringify({ data: { viewer: { login: me, pullRequests: { pageInfo: { hasNextPage: false }, nodes: state.answers } } } });
+  };
+  const options = { gh, file, notify: (n) => notes.push([n.pr.number, ...n.events]), load: () => store,
+    save: (patch) => Object.assign(store.settings, patch) };
+  const w = new PrWatch(options);
+  return { w, state, notes, calls, file, store, again: () => new PrWatch(options) };
+}
+const on = async (w) => { w.configure({ enabled: true }); await w.busy; };
+
+test('nothing is asked of GitHub until watching is turned on', async (t) => {
+  const { w, calls } = watch(t, [node()]);
+  await w.check();
+  assert.equal(calls.length, 0);
+  assert.deepEqual([w.view().enabled, w.view().items], [false, []]);
+});
+
+test('the first check only takes note; later changes are told once, also after a restart', async (t) => {
+  const { w, state, notes, again, file } = watch(t, [node({ n: 1, rule: 2, approvals: ['a'] })]);
+  await on(w);
+  assert.deepEqual(notes, []);
+  state.answers = [node({ n: 1, rule: 2, approvals: ['a', 'b'] }), node({ n: 2, comments: [said('a', 3)] })];
+  await w.check();
+  await w.check();
+  assert.deepEqual(notes, [[1, '머지 가능'], [2, '새 리뷰 코멘트']]);
+  await again().check();
+  assert.equal(notes.length, 2);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /PR 1|고쳐 주세요/, 'no title or comment is written');
+});
+
+test('mark read clears what the card showed, not a comment that came later', async (t) => {
+  const { w, state, file } = watch(t, [node({ comments: [said('a', 3)] })]);
+  await on(w);
+  const [pr] = w.view().items;
+  state.answers = [node({ comments: [said('a', 3), said('a', 5, '하나 더')] })];
+  await w.check();
+  assert.equal(w.see(pr.url, pr.latest), true);
+  assert.deepEqual([w.view().items[0].newCount, w.view().items[0].comments[0].text], [1, '하나 더']);
+  assert.equal(w.see('https://github.com/o/r/pull/9', 1), false);
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).seen[pr.url]);
+});
+
+test('a failed check keeps the last list and says why', async (t) => {
+  const { w, state } = watch(t, [node()]);
+  await on(w);
+  for (const kind of ['login', 'missing', 'failed']) {
+    state.fail = kind;
+    await w.check();
+    assert.deepEqual([w.view().error, w.view().items.length], [kind, 1]);
+  }
+  state.fail = null;
+  await w.check();
+  assert.equal(w.view().error, null);
+});
+
+test('a damaged record is kept aside and a merged pull request is forgotten', async (t) => {
+  const { w, state, file } = watch(t, [node()]);
+  fs.writeFileSync(file, '{broken');
+  await on(w);
+  assert.ok(fs.readdirSync(path.dirname(file)).some((name) => name.startsWith('pr-watch.json.corrupt-')));
+  w.see(w.view().items[0].url, 0);
+  state.answers = [];
+  await w.check();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { seen: {}, known: {} });
+});
+
+test('turning it off drops what was read and turning it on again is quiet', async (t) => {
+  const { w, state, notes } = watch(t, [node()]);
+  await on(w);
+  w.configure({ enabled: false });
+  assert.deepEqual(w.view().items, []);
+  state.answers = [node({ comments: [said('a', 3)] })];
+  await on(w);
+  assert.deepEqual(notes, []);
+  assert.equal(w.view().items[0].newCount, 1);
+});
