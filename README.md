@@ -148,14 +148,34 @@ If you installed the rule with version 0.12.0 or earlier, run `npm run setup:rem
 
 ### 2. Claude Code / Codex Native Hooks (Instant Updates)
 
-- **Claude Code** (`~/.claude/settings.json` hooks for `PermissionRequest`, `Stop`, `Notification`):
-  ```bash
-  node /path/to/agent-clef/scripts/clef-hook.mjs claude
+Hooks are optional. With `UserPromptSubmit`, a session that goes on in a terminal or an app is marked as running elsewhere as soon as a message is sent there. Without it, AgentClef notices once the transcript changes. Add these to the hooks you already have.
+
+- **Claude Code** (`~/.claude/settings.json`):
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "Notification": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }],
+      "Stop": [{ "hooks": [{ "type": "command", "command": "node /path/to/agent-clef/scripts/clef-hook.mjs claude" }] }]
+    }
+  }
   ```
-- **Codex** (`~/.codex/config.toml`):
+- **Codex** (`~/.codex/config.toml`): `notify` only reports the end of a turn, so the start and approval requests need hooks. Put `notify` above every `[table]`.
   ```toml
   notify = ["node", "/path/to/agent-clef/scripts/clef-hook.mjs", "codex"]
+
+  [[hooks.UserPromptSubmit]]
+  [[hooks.UserPromptSubmit.hooks]]
+  type = "command"
+  command = "node /path/to/agent-clef/scripts/clef-hook.mjs codex"
+
+  [[hooks.PermissionRequest]]
+  [[hooks.PermissionRequest.hooks]]
+  type = "command"
+  command = "node /path/to/agent-clef/scripts/clef-hook.mjs codex"
   ```
+  Codex skips new or changed hooks until you trust them. Choose `Review hooks` when Codex starts, or run `/hooks`.
 
 ### 3. How Status Is Decided
 
