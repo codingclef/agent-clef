@@ -298,11 +298,16 @@ describe('a server that collects less often while idle', { concurrency: true, sk
     const s = await serve(t, { setup: ({ dir, bin }) => {
       fs.mkdirSync(path.join(dir, '.codex'));
       fs.writeFileSync(codexThread(dir), 'x');
-      fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho x >> "${dir}/queries"\nsleep 1\necho '{}'\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho x >> "${dir}/queries"\nsleep 1\necho x >> "${dir}/answers"\necho '{}'\n`, { mode: 0o755 });
     } });
-    await settle(s);
-    await sleep(5000); // by now a page that connects gets a fresh state
     const queries = () => s.read('queries').length / 2;
+    const page = await watch(t, s);
+    // A page that connects gets a fresh state only once the last one is 4 seconds old, however long it took.
+    // The start itself collects twice, then the first tick does. The next collection is 28 seconds after that.
+    // None may still be under way, because the pages would join it.
+    const old = () => queries() >= 3 && s.read('answers').length / 2 === queries() &&
+      Date.now() - Math.max(page.latest.updatedAt, fs.statSync(path.join(s.dir, 'answers')).mtimeMs) > 4500;
+    assert.ok(await until(old, 25_000), 'the first tick has collected, and its state is old');
     const before = queries();
     await Promise.all(Array.from({ length: 8 }, () => watch(t, s)));
     assert.ok(await until(() => queries() > before, 8000));
