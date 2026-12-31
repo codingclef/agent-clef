@@ -842,6 +842,31 @@ test('a run from the dashboard settles older hooks and leaves nothing to confirm
   assert.equal((await s.prompt()).status, 202);
 });
 
+// "claude agents" may be missing, or may not list the session of another program.
+for (const agents of [undefined, []]) {
+  test(`a Claude session that goes on elsewhere after our run is seen from its hook alone${agents ? ', also when the CLI does not list it' : ''}`, async (t) => {
+    const s = await serve(t, { agents, records: RUNNING });
+    const sent = () => s.calls().filter(isRun).length;
+    for (const [event, status] of [['UserPromptSubmit', 'running'], ['PermissionRequest', 'attention']]) {
+      const before = sent();
+      assert.equal((await s.prompt({ force: true })).status, 202);
+      let task;
+      for (let i = 0; i < 100 && !(task = await s.task()).liveRun?.endedAt; i++) await sleep(50);
+      assert.deepEqual([task.liveRun.status, task.externalActive], ['done', false]);
+      await s.hook(event, 'Bash');
+      assert.equal((await s.task()).externalActive, false, 'the last hook of our own run');
+      await sleep(1100);
+      await s.hook(event, 'Bash');
+      task = await s.task();
+      assert.deepEqual([task.externalActive, task.status], [true, status]);
+      const refused = await s.prompt();
+      assert.deepEqual([refused.status, refused.body.code, sent()], [409, 'external_active', before + 1]);
+      await s.hook('Stop');
+      assert.equal((await s.task()).externalActive, false);
+    }
+  });
+}
+
 test('only processes started by the dashboard count as its own', { skip: process.platform === 'win32' }, async (t) => {
   const dir = tempDir(t);
   // Like an npm launcher: the CLI that reports its pid is a child of the process we started.

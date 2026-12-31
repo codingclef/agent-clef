@@ -26,7 +26,7 @@ const say = text => {
   send({ method: 'item/completed', params: { threadId: 'abc', turnId: turn, item: { type: 'agentMessage', text } } });
 };
 const end = status => send({ method: 'turn/completed', params: { threadId: 'abc', turn: { id: turn, status } } });
-let turn, count = 0;
+let turn, open, count = 0;
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   if (method === 'initialize') send({ id, result: {} });
@@ -36,6 +36,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     const text = params.input[0].text;
     if (text === 'die') process.exit(); // nothing about this turn is recorded
     if (text === 'hang') return;
+    if (text === 'open') { // ends without a word in the transcript
+      record({ type: 'task_started' });
+      record({ type: 'user_message', message: text });
+      open = turn;
+      return send({ id, result: { turn: { id: turn } } });
+    }
     fs.appendFileSync(home + '/prompts', text + '\\n');
     record({ type: 'task_started' });
     record({ type: 'user_message', message: text });
@@ -58,7 +64,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   }
   if (result?.decision === 'cancel' || method === 'turn/interrupt') {
     if (method) send({ id, result: {} });
-    record({ type: 'turn_aborted', reason: 'interrupted' });
+    if (open !== turn) record({ type: 'turn_aborted', reason: 'interrupted' });
     end('interrupted');
   }
 });`;
@@ -113,6 +119,8 @@ db.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, dir]);
   const restart = async (change, signal) => {
     child.kill(signal);
     await once(child, 'exit');
+    if (schedules) fs.writeFileSync(path.join(dir, 'data', 'schedules.json'), JSON.stringify(schedules));
+    schedules = null;
     if (change) {
       const saved = JSON.parse(fs.readFileSync(store, 'utf8'));
       change(saved.taskMeta['codex:abc']);
@@ -121,7 +129,10 @@ db.commit()`, path.join(dir, '.codex', 'state_5.sqlite'), rollout, dir]);
     serve();
     await until((state) => state.adapters);
   };
+  let schedules = null; // written before the next start
   return { dir, call, until, rollout, list, restart,
+    schedule: (run) => { schedules = { schema: 1, jobs: [], archives: [], high: 0, runs: [run] }; },
+    hook: (event, message) => call('/api/hook', { agent: 'codex', sessionId: 'abc', event, message }),
     meta: () => JSON.parse(fs.readFileSync(store, 'utf8')).taskMeta['codex:abc'],
     card: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && check(x))),
     at: (check) => until((state) => state.tasks.find((x) => x.id === 'codex:abc' && x.liveRun && check(x.liveRun, x))) };
@@ -179,6 +190,16 @@ test('a declined Codex run says so before its session is listed, and just as wel
     assert.deepEqual(shown(listed), ['attention', 'decision', SAID, SAID, SAID]);
   });
 
+/** A follow-up is refused and does not reach the CLI. */
+async function refused(s) {
+  const sent = () => fs.readFileSync(path.join(s.dir, 'prompts'), 'utf8');
+  const before = sent();
+  const answer = await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'answer' });
+  assert.deepEqual([answer.http, answer.code], [409, 'external_active']);
+  assert.equal(sent(), before);
+}
+const settled = () => new Promise((resolve) => setTimeout(resolve, 1100)); // a hook this close to the end is our own
+
 for (const restarted of [false, true]) {
   test(`the user, a newer signal, a newer turn and a day later decide over a declined run${restarted ? ' after a restart' : ''}`, { skip: process.platform === 'win32' }, async (t) => {
     const s = await startServer(t);
@@ -205,14 +226,13 @@ for (const restarted of [false, true]) {
     await s.card((x) => x.summary === SAID);
 
     // The session goes on in a terminal: first its hook, then its record.
-    if (restarted) {
-      await s.call('/api/hook', { agent: 'codex', sessionId: 'abc', event: 'UserPromptSubmit' });
-      const working = await s.card(() => true);
-      assert.deepEqual([working.status, working.summary, working.externalActive], ['running', 'I will ask.', true]);
-      const refused = await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'answer' });
-      assert.deepEqual([refused.http, refused.code], [409, 'external_active']);
-    }
-    await s.call('/api/hook', { agent: 'codex', sessionId: 'abc', event: 'PermissionRequest', message: 'rm x' });
+    await settled();
+    await s.hook('UserPromptSubmit');
+    const working = await s.card(() => true);
+    assert.deepEqual([working.status, working.summary, working.externalActive], ['running', 'I will ask.', true]);
+    await refused(s);
+    await s.hook('PermissionRequest', 'rm x');
+    await refused(s);
     assert.equal((await s.card(() => true)).actionHighlight, '실행 승인 대기 중: rm x');
     // A record settles a hook only when it is clearly later.
     await new Promise((resolve) => setTimeout(resolve, 3500));
@@ -225,6 +245,81 @@ for (const restarted of [false, true]) {
   });
 }
 
+
+for (const [event, status, actionType] of [['UserPromptSubmit', 'running', null], ['PermissionRequest', 'attention', 'decision']]) {
+  test(`a session that goes on elsewhere after our run is seen from its ${event} hook alone`, { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t);
+    const ends = {
+      done: async () => { await s.call('/api/tasks/new', { agent: 'Codex', cwd: s.dir, prompt: 'answer' }); await s.at((run) => run.status === 'done'); },
+      stopped: async () => {
+        await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'open' });
+        await s.at((run) => run.prompt === 'open' && run.status === 'running');
+        await s.call('/api/tasks/codex%3Aabc/stop', {});
+        await s.at((run) => run.status === 'stopped');
+      },
+      error: async () => {
+        await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'die' });
+        await s.at((run) => run.prompt === 'die' && run.status === 'error');
+      },
+    };
+    for (const [name, end] of Object.entries(ends)) {
+      await end();
+      // What our run left unfinished, and a hook of it that arrives late, are not another program.
+      assert.equal((await s.card(() => true)).externalActive, false, name);
+      await s.hook(event, 'rm x');
+      assert.equal((await s.card(() => true)).externalActive, false, `${name}: late hook`);
+      await settled();
+      await s.hook(event, 'rm x');
+      const task = await s.card(() => true);
+      assert.equal(task.externalActive, true, name);
+      // A run that broke off keeps asking whether to resume it.
+      if (name !== 'error') assert.equal(task.status, status, name);
+      if (actionType && name !== 'error') assert.deepEqual([task.actionType, task.actionHighlight], [actionType, '실행 승인 대기 중: rm x'], name);
+      await refused(s);
+      await s.hook('Stop');
+      assert.equal((await s.card(() => true)).externalActive, false, `${name}: finished there`);
+    }
+  });
+}
+
+test('a refused follow-up to a scheduled session outlives a restart, ahead of how the schedule ended',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const s = await startServer(t);
+    const id = '11111111-1111-4111-8111-111111111111';
+    const end = Date.now();
+    s.schedule({ id, jobId: '22222222-2222-4222-8222-222222222222', name: 'Morning', agent: 'Codex', cwd: s.dir, branch: 'main',
+      due: end - 2000, claimed: end - 2000, end, status: 'error', reason: 'failed', taskId: 'codex:abc', tempId: 'new:' + id });
+    await s.call('/api/tasks/codex%3Aabc', { note: 'n' }, 'PATCH');
+    await s.restart((meta) => { Object.assign(meta, { origin: 'agent-clef', scheduleRunId: id }); });
+    const scheduled = await s.card((x) => x.scheduleRunId === id);
+    assert.deepEqual([scheduled.status, scheduled.actionType], ['attention', 'blocked']);
+    assert.equal((await s.call('/api/tasks/codex%3Aabc/prompt', { prompt: 'talk' })).http, 202);
+    // The shared state of a scheduled session has no content, so its details are asked for.
+    const detail = () => s.call('/api/tasks/codex%3Aabc/detail');
+    const wait = async (check) => {
+      for (let i = 0; i < 200; i++) {
+        const task = await detail();
+        if (check(task)) return task;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.fail('timed out');
+    };
+    const { liveRun } = await wait((x) => x.liveRun?.approval);
+    await s.call('/api/tasks/codex%3Aabc/approval', { token: liveRun.approval.token, allow: false });
+    const before = await wait((x) => x.liveRun?.endedAt && x.summary === SAID);
+    assert.deepEqual([...shown(before), before.declined], ['attention', 'decision', SAID, SAID, SAID, true]);
+    await s.restart();
+    const after = await detail();
+    assert.deepEqual([...shown(after), after.declined, after.scheduleRunId, after.externalActive],
+      ['attention', 'decision', SAID, SAID, SAID, true, id, false]);
+    await settled();
+    for (const [event, status] of [['UserPromptSubmit', 'running'], ['PermissionRequest', 'attention']]) {
+      await s.hook(event, 'rm x');
+      const task = await detail();
+      assert.deepEqual([task.status, task.externalActive, task.summary], [status, true, 'I will ask.'], event);
+      await refused(s);
+    }
+  });
 
 test('a restart keeps a refusal and the messages it holds, and a new run settles both',
   { skip: process.platform === 'win32' }, async (t) => {
