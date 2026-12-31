@@ -1342,6 +1342,8 @@ const server = http.createServer(async (req, res) => {
       if (body.target === 'reclaim') {
         if (task.source !== 'agy') return sendJson(res, 400, { error:'Not an agy session' });
         reclaimAgy(task);
+        // The user has just done this, so there is nothing to notify about. Set before a poll can see the change.
+        if (task.status === 'running') prevStatuses.set(task.id, 'attention');
         await refreshState();
         return sendJson(res, 200, {ok:true});
       }
