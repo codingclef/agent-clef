@@ -219,6 +219,30 @@ test('a partial answer is shown as partial and forgets nothing', async (t) => {
   assert.equal(state.fail, null);
 });
 
+test('a partial answer keeps paging, and what it left out is not told again', async (t) => {
+  const ready = node({ approvals: ['a', 'b'] });
+  const { w, state, notes } = watch(t, [node({ approvals: ['a'] })]);
+  await on(w);
+  state.answers = [ready];
+  await w.check();
+  assert.deepEqual(notes, [[1, '머지 가능']]);
+  const full = w.gh;
+  const page = (nodes, next) => ({ data: { viewer: { login: me, pullRequests: { pageInfo: { hasNextPage: next, endCursor: 'c' }, nodes } } } });
+  w.gh = async (args) => {
+    if (args[1] !== 'graphql') return full(args);
+    if (args.includes('cursor=c')) return JSON.stringify(page([node({ number: 2, mergeable: 'CONFLICTING' })], false));
+    const answer = { ...page([{ ...ready, latestOpinionatedReviews: null }], true),
+      errors: [{ path: ['viewer', 'pullRequests', 'nodes', 0, 'latestOpinionatedReviews'] }] };
+    throw Object.assign(new Error('x'), { kind: 'failed', stdout: JSON.stringify(answer) });
+  };
+  await w.check();
+  assert.equal(w.view().error, 'partial');
+  assert.deepEqual(w.view().items.map((pr) => pr.number).sort(), [1, 2]);
+  w.gh = full;
+  await w.check();
+  assert.deepEqual(notes.filter(([number]) => number === 1), [[1, '머지 가능']]);
+});
+
 test('only one of two watchers on a folder asks and notifies; stopping ends the check under way', async (t) => {
   const { w, again, calls, notes, state } = watch(t, [node()]);
   await on(w);

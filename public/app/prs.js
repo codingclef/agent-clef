@@ -154,8 +154,9 @@ export function renderPrView(root) {
   if (!shown) return false;
 
   const prs = state.prs;
-  document.getElementById('pr-checked').textContent = prs.checking || !prs.checkedAt ? t('pr_checking')
-    : t('pr_checked', { when: formatRelativeTime(prs.checkedAt), n: Math.round(prs.interval / 60000) });
+  // After a first check that failed there is nothing to time, and nothing running.
+  document.getElementById('pr-checked').textContent = prs.checking || (!prs.checkedAt && !prs.error) ? t('pr_checking')
+    : prs.checkedAt ? t('pr_checked', { when: formatRelativeTime(prs.checkedAt), n: Math.round(prs.interval / 60000) }) : '';
   const select = document.getElementById('pr-approvals');
   [...select.options].forEach((option) => { option.textContent = t('pr_fallback_option', { n: option.value }); });
   select.value = String(prs.approvals);
@@ -169,7 +170,7 @@ export function renderPrView(root) {
     const wanted = focused && mark(focused);
     root.innerHTML = root.prHtml = html;
     root.prFirst = root.children[0];
-    if (wanted) focusable().find((el) => mark(el) === wanted)?.focus();
+    if (wanted) focusable().find((el) => mark(el) === wanted)?.focus({ preventScroll: true });
   }
   return true;
 }

@@ -165,11 +165,11 @@ export class PrWatch {
       return Promise.resolve();
     }
     const generation = this.generation;
-    const work = this.collect().then(async ({ nodes, me, complete }) => {
+    const work = this.collect().then(async ({ nodes, me, complete, unsure }) => {
       await this.readRules(nodes);
       if (generation !== this.generation) return;
       this.me = me;
-      this.apply(nodes, { announce: true, complete });
+      this.apply(nodes, { announce: true, complete, unsure });
       Object.assign(this, { nodes, error: complete === null ? 'partial' : null, checkedAt: this.now() });
     }).catch((err) => {
       if (generation === this.generation) this.error = err.kind || 'storage'; // the last list stays
@@ -186,33 +186,40 @@ export class PrWatch {
     const nodes = [];
     let cursor = null;
     let me = '';
+    let partial = false;
+    const unsure = new Set(); // pull requests of which GitHub left something out
     for (let page = 0; page < MAX_PAGES; page++) {
       const args = ['api', 'graphql', '-f', `query=${PR_QUERY}`];
       if (cursor) args.push('-f', `cursor=${cursor}`);
       let out;
-      let partial = false;
+      let failed = false;
       try {
         out = await this.gh(args, this.abort.signal);
       } catch (err) {
         if (err.kind !== 'failed' || !err.stdout) throw err;
         out = err.stdout;
-        partial = true;
+        failed = partial = true;
       }
       let found;
       try {
-        const { viewer } = JSON.parse(out).data;
+        const { data: { viewer }, errors = [] } = JSON.parse(out);
         found = viewer.pullRequests;
         me = viewer.login;
+        if (failed) {
+          // An error names what it took: viewer, pullRequests, nodes, then which one. Else any of the page.
+          const hit = errors.map((error) => (error.path?.[2] === 'nodes' ? error.path[3] : undefined));
+          const all = !hit.length || hit.some((index) => !Number.isInteger(index));
+          found.nodes.forEach((node, index) => { if (node && (all || hit.includes(index))) unsure.add(node.url); });
+        }
         nodes.push(...found.nodes.filter(Boolean));
       } catch {
         throw Object.assign(new Error('unexpected answer'), { kind: 'failed' });
       }
       // `complete` is null when GitHub left a part out: nothing may be taken as gone then.
-      if (partial) return { nodes, me, complete: null };
-      if (!found.pageInfo.hasNextPage) return { nodes, me, complete: true };
       cursor = found.pageInfo.endCursor;
+      if (!found.pageInfo.hasNextPage) return { nodes, me, complete: partial ? null : true, unsure };
     }
-    return { nodes, me, complete: false };
+    return { nodes, me, complete: partial ? null : false, unsure };
   }
 
   /** Rulesets are not part of refUpdateRule. A repository that does not show them counts as having none. */
@@ -232,7 +239,7 @@ export class PrWatch {
     }
   }
 
-  apply(nodes, { announce = false, complete = false } = {}) {
+  apply(nodes, { announce = false, complete = false, unsure = new Set() } = {}) {
     const data = this.read();
     const { approvals } = this.settings();
     const known = { ...(data.known || {}) };
@@ -244,7 +251,8 @@ export class PrWatch {
         rule: this.rules.get(`${node.repository?.nameWithOwner} ${node.baseRefName}`)?.count ?? null,
       });
       pr.unread = pr.newCount > 0 || (pr.ready && !seen?.ready);
-      if (announce) {
+      // What was left out reads as "none", and would be told again when it is back.
+      if (announce && !unsure.has(node.url)) {
         const next = changesSince(pr, known[node.url]);
         known[node.url] = next.record;
         // The first check after turning it on only takes note.
@@ -258,7 +266,7 @@ export class PrWatch {
     for (const [url, mark] of Object.entries(seen)) {
       // "Ready" was read once. If it is lost and comes back, it is news again.
       const pr = this.prs.find((item) => item.url === url);
-      if (pr && !pr.ready && mark.ready) seen[url] = { ...mark, ready: false };
+      if (pr && !unsure.has(url) && !pr.ready && mark.ready) seen[url] = { ...mark, ready: false };
     }
     // Pages move while they are read, so one miss does not mean that it was merged or closed.
     if (complete) {
