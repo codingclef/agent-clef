@@ -157,7 +157,7 @@ test('the open list keeps refreshing under a notice, and only a refresh error cl
   assert.equal(page.$('#schedules [data-action="run:job-1"]').disabled, true);
 });
 
-/** Esc as a browser reports it: the key first, and `cancel` only if the key was not stopped. */
+/** Esc: the key and then `cancel`, which a browser leaves out if the key was stopped. Each has to keep the text by itself. */
 async function escape(page) {
   const event = (type, extra) => ({ type, bubbles: true, preventDefault() { this.defaultPrevented = true; }, ...extra });
   const key = event('keydown', { key: 'Escape' });
