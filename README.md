@@ -194,11 +194,14 @@ Hooks are optional. With `UserPromptSubmit`, a session that goes on in a termina
 
 It runs only after you press **Watch pull requests** in the `PR` tab. It needs the [GitHub CLI](https://cli.github.com) (`gh`), signed in with `gh auth login`; everything else works without it. For GitHub Enterprise, start AgentClef with the `GH_HOST` environment variable set.
 
-- While on, it reads the GitHub API every 5 minutes and when you press **Check now**. It never merges, comments or approves. While off, it does not connect.
+- While on, it reads the GitHub API every 5 minutes and when you press **Check now**. It never merges, comments or approves by itself. While off, it does not connect.
 - **Needs you**: new review comments, requested changes, conflicts, failed checks, or a base branch that has to be merged in. `Mark read` takes comments off the list. Bot comments in the conversation are not counted.
 - **Ready to merge**: enough approvals, every check finished and passed, and GitHub does not block the merge. The number of approvals follows the repository's rule; without a readable rule it is the number chosen on the page (2 by default).
+- **Send to session…** hands new comments, a conflict and failed checks to the session that works on that branch, as one message. You see and can edit the whole message first. By default the session fixes and reports. If you choose **Reply too**, the session commits, pushes and replies from your GitHub account. If the session is busy, the message goes once it is free.
+- Comments are written by other people. They are marked as reference material in the message, but that alone cannot stop every malicious instruction, so check the message and the permission before you send. Only read-only carries over from the session by itself. Any wider permission is one you choose in the window. Antigravity app sessions are read-only, so an Antigravity CLI session is offered instead.
+- Without a session on the branch, a new one starts in a folder that is on the branch, or in a new worktree under `~/.agentclef/worktrees`.
 - Notifications follow the Notify ON/OFF button. The first check after turning it on does not notify.
-- Up to 200 pull requests are read, most recently updated first. Titles and comments are not written to disk; `data/pr-watch.json` keeps only pull request addresses and what was read and notified.
+- Up to 200 pull requests are read, most recently updated first. `data/pr-watch.json` keeps only pull request addresses and what was read and notified. What you send is kept in `data/pr-send.json`, readable only by you: the message until it has been delivered or cancelled, then only which items went to which session, with its title. This is forgotten soon after the pull request closes, while watching is on.
 
 ## Local scheduled tasks
 

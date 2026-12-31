@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { changesSince, judge, PR_QUERY } from './pr-status.mjs';
+import { changesSince, gapsOf, itemsOf, judge, PR_QUERY } from './pr-status.mjs';
 import { ownFile } from './schedule-store.mjs';
 import { loadStore, updateSettings } from './store.mjs';
 
@@ -35,9 +35,9 @@ function runGh(args, signal) {
 }
 
 export class PrWatch {
-  constructor({ gh = runGh, file = FILE, notify = () => {}, change = () => {}, mayAct = () => true, now = Date.now,
+  constructor({ gh = runGh, file = FILE, notify = () => {}, change = () => {}, checked = () => {}, mayAct = () => true, now = Date.now,
     load = loadStore, save = updateSettings } = {}) {
-    Object.assign(this, { gh, file, notify, change, mayAct, now, load, save });
+    Object.assign(this, { gh, file, notify, change, checked, mayAct, now, load, save });
     this.prs = [];
     this.checkedAt = 0;
     this.error = null; // missing | login | failed | partial | locked | storage
@@ -48,7 +48,22 @@ export class PrWatch {
     this.generation = 0;
     this.rules = new Map(); // "owner/repo branch" -> { count, at }
     this.nodes = [];
+    this.items = new Map(); // url -> what a session can be asked to work on, in full
+    this.unsure = new Set(); // URLs of which the last answer left something out
     this.me = '';
+  }
+
+  /** Whether this server is the one that watches this folder, and the user has it on. */
+  active() {
+    try { return Boolean(this.release) && !this.stopped && this.mayAct() && this.settings().enabled; } catch { return false; }
+  }
+
+  /** Everything about one pull request that a message to a session needs, or null. */
+  details(url) {
+    const node = this.nodes.find((item) => item.url === url);
+    const pr = this.prs.find((item) => item.url === url);
+    return node && pr ? { pr, items: this.items.get(url) || [], partial: this.unsure.has(url),
+      head: { repo: node.headRepository?.nameWithOwner || '', branch: node.headRefName, oid: node.headRefOid } } : null;
   }
 
   settings() {
@@ -70,12 +85,17 @@ export class PrWatch {
     return this.check();
   }
 
-  /** Ends what is under way, so that nothing is saved or notified after it and the server can exit. */
-  stop() {
+  /** Ends what is under way, so that nothing is saved or notified after it and the server can exit. With
+   * `keepLock`, free() has to follow: runs that end now still settle what was sent about a pull request. */
+  stop({ keepLock = false } = {}) {
     this.stopped = true;
     this.generation++;
     clearInterval(this.timer);
     this.abort.abort();
+    if (!keepLock) this.free();
+  }
+
+  free() {
     this.release?.();
     this.release = null;
   }
@@ -123,7 +143,7 @@ export class PrWatch {
     this.save({ prWatch: next });
     if (next.enabled !== before.enabled) {
       this.generation++;
-      Object.assign(this, { prs: [], nodes: [], checkedAt: 0, error: null, busy: null });
+      Object.assign(this, { prs: [], nodes: [], items: new Map(), unsure: new Set(), checkedAt: 0, error: null, busy: null });
       // What changed while it was off is not news: the next check only takes note.
       if (next.enabled) this.write({ ...this.read(), known: null });
     } else if (next.approvals !== before.approvals && this.nodes.length) {
@@ -169,8 +189,10 @@ export class PrWatch {
       await this.readRules(nodes);
       if (generation !== this.generation) return;
       this.me = me;
+      this.unsure = unsure;
       this.apply(nodes, { announce: true, complete, unsure });
       Object.assign(this, { nodes, error: complete === null ? 'partial' : null, checkedAt: this.now() });
+      if (complete) this.checked(new Set(nodes.map((node) => node.url)), me);
     }).catch((err) => {
       if (generation === this.generation) this.error = err.kind || 'storage'; // the last list stays
     }).finally(() => {
@@ -244,8 +266,15 @@ export class PrWatch {
     const { approvals } = this.settings();
     const known = { ...(data.known || {}) };
     const events = [];
+    const items = new Map();
     this.prs = nodes.map((node) => {
       const seen = data.seen[node.url];
+      const found = itemsOf(node, { me: this.me, seen: seen?.at || 0 });
+      // GitHub also has no answer about a merge or about checks for a moment. What was known stays until it has.
+      const gaps = gapsOf(node).filter((gap) => this.unsure.has(node.url) || gap === 'merge');
+      const kept = (this.items.get(node.url) || []).filter((item) => gaps.includes(item.from) && !found.some(({ id }) => id === item.id)
+        && (item.kind === 'comment' || item.id.includes(`:${node.headRefOid}`)));
+      items.set(node.url, [...kept, ...found]);
       const pr = judge(node, {
         me: this.me, fallback: approvals, seen: seen?.at || 0, before: known[node.url],
         rule: this.rules.get(`${node.repository?.nameWithOwner} ${node.baseRefName}`)?.count ?? null,
@@ -264,6 +293,7 @@ export class PrWatch {
       }
       return pr;
     });
+    this.items = items;
     if (!announce) return;
     const open = new Set(nodes.map((node) => node.url));
     const seen = { ...data.seen };

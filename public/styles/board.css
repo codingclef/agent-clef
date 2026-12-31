@@ -651,6 +651,25 @@
 .pr-card { cursor:default; }
 .pr-card:hover { transform:none; }
 .pr-card a.btn { text-decoration:none; }
+.pr-send { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:12px; line-height:1.5; }
+.pr-send-text { flex:1; min-width:0; }
+.pr-send-head { display:flex; flex-wrap:wrap; align-items:center; gap:2px 6px; }
+.pr-send-head strong { font-size:12px; }
+.pr-send-to { display:flex; align-items:center; gap:6px; margin-top:3px; min-width:0; }
+.pr-send-to > :last-child { min-width:0; font-size:12px; text-align:left; }
+.pr-send-why { overflow-wrap:anywhere; color:color-mix(in srgb, var(--muted) 70%, var(--text)); }
+.pr-send-actions { display:flex; gap:6px; flex-shrink:0; }
+.pr-send.is-queued strong { color:var(--waiting); }
+.pr-send.is-sent strong { color:var(--done); }
+.pr-send.is-failed { border-color:color-mix(in srgb, var(--blocked) 50%, var(--border)); }
+.pr-send.is-failed strong { color:var(--blocked); }
+.pr-send.is-hold strong { color:var(--attention); }
+@container (max-width: 430px) {
+  .pr-send { flex-wrap:wrap; }
+  .pr-send-text { flex-basis:100%; }
+  .pr-send-actions { width:100%; }
+  .pr-send-actions .btn { flex:1; min-height:36px; }
+}
 
 .empty-state {
   text-align: center;

@@ -63,7 +63,7 @@ const indent = (text) => text.replace(/\n/g, '\n  ');
 // One text now holds many messages. A status tag or envelope opened in one of them and closed in another
 // would take everything in between with it when the transcript is read.
 const TAGS = new RegExp(`<(?=!--\\s*clef:|/?(?:${ENVELOPES}|USER_REQUEST)\\b)`, 'gi');
-const defuse = (text) => text.replace(TAGS, '< ');
+export const defuse = (text) => text.replace(TAGS, '< ');
 const outdent = (text) => text.replace(/\n {2}/g, '\n');
 
 /**

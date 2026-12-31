@@ -92,6 +92,18 @@ test('demo entry handles state, stream, conversations, models, reviews and sched
   assert.equal(waiting().held, 'stopped');
   await api(queue + '/resume', {});
   assert.equal(snapshot.tasks.find(t => t.id === run.taskId).liveRun.prompt, 'two');
+  const pr = (branch) => snapshot.prs.items.find((item) => item.branch === branch);
+  const { url } = pr('fix/settlement-index');
+  const window_ = await api('prs/send?url=' + encodeURIComponent(url));
+  assert.ok(window_.text.includes(window_.tasks.report));
+  assert.equal(window_.to, pr('fix/settlement-index').send.to.id);
+  await api('prs/send', { url, items: window_.ids, prompt: window_.text, taskId: window_.to });
+  assert.ok(['waiting', 'sent'].includes(pr('fix/settlement-index').send.state));
+  const lone = pr('feat/webhook-retry');
+  const { prs } = await api('prs/send', { url: lone.url, items: ['demo'], prompt: 'fix it', start: { agent: 'Claude' } });
+  const sent = prs.items.find((item) => item.url === lone.url).send;
+  assert.equal(sent.state, 'sent');
+  assert.equal(snapshot.tasks.find((t) => t.id === sent.to.id).liveRun.prompt, 'fix it');
   stream.close();
   await api('schedules', { name: 'sample', zone: 'UTC', repeat: 'daily', time: '09:00', enabled: true });
   const [job] = (await api('schedules')).jobs;

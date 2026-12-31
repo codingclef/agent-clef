@@ -44,12 +44,66 @@ import { nextTimes } from './schedule-clock.js';
 
   // Sample pull requests for the PR view. Nothing is read from GitHub.
   function demoPr(number, group, title, repo, branch, minutes, extra = {}) {
+    const sample = extra.comments || [];
     return {
+      sample, todo: { comments: sample.length, conflict: Boolean(extra.conflict), failed: extra.checks?.failed.length || 0 },
       url: `https://github.com/codingclef/agent-clef#demo-${number}`, number, group, title, repo, repoFull: `demo/${repo}`,
       branch, base: 'main', draft: false, updatedAt: minsAgo(minutes), approvals: 0, approvedBy: [], required: 2,
       changesBy: [], changesRequested: false, checks: { failed: [], pending: 0, total: 1 }, conflict: false,
       behind: false, newCount: 0, comments: [], latest: 0, unread: false, ...extra,
     };
+  }
+
+  // What a session can be sent about a sample pull request. As in the app, it is worked out from the cards and folders.
+  const askingUser = (task) => task.status === 'attention' && task.actionType === 'decision';
+  const canSendTo = (task) => !task.archived && (task.agent !== 'Gemini' || task.source === 'agy');
+  const tasksOnBranch = (pr) => db.tasks.filter((task) => !task.archived && task.repo === pr.repo && task.branch === pr.branch);
+  const holdOf = (task) => (askingUser(task) ? 'ask' : task.liveRun?.status === 'running' || task.status === 'running' ? 'here' : '');
+
+  function sendState(pr) {
+    const named = (id) => {
+      const task = db.tasks.find((t) => t.id === id);
+      return task ? { id, agent: task.agent, title: task.title } : null;
+    };
+    if (pr.out) return { id: pr.out.id, state: 'waiting', code: pr.out.code, error: '', counts: pr.todo, to: named(pr.out.taskId) };
+    if (pr.sentTo) return { state: 'sent', counts: pr.todo, at: pr.sentAt, to: named(pr.sentTo) };
+    if (!pr.todo.comments && !pr.todo.conflict && !pr.todo.failed) return null;
+    const on = tasksOnBranch(pr);
+    const able = on.filter(canSendTo);
+    return { state: 'ready', counts: pr.todo, since: false, sessions: able.length, to: able.length === 1 ? named(able[0].id) : null,
+      hold: able.length === 1 ? '' : able.length ? 'many' : on.length ? 'app' : 'none' };
+  }
+
+  function sendPreview(pr) {
+    const comments = pr.sample.map((c, i) => `[코멘트 ${i + 1}/${pr.sample.length}] @${c.author} · ${c.where}\n│ ${c.text}`);
+    const report = `- 커밋, 푸시, GitHub 답장은 하지 마세요. 고친 내용${comments.length ? '과 코멘트별 답장 초안' : ''}을 보고하세요.`;
+    const reply = `- 고친 뒤 테스트하고, 이번에 고친 것만 커밋해 이 PR의 브랜치에 푸시하세요. 강제 푸시는 하지 마세요.${comments.length
+      ? '\n- 푸시한 뒤 코멘트마다 GitHub에 답장하세요. 테스트나 푸시가 실패하면 답장하지 말고 보고하세요.' : ''}`;
+    const on = tasksOnBranch(pr);
+    const able = on.filter(canSendTo);
+    return {
+      text: [`내 PR에 새로 들어온 내용을 확인해 주세요.\nPR: ${pr.url}\n저장소와 브랜치: ${pr.repoFull} · ${pr.branch} → ${pr.base}`,
+        `[할 일]\n- 각 항목이 타당한지 판단하고, 타당하면 고치세요. 고치지 않은 항목은 이유를 적으세요.\n${report}`,
+        ...comments, ...(pr.todo.conflict ? [`[충돌] ${pr.base} 브랜치와 충돌합니다.`] : []),
+        ...pr.checks.failed.map((name) => `[실패한 검사] ${name}`)].join('\n\n'),
+      tasks: { report, reply }, ids: ['demo'], quoted: comments.length > 0, hidden: 0, rest: 0, partial: false, replaces: null, counts: pr.todo,
+      sessions: on.map((task) => ({ id: task.id, why: 'branch', state: canSendTo(task) ? holdOf(task) || 'ready' : 'app' })),
+      to: able.length === 1 ? able[0].id : null, start: false, agent: null,
+      folder: `~/.agentclef/worktrees/${pr.repo}/${pr.branch.replaceAll('/', '_')}`, fresh: true, same: true, newer: 0,
+    };
+  }
+
+  // Sends what waits once its session is free, as the app does.
+  function sendWaiting() {
+    for (const pr of db.prs.items) {
+      const task = pr.out && db.tasks.find((t) => t.id === pr.out.taskId);
+      if (!task) continue;
+      pr.out.code = holdOf(task);
+      if (pr.out.code) continue;
+      const { prompt, options } = pr.out;
+      Object.assign(pr, { out: null, sentTo: task.id, sentAt: Date.now() });
+      simulateRun(task, prompt, false, options);
+    }
   }
 
   function minsAgo(m) {
@@ -710,7 +764,7 @@ import { nextTimes } from './schedule-clock.js';
         enabled: true, approvals: 2, interval: 300000, checkedAt: minsAgo(2), error: null, checking: false,
         items: [
           demoPr(142, 'action', '결제 웹훅 재시도 백오프 적용', 'payments-api', 'feat/webhook-retry', 6,
-            { changesRequested: true, changesBy: ['minsu'], newCount: 3, latest: minsAgo(6), unread: true, comments: [
+            { changesRequested: true, changesBy: ['minsu'], newCount: 2, latest: minsAgo(6), unread: true, comments: [
               { author: 'minsu', where: 'handler.ts:48', text: '재시도 상한을 설정값으로 빼 주세요.' },
               { author: 'yuna', where: 'backoff.ts:12', text: 'jitter 범위 테스트가 필요해요.' }] }),
           demoPr(139, 'action', '정산 조회 인덱스 추가', 'payments-api', 'fix/settlement-index', 60,
@@ -813,7 +867,7 @@ import { nextTimes } from './schedule-clock.js';
         Gemini: { cli: { available: true }, available: true, count: counts.Gemini, source: '~/.gemini/antigravity (Live Demo)' },
       },
       system: { ...db.system },
-      prs: { ...db.prs, items: db.prs.enabled ? db.prs.items.map((pr) => ({ ...pr })) : [] },
+      prs: { ...db.prs, items: db.prs.enabled ? db.prs.items.map((pr) => ({ ...pr, send: sendState(pr) })) : [] },
       setup: { ...db.setup },
       settings: { ...db.settings },
       host: 'demo-macbook-pro.local',
@@ -1042,6 +1096,28 @@ import { nextTimes } from './schedule-clock.js';
       return jsonResponse({ count: items.length });
     }
     if (pathname.startsWith('/api/schedules')) return schedule(url, method, body);
+
+    if (pathname.startsWith('/api/prs/send')) {
+      const pr = db.prs.items.find((item) => item.url === (url.searchParams.get('url') || body.url));
+      if (!pr) return jsonResponse({ error: 'PR을 찾을 수 없습니다. 다시 확인해 주세요.' }, 404);
+      if (method === 'GET') return jsonResponse(sendPreview(pr));
+      if (pathname === '/api/prs/send/cancel') pr.out = null;
+      else if (body.start) {
+        const { cwd } = db.knownRepos.find((known) => known.repo === pr.repo) || {};
+        return window.fetch('/api/tasks/new', { method: 'POST', body: JSON.stringify({ ...body, ...body.start, cwd, title: pr.title, useWorktree: true, branchName: pr.branch }) })
+          .then((response) => response.json()).then(({ run }) => {
+            Object.assign(pr, { sentTo: run.taskId, sentAt: Date.now() });
+            broadcast();
+            return jsonResponse({ prs: buildSnapshot().prs, run });
+          });
+      } else {
+        pr.out = { id: `send-${Date.now()}`, taskId: body.taskId, prompt: body.prompt, code: '',
+          options: { model: body.model, reasoningEffort: body.reasoningEffort, permissionMode: body.permissionMode } };
+      }
+      sendWaiting();
+      broadcast();
+      return jsonResponse({ prs: buildSnapshot().prs });
+    }
 
     if (pathname.startsWith('/api/prs/') && method === 'POST') {
       const prs = db.prs;
