@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.2',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '새 작업 창과 Epic 창에서 내용을 입력하거나 바꾼 뒤 창 바깥을 누르면 그 내용이 사라지던 문제 수정. 바꾼 내용이 있으면 창이 닫히지 않음',
+        ja: '新しいタスクの画面とEpicの画面で、内容を入力・変更した後に画面の外側を押すとその内容が消える問題を修正。変更した内容があるときは閉じません',
+        en: 'Clicking beside the new task window or the Epic window no longer drops what you entered; with changes in it, the window stays open',
+      },
+      {
+        type: 'fix',
+        ko: '예약을 만들거나 고치다가 Esc를 누르면 바꾼 내용이 사라지던 문제 수정. 바꾼 내용이 있으면 편집 화면에 그대로 머무름 (코덱스·클로드)',
+        ja: '予約の作成中や編集中にEscを押すと変更した内容が消える問題を修正。変更した内容があるときは編集画面に留まります（Codex・Claude）',
+        en: 'Pressing Esc while you create or edit a schedule no longer drops your changes; with changes in it, the editor stays open (Codex and Claude)',
+      },
+    ],
+  },
+  {
     version: '0.18.1',
     date: '2026-12-31',
     changes: [
