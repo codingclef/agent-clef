@@ -3,7 +3,7 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
-    version: '0.16.0',
+    version: '0.17.0',
     date: '2026-12-31',
     changes: [
       {
@@ -11,6 +11,30 @@ window.AGENTCLEF_CHANGELOG = [
         ko: '전송 대기 메시지를 작업을 멈추지 않고 실행 중인 작업에 바로 넣는 ‘지금 전달’ 추가 (코덱스·클로드·안티그래비티)',
         ja: '待機中のメッセージを、作業を止めずに実行中の作業へ渡せる「今すぐ渡す」を追加（Codex・Claude・Antigravity）',
         en: 'Added “Deliver now”, which hands a waiting message to the run in progress without stopping it (Codex, Claude and Antigravity)',
+      },
+    ],
+  },
+  {
+    version: '0.16.0',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'add',
+        ko: 'PR 탭 추가: 내가 작성한 열린 PR을 대응 필요·머지 가능·리뷰 대기로 모아 보고, 머지 가능·새 리뷰 코멘트·충돌·CI 실패를 macOS 알림으로 받음. gh 로그인이 필요하며 직접 켜야 동작하고 읽기만 함',
+        ja: 'PRタブを追加: 自分が作成したオープンなPRを「対応が必要・マージ可能・レビュー待ち」にまとめ、マージ可能・新しいレビューコメント・競合・CI失敗をmacOS通知で受け取れます。ghのログインが必要で、オンにしたときだけ動作し、読み取りのみです',
+        en: 'New PR tab: your open pull requests grouped by what needs you, what is ready to merge and what waits for review, with macOS notifications for ready to merge, new review comments, conflicts and failed CI. Needs a gh login, is off until you turn it on, and only reads',
+      },
+    ],
+  },
+  {
+    version: '0.15.9',
+    date: '2026-12-31',
+    changes: [
+      {
+        type: 'fix',
+        ko: '작업 상세 창에서 긴 작업 폴더 경로가 잘리던 문제 수정. 칸을 가로 전체로 넓혀 끝까지 표시',
+        ja: 'タスク詳細で長い作業フォルダのパスが途切れる問題を修正。欄を横幅いっぱいに広げ、最後まで表示します',
+        en: 'A long working folder path is no longer cut off in the task details; it now uses the full width and shows in full',
       },
     ],
   },

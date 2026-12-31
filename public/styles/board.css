@@ -647,6 +647,11 @@
   color: var(--muted);
 }
 
+.pr-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10px; font-size:12px; }
+.pr-card { cursor:default; }
+.pr-card:hover { transform:none; }
+.pr-card a.btn { text-decoration:none; }
+
 .empty-state {
   text-align: center;
   padding: 48px 20px;

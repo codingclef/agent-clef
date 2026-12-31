@@ -60,6 +60,7 @@
           <button data-view="status" class="view-tab active" data-i18n="tab_status">상태별</button>
           <button data-view="repo" class="view-tab" data-i18n="tab_repo">리포별</button>
           <button data-view="epic" class="view-tab" data-i18n="tab_epic">Epic별</button>
+          <button data-view="pr" class="view-tab">PR <span id="pr-count" class="tab-count hidden">0</span></button>
           <button data-view="archive" class="view-tab"><span data-i18n="tab_archive">아카이브</span> <span id="archive-count" class="tab-count">0</span></button>
         </nav>
 
@@ -106,6 +107,19 @@
           <option value="14" data-i18n="lookback_14">최근 14일</option>
           <option value="30" data-i18n="lookback_30">최근 30일</option>
         </select>
+        <div id="pr-toolbar" class="pr-toolbar muted hidden">
+          <span id="pr-checked"></span>
+          <button type="button" id="btn-pr-check" class="btn btn-ghost btn-sm" data-i18n="pr_check_now">↻ 지금 확인</button>
+          <label for="pr-approvals" data-i18n="pr_fallback">승인 규칙이 없으면</label>
+          <select id="pr-approvals" class="select-input lookback-select">
+            <option value="0">0</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+          <button type="button" id="btn-pr-off" class="btn btn-ghost btn-sm" data-i18n="pr_turn_off">감시 끄기</button>
+        </div>
       </div>
     </section>
 
@@ -192,9 +206,9 @@
           <div class="meta-label" data-i18n="meta_tokens">누적 토큰</div>
           <div id="drawer-tokens" class="meta-value mono">-</div>
         </div>
-        <div class="meta-box">
+        <div class="meta-box meta-cwd">
           <div class="meta-label" data-i18n="meta_cwd">작업 폴더</div>
-          <div id="drawer-cwd" class="meta-value mono truncate">-</div>
+          <div id="drawer-cwd" class="meta-value mono">-</div>
         </div>
       </div>
 

@@ -13,6 +13,7 @@ A local web dashboard for monitoring and steering **Codex · Claude · Gemini (A
 - **At-a-glance status & actions**: Separates **Your Turn (Decision Needed vs. Review Result)**, **Blocked**, **Running** (with step progress bars), and **Done**, plus clickable GitHub PR chips, 1-click acknowledge with Undo toast, and macOS native notifications.
 - **Direct CLI steering (Codex & Claude)**: Launch new tasks in isolated Git worktrees, send follow-up prompts with live streaming output and stop control, attach screenshots (`⌘+V` paste / upload / drag-and-drop), and choose execution permission modes (`default`, `workspace_auto`, `readonly`).
 - **Drawer insights**: Inspect full summaries, recent conversation mini-timeline, on-demand `git status` + inline file diffs, 1-click managed worktree cleanup, and live system CPU/RAM usage.
+- **Pull request watch**: turn it on in the `PR` tab to see the open pull requests you created, across repositories, as needing you, ready to merge or waiting for review, and be notified. See [Pull request watch](#pull-request-watch).
 - **Privacy & portability**: Local metadata (`data/store.json`, `data/uploads/`) is `.gitignore`d and stays 100% local on `http://localhost:4173`.
 - **UI customization**: Instant **KO / JP / EN** language switcher, Light/Dark mode, and 5 accent color themes.
 
@@ -168,6 +169,16 @@ If you installed the rule with version 0.12.0 or earlier, run `npm run setup:rem
 - **Message queue**: While a task runs in AgentClef, up to 5 follow-ups can wait in its queue. They are sent in order, one after each run, and can be edited or deleted until then. If the agent ends with a question, you stop the run, it fails, or AgentClef restarts, they are put on hold until you press `Continue sending`. `Deliver now` hands a waiting message to the run in progress without stopping it: Codex takes it at once, Claude and Antigravity after the current command or answer. It works for tasks started in AgentClef, with the model and permission of that run, and not while the agent waits for an answer. Questions are recognized by their wording, so one may be missed. Scheduled runs take no queued messages.
 - **Follow-up prompts**: You are asked to confirm before sending to a session that is running in another terminal or app. While the Codex app or a terminal keeps a conversation open, Codex refuses other senders even between turns, so nothing is sent and you are told why. Quit the app completely, or exit Codex in the terminal, to send. This check uses `lsof`; without it, prompts are sent unchecked. If it takes over 10 seconds, nothing is sent and you choose whether to try again or send anyway.
 - **Total tokens**: Input, cache and output for the whole session. Claude subagent usage is not included.
+
+## Pull request watch
+
+It runs only after you press **Watch pull requests** in the `PR` tab. It needs the [GitHub CLI](https://cli.github.com) (`gh`), signed in with `gh auth login`; everything else works without it. For GitHub Enterprise, start AgentClef with the `GH_HOST` environment variable set.
+
+- While on, it reads the GitHub API every 5 minutes and when you press **Check now**. It never merges, comments or approves. While off, it does not connect.
+- **Needs you**: new review comments, requested changes, conflicts, failed checks, or a base branch that has to be merged in. `Mark read` takes comments off the list. Bot comments in the conversation are not counted.
+- **Ready to merge**: enough approvals, every check finished and passed, and GitHub does not block the merge. The number of approvals follows the repository's rule; without a readable rule it is the number chosen on the page (2 by default).
+- Notifications follow the Notify ON/OFF button. The first check after turning it on does not notify.
+- Up to 200 pull requests are read, most recently updated first. Titles and comments are not written to disk; `data/pr-watch.json` keeps only pull request addresses and what was read and notified.
 
 ## Local scheduled tasks
 
