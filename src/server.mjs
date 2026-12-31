@@ -19,6 +19,7 @@ import {
   putAway,
   markStopped,
   updateSettings,
+  sentIn,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
 import { currentIds, DAY_MS, DECLINED_TEXT, truncate } from './adapters/utils.mjs';
@@ -585,6 +586,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const queue = queueView(task.id, store.taskMeta[task.id], isAdvancing(task.id), endedAt(task.id),
       Boolean(task.recoveryOnly || task.sourceDeleted));
     if (queue) task.queue = queue;
+    const sent = [task.id, ...(task.formerIds || [])].flatMap((id) => sentIn(store.taskMeta[id]));
+    if (sent.length) task.sentIds = sent;
     task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -950,7 +953,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
     throw err;
   }
 
-  markStarted(taskId);
+  markStarted(taskId, sendIdOf(body));
   prevStatuses.set(taskId, 'running');
   await refreshState({ notifyTransitions: false });
   return answer(202, { run });

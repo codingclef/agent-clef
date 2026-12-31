@@ -121,8 +121,8 @@ export function dropDraft(taskId) {
   if (!hasDraft(taskId)) changed();
 }
 
-/** Saves what changed without the box, such as by an upload that ended after the details were closed. */
-export function saveOpenDrafts() {
+/** Tries again to store what this page could not store before. */
+function saveOpenDrafts() {
   for (const [taskId, mine] of [...open]) if (!changedElsewhere(taskId) || unsaved(mine)) saveDraft(taskId, mine.draft);
 }
 

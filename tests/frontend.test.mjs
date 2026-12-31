@@ -338,11 +338,14 @@ test('an image that finishes uploading late is not added to another task or form
   finish(uploaded);
   await page.settle();
   assert.equal(page.$$('#drawer-image-list .image-chip').length, 0);
-  assert.equal(page.sent('POST', '/api/uploads').length, 1, 'the rest is not uploaded');
+  finish(uploaded);
+  await page.settle();
   await page.attach('#drawer-image-file', image);
   finish(uploaded);
   await page.settle();
   assert.equal(page.$$('#drawer-image-list .image-chip').length, 1);
+  await page.click(card('claude:a'));
+  assert.equal(page.$$('#drawer-image-list .image-chip').length, 2, 'both wait in the box they were attached to');
 
   await page.click('#btn-new-task');
   await page.attach('#new-task-image-file', image);
@@ -351,6 +354,63 @@ test('an image that finishes uploading late is not added to another task or form
   finish(uploaded);
   await page.settle();
   assert.equal(page.$$('#new-task-image-list .image-chip').length, 0);
+});
+
+test('an image on its way is kept when its details are closed or its message is sent', async (t) => {
+  const finishes = [];
+  const local = {};
+  let answer;
+  const image = [{ name: 'a.png', type: 'image/png', content: 'AAAA' }];
+  const finish = async (page, name) => { finishes.shift()({ name, path: `/uploads/${name}` }); await page.settle(); };
+  const routes = { 'POST /api/uploads': () => new Promise((resolve) => { finishes.push(resolve); }),
+    [`POST ${url('claude:a', '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }) };
+  const snapshot = snap([task('claude:a', { lastSettings: { permissionMode: 'default', model: '', reasoningEffort: '' } }), task('claude:b')], SOURCES);
+  const page = await openPage(t, { snapshot, local, routes });
+  const chips = (p = page) => p.$$('#drawer-image-list .image-chip').length;
+  // Nothing else was written: the choices of the box are kept with it.
+  await page.click(card('claude:a'));
+  await page.choose('#drawer-permission-mode', 'readonly');
+  await page.attach('#drawer-image-file', image);
+  await page.click('#btn-close-drawer');
+  await finish(page, '1.png');
+  const next = await openPage(t, { snapshot, local });
+  await next.click(card('claude:a'));
+  assert.deepEqual([chips(next), next.$('#drawer-permission-mode').value], [1, 'readonly']);
+  // Its box is open again, with a text that was written meanwhile.
+  await page.click(card('claude:a'));
+  await page.attach('#drawer-image-file', image);
+  await page.click(card('claude:b'));
+  await page.click(card('claude:a'));
+  await page.type('#drawer-prompt-input', 'go');
+  await finish(page, '2.png');
+  assert.deepEqual([chips(), page.$('#drawer-prompt-input').value], [2, 'go']);
+  // It was not ready when the message left, whether the box stays open or not.
+  for (const leave of [false, true]) {
+    await page.type('#drawer-prompt-input', 'go');
+    await page.click('#btn-send-prompt');
+    await page.attach('#drawer-image-file', image);
+    if (leave) {
+      await finish(page, 'early.png');
+      await page.click('#btn-close-drawer');
+    }
+    answer({ ok: true });
+    await page.settle();
+    if (!leave) await finish(page, '3.png');
+    await page.push(snapshot);
+    if (leave) await page.click(card('claude:a'));
+    assert.deepEqual([chips(), page.$('#drawer-prompt-input').value], [1, ''], String(leave));
+  }
+  // The box never holds more than four.
+  for (let i = 0; i < 3; i++) { await page.attach('#drawer-image-file', image); await finish(page, `x${i}.png`); }
+  assert.equal(chips(), 4);
+  // Its session takes no messages any more: it joins the ones that wait for it.
+  await page.click(card('claude:b'));
+  await page.attach('#drawer-image-file', image);
+  await page.click('#btn-close-drawer');
+  await page.push(snap([task('claude:a'), task('claude:b', GONE.sourceDeleted)], SOURCES));
+  await finish(page, 'late.png');
+  const back = page.sent('POST', '/queue/return').map((r) => [r.path, r.body.prompt, r.body.images]);
+  assert.deepEqual(back, [[url('claude:b', '/queue/return'), '', ['/uploads/late.png']]]);
 });
 
 test('a live update while sending does not allow the same follow-up twice', async (t) => {
@@ -1202,7 +1262,8 @@ for (const [id, over] of WRITERS) {
       return page;
     };
     for (const [arrives, kept] of [[() => before, true], [run, false], [() => run('another'), true], [() => run(undefined), true],
-      [(sendId) => ({ ...run('another'), queue: { ...waiting(null, 'do it'), items: [{ id: 'q1', prompt: 'do it', images: 0, sendId }] } }), false]]) {
+      [(sendId) => ({ ...run('another'), queue: { ...waiting(null, 'do it'), items: [{ id: 'q1', prompt: 'do it', images: 0, sendId }] } }), false],
+      [(sendId) => ({ ...before, sentIds: ['other', sendId] }), false], [() => ({ ...before, sentIds: ['other'] }), true]]) {
       for (const closed of ['no', 'before', 'after']) {
         const local = {};
         const page = await send(local);
@@ -1305,10 +1366,10 @@ test('a kept text brings back only the choices that the user made, and never a w
 
 test('the list tells of a scheduled task what waits and what arrived, but not its content', async (t) => {
   const items = [{ id: 'q1', prompt: 'secret', images: 0, sendId: 'mine' }, { id: 'q2', prompt: 'secret', images: 0 }];
-  const full = task('claude:a', { scheduleRunId: 'r', liveRun: { status: 'running', prompt: 'secret', sendId: 'run', logs: [] }, queue: { ...waiting(null, 'x'), items } });
+  const full = task('claude:a', { scheduleRunId: 'r', sentIds: ['old'], liveRun: { status: 'running', prompt: 'secret', sendId: 'run', logs: [] }, queue: { ...waiting(null, 'x'), items } });
   const shown = publicTask(full);
   assert.deepEqual([shown.queued, shown.liveRun.sendId, JSON.stringify(shown).includes('secret')], [['mine', null], 'run', false]);
-  for (const sending of ['mine', 'run', 'other']) {
+  for (const sending of ['mine', 'run', 'old', 'other']) {
     const local = { 'agentclef_draft/x/claude:a': JSON.stringify({ text: 'go', images: [], at: 1, sending }) };
     const page = await openPage(t, { snapshot: snap([shown], SOURCES), local });
     await page.push(snap([shown], SOURCES));

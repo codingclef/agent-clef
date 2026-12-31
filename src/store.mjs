@@ -176,8 +176,8 @@ export function updateTaskMeta(taskId, patch) {
 }
 
 /** A new run settles what the user had decided about the last one, and a refusal that ended it. */
-export function markStarted(taskId) {
-  return writeMeta(taskId, { acknowledgedAt: null, statusOverride: null }, false, null);
+export function markStarted(taskId, sendId) {
+  return writeMeta(taskId, { acknowledgedAt: null, statusOverride: null, sendId }, false, null);
 }
 
 /** Keeps when a refusal ended the last run, so that a restart does not forget it. */
@@ -194,6 +194,11 @@ export function markStopped(taskId, stoppedRun) {
 export function putAway(taskId, putAwayAt = Date.now()) {
   mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], putAwayAt }; });
 }
+
+const KEPT_SENDS = 20;
+/** The latest messages that arrived, by the ID the page gave them: a page that missed the answer can still tell. */
+export const sentIn = (meta) => (Array.isArray(meta?.sent) ? meta.sent.filter((id) => typeof id === 'string') : []);
+export const withSent = (meta, sendId) => [...sentIn(meta).filter((id) => id !== sendId), sendId].slice(-KEPT_SENDS);
 
 function writeMeta(taskId, patch, local, declinedAt) {
   return mutateStore(store => {
@@ -224,6 +229,7 @@ function writeMeta(taskId, patch, local, declinedAt) {
     if ('note' in patch) {
       next.note = String(patch.note || '').slice(0, 1000);
     }
+    if (patch.sendId) next.sent = withSent(prev, patch.sendId);
     if (declinedAt === null) delete next.declinedAt;
     else if (declinedAt) next.declinedAt = declinedAt;
     next.updatedAt = new Date().toISOString();

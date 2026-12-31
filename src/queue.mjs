@@ -2,7 +2,7 @@
 // so a restart loses none. Nothing here sends: the server does, one at a time.
 import crypto from 'node:crypto';
 import { listPictures } from './pictures.mjs';
-import { loadStore, mutateStore } from './store.mjs';
+import { loadStore, mutateStore, sentIn, withSent } from './store.mjs';
 
 export const MAX_QUEUED = 5;
 const SHOWN_CHARS = 500;
@@ -72,7 +72,7 @@ function change(taskId, edit) {
     const queue = readQueue(meta);
     const hold = unsaved.get(taskId);
     if (queue.items.length && (!queue.held || hold?.held === 'unsure')) Object.assign(queue, hold);
-    const answer = edit(queue);
+    const answer = edit(queue, store);
     writeQueue(store, taskId, queue);
     return answer;
   });
@@ -95,9 +95,10 @@ export function queueOf(taskId) {
 }
 
 export function addToQueue(taskId, message) {
-  return change(taskId, (queue) => {
+  return change(taskId, (queue, store) => {
     if (queue.items.length >= MAX_QUEUED) throw refuse('대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.', 'queue_full');
     queue.items.push({ id: crypto.randomBytes(6).toString('hex'), at: Date.now(), ...message });
+    if (message.sendId) store.taskMeta[taskId] = { ...store.taskMeta[taskId], sent: withSent(store.taskMeta[taskId], message.sendId) };
   });
 }
 
@@ -116,7 +117,7 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent }, open) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId }, open) {
   if (returned.has(attempt)) return;
   const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
@@ -124,7 +125,8 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   if (!usable(message) || !id || (!prompt.trim() && !pictures.length)) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
   // The ID of a session that never got its real one does not tell whose it was.
   if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
-  change(taskId, (queue) => {
+  change(taskId, (queue, store) => {
+    if (sendId && sentIn(store.taskMeta[taskId]).includes(sendId)) return; // it did arrive, only the page never heard
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
     const same = all.find((item) => content(item) === content(message));

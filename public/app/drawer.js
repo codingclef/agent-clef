@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
 } from './controls.js';
-import { agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, renameDrafts, saveDraft, saveOpenDrafts, takeDrafts } from './drafts.js';
+import { agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -272,8 +272,37 @@ function noteChoice(...names) {
   if (shownFrom) for (const name of names) shownFrom[name] = choices[name];
 }
 
+const boxOf = new WeakMap(); // image list -> the task and the draft it was last shown with
+
 function keepDraft() {
-  if (state.selectedTaskId) saveDraft(state.selectedTaskId, readDraft());
+  if (!state.selectedTaskId) return;
+  // An image on its way has no path yet, so the draft cannot hold it. It finds its box again by the list.
+  boxOf.set(state.drawerImages, { taskId: state.selectedTaskId, draft: readDraft() });
+  saveDraft(state.selectedTaskId, readDraft());
+}
+
+/** An image is ready. The user may have closed its box, or be in another one. */
+function keepImage(list, image) {
+  const box = boxOf.get(list);
+  const taskId = taskOf(box?.taskId)?.id ?? box?.taskId;
+  if (!box && state.drawerImages !== list) return;
+  if (state.drawerImages === list && (!box || state.selectedTaskId === taskId)) {
+    list.push(image);
+    renderImageChips('drawerImages', 'drawer-image-list');
+    return keepDraft();
+  }
+  const shown = state.selectedTaskId === taskId;
+  if (shown) keepDraft();
+  // What the box says about choices counts when nothing else was written.
+  const draft = draftOf(taskId) || { ...box.draft, text: '', from: null, images: [] };
+  if (draft.images.length >= 4) return showToast(t('toast_image_limit'));
+  draft.images.push(image);
+  saveDraft(taskId, draft);
+  if (shown) {
+    state.drawerImages = draft.images;
+    renderImageChips('drawerImages', 'drawer-image-list');
+  }
+  returnDrafts(); // its session may take no messages any more
 }
 
 /** Another tab changed, sent or moved the text that is in the box. */
@@ -286,11 +315,11 @@ export function followBox() {
   if (draft !== null) showDraft(taskOf(id), draft || { picked: shownPicked }); // the controls stay as they are
 }
 
-// A reload while a message was on its way leaves its text here. The run or the queue shows the ID of what arrived.
+// A reload while a message was on its way leaves its text here. The server tells the ID of what arrived.
 function forgetArrived() {
   for (const id of draftTasks()) {
     const task = taskOf(id);
-    if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
+    if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.sentIds || []), ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
   }
   followBox();
 }
@@ -366,13 +395,13 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   }
 }
 
-function draftToQueue(id, { text, images, choices, from, agent, at }, entry) {
+function draftToQueue(id, { text, images, choices, from, agent, at, sending }, entry) {
   // A permission that was still to be chosen must not turn into one that allows more. The Antigravity CLI has no choices.
   const chosen = agent === 'Gemini' ? { permissionMode: 'default', model: '', reasoningEffort: '' }
     : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
   const attempt = `${Date.now()}-${Math.random()}`;
   const done = sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
-    ...(id.startsWith('new:') && { agent }), prompt: text, images: images.map((image) => image.path) }, attempt);
+    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending }), prompt: text, images: images.map((image) => image.path) }, attempt);
   let noted = false;
   try { noted = Boolean(JSON.parse(localStorage.getItem(RETURNING))?.[attempt]); } catch { /* blocked */ }
   return noted ? null : done;
@@ -1095,10 +1124,14 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         input.value = '';
         shownFrom = null;
       }
-      state.drawerImages = state.drawerImages.filter((img) => !images.includes(img));
+      // The same list goes on, as an upload that is on its way adds to it.
+      state.drawerImages.splice(0, Infinity, ...state.drawerImages.filter((img) => !images.includes(img)));
       renderImageChips('drawerImages', 'drawer-image-list');
       keepDraft();
-    } else if (draftOf(taskId)?.text.trim() === prompt) dropDraft(taskId);
+    } else if (draftOf(taskId)?.text.trim() === prompt) { // an image that was added meanwhile waits for the next one
+      const draft = draftOf(taskId);
+      saveDraft(taskId, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !images.some((image) => image.path === path)) });
+    }
     showToast(t(queueing ? 'toast_queued' : 'toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
@@ -1344,7 +1377,7 @@ export function initDrawer() {
   for (const [id, saved] of Object.entries(returning())) if (saved?.id && (saved.item?.prompt || saved.item?.images?.length)) sendBack(saved.id, saved.item, id);
   // After the listeners of the controls themselves, which may change another one.
   for (const type of ['input', 'change']) document.getElementById('drawer-prompt-form').addEventListener(type, keepDraft);
-  whenImagesChange('drawerImages', () => { keepDraft(); saveOpenDrafts(); });
+  whenImagesChange('drawerImages', keepDraft, keepImage);
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
     noteChoice('permissionMode');
     renderPromptHint();

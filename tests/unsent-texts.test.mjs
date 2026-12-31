@@ -60,7 +60,7 @@ db.commit()`, path.join(dir, '.codex/state_5.sqlite')], { input: JSON.stringify(
     calls: () => (fs.existsSync(path.join(dir, 'calls')) ? fs.readFileSync(path.join(dir, 'calls'), 'utf8') : ''),
     async start(taskMeta, rows = []) {
       saveThreads();
-      fs.writeFileSync(storeFile, JSON.stringify({ epics: [], settings: { notifyMacOS: false, lookbackDays: 14 }, taskMeta }));
+      if (taskMeta) fs.writeFileSync(storeFile, JSON.stringify({ epics: [], settings: { notifyMacOS: false, lookbackDays: 14 }, taskMeta })); // none: it goes on
       if (rows.length) {
         fs.writeFileSync(path.join(dir, 'data/recovery/runs.json'),
           JSON.stringify({ version: 1, rows, check: createHash('sha256').update(JSON.stringify(rows)).digest('hex') }));
@@ -74,6 +74,9 @@ db.commit()`, path.join(dir, '.codex/state_5.sqlite')], { input: JSON.stringify(
       child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
         env: { HOME: dir, PORT: String(port), PATH: `${path.join(dir, 'bin')}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', AGENTCLEF_POLL_MS: '500' } });
       await app.until((tasks) => tasks.length);
+    },
+    async stop() {
+      if (child && child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
     },
     async call(target, body, method = body ? 'POST' : 'GET') {
       const res = await fetch(app.origin + target, { method, headers: { 'content-type': 'application/json', origin: app.origin }, body: body && JSON.stringify(body) });
@@ -89,7 +92,7 @@ db.commit()`, path.join(dir, '.codex/state_5.sqlite')], { input: JSON.stringify(
     },
   };
   t.after(async () => {
-    if (child && child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+    await app.stop();
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return app;
@@ -281,5 +284,17 @@ test('a run and a waiting message show the ID that the page gave the attempt', {
     const answer = await app.call(url(id, '/prompt'), { prompt: 'go', sendId: `send-${agent}`, force: true, skipLockCheck: true });
     assert.equal(answer.status, 202, JSON.stringify(answer.data));
     await app.until((all) => by(all, id).liveRun?.sendId === `send-${agent}`);
+  }
+  // The run is over and forgotten after a restart, but a page that missed the answer can still tell what arrived.
+  await app.stop();
+  await app.start(null);
+  const tasks = await app.until((all) => AGENTS.every((agent) => by(all, `${agent}:s1`)));
+  for (const agent of AGENTS) {
+    const id = `${agent}:s1`;
+    assert.deepEqual([by(tasks, id).liveRun ?? null, by(tasks, id).sentIds], [null, [`send-${agent}`]]);
+    const back = (sendId) => app.call(url(id, '/queue/return'), { ...item('entry', 'go'), attempt: `${agent}-${sendId}`, sendId });
+    assert.equal((await back('other')).data.code, 'queue_open');
+    assert.equal((await back(`send-${agent}`)).status, 200);
+    assert.equal(app.store()[id].queue, undefined, 'what arrived does not wait again');
   }
 });

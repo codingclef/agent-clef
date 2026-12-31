@@ -472,6 +472,7 @@ export function publicTask(task, hideContent=false) {
     if (task.recovery) safe.recovery=task.recovery;
     // How many messages wait, by the ID the page gave them, but not what they say.
     if (task.queue) safe.queued=task.queue.items.map(item=>item.sendId||null);
+    if (task.sentIds) safe.sentIds=task.sentIds;
     if (task.workers) safe.workers=task.workers.map(w=>publicWorker(w,task.agent));
   }
   const live=task.liveRun;

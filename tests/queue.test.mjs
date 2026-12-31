@@ -215,6 +215,17 @@ for (const [name, answer] of [['a question', 'Delete the data?'], ['a status tag
   });
 }
 
+test('the page can tell which messages arrived, also after later ones and a restart', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD one', { sendId: 'a' });
+  assert.equal((await app.add('two', { sendId: 'b' })).status, 202);
+  assert.deepEqual((await app.until((x) => x.queue)).sentIds, ['a', 'b']);
+  app.go();
+  await app.until((x) => !x.queue && x.liveRun?.status !== 'running' && app.texts().includes('two'));
+  await app.restart();
+  assert.deepEqual((await app.until(() => true)).sentIds, ['a', 'b']);
+});
+
 test('stopping and a failed run hold the messages', async (t) => {
   const app = await startApp(t);
   await app.start('HOLD');
