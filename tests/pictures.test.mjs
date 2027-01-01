@@ -102,6 +102,9 @@ test('the summary keeps the pictures of its own answer until there is a new one'
 });
 
 test('the server gives pictures to its own page only', async (t) => {
+  // Registered before the folder's own cleanup: a running server would write into it again.
+  let child;
+  t.after(async () => { if (child && child.exitCode == null && !child.signalCode) { child.kill('SIGKILL'); await once(child, 'exit'); } });
   const dir = folder(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   const picture = path.join(dir, '시안.png');
@@ -115,9 +118,8 @@ test('the server gives pictures to its own page only', async (t) => {
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' } });
-  t.after(async () => { child.kill('SIGKILL'); if (child.exitCode == null && !child.signalCode) await once(child, 'exit'); });
   const url = `http://127.0.0.1:${port}`;
   let task;
   for (let i = 0; !task && i < 150; i++) {

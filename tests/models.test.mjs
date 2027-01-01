@@ -167,7 +167,9 @@ test('a helper left behind by the CLI is stopped, with or without the pipe', { s
   await Promise.all(['ignore', 'inherit'].map(async stdio => {
     const dir = tmp(t);
     const pidFile = path.join(dir, 'pid');
-    const helper = `process.on('SIGTERM',()=>{});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
+    // The file appears with its content: the lookup stops the helper as soon as the CLI sees it, even between making and filling it.
+    const helper = `process.on('SIGTERM',()=>{});const fs=require('fs'),file=${JSON.stringify(pidFile)};
+      fs.writeFileSync(file+'.new',String(process.pid));fs.renameSync(file+'.new',file);setInterval(()=>{},1000)`;
     const cli = `const {spawn}=require('child_process'),fs=require('fs');
       spawn(process.execPath,['-e',${JSON.stringify(helper)}],{stdio:['ignore','${stdio}','ignore']});
       const wait=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(pidFile)}))return;clearInterval(wait);
@@ -177,6 +179,7 @@ test('a helper left behind by the CLI is stopped, with or without the pipe', { s
     const closed = catalog.get('Claude').then(() => once(child, 'close'));
     await closed;
     const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(Number.isInteger(pid) && pid > 0, 'a signal to 0 would stop every test that runs now');
     let alive = true;
     for (let i = 0; i < 40 && alive; i++) {
       try { process.kill(pid, 0); await sleep(50); } catch { alive = false; }

@@ -48,6 +48,9 @@ test('a folder that cannot be looked at is not called missing', { skip: process.
 
 /** A server of its own with one Claude session that worked in `work`. */
 async function serve(t, pollMs) {
+  // Registered before the folder's own cleanup: a running server would write into it again.
+  let child;
+  t.after(async () => { if (child && child.exitCode == null && !child.signalCode) { child.kill('SIGKILL'); await once(child, 'exit'); } });
   const dir = tempDir(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   const work = path.join(dir, 'work');
@@ -63,13 +66,8 @@ async function serve(t, pollMs) {
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off', AGENTCLEF_POLL_MS: String(pollMs) } });
-  t.after(async () => {
-    if (child.exitCode != null || child.signalCode) return;
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-  });
   return { url: `http://127.0.0.1:${port}`, work, id };
 }
 

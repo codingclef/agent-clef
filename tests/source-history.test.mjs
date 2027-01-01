@@ -28,6 +28,7 @@ with sqlite3.connect(sys.argv[1]) as db:
   }
 });
 
+const SECRET = 'what the session said, 4c1f'; // not a word that the path of this folder can contain
 function fixture(prefix, rawId) {
   const id = prefix + ':' + rawId;
   const agent = { claude:'Claude', codex:'Codex' }[prefix] || 'Gemini';
@@ -35,7 +36,7 @@ function fixture(prefix, rawId) {
   const index = { dbPath, ids:new Set([rawId]), retained:new Set() };
   const meta = {note:'note', customTitle:'alias', epicId:'epic', statusOverride:'done'};
   const store = {taskMeta:{[id]:meta}, settings:{lookbackDays:14}};
-  const raw = {id, rawId, agent, title:'name', status:'attention', actionType:'review', summary:'private',
+  const raw = {id, rawId, agent, title:'name', status:'attention', actionType:'review', summary:SECRET,
     [Symbol.for('clef.transcript')]:dbPath, updatedAt:100};
   const scan = (now, input = raw, inventory = index) => {
     const tasks = input ? [applyTaskMeta(input, store)] : [];
@@ -51,7 +52,7 @@ for (const prefix of ['codex','claude','antigravity','agy']) {
   test(prefix + ' keeps the original through limits, read failures and a restart, then follows a new turn', () => {
     const {scan,raw,index,meta} = fixture(prefix,'session');
     scan(100);
-    assert.ok(!JSON.stringify(meta.sourceRecord).includes('private'));
+    assert.ok(!JSON.stringify(meta.sourceRecord).includes(SECRET));
     scan(200,null);
     scan(300,{...raw,readFailed:true});
     index.ids.clear();
