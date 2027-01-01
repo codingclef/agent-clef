@@ -147,12 +147,13 @@ export function saveDraft(taskId, draft) {
 
 /**
  * Keeps a text next to the one the task has already, and returns the name of its entry. Nothing if storage has no
- * room for it. An entry of that name that is there already only gets the images it does not have yet.
+ * room for it. An entry of that name that is there already only gets the images, as many as one message takes.
  */
 export function addDraft(taskId, draft, entry = random()) {
   const key = `${PREFIX}${entry}/${taskId}`;
   const there = parse(read(key));
-  const images = [...(there?.images || []), ...draft.images].filter(({ path }, i, all) => all.findIndex((image) => image.path === path) === i);
+  const images = [...(there?.images || []), ...draft.images];
+  if (there && images.length > 4) return addDraft(taskId, draft);
   try {
     localStorage.setItem(key, JSON.stringify({ ...JSON.parse(content({ ...draft, ...there, images })), at: Date.now(), tab }));
   } catch {
@@ -225,7 +226,8 @@ export const openTasks = () => [...open.keys()];
 export function renameDrafts(from, to) {
   const mine = open.get(from);
   for (const key of storedKeys().filter((key) => taskIn(key) === from)) {
-    const next = key.slice(0, -from.length) + to;
+    let next = key.slice(0, -from.length) + to;
+    if (read(next) !== null && read(next) !== read(key)) next = `${PREFIX}${random()}/${to}`; // never in the place of another text
     try {
       localStorage.setItem(next, read(key));
       localStorage.removeItem(key);

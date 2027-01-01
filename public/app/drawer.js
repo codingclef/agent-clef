@@ -465,28 +465,43 @@ function returning(edit = () => {}) {
   return all;
 }
 
+// Every tab goes on with the same messages. The one that is done tells the others, each in an entry of its own: two tabs
+// that write to the list above at once may lose a note, so a missing one does not say that.
+const RETURNED = 'agentclef_returned/'; // agentclef_returned/<attempt> -> when
+const isReturned = (attempt) => { try { return localStorage.getItem(RETURNED + attempt) !== null; } catch { return false; } };
+const noteReturned = (attempt) => { try { localStorage.setItem(RETURNED + attempt, String(Date.now())); } catch { /* full or blocked */ } };
+function forgetReturned() {
+  try {
+    for (const key of Object.keys(localStorage)) if (key.startsWith(RETURNED) && !(Date.now() - localStorage.getItem(key) < 7 * 86400_000)) localStorage.removeItem(key);
+  } catch { /* blocked */ }
+}
+
 /** Tries until the server has the message in its queue again, or both sides say that the box is back. */
 async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   let told = false;
   returning((all) => { all[attempt] = { id, item }; });
   const done = () => returning((all) => { delete all[attempt]; });
   for (;;) {
+    if (isReturned(attempt)) return done();
     const task = taskOf(id);
     try {
       await api(`/api/tasks/${encodeURIComponent(task?.id ?? id)}/queue/return`, { method: 'POST', body: JSON.stringify({ ...item, attempt }) });
+      noteReturned(attempt);
       return done();
     } catch (err) {
       if (['queue_open', 'queue_open_sent'].includes(err.code)) {
         const now = taskOf(id);
         if (now && !cannotSend(now)) {
           done();
+          if (isReturned(attempt)) return; // another tab has put it in the box, and it may be sent by now
           // In the box it is an ordinary text, which may be changed: the ID of the attempt must not come along.
           const { sendId, sentImages, ...text } = item;
           if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !sentImages.includes(image)) });
           // Together they may have more images than one message takes. Then it stays a text of its own.
           const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
-          if (there.length + (text.images?.length || 0) <= 4) return returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
-          if (addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent }, attempt)) return; // another tab may be at it too
+          const fits = there.length + (text.images?.length || 0) <= 4;
+          if (fits) returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
+          if (fits || addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent })) return noteReturned(attempt);
           // Storage is full. It waits until there is room, or until the box can take its images.
           returning((all) => { all[attempt] = { id, item }; });
           if (!told) showToast(t('toast_image_limit'));
@@ -1487,6 +1502,7 @@ export function initDrawer() {
     submitFollowUpPrompt();
   });
 
+  forgetReturned();
   for (const [id, saved] of Object.entries(returning())) if (saved?.id && (saved.item?.prompt || saved.item?.images?.length)) sendBack(saved.id, saved.item, id);
   // After the listeners of the controls themselves, which may change another one.
   for (const type of ['input', 'change']) document.getElementById('drawer-prompt-form').addEventListener(type, keepDraft);

@@ -1347,7 +1347,7 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       await page.click('#btn-next-draft');
       assert.equal(page.$('#drawer-prompt-input').value, 'one');
       await page.attach('#drawer-image-file', [{ name: 'a.png', type: 'image/png', content: 'AAAA' }]);
-      await page.attach('#drawer-image-file', [{ name: 'b.png', type: 'image/png', content: 'AAAA' }]);
+      await page.attach('#drawer-image-file', ['b', 'c', 'd', 'e', 'f'].map((name) => ({ name: `${name}.png`, type: 'image/png', content: 'AAAA' })));
       if (act === 'sent') await page.click('#btn-send-prompt');
       else await page.type('#drawer-prompt-input', '');
       await page.click('#btn-close-drawer');
@@ -1355,15 +1355,17 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       await page.settle();
       await page.click(card(id));
       assert.equal(page.$('#drawer-prompt-input').value, 'two');
-      for (const [i, done] of uploads.entries()) {
-        done({ name: 'late.png', path: `/uploads/late${i}.png` });
+      for (let i = 0; i < 6; i++) {
+        uploads.shift()({ name: 'late.png', path: `/uploads/late${i}.png` });
         await page.settle();
+        if (i !== 1) continue;
+        // The first ones are one text, next to the one that is shown.
+        assert.deepEqual(draftKeys(local).map((key) => JSON.parse(local[key]).images.length).sort(), [0, 2], act);
       }
       assert.equal(page.$$('#drawer-image-list .image-chip').length, 0, act);
-      assert.match(page.$('#drawer-more-drafts-note').textContent, /1건/);
-      await page.click('#btn-next-draft');
-      assert.deepEqual([page.$('#drawer-prompt-input').value, page.$$('#drawer-image-list .image-chip').length], ['', 2], act);
-      assert.equal(draftKeys(local).length, 2);
+      // A message takes four at most, and the server drops the others.
+      assert.match(page.$('#drawer-more-drafts-note').textContent, /2건/);
+      assert.deepEqual(draftKeys(local).map((key) => JSON.parse(local[key]).images.length).sort(), [0, 2, 4], act);
     }
   });
 }
@@ -1380,6 +1382,40 @@ for (const [id, over] of WRITERS) {
     await page.click('#btn-next-draft');
     assert.deepEqual([page.$('#drawer-prompt-input').value, draftKeys(local).length], [left, 1]);
     assert.equal(page.document.activeElement?.id, 'drawer-prompt-input', 'the button is gone, the focus is not');
+  });
+}
+
+for (const [id, over] of WRITERS) {
+  test(`a text that two tabs bring back is there once (${id})`, async (t) => {
+    const item = { id: 'x', prompt: 'do it', images: [], permissionMode: 'default', model: '', reasoningEffort: '' };
+    for (const sent of [false, true]) {
+      const local = { agentclef_returning: JSON.stringify({ 'one-attempt': { id, item } }) };
+      const snapshot = snap([task(id, over)], SOURCES);
+      const refusals = [];
+      const routes = { [`POST ${url(id, '/queue/return')}`]: () => new Promise((resolve, reject) => { refusals.push(() => reject(Object.assign(new Error('open'), { code: 'queue_open' }))); }), [`POST ${url(id, '/prompt')}`]: { ok: true } };
+      const pages = [await openPage(t, { snapshot, local, routes }), await openPage(t, { snapshot, local, routes })];
+      for (const page of pages) await page.push(snapshot);
+      await pages[0].click(card(id));
+      assert.equal(refusals.length, 2);
+      refusals[0]();
+      await pages[0].settle();
+      assert.equal(pages[0].$('#drawer-prompt-input').value, 'do it');
+      if (sent) await pages[0].click('#btn-send-prompt');
+      refusals[1]();
+      await pages[1].settle();
+      await pages[1].advance(6000);
+      assert.deepEqual(draftKeys(local).map((key) => JSON.parse(local[key]).text), sent ? [] : ['do it']);
+      assert.equal(refusals.length, 2, 'the other tab does not try again');
+    }
+  });
+
+  test(`a text that gets another ID never takes the place of one (${id})`, async (t) => {
+    const entry = (text) => JSON.stringify({ text, images: [], at: 1, agent: over.agent });
+    const real = `${id}-next`;
+    const local = { [`agentclef_draft/a/${id}`]: entry('old'), [`agentclef_draft/a/${real}`]: entry('changed by the user') };
+    const page = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local });
+    await page.push(snap([task(real, { ...over, formerIds: [id] })], SOURCES));
+    assert.deepEqual(draftKeys(local).map((key) => [key.endsWith(real), JSON.parse(local[key]).text]).sort(), [[true, 'changed by the user'], [true, 'old']]);
   });
 }
 
