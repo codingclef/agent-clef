@@ -145,15 +145,21 @@ export function saveDraft(taskId, draft) {
   if (first) changed();
 }
 
-/** Keeps a text next to the one the task has already. False if storage has no room for it. */
-export function addDraft(taskId, draft) {
+/**
+ * Keeps a text next to the one the task has already, and returns the name of its entry. Nothing if storage has no
+ * room for it. An entry of that name that is there already only gets the images it does not have yet.
+ */
+export function addDraft(taskId, draft, entry = random()) {
+  const key = `${PREFIX}${entry}/${taskId}`;
+  const there = parse(read(key));
+  const images = [...(there?.images || []), ...draft.images].filter(({ path }, i, all) => all.findIndex((image) => image.path === path) === i);
   try {
-    localStorage.setItem(`${PREFIX}${random()}/${taskId}`, JSON.stringify({ ...JSON.parse(content(draft)), at: Date.now(), tab }));
+    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(content({ ...draft, ...there, images })), at: Date.now(), tab }));
   } catch {
-    return false;
+    return undefined;
   }
   changed();
-  return true;
+  return entry;
 }
 
 /** Forgets the text that this page has for a task: it was sent, moved or cleared. */

@@ -1337,15 +1337,17 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
   test(`a late image does not join another text of the task (${id})`, async (t) => {
     for (const act of ['sent', 'cleared']) {
       const local = { [`agentclef_draft/b/${id}`]: entry('two', 'default') };
-      let upload, answer;
+      const uploads = [];
+      let answer;
       const page = await openPage(t, { snapshot: snap([task(id, { ...over, lastSettings })], SOURCES), local, routes: {
-        'POST /api/uploads': () => new Promise((resolve) => { upload = resolve; }), [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
+        'POST /api/uploads': () => new Promise((resolve) => { uploads.push(resolve); }), [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
       await page.click(card(id));
       local[`agentclef_draft/a/${id}`] = entry('one', 'default');
       await page.storageChanged();
       await page.click('#btn-next-draft');
       assert.equal(page.$('#drawer-prompt-input').value, 'one');
       await page.attach('#drawer-image-file', [{ name: 'a.png', type: 'image/png', content: 'AAAA' }]);
+      await page.attach('#drawer-image-file', [{ name: 'b.png', type: 'image/png', content: 'AAAA' }]);
       if (act === 'sent') await page.click('#btn-send-prompt');
       else await page.type('#drawer-prompt-input', '');
       await page.click('#btn-close-drawer');
@@ -1353,12 +1355,14 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       await page.settle();
       await page.click(card(id));
       assert.equal(page.$('#drawer-prompt-input').value, 'two');
-      upload({ name: 'late.png', path: '/uploads/late.png' });
-      await page.settle();
+      for (const [i, done] of uploads.entries()) {
+        done({ name: 'late.png', path: `/uploads/late${i}.png` });
+        await page.settle();
+      }
       assert.equal(page.$$('#drawer-image-list .image-chip').length, 0, act);
       assert.match(page.$('#drawer-more-drafts-note').textContent, /1건/);
       await page.click('#btn-next-draft');
-      assert.deepEqual([page.$('#drawer-prompt-input').value, page.$$('#drawer-image-list .image-chip').length], ['', 1], act);
+      assert.deepEqual([page.$('#drawer-prompt-input').value, page.$$('#drawer-image-list .image-chip').length], ['', 2], act);
       assert.equal(draftKeys(local).length, 2);
     }
   });
@@ -1652,12 +1656,19 @@ for (const [id, over] of [['claude:a'], ['codex:b', { agent: 'Codex' }], ['agy:c
     local[`agentclef_draft/y/${id}`] = draft('other', ['c', 'd', 'e']);
     await page.push(snap([usual], SOURCES));
     refuse(Object.assign(new Error('open'), { code: 'queue_open' }));
+    const note = local.agentclef_returning;
     page.storageFull = full;
     await page.settle();
     if (full) { // it waits for room
       assert.equal(draftKeys(local).length, 1);
       page.storageFull = false;
       await page.advance(3000);
+      // A tab that is opened meanwhile goes on with it too.
+      local.agentclef_returning = note; // it fits again where it has just been
+      const second = await openPage(t, { snapshot: snap([usual], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: Object.assign(new Error('open'), { code: 'queue_open' }) } });
+      await second.advance(3000);
+      await second.settle();
+      assert.equal(draftKeys(local).length, 2);
       refuse(Object.assign(new Error('open'), { code: 'queue_open' }));
       await page.settle();
     }

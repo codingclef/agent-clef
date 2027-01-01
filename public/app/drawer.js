@@ -380,7 +380,14 @@ function keepImage(list, image) {
   if (shown) keepDraft();
   // Its own text is gone and another one took its place: then the image is a text of its own. Without room it joins that one.
   const there = shown ? shownBox : ownDraft(taskId) ? boxes.get(entryOf(taskId)) : box.box;
-  if (there !== box.box && addDraft(taskId, { ...restOf(box), images: [image] })) return void returnDrafts();
+  if (there !== box.box) {
+    const entry = addDraft(taskId, { ...restOf(box), images: [image] }, box.box.entry); // the others of that box are in it too
+    if (entry) {
+      box.box.entry = entry;
+      boxes.set(entry, box.box);
+      return void returnDrafts();
+    }
+  }
   const draft = (shown ? draftOf : ownDraft)(taskId) || restOf(box);
   if (draft.images.length >= 4) return showToast(t('toast_image_limit'));
   draft.images.push(image);
@@ -479,7 +486,7 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
           // Together they may have more images than one message takes. Then it stays a text of its own.
           const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
           if (there.length + (text.images?.length || 0) <= 4) return returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
-          if (addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent })) return;
+          if (addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent }, attempt)) return; // another tab may be at it too
           // Storage is full. It waits until there is room, or until the box can take its images.
           returning((all) => { all[attempt] = { id, item }; });
           if (!told) showToast(t('toast_image_limit'));
