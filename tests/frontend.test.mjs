@@ -3172,6 +3172,27 @@ test('a card listed for its children says why first and clears one question at a
   assert.equal(page.$$(ackChild).length, 0);
 });
 
+test('the details list the steps behind the count on the card', async t => {
+  const steps = [{ title: '<b>수정</b>', status: 'done' }, { title: 'PR 생성', status: 'active' }, { title: '병합', status: 'pending' }];
+  const one = extra => task('claude:a', { status: 'running', progress: { done: 1, total: 3, steps }, ...extra });
+  const page = await openPage(t, { snapshot: snap([one()]) });
+  const hidden = () => page.$('#drawer-steps-section').classList.contains('hidden');
+  assert.equal(page.text('.progress-label'), '1/3 완료');
+  await page.click('[data-task-id="claude:a"]');
+  assert.equal(hidden(), false);
+  assert.equal(page.text('#drawer-steps-count'), '3단계 중 1개 완료');
+  assert.deepEqual(page.$$('#drawer-steps li').map(el => el.className), ['is-done', 'is-active', 'is-pending']);
+  assert.match(page.text('#drawer-steps'), /<b>수정<\/b>/, 'a title is text, not markup');
+  assert.equal(page.text('#drawer-steps small'), '진행 중');
+  await page.push(snap([one({ status: 'attention', actionType: 'review' })]));
+  assert.equal(page.$$('#drawer-steps li').length, 3);
+  assert.equal(page.$$('#drawer-steps small').length, 0, 'nothing is in progress once the work has stopped');
+  for (const progress of [null, { done: 1, total: 3 }, { done: 1, total: 3, steps: [] }]) {
+    await page.push(snap([one({ progress })]));
+    assert.equal(hidden(), true);
+  }
+});
+
 test('internal agents stay under their parent and do not expose resume controls', async t => {
   const workers = [{ status: 'running', title: 'Verify', progress: { done: 2, total: 5 } },
     { status: 'unknown', title: 'Layout' }];

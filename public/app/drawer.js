@@ -687,6 +687,22 @@ function renderSummary(text, pictures) {
   document.getElementById('drawer-summary').innerHTML = html;
 }
 
+// The steps behind the count on the card. Hidden when the record does not tell all of them.
+let shownSteps = '';
+function renderSteps(task) {
+  const steps = task.progress?.steps || [];
+  document.getElementById('drawer-steps-section').classList.toggle('hidden', !steps.length);
+  document.getElementById('drawer-steps-count').textContent = steps.length ? t('steps_count', task.progress) : '';
+  const html = steps.map(({ title, status }) => {
+    const now = status === 'active' && task.status === 'running' ? `<small>${t('step_active')}</small>` : '';
+    const mark = status === 'done' ? `role="img" aria-label="${t('step_done')}">✓` : 'aria-hidden="true">';
+    return `<li class="is-${escapeHtml(status)}"><span class="step-mark" ${mark}</span><span>${escapeHtml(title)}</span>${now}</li>`;
+  }).join('');
+  if (shownSteps === html) return;
+  shownSteps = html;
+  document.getElementById('drawer-steps').innerHTML = html;
+}
+
 // What the short text of a turn leaves out. The conversation window shows it.
 function turnChips({ tables, pictures }) {
   const chips = [tables && `▦ ${t('turn_tables', { n: Number(tables) })}`, pictures && `🖼 ${t('turn_pictures', { n: Number(pictures) })}`].filter(Boolean);
@@ -758,6 +774,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     ? escapeHtml(task.tokensUsed.toLocaleString()) + (task.tokensCached
       ? `<small>${t('tokens_cached', { pct: Math.round((task.tokensCached / task.tokensUsed) * 100) })}</small>` : '')
     : '-';
+  renderSteps(task);
   renderSummary(agyText(task, task.fullSummary || task.summary || '-'), task.pictures);
   document.getElementById('drawer-logs').innerHTML = (task.logs || [])
     .map((line) => `<div>${escapeHtml(line)}</div>`)

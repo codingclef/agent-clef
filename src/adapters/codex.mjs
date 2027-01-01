@@ -27,6 +27,7 @@ import {
   askedQuestions,
   suggestedMessage,
   pickRunningDetail,
+  stepProgress,
   formatLogTime,
   writtenAt,
 } from './utils.mjs';
@@ -518,13 +519,7 @@ function parseRecords(result, ends) {
               askedQuestions([q]).map((question) => ({ ...question, askedAt: ts, callId: p.call_id, index, blocking }))));
           }
           if (name === 'update_plan' && Array.isArray(args?.plan) && args.plan.length > 0) {
-            const doneCount = args.plan.filter((s) => s.status === 'completed').length;
-            const active = args.plan.find((s) => s.status === 'in_progress') || args.plan.find((s) => s.status === 'pending');
-            result.progress = {
-              done: doneCount,
-              total: args.plan.length,
-              currentStep: active?.step ? truncate(active.step, 100) : '',
-            };
+            result.progress = stepProgress(args.plan, { title: 'step', done: 'completed', active: 'in_progress' });
           } else if (args?.cmd || args?.command) {
             const cmdText = Array.isArray(args.command) ? args.command.join(' ') : String(args.cmd || args.command);
             tool.label = truncate(cmdText, 100);

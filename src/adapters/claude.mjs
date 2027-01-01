@@ -13,6 +13,7 @@ import {
   openTurnStatus,
   readHeadLines,
   readTailRecords,
+  scanBack,
   readFullTurns,
   CONVERSATION_TURNS,
   truncate,
@@ -23,6 +24,7 @@ import {
   askedQuestions,
   suggestedMessage,
   pickRunningDetail,
+  stepProgress,
   formatLogTime,
 } from './utils.mjs';
 import { isEffort, isSafeModelId } from '../models.mjs';
@@ -52,6 +54,49 @@ const CLAUDE_META_TYPES = new Set(['system', 'summary', 'attachment', 'progress'
   'worktree-state', 'pr-link', 'derived-from', 'relocated', 'session-owner', 'cost-state', 'tools-used',
   'call-started', 'data-flow-records', 'atis-latch', 'api-request', 'api-request-route',
   'api-request-shape', 'api-request-blob']);
+
+const CLAUDE_STEP = { title: 'content', done: 'completed', active: 'in_progress' };
+const APP_PLAN_TOOL = 'mcp__ccd_turn__update_plan';
+
+/** The app's list of steps after one more call. Only the first call holds the list, later ones just say what
+ *  changed. Null while the list itself is not known: a part of it would show the wrong steps. */
+function nextPlan(plan, input) {
+  if (Array.isArray(input?.items)) return input.items.length ? input.items : null;
+  if (!plan) return null;
+  const steps = plan.map((step) => ({ ...step }));
+  const set = (index, status) => { if (steps[index]) steps[index].status = status; };
+  for (const number of Array.isArray(input?.done) ? input.done : []) set(number - 1, 'completed');
+  if (input?.advance) {
+    const from = steps.findIndex((step) => step.status === 'in_progress');
+    const next = steps.findIndex((step, index) => step.status === 'pending' && index > from);
+    set(from, 'completed');
+    set(next < 0 ? steps.findIndex((step) => step.status === 'pending') : next, 'in_progress');
+  }
+  if (input?.start) set(input.start - 1, 'in_progress');
+  return steps;
+}
+
+const appPlanCalls = (obj) => (obj.type === 'assistant' && Array.isArray(obj.message?.content) ? obj.message.content : [])
+  .filter((block) => block?.type === 'tool_use' && block.name === APP_PLAN_TOOL).map((block) => block.input);
+
+/** The steps of the current turn, and whether it changed any. The list itself outlives an instruction given in between. */
+function appPlan(records, isInstruction) {
+  let plan = null;
+  let changed = false;
+  for (const obj of records) {
+    if (isInstruction(obj)) changed = false;
+    for (const input of appPlanCalls(obj)) {
+      plan = nextPlan(plan, input);
+      changed = true;
+    }
+  }
+  return { steps: changed ? plan : null, changed };
+}
+
+// No other line is needed to tell the steps.
+const isPlanLine = (line) => line.includes(APP_PLAN_TOOL) ||
+  (line.includes('"type":"user"') && !line.includes('"type":"tool_result"'));
+const hasAppList = (obj) => appPlanCalls(obj).some((input) => Array.isArray(input?.items));
 
 const listedSessions = new Set(); // sessions the CLI has reported while this process runs
 
@@ -322,6 +367,8 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
   let lastToolName = '';
   let lastToolDetail = '';
   let progress = null;
+  let interrupted = false;
+  let cutOff = false; // the last answer stopped for another reason than being complete
 
   const inlineSubagents = records.some((obj) => isTurn(obj) && !obj.isSidechain);
   for (const obj of records) {
@@ -359,11 +406,13 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
       } else if (obj.type === 'assistant') {
         lastRole = 'assistant';
         hasError = false;
+        interrupted = false;
         const messageId = obj.message?.id;
         if (!messageId || messageId !== openMessageId) openTools.clear();
         openMessageId = messageId;
         const content = withPlanText(obj.message?.content ?? obj.content);
         const stop = obj.message?.stop_reason;
+        cutOff = Boolean(stop) && stop !== 'end_turn' && stop !== 'stop_sequence';
         turnEnded = stop
           ? stop !== 'tool_use' && stop !== 'pause_turn'
           : !(Array.isArray(content) && content.some((b) => b?.type === 'tool_use'));
@@ -391,14 +440,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
                 label: truncate(String(questions[0]?.question || block.input?.description || block.input?.command || block.name), 100),
               });
               if (block.name === 'TodoWrite' && Array.isArray(block.input?.todos) && block.input.todos.length > 0) {
-                const todos = block.input.todos;
-                const doneCount = todos.filter((t) => t.status === 'completed').length;
-                const active = todos.find((t) => t.status === 'in_progress') || todos.find((t) => t.status === 'pending');
-                progress = {
-                  done: doneCount,
-                  total: todos.length,
-                  currentStep: active?.content ? truncate(active.content, 100) : '',
-                };
+                progress = stepProgress(block.input.todos, CLAUDE_STEP);
               }
               logs.push(`${timeTag} 🔧 ${block.name}`.trim());
             } else if (block?.type === 'text' && block.text && block.text.trim()) {
@@ -447,6 +489,7 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
           // Escape, or a plan that was closed from the dashboard: the turn is over, not failed.
           openTools.clear();
           turnEnded = true;
+          interrupted = true;
         } else if (isUserPrompt(obj, commands) || (!txt && startsTurn(obj, content))) {
           openTools.clear();
           turnEnded = false;
@@ -474,6 +517,29 @@ function parseClaudeTranscript(filePath, { worker = false } = {}) {
     } catch {
       // ignore
     }
+  }
+
+  const isInstruction = (obj) => {
+    if (obj.type !== 'user') return false;
+    const content = obj.message?.content ?? obj.content;
+    // A record that cannot be read is no instruction, as above.
+    try { return isUserPrompt(obj, commands) || (!promptText(content) && startsTurn(obj, content)); } catch { return false; }
+  };
+  let app = appPlan(records.filter((obj) => !(obj.isSidechain && inlineSubagents)), isInstruction);
+  // A long turn pushes the list out of what was read. Look further back, to the list or the start of the turn.
+  if (!app.steps && !worker && !tail.complete && !tail.failed && (app.changed || !records.some(isInstruction))) {
+    const own = (obj) => !obj.isSidechain && (untouchedCopy || !isCopied(obj));
+    const look = (isStart) => appPlan(scanBack(filePath, isPlanLine, (obj) => own(obj) && isStart(obj)).filter(own), isInstruction);
+    // Whether an older command started a turn is not known here, so it ends the search as well.
+    if (!app.changed) app = look((obj) => hasAppList(obj) || isInstruction(obj) || Boolean(ownCommand(obj)));
+    // The turn goes on with the list of an earlier one.
+    if (app.changed && !app.steps) app = look(hasAppList);
+  }
+  if (app.steps) {
+    // The app checks the last step off by itself when the turn ends as it should.
+    const finished = turnEnded && lastRole === 'assistant' && !hasError && !interrupted && !cutOff &&
+      !app.steps.some((step) => step?.status === 'pending');
+    progress = stepProgress(finished ? app.steps.map((step) => ({ ...step, status: 'completed' })) : app.steps, CLAUDE_STEP);
   }
 
   // Records exist but none of them can be placed: neither conversation nor known bookkeeping.
@@ -864,8 +930,9 @@ export async function fetchClaudeTasks({ lookbackDays = 14, homeDir = CLAUDE_HOM
       status = 'waiting';
     }
     const runningDetail = pickRunningDetail({
-      currentStep: progress?.currentStep || '',
-      summary: state.statusBasis ? '' : s.currentTurnSummary, // a quiet command is what the user has to judge
+      // a quiet command is what the user has to judge
+      currentStep: state.statusBasis ? '' : progress?.currentStep || '',
+      summary: state.statusBasis ? '' : s.currentTurnSummary,
       lastToolName: s.lastToolName,
       lastToolDetail: s.lastToolDetail,
     });

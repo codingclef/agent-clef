@@ -10,6 +10,7 @@ import {
   parseClefTag,
   suggestedMessage,
   pickRunningDetail,
+  stepProgress,
   stripClefTags,
   stripMarkdown,
   truncate,
@@ -320,10 +321,118 @@ test('Claude adapter skips /clear-only sessions and parses TodoWrite progress', 
     assert.equal(res.tasks[0].title, '단위 테스트 추가 및 검증');
     assert.equal(res.tasks[0].status, 'attention');
     assert.equal(res.tasks[0].actionType, 'review');
-    assert.deepEqual(res.tasks[0].progress, { done: 2, total: 2, currentStep: '' });
+    assert.deepEqual(res.tasks[0].progress, { done: 2, total: 2, currentStep: '',
+      steps: [{ title: '테스트 작성', status: 'done' }, { title: '테스트 실행', status: 'done' }] });
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+// The calls and their meaning were compared with the answers the Claude app gave to 1,409 recorded ones.
+const planCall = (input, extra) => ({ type: 'assistant', timestamp: new Date().toISOString(),
+  message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: `t${Math.random()}`, name: 'mcp__ccd_turn__update_plan', input }] }, ...extra });
+const userSays = (content) => ({ type: 'user', timestamp: new Date().toISOString(), message: { content } });
+const claudeSays = (text) => ({ type: 'assistant', timestamp: new Date().toISOString(),
+  message: { stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+const planOf = (...status) => ({ items: status.map((s, i) => ({ content: `단계 ${i + 1}`, status: s })) });
+
+test('the steps of the Claude app are followed from call to call', async () => {
+  const P = 'pending'; const A = 'in_progress'; const D = 'completed';
+  const long = Array.from({ length: 60 }, (_, i) => [
+    { type: 'assistant', timestamp: new Date().toISOString(), message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: `r${i}`, name: 'Read', input: {} }] } },
+    userSays([{ type: 'tool_result', tool_use_id: `r${i}`, content: 'x'.repeat(40000) }])]).flat();
+  const huge = Array.from({ length: 6 }, (_, i) => userSays([{ type: 'tool_result', tool_use_id: `p${i}`, content: '가'.repeat(500000) }]));
+  const cases = [
+    ['the list', [planCall(planOf(A, P, P))], 'active pending pending'],
+    ['the next step', [planCall(planOf(A, P, P)), planCall({ advance: true })], 'done active pending'],
+    ['the next step is the one after the current one', [planCall(planOf(D, P, A, P)), planCall({ advance: true })], 'done pending done active'],
+    ['out of order', [planCall(planOf(A, P, P)), planCall({ done: [1, 2], start: 3 })], 'done done active'],
+    ['a new list replaces the old one', [planCall(planOf(A, P, P)), planCall(planOf(D, A))], 'done active'],
+    ['numbers and entries that do not exist', [planCall(planOf(A, P)), planCall({ done: [9], start: 0 })], 'active pending'],
+    ['a new instruction hides the steps', [planCall(planOf(A, P)), userSays('다른 질문')], null],
+    ['a later call goes on with the list', [planCall(planOf(A, P, P)), userSays('하나 더'), planCall({ advance: true })], 'done active pending'],
+    ['a change without the list', [planCall({ advance: true })], null],
+    ['a list far back in a long turn', [planCall(planOf(A, P, P)), ...long, planCall({ advance: true })], 'done active pending'],
+    ['a list behind megabytes of pictures', [planCall(planOf(A, P, P)), ...huge, planCall({ advance: true })], 'done active pending'],
+    ['a long turn without a change since', [planCall(planOf(A, P)), ...long], 'active pending'],
+    ['a long turn without steps does not show those of the turn before', [planCall(planOf(A, P)), userSays('다음'), ...long], null],
+    ['the app checks off the last step at the end', [planCall(planOf(D, A)), claudeSays('끝')], 'done done'],
+    ['a long turn that goes on with an earlier list', [planCall(planOf(A, P, P)), claudeSays('끝'), userSays('하나 더'), planCall({ advance: true }), ...long], 'done active pending'],
+    ['an answer that was cut off', [planCall(planOf(D, A)), { ...claudeSays('중간'), message: { stop_reason: 'max_tokens', content: [{ type: 'text', text: '중간' }] } }], 'done active'],
+    ['the end with steps left', [planCall(planOf(A, P)), claudeSays('어떻게 할까요?')], 'active pending'],
+    ['a stop leaves the last step open', [planCall(planOf(D, A)), userSays('[Request interrupted by user]')], 'done active'],
+  ];
+  const home = makeTempDir('agentclef-claude-plan-');
+  try {
+    cases.forEach(([, records], i) => writeJsonl(path.join(home, 'projects', 'demo', `plan-${i}.jsonl`), [userSays('시작'), ...records]));
+    const { tasks } = await fetchClaudeTasks({ lookbackDays: 14, homeDir: home });
+    cases.forEach(([name, , expected], i) => {
+      const { progress } = tasks.find((task) => task.rawId === `plan-${i}`);
+      assert.equal(progress && progress.steps.map((step) => step.status).join(' '), expected, name);
+      if (progress) assert.equal(progress.done, progress.steps.filter((step) => step.status === 'done').length, name);
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity steps stay known during a long turn, and do not reach into the next one', async () => {
+  const home = makeTempDir('agentclef-agy-steps-');
+  const at = new Date().toISOString();
+  const model = (tool_calls, content = '') => ({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content, tool_calls });
+  const prompt = (text) => ({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
+  const steps = model([{ name: 'update_steps', args: { steps: JSON.stringify([{ title: 'A', status: 'done' }, { title: 'B', status: 'in_progress' }]) } }]);
+  const many = Array.from({ length: 150 }, () => model([{ name: 'view_file', args: {} }]));
+  const write = (id, records) => writeJsonl(path.join(home, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), records);
+  try {
+    write('long', [prompt('시작'), steps, ...many]);
+    write('next', [prompt('시작'), steps, prompt('다음'), ...many]);
+    const large = many.map((record) => ({ ...record, content: '가'.repeat(5000) }));
+    write('large', [prompt('시작'), steps, ...large]);
+    write('large-next', [prompt('시작'), steps, prompt('다음'), ...large]);
+    const event = prompt('<task-notification>done</task-notification>');
+    write('resumed', [prompt('시작'), steps, event, ...many]);
+    write('large-resumed', [prompt('시작'), steps, event, ...large]);
+    write('emptied', [prompt('시작'), steps, model([{ name: 'update_steps', args: { steps: '[]' } }]), ...many]);
+    const { tasks } = await fetchAntigravityTasks({ lookbackDays: 14, homeDir: home });
+    const progress = (id) => tasks.find((task) => task.rawId === id).progress;
+    assert.deepEqual(progress('long'), { done: 1, total: 2, currentStep: 'B', steps: [{ title: 'A', status: 'done' }, { title: 'B', status: 'active' }] });
+    assert.equal(progress('next'), null);
+    assert.deepEqual(progress('large'), progress('long'), 'the steps lie before what is read of the file');
+    assert.equal(progress('large-next'), null);
+    assert.equal(progress('resumed'), null);
+    assert.equal(progress('large-resumed'), null);
+    assert.deepEqual(progress('emptied'), progress('long'), 'an empty list changes nothing');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a quiet command is shown instead of the step, as it may be waiting for the user', async () => {
+  const home = makeTempDir('agentclef-claude-quiet-');
+  try {
+    const file = path.join(home, 'projects', 'demo', 'quiet.jsonl');
+    writeJsonl(file, [userSays('시작'), planCall({ items: [{ content: '배포 준비', status: 'in_progress' }] }),
+      { type: 'assistant', timestamp: new Date().toISOString(), message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'b', name: 'Bash', input: { command: 'make deploy' } }] } }]);
+    const shown = async () => (await fetchClaudeTasks({ lookbackDays: 14, homeDir: home })).tasks[0];
+    assert.equal((await shown()).actionHighlight, '배포 준비');
+    fs.utimesSync(file, new Date(), new Date(Date.now() - 60 * 1000));
+    const quiet = await shown();
+    assert.equal(quiet.statusBasis, 'estimate');
+    assert.match(quiet.actionHighlight, /make deploy/);
+    assert.equal(quiet.progress.total, 1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('steps keep their titles in every wording, and there is no list when one has none', () => {
+  const agy = { title: 'title', done: 'done', active: 'in_progress' };
+  assert.deepEqual(stepProgress([{ title: 'A', status: 'done' }, { title: 'B', status: 'in_progress' }, { title: 'C', status: 'pending' }], agy),
+    { done: 1, total: 3, currentStep: 'B', steps: [{ title: 'A', status: 'done' }, { title: 'B', status: 'active' }, { title: 'C', status: 'pending' }] });
+  assert.deepEqual(stepProgress([{ step: 'A', status: 'completed' }], { title: 'step', done: 'completed', active: 'in_progress' }),
+    { done: 1, total: 1, currentStep: '', steps: [{ title: 'A', status: 'done' }] });
+  assert.deepEqual(stepProgress([{ title: 'A', status: 'done' }, null, { title: 3 }], agy), { done: 1, total: 3, currentStep: '', steps: [] });
 });
 
 test('parseGitPorcelain parses branch, counts, and status codes accurately', () => {

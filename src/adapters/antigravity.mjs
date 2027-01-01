@@ -23,6 +23,8 @@ import {
   stripMarkdown,
   analyzeAssistantMessage,
   pickRunningDetail,
+  stepProgress,
+  scanBack,
   formatLogTime,
 } from './utils.mjs';
 import { readTokenUsage, tokenBudget } from './token-usage.mjs';
@@ -52,6 +54,11 @@ function isUserEntry(obj) {
 
 function isPrompt(obj) {
   return isUserEntry(obj) && Boolean(instruction(requestText(extractTextFromEntry(obj))));
+}
+
+/** A prompt, or an event such as a finished background task that gives the model work again. */
+function startsTurn(obj) {
+  return isPrompt(obj) || (isUserEntry(obj) && resumesTurn(requestText(extractTextFromEntry(obj))));
 }
 
 function extractTextFromEntry(obj) {
@@ -211,6 +218,13 @@ function workspaceFromUris(rawUris) {
 
 const isKnownStep = (obj) => ['USER_EXPLICIT', 'MODEL', 'SYSTEM'].includes(obj.source) ||
   ['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC'].includes(obj.type);
+
+function isStepsCall(call) {
+  const steps = call?.name === 'update_steps' ? safeJsonParse(call.args?.steps) : null;
+  return Array.isArray(steps) && steps.length > 0;
+}
+const listsSteps = (obj) => Array.isArray(obj.tool_calls) && obj.tool_calls.some(isStepsCall);
+const isStepsLine = (line) => line.includes('update_steps') || line.includes('USER_EXPLICIT') || line.includes('USER_INPUT');
 
 const PLANNER_FIELDS = new Set(['cache_read_tokens', 'content', 'text', 'message', 'parts', 'created_at', 'timestamp', 'ts',
   'error', 'error_code', 'input_tokens', 'model', 'output_tokens', 'source', 'role', 'status', 'step_index', 'thinking', 'tool_calls',
@@ -449,6 +463,13 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
       // Keep the cache small: only the most recent steps matter here.
       const prompt = [...records].reverse().find(isPrompt);
       const recent = records.slice(-120);
+      // In a long turn the steps may have been set earlier than that, or even before what was read.
+      const turnStart = records.findLastIndex(startsTurn);
+      const steps = records.slice(turnStart + 1).findLast(listsSteps) ||
+        (turnStart < 0 && !complete && scanBack(file, isStepsLine, (obj) => listsSteps(obj) || startsTurn(obj)).find(listsSteps));
+      if (steps && !recent.includes(steps)) {
+        recent.unshift({ ...steps, content: '', tool_calls: steps.tool_calls.filter(isStepsCall) });
+      }
       if (prompt && !recent.includes(prompt)) recent.unshift(prompt);
       const unreadable = capped || (complete && lines >= 10 && found === 0);
       return { head: readHead(file), failed, records: recent, unreadable, suspect: !unreadable && isFormatSuspect(looksChanged, records) };
@@ -552,15 +573,7 @@ export async function fetchAntigravityTasks({ lookbackDays = 14, homeDir = ANTIG
             } else if (tc.name === 'update_steps' && tc.args?.steps) {
               const parsedSteps = safeJsonParse(tc.args.steps);
               if (Array.isArray(parsedSteps) && parsedSteps.length > 0) {
-                const doneCount = parsedSteps.filter((s) => s.status === 'done').length;
-                const activeStep =
-                  parsedSteps.find((s) => s.status === 'in_progress') ||
-                  parsedSteps.find((s) => s.status === 'pending');
-                progress = {
-                  done: doneCount,
-                  total: parsedSteps.length,
-                  currentStep: activeStep?.title ? truncate(activeStep.title, 100) : '',
-                };
+                progress = stepProgress(parsedSteps, { title: 'title', done: 'done', active: 'in_progress' });
               }
             } else if (tc.name === 'ask_question' && tc.args?.questions) {
               const parsedQs = safeJsonParse(tc.args.questions);

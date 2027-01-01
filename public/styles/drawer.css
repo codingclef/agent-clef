@@ -99,6 +99,39 @@
 .quick-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .quick-actions .btn { flex: 0 1 auto; }
 
+.step-list {
+  margin: 0;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  list-style: none;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.step-list li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 5px 0;
+  overflow-wrap: anywhere;
+}
+.step-mark {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border: 1.5px solid var(--muted);
+  border-radius: 50%;
+  font-size: 10px;
+  line-height: 11px;
+  text-align: center;
+}
+.step-list .is-done { color: var(--muted); }
+.is-done .step-mark { border-color: transparent; color: var(--done); font-size: 13px; font-weight: 700; }
+.step-list .is-active { font-weight: 600; }
+.is-active .step-mark { border-color: var(--running); background: radial-gradient(var(--running) 0 3px, transparent 3.5px); }
+.step-list small { color: var(--running); font-size: 11px; line-height: 19.5px; }
+
 .summary-box {
   background: var(--bg);
   border: 1px solid var(--border);
