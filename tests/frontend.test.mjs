@@ -2183,6 +2183,47 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       for (const page of [turn.a, turn.b]) { await page.settle(); await page.storageChanged(); }
       assert.deepEqual([box(turn.a), box(turn.b), draftKeys(turn.local)], ['', '', []]);
     }
+    // So it does while the text is on its way from here, and when it is refused and sent again.
+    for (const last of ['here', 'there']) {
+      const turn = await open('workspace_auto');
+      await turn.a.click('#btn-send-prompt');
+      await turn.b.storageChanged();
+      for (const text of ['do it!', 'do it']) await turn.b.type('#drawer-prompt-input', text);
+      await turn.b.choose('#drawer-permission-mode', 'readonly');
+      await turn.a.storageChanged();
+      await turn.a.choose('#drawer-permission-mode', 'workspace_auto');
+      await turn.b.storageChanged();
+      assert.deepEqual([modes(turn.local), mode(turn.b)], [['workspace_auto'], 'workspace_auto']);
+      if (last === 'there') for (const value of ['default', 'readonly']) await turn.b.choose('#drawer-permission-mode', value);
+      await turn.a.storageChanged();
+      turn.answers[0](busy());
+      await turn.a.settle();
+      await turn.a.click('#btn-external-send');
+      const [first, again] = turn.sent();
+      assert.deepEqual([again.permissionMode, again.sendId], [last === 'there' ? 'readonly' : 'workspace_auto', first.sendId]);
+      turn.answers[1]({ ok: true });
+      for (const page of [turn.a, turn.b]) { await page.settle(); await page.storageChanged(); }
+      assert.deepEqual([box(turn.a), box(turn.b), draftKeys(turn.local)], ['', '', []]);
+    }
+    // An image is on its way in both tabs, and the first one to send has not got its own yet: the text goes out once.
+    for (const change of [null, ['#drawer-permission-mode', 'readonly'], ['#drawer-model', 'model-a']]) {
+      const both = await open('default', { uploads: true });
+      let late;
+      both.b.routes['POST /api/uploads'] = () => new Promise((resolve) => { late = () => resolve({ name: 'two.png', path: '/uploads/two.png' }); });
+      await both.b.attach('#drawer-image-file', LATE);
+      if (change) await both.b.choose(...change);
+      await both.a.storageChanged();
+      await both.finish();
+      await both.b.click('#btn-send-prompt');
+      both.answers[0]({ ok: true });
+      await both.b.settle();
+      await both.a.storageChanged();
+      assert.deepEqual([box(both.a), both.a.$$('#drawer-image-list .image-chip').length], ['', 1], String(change));
+      late();
+      await both.b.settle();
+      const images = stored(both.local).flatMap((draft) => draft.images.map(({ name }) => name));
+      assert.deepEqual([new Set(images), stored(both.local).some(({ text }) => text)], [new Set(['late.png', 'two.png']), false]);
+    }
     // The words come back to an image for which a stricter permission was picked since.
     for (const how of ['cleared', 'sent']) {
       const strict = await open('workspace_auto');
