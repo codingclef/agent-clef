@@ -1313,6 +1313,89 @@ for (const [id, over] of WRITERS) {
   });
 }
 
+for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
+  const entry = (text, permissionMode, picked = []) => JSON.stringify({ text, images: [], at: 1, agent: over.agent, ...(permissionMode !== undefined && { choices: { permissionMode, model: '', reasoningEffort: '' }, picked }) });
+  const lastSettings = { permissionMode: 'default', model: '', reasoningEffort: '' };
+
+  test(`the permission of one text never counts for the next (${id})`, async (t) => {
+    const open = async (two, settings) => {
+      const local = { [`agentclef_draft/a/${id}`]: entry('one', 'default'), [`agentclef_draft/b/${id}`]: two };
+      const page = await openPage(t, { snapshot: snap([task(id, { ...over, ...settings })], SOURCES), local });
+      await page.click(card(id));
+      if (page.$('#drawer-prompt-input').value !== 'one') await page.click('#btn-next-draft');
+      await page.choose('#drawer-permission-mode', 'workspace_auto');
+      await page.click('#btn-next-draft');
+      assert.equal(page.$('#drawer-prompt-input').value, 'two');
+      return page.$('#drawer-permission-mode').value;
+    };
+    // It was picked once, but the session does not offer it any more. Or the text has no choices at all.
+    for (const two of [entry('two', 'auto', ['permissionMode']), entry('two')]) assert.equal(await open(two, { lastSettings }), 'default');
+    // Where the user has to say it, every text asks.
+    for (const mode of ['auto', 'default']) assert.equal(await open(entry('two', mode), { lastSettings: { unknown: true } }), '');
+  });
+
+  test(`a late image does not join another text of the task (${id})`, async (t) => {
+    for (const act of ['sent', 'cleared']) {
+      const local = { [`agentclef_draft/b/${id}`]: entry('two', 'default') };
+      let upload, answer;
+      const page = await openPage(t, { snapshot: snap([task(id, { ...over, lastSettings })], SOURCES), local, routes: {
+        'POST /api/uploads': () => new Promise((resolve) => { upload = resolve; }), [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve) => { answer = resolve; }) } });
+      await page.click(card(id));
+      local[`agentclef_draft/a/${id}`] = entry('one', 'default');
+      await page.storageChanged();
+      await page.click('#btn-next-draft');
+      assert.equal(page.$('#drawer-prompt-input').value, 'one');
+      await page.attach('#drawer-image-file', [{ name: 'a.png', type: 'image/png', content: 'AAAA' }]);
+      if (act === 'sent') await page.click('#btn-send-prompt');
+      else await page.type('#drawer-prompt-input', '');
+      await page.click('#btn-close-drawer');
+      answer?.({ ok: true });
+      await page.settle();
+      await page.click(card(id));
+      assert.equal(page.$('#drawer-prompt-input').value, 'two');
+      upload({ name: 'late.png', path: '/uploads/late.png' });
+      await page.settle();
+      assert.equal(page.$$('#drawer-image-list .image-chip').length, 0, act);
+      assert.match(page.$('#drawer-more-drafts-note').textContent, /1건/);
+      await page.click('#btn-next-draft');
+      assert.deepEqual([page.$('#drawer-prompt-input').value, page.$$('#drawer-image-list .image-chip').length], ['', 1], act);
+      assert.equal(draftKeys(local).length, 2);
+    }
+  });
+}
+
+for (const [id, over] of WRITERS) {
+  test(`what another tab has just sent is not kept again (${id})`, async (t) => {
+    const entry = (text) => JSON.stringify({ text, images: [], at: 1, agent: over.agent });
+    const local = { [`agentclef_draft/a/${id}`]: entry('one'), [`agentclef_draft/b/${id}`]: entry('two') };
+    const page = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local });
+    await page.click(card(id));
+    const [sent, left] = page.$('#drawer-prompt-input').value === 'one' ? ['a', 'two'] : ['b', 'one'];
+    delete local[`agentclef_draft/${sent}/${id}`]; // the event that tells it is still on its way
+    page.$('#btn-next-draft').focus();
+    await page.click('#btn-next-draft');
+    assert.deepEqual([page.$('#drawer-prompt-input').value, draftKeys(local).length], [left, 1]);
+    assert.equal(page.document.activeElement?.id, 'drawer-prompt-input', 'the button is gone, the focus is not');
+  });
+}
+
+test('a new session that gets its ID while a message is on its way does not send it twice', async (t) => {
+  for (const answered of ['ok', 'failed']) {
+    const run = { status: 'running', prompt: 'p', logs: [], permissionMode: 'default', temporaryId: 'new:1' };
+    const settle = {};
+    const local = {};
+    const page = await openPage(t, { snapshot: snap([task('new:1', { liveRun: run })], SOURCES), local, routes: { [`POST ${url('new:1', '/queue')}`]: () => new Promise((resolve, reject) => Object.assign(settle, { ok: () => resolve({ ok: true }), failed: () => reject(new Error('no')) })) } });
+    await page.click(card('new:1'));
+    await page.type('#drawer-prompt-input', 'next');
+    await page.click('#btn-send-prompt');
+    await page.push(snap([task('claude:real', { liveRun: run })], SOURCES));
+    assert.equal(page.$('#btn-send-prompt').disabled, true);
+    settle[answered]();
+    await page.settle();
+    assert.deepEqual([page.$('#drawer-prompt-input').value, draftKeys(local).length, page.$('#btn-send-prompt').disabled], answered === 'ok' ? ['', 0, false] : ['next', 1, false], answered);
+  }
+});
+
 test('an image on its way stays with the text it was attached to', async (t) => {
   const finishes = [];
   const entry = (text) => JSON.stringify({ text, images: [], at: 1, agent: 'Claude' });
@@ -1561,6 +1644,7 @@ for (const [id, over] of [['claude:a'], ['codex:b', { agent: 'Codex' }], ['agy:c
     }
     // More images than one message takes: nothing is dropped.
     const draft = (text, names) => JSON.stringify({ text, at: 1, agent: usual.agent, images: names.map((name) => ({ name, path: `/uploads/${name}.png` })) });
+    for (const full of [false, true]) {
     const local = { [`agentclef_draft/x/${id}`]: draft('do it', ['a', 'b']) };
     let refuse;
     const page = await openPage(t, { snapshot: snap([usual], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: () => new Promise((resolve, reject) => { refuse = reject; }) } });
@@ -1568,8 +1652,17 @@ for (const [id, over] of [['claude:a'], ['codex:b', { agent: 'Codex' }], ['agy:c
     local[`agentclef_draft/y/${id}`] = draft('other', ['c', 'd', 'e']);
     await page.push(snap([usual], SOURCES));
     refuse(Object.assign(new Error('open'), { code: 'queue_open' }));
+    page.storageFull = full;
     await page.settle();
+    if (full) { // it waits for room
+      assert.equal(draftKeys(local).length, 1);
+      page.storageFull = false;
+      await page.advance(3000);
+      refuse(Object.assign(new Error('open'), { code: 'queue_open' }));
+      await page.settle();
+    }
     assert.deepEqual(draftKeys(local).map((key) => JSON.parse(local[key])).map((entry) => [entry.text, entry.images.length]).sort(), [['do it', 2], ['other', 3]]);
+    }
   });
 }
 

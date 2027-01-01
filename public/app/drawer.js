@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -58,7 +58,7 @@ function sendMode() {
 
 function renderSendButton() {
   const mode = sendMode();
-  const sending = sendingPrompts.has(state.selectedTaskId);
+  const sending = Boolean(sendingOf(state.selectedTaskId));
   const full = mode === 'queue' && shownQueue?.items.length >= shownQueue?.max;
   const button = document.getElementById('btn-send-prompt');
   button.disabled = mode === 'locked' || full || sending || needsPermission();
@@ -270,12 +270,28 @@ function showDraft(task, { text = '', images = [], choices, picked = Object.keys
 export function renderOtherDrafts() {
   const id = state.selectedTaskId;
   const n = id ? otherDrafts(id) : 0;
+  const button = document.getElementById('btn-next-draft');
+  const focused = document.activeElement === button;
   document.getElementById('drawer-more-drafts').classList.toggle('hidden', !n);
+  if (id && !n && focused) document.getElementById('drawer-prompt-input').focus(); // the button is gone
   const note = document.getElementById('drawer-more-drafts-note');
   const text = n ? t(n === 1 ? 'draft_more_one' : 'draft_more', { n }) : '';
   if (note.textContent !== text) note.textContent = text;
   // The text in the box has to stay while it is being sent, or while it is kept nowhere else.
-  document.getElementById('btn-next-draft').disabled = sendingPrompts.has(id) || onlyHere(id);
+  button.disabled = Boolean(sendingOf(id)) || onlyHere(id);
+}
+
+/** The controls as they are for a text that nothing was picked for. */
+function showUsualChoices(task) {
+  renderPermissionOptions(state.drawerUsed.unknown ? '' : state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
+  renderPromptHint();
+  renderSendButton();
+  if (task.agent === 'Codex' || task.agent === 'Claude') {
+    showModelChoice(task.agent, state.drawerUsed);
+  } else {
+    renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
+  }
+  usualChoices = readChoices();
 }
 
 let turning = false;
@@ -292,15 +308,16 @@ async function showNextDraft() {
   } finally {
     turning = false;
   }
-  if (state.selectedTaskId !== id || sendingPrompts.has(id)) return;
+  if (state.selectedTaskId !== id || sendingOf(id)) return;
+  followBox(); // another tab may have sent this one a moment ago
   keepDraft();
   const draft = nextDraft(id);
   if (!draft) return;
   setSendBlock(null); // it was about the other text
+  showUsualChoices(taskOf(id)); // and so were its choices
+  shownBox = boxes.get(entryOf(id)) || {};
   showDraft(taskOf(id), draft);
   renderPromptHint();
-  // After an empty box nothing else may be left, and the button is gone.
-  if (!otherDrafts(id)) document.getElementById('drawer-prompt-input').focus();
 }
 
 // Only what the user chooses replaces a choice of the message: the controls cannot show each one it may have.
@@ -312,21 +329,32 @@ function noteChoice(...names) {
 
 const boxOf = new WeakMap(); // image list -> the task and the draft it was last shown with
 const leftBoxes = new Map(); // the same, for lists with an image on its way
+// A task can have several texts, and an image on its way belongs to one of them. That text may be sent or cleared
+// before the image is there, so the box it was written in is told apart too: entry of a text -> its box.
+const boxes = new Map();
+let shownBox = {};
+
+function noteBox(taskId, box) {
+  for (const [entry, other] of boxes) if (other === box) boxes.delete(entry);
+  const entry = entryOf(taskId);
+  if (entry) boxes.set(entry, box);
+}
 
 function keepDraft() {
   if (!state.selectedTaskId) return;
   // An image on its way has no path yet, so the draft cannot hold it. It finds its box again by the list.
-  const box = { taskId: state.selectedTaskId, draft: readDraft() };
+  const box = { taskId: state.selectedTaskId, draft: readDraft(), box: shownBox };
   boxOf.set(state.drawerImages, box);
   if (isUploading('drawerImages')) leftBoxes.set(state.drawerImages, box);
   for (const [list, left] of leftBoxes) {
     if (!isUploadingTo(list)) leftBoxes.delete(list);
-    else if (left.taskId === box.taskId) { // the latest choices count for it too
+    else if (left.box === shownBox) { // the latest choices count for it too
       leftBoxes.set(list, box);
       boxOf.set(list, box);
     }
   }
   saveDraft(state.selectedTaskId, readDraft());
+  noteBox(state.selectedTaskId, shownBox);
   renderOtherDrafts();
 }
 
@@ -335,8 +363,7 @@ const restOf = ({ draft }) => ({ ...draft, text: '', from: null, images: [] });
 
 /** What was picked in a box that was left empty but for an image on its way. What its list has by now may have been sent. */
 function leftBox(taskId) {
-  const [, box] = [...leftBoxes].find(([list, box]) => taskOf(box.taskId)?.id === taskId && isUploadingTo(list)) || [];
-  return box && restOf(box);
+  return [...leftBoxes].find(([list, box]) => taskOf(box.taskId)?.id === taskId && isUploadingTo(list))?.[1];
 }
 
 /** An image is ready. The user may have closed its box, or be in another one. */
@@ -351,10 +378,14 @@ function keepImage(list, image) {
   }
   const shown = state.selectedTaskId === taskId;
   if (shown) keepDraft();
+  // Its own text is gone and another one took its place: then the image is a text of its own. Without room it joins that one.
+  const there = shown ? shownBox : ownDraft(taskId) ? boxes.get(entryOf(taskId)) : box.box;
+  if (there !== box.box && addDraft(taskId, { ...restOf(box), images: [image] })) return void returnDrafts();
   const draft = (shown ? draftOf : ownDraft)(taskId) || restOf(box);
   if (draft.images.length >= 4) return showToast(t('toast_image_limit'));
   draft.images.push(image);
   saveDraft(taskId, draft);
+  noteBox(taskId, there || {});
   if (shown) {
     state.drawerImages = draft.images;
     renderImageChips('drawerImages', 'drawer-image-list');
@@ -365,7 +396,7 @@ function keepImage(list, image) {
 /** Another tab changed, sent or moved the text that is in the box. */
 export function followBox() {
   const id = state.selectedTaskId;
-  if (!id || sendingPrompts.has(id) || !changedElsewhere(id)) return;
+  if (!id || sendingOf(id) || !changedElsewhere(id)) return;
   // An image on its way belongs to the text in this box. Once it is here, both become a text of their own.
   if (isUploading('drawerImages')) return void uploadsDone('drawerImages').then(followBox);
   const draft = followDraft(id);
@@ -376,7 +407,7 @@ export function followBox() {
 function forgetArrived() {
   for (const id of draftTasks()) {
     const task = taskOf(id);
-    if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.sentIds || []), ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
+    if (task && !sendingOf(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.sentIds || []), ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
   }
   followBox();
   renderOtherDrafts();
@@ -447,8 +478,12 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
           if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !sentImages.includes(image)) });
           // Together they may have more images than one message takes. Then it stays a text of its own.
           const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
-          if (there.length + (text.images?.length || 0) > 4 && addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent })) return;
-          return returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
+          if (there.length + (text.images?.length || 0) <= 4) return returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
+          if (addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent })) return;
+          // Storage is full. It waits until there is room, or until the box can take its images.
+          returning((all) => { all[attempt] = { id, item }; });
+          if (!told) showToast(t('toast_image_limit'));
+          told = true;
         }
       } else if (err.original && !told) {
         told = true;
@@ -492,7 +527,7 @@ function isGone(id) {
 
 /** What is written for a session that takes no messages any more joins the ones that wait for it, to be copied or deleted. */
 async function returnDrafts() {
-  const stuck = (id) => !sendingPrompts.has(id) && (cannotSend(taskOf(id)) || isGone(id));
+  const stuck = (id) => !sendingOf(id) && (cannotSend(taskOf(id)) || isGone(id));
   carryDrafts();
   forgetArrived();
   for (const id of draftTasks()) {
@@ -970,16 +1005,11 @@ export async function openDrawer(taskId) {
     setSendBlock(null);
     setOpenBlock(null);
     state.drawerUsed = usedSettings(task);
-    renderPermissionOptions(state.drawerUsed.unknown ? '' : state.drawerUsed.permissionMode === 'readonly' ? 'readonly' : 'default');
-    renderPromptHint();
-    renderSendButton();
-    if (task.agent === 'Codex' || task.agent === 'Claude') {
-      showModelChoice(task.agent, state.drawerUsed);
-    } else {
-      renderModelNote('drawer-model'); // clears what the last Codex or Claude task left there
-    }
-    usualChoices = readChoices();
-    showDraft(task, draftOf(taskId) || leftBox(taskId));
+    showUsualChoices(task);
+    const draft = draftOf(taskId);
+    const left = draft ? null : leftBox(taskId);
+    shownBox = (draft ? boxes.get(entryOf(taskId)) : left?.box) || {};
+    showDraft(task, draft || (left && restOf(left)));
   }
 
   // Epic select
@@ -1110,7 +1140,7 @@ function renderSendBlock() {
   setText(document.getElementById('drawer-missing-path'), missing);
   // The other reasons no longer matter once the folder is gone.
   const { code = null, checkedAt } = !missing && state.sendBlock?.taskId === state.selectedTaskId ? state.sendBlock || {} : {};
-  const sending = sendingPrompts.get(state.selectedTaskId);
+  const sending = sendingOf(state.selectedTaskId);
   const checking = Boolean(sending) && !sending.skipLockCheck;
   const unchecked = code === 'codex_unchecked';
   document.getElementById('drawer-external').classList.toggle('hidden', code !== 'external_active');
@@ -1135,6 +1165,8 @@ function renderSendBlock() {
 }
 
 const sendingPrompts = new Map(); // by task ID, so a live update does not enable the button again
+// A new session may get its real ID while a message to it is on its way.
+const sendingOf = (id) => sendingPrompts.get(id) || [...sendingPrompts].find(([from]) => taskOf(from)?.id === id)?.[1];
 
 async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skipHandoffCheck = false } = {}) {
   if (!state.selectedTaskId) return;
@@ -1144,7 +1176,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   if (input.disabled || document.getElementById('drawer-prompt-form').classList.contains('hidden')) return;
   const prompt = input.value.trim();
   if (state.tasks.find(t => t.id === taskId)?.sourceDeleted) return;
-  if (!prompt || sendingPrompts.has(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
+  if (!prompt || sendingOf(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
   if (needsPermission()) return document.getElementById('drawer-permission-mode').focus();
   const queueing = sendMode() === 'queue';
   if (queueing && document.getElementById('btn-send-prompt').disabled) return showToast(t('queue_full_hint', { n: shownQueue.max }));
@@ -1160,10 +1192,12 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const pressed = document.activeElement?.closest('.external-box') ? document.activeElement : null;
   const list = state.drawerImages;
   const images = [...list];
+  const idNow = () => taskOf(taskId)?.id ?? taskId;
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
   const sendId = Math.random().toString(36).slice(2) + Date.now().toString(36);
   saveDraft(taskId, { ...readDraft(), sending: sendId });
+  noteBox(taskId, shownBox);
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
   renderSendBlock();
@@ -1185,10 +1219,11 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       }),
     });
     // The same list goes on, as an upload that is on its way adds to it. Its box may be closed, or open again with another list.
-    for (const shown of new Set([list, ...(state.selectedTaskId === taskId ? [state.drawerImages] : [])])) {
+    const id = idNow();
+    for (const shown of new Set([list, ...(state.selectedTaskId === id ? [state.drawerImages] : [])])) {
       shown.splice(0, Infinity, ...shown.filter(({ path }) => !images.some((image) => image.path === path)));
     }
-    if (state.selectedTaskId === taskId) {
+    if (state.selectedTaskId === id) {
       setSendBlock(null);
       // Keep what was typed or attached while it was being sent.
       if (input.value.trim() === prompt) {
@@ -1197,25 +1232,26 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       }
       renderImageChips('drawerImages', 'drawer-image-list');
       keepDraft();
-    } else if (draftOf(taskId)?.text.trim() === prompt) { // an image that was added meanwhile waits for the next one
-      const draft = draftOf(taskId);
-      saveDraft(taskId, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !images.some((image) => image.path === path)) });
+    } else if (draftOf(id)?.text.trim() === prompt) { // an image that was added meanwhile waits for the next one
+      const draft = draftOf(id);
+      saveDraft(id, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !images.some((image) => image.path === path)) });
     }
     showToast(t(queueing ? 'toast_queued' : 'toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
-    const selected = state.selectedTaskId === taskId;
+    const id = idNow();
+    const selected = state.selectedTaskId === id;
     const held = selected && ['external_active', 'codex_locked', 'codex_unchecked', 'handoff_active'].includes(err.code);
     if (!held) showToast(t('toast_prompt_failed', { reason: err.message }));
     if (selected) {
       const again = err.code?.startsWith('codex_') && state.sendBlock?.code === err.code;
       // An earlier reason no longer applies.
-      setSendBlock(held ? { taskId, code: err.code, checkedAt: again ? Date.now() : null, force, skipLockCheck, skipHandoffCheck,
-        ...(err.code === 'handoff_active' && { peer: peerOf(taskId, err) }) } : null);
+      setSendBlock(held ? { taskId: id, code: err.code, checkedAt: again ? Date.now() : null, force, skipLockCheck, skipHandoffCheck,
+        ...(err.code === 'handoff_active' && { peer: peerOf(id, err) }) } : null);
     }
     failed = selected;
-    if (selected) saveDraft(taskId, { ...readDraft(), sending: null });
-    else if (draftOf(taskId)?.sending) saveDraft(taskId, { ...draftOf(taskId), sending: null });
+    if (selected) saveDraft(id, { ...readDraft(), sending: null });
+    else if (draftOf(id)?.sending) saveDraft(id, { ...draftOf(id), sending: null });
   } finally {
     sendingPrompts.delete(taskId);
     if (failed || queueing) renderSendButton();
@@ -1224,7 +1260,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     returnDrafts(); // it had to wait for the answer
     // Disabling or hiding the pressed button drops the keyboard focus, at once or a moment later. Unless the
     // user moved on, it goes back to that button or to the first choice of the notice that took its place.
-    if (pressed && state.selectedTaskId === taskId && [document.body, pressed].includes(document.activeElement)) {
+    if (pressed && state.selectedTaskId === idNow() && [document.body, pressed].includes(document.activeElement)) {
       [pressed, ...document.querySelectorAll('.external-box button')].find((el) => !el.closest('.hidden'))?.focus();
     }
   }

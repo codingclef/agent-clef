@@ -96,6 +96,9 @@ const entriesOf = (taskId) => storedKeys().filter((key) => taskIn(key) === taskI
 /** How many texts of a task are kept next to the one of this page. */
 export const otherDrafts = (taskId) => entriesOf(taskId).filter((key) => key !== open.get(taskId)?.key).length;
 
+/** Names the entry that this page has open for a task. It stays the same when the session gets another ID. */
+export const entryOf = (taskId) => open.get(taskId)?.key.slice(PREFIX.length).split('/')[0];
+
 /** Is the text of this page in no storage yet? Only its box has it then, so no other one may take its place. */
 export const onlyHere = (taskId) => open.has(taskId) && unsaved(open.get(taskId));
 
