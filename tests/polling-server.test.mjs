@@ -32,6 +32,16 @@ async function serve(t, { env = {}, setup = () => {} } = {}) {
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   fs.writeFileSync(path.join(dir, 'src', 'notify.mjs'), `import fs from 'node:fs';
 export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringify(path.join(dir, 'notes.log'))}, n.title + '\\n'); return {}; }`);
+  // Notes when a poll starts and ends, and whether the server then waits for a change.
+  fs.appendFileSync(path.join(dir, 'src', 'poll-pace.mjs'), `
+import fs from 'node:fs';
+for (const name of ['started', 'finished']) {
+  const original = PollPace.prototype[name];
+  PollPace.prototype[name] = function (...args) {
+    original.apply(this, args);
+    fs.appendFileSync(${JSON.stringify(path.join(dir, 'polls'))}, this.lastAt + (name === 'started' ? ' collecting' : this.busy ? ' busy' : ' idle') + '\\n');
+  };
+}`);
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   // Every collection asks the CLI once, so its calls show when the server collected.
@@ -61,15 +71,20 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
-  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'],
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
+  let output = '';
+  child.stdout.on('data', (data) => { output += data; });
   const url = `http://127.0.0.1:${port}`;
   for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
     try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null || child.signalCode) throw err; await sleep(50); }
   }
   const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
   const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { url, dir, append, add, setStatus, post, read, calls: () => read('calls').length / 2, notes: () => read('notes.log') };
+  return { url, dir, append, add, setStatus, post, read, calls: () => read('calls').length / 2, notes: () => read('notes.log'),
+    /** The last poll: when it started, and what came of it. The last piece is a line still being written. */
+    poll: () => { const [at, state] = (read('polls').split('\n').at(-2) || '').split(' '); return { at: Number(at), state }; },
+    started: () => output.includes('running at') }; // the collections of the start itself have ended
 }
 
 async function until(check, ms) {
@@ -78,11 +93,14 @@ async function until(check, ms) {
   return check();
 }
 
-/** Returns right after the first tick, which always collects. The next collection is then 28 seconds away. */
+/**
+ * Returns once the server has nothing left to collect: its start is over, and its last poll ended and found it idle.
+ * The next one is 26 seconds or more after that one started. A server that took long to start can have polled
+ * before it answered: if that leaves too little time for a test, this waits for the next poll.
+ */
 async function settle(s) {
-  const calls = s.calls();
-  assert.ok(await until(() => s.calls() > calls, 15_000));
-  await sleep(1500);
+  const settled = () => { const { at, state } = s.poll(); return s.started() && state === 'idle' && Date.now() - at < 10_000; };
+  assert.ok(await until(settled, 45_000), `started: ${s.started()}, last poll: ${JSON.stringify(s.poll())}`);
 }
 
 /** Follows the live stream of a page: its latest snapshot is in `latest`. */
