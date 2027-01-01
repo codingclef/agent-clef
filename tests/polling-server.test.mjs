@@ -72,10 +72,10 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
   const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
   let output = '';
-  let before = null; // how much was noted when the collections of the start itself had ended
+  let before = null; // what was in each log when the collections of the start itself had ended
   child.stdout.on('data', (data) => {
     output += data;
-    if (before == null && output.includes('running at')) before = read('polls').length;
+    if (before == null && output.includes('running at')) before = Object.fromEntries(['polls', 'reads', 'calls'].map((name) => [name, read(name)]));
   });
   const url = `http://127.0.0.1:${port}`;
   for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
@@ -83,8 +83,10 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
   }
   const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   return { url, dir, append, add, setStatus, post, read, calls: () => read('calls').length / 2, notes: () => read('notes.log'),
+    /** What the start of the server wrote to a log, or null while it goes on. */
+    atStart: (name) => before && before[name],
     /** What was noted last since the start ended. The last piece is a line still being written. */
-    noted: () => { const [at, what] = (before == null ? '' : read('polls').slice(before).split('\n').at(-2) || '').split(' '); return { at: Number(at), what }; } };
+    noted: () => { const [at, what] = (before == null ? '' : read('polls').slice(before.polls.length).split('\n').at(-2) || '').split(' '); return { at: Number(at), what }; } };
 }
 
 async function until(check, ms) {
@@ -336,13 +338,15 @@ describe('a server that collects less often while idle', { concurrency: true, sk
   });
 
   // Depth after every line of a log of starts and ends. The refreshes of the start itself can meet the
-  // first ticks, so it counts from the second time that nothing was under way.
-  const steady = (lines) => {
-    let open = 0, idle = 0;
-    return lines.map((line) => {
+  // ticks, so it counts from the first time after the start that nothing was under way.
+  const steady = (log, atStart) => {
+    if (atStart == null) return [];
+    const early = atStart.split('\n').length - 1;
+    let open = 0, counts = false;
+    return log.split('\n').slice(0, -1).map((line, i) => {
       open += line === 'start' ? 1 : -1;
-      if (idle >= 2) return open;
-      if (open === 0) idle++;
+      if (counts) return open;
+      counts = i >= early && open === 0;
       return null;
     }).filter((depth) => depth !== null);
   };
@@ -370,9 +374,9 @@ describe('a server that collects less often while idle', { concurrency: true, sk
         fs.writeFileSync(path.join(dir, database), 'x');
         fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho start >> "${dir}/reads"\nsleep 1\necho end >> "${dir}/reads"\necho 'unreadable, so it is asked every time'\n`, { mode: 0o755 });
       } });
-      const depths = () => steady(s.read('reads').split('\n').filter(Boolean));
+      const depths = () => steady(s.read('reads'), s.atStart('reads'));
       // Claude is asked at most every 3 seconds, and only then a read is slow.
-      const seen = () => depths().length >= 8 && (database || s.calls() >= 4);
+      const seen = () => depths().length >= 8 && (database || s.calls() - s.atStart('calls').length / 2 >= 3);
       assert.ok(await until(seen, 60_000), 'the reads end, and it goes on collecting');
       assert.ok(Math.max(...depths()) <= 1, depths().join(' '));
     });
