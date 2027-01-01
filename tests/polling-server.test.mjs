@@ -363,7 +363,7 @@ describe('a server that collects less often while idle', { concurrency: true, sk
       const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir, bin }) => {
         if (!database) {
           // Collections share one call of the CLI, so the reads themselves are counted.
-          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\necho x >> "${dir}/calls"\nsleep 1\necho '[]'\n`, { mode: 0o755 });
+          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\nsleep 1\necho x >> "${dir}/calls"\necho '[]'\n`, { mode: 0o755 });
           patch(dir, 'src/adapters/index.mjs', "collect('Claude', fetchClaudeTasks,", `collect('Claude', async (options) => {
             fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'start\\n');
             try { return await fetchClaudeTasks(options); } finally { fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'end\\n'); }
@@ -375,8 +375,8 @@ describe('a server that collects less often while idle', { concurrency: true, sk
         fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho start >> "${dir}/reads"\nsleep 1\necho end >> "${dir}/reads"\necho 'unreadable, so it is asked every time'\n`, { mode: 0o755 });
       } });
       const depths = () => steady(s.read('reads'), s.atStart('reads'));
-      // Claude is asked at most every 3 seconds, and only then a read is slow.
-      const seen = () => depths().length >= 8 && (database || s.calls() - s.atStart('calls').length / 2 >= 3);
+      // Claude is asked at most every 3 seconds, and only then a read is slow. Four of those must have ended.
+      const seen = () => depths().length >= 8 && (database || s.calls() - s.atStart('calls').length / 2 >= 4);
       assert.ok(await until(seen, 60_000), 'the reads end, and it goes on collecting');
       assert.ok(Math.max(...depths()) <= 1, depths().join(' '));
     });
