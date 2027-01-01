@@ -1,4 +1,4 @@
-import { reconcileSources } from './source-history.mjs';
+import { reconcileSources, validRecord } from './source-history.mjs';
 import { Recovery } from './recovery.mjs';
 import { Scheduler, scheduleApi, attachScheduledTasks, publicTask } from './scheduler.mjs';
 import { markResults, acknowledgeResults, undoResults } from './review-batch.mjs';
@@ -15,9 +15,12 @@ import {
   deleteEpic,
   markDeclined,
   markStarted,
+  markSent,
   updateTaskMeta,
+  putAway,
   markStopped,
   updateSettings,
+  sentIn,
 } from './store.mjs';
 import { applyTaskMeta, collectAllTasks, conversationStamp, mergeAgyTasks, newerAgyTranscript, readConversation, settleSuspect, sourceStamp } from './adapters/index.mjs';
 import { currentIds, DAY_MS, DECLINED_TEXT, truncate } from './adapters/utils.mjs';
@@ -44,7 +47,7 @@ import {
   removeManagedWorktree,
 } from './system.mjs';
 import {
-  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, returnToQueue, settleNow, settleSending, takeFirst, takeNow, writePending,
+  addToQueue, holdLeftovers, holdQueue, queueOf, queueView, releaseQueue, removeFromQueue, returnToQueue, settleNow, settleSending, takeFirst, takeNow, waitingIn, writePending,
 } from './queue.mjs';
 import { PollPace } from './poll-pace.mjs';
 import { PrWatch } from './pr-watch.mjs';
@@ -362,14 +365,100 @@ function dashboardStore() {
 let retryAfter = 0;
 
 // While another process keeps the store locked, one try blocks for more than half a second.
-function retryPending() {
+function retryPending(write = writePending) {
   const start = Date.now();
   if (start < retryAfter) return;
   try {
-    writePending();
+    write();
   } catch {
     retryAfter = Date.now() + 20 * (Date.now() - start);
   }
+}
+
+/**
+ * Until when the user put the waiting messages of a task away together with a card that only offered to resume.
+ * Before 0.18.5 only the journal, or the archived mark on such a card, tells that. It can only mean messages from then,
+ * which have no `came`, and never those of a deleted session: its card is in the archive.
+ */
+function putAwayTime(id, meta, rows) {
+  if (meta.putAwayAt !== undefined) return meta.putAwayAt || 0;
+  if (meta.sourceRecord?.deleted) return 0;
+  const own = rows.filter((row) => row.task === id && !row.guard && !row.userStop);
+  if (meta.archived && own.some((row) => !row.closed)) return Math.max(0, ...waitingIn(meta).map((item) => (item.came ? 0 : item.at || 0)));
+  return Math.max(0, ...own.filter((row) => row.reason === 'dismissed').map((row) => row.closed));
+}
+function journalRows() {
+  try { return journal.read(); } catch { return []; }
+}
+
+/** The tasks with a message that waits and was not put away. */
+function waitingIds(taskMeta) {
+  const all = Object.keys(taskMeta).filter((id) => waitingIn(taskMeta[id]).length);
+  const rows = all.length ? journalRows() : [];
+  return new Set(all.filter((id) => {
+    const items = waitingIn(taskMeta[id]);
+    const until = putAwayTime(id, taskMeta[id], rows);
+    return !until || items.some((item) => (item.came || item.at || 0) > until);
+  }));
+}
+
+/** Writes down what putAwayTime found out, before the journal forgets it. A session that is back shows its messages again. */
+const SETTLED_AFTER_MS = 30 * 1000; // by then it is known which sessions were deleted while no server ran
+function keepPutAway(tasks, store) {
+  const usual = new Set(tasks.filter((task) => !task.recoveryOnly && !task.sourceUnavailable).map((task) => task.id));
+  const waiting = Object.entries(store.taskMeta).filter(([, meta]) => waitingIn(meta).length);
+  const rows = waiting.length ? journalRows() : [];
+  for (const [id, meta] of waiting) {
+    const until = putAwayTime(id, meta, rows);
+    if (until && (usual.has(id) || (meta.putAwayAt === undefined && Date.now() - startedAt > SETTLED_AFTER_MS))) putAway(id, usual.has(id) ? null : until);
+  }
+}
+
+// A record can be unreadable for a moment. Only one that stays away gets a card of its own.
+const GONE_AFTER_MS = 10 * 1000;
+const absentSince = new Map(); // ID of a task with waiting messages but no card -> when that was first seen
+let absentCheck = null;
+
+/**
+ * Messages that wait for a session without a card get one, where they can be copied or deleted. It never says
+ * that the original was deleted: nothing here can tell. Those the user put away together with their card stay away.
+ */
+function addKept(tasks, store) {
+  const shown = new Set(tasks.flatMap((task) => [task.id, task.liveRun?.temporaryId, ...(task.formerIds || [])]));
+  const now = Date.now();
+  let soon = false;
+  const waiting = waitingIds(store.taskMeta);
+  for (const id of absentSince.keys()) if (shown.has(id) || !waiting.has(id)) absentSince.delete(id);
+  for (const id of waiting) {
+    if (shown.has(id)) continue;
+    const meta = store.taskMeta[id];
+    const items = waitingIn(meta);
+    if (!absentSince.has(id)) absentSince.set(id, now);
+    if (now - absentSince.get(id) < GONE_AFTER_MS) {
+      soon = true;
+      continue;
+    }
+    const [prefix] = id.split(':');
+    const rawId = id.slice(prefix.length + 1);
+    const agent = { codex: 'Codex', claude: 'Claude' }[prefix] || items.find((item) => item.agent)?.agent || 'Gemini';
+    const { agy } = meta;
+    const card = validRecord(meta.sourceRecord, id) ? { ...meta.sourceRecord.card }
+      : agy ? { cwd: agy.cwd, repo: agy.repo, branch: agy.branch, createdAt: agy.createdAt, updatedAt: agy.time } : {};
+    // A former ID can be a session of its own again. Its card is not this one.
+    if (card.formerIds) card.formerIds = card.formerIds.filter((former) => !shown.has(former) && !waiting.has(former));
+    const at = card.updatedAt || items.at(-1).at || 0;
+    tasks.push({
+      ...applyTaskMeta({ agent, title: `${agent} · ${rawId.slice(0, 8)}`, repo: '-', branch: '-', cwd: '', createdAt: at, updatedAt: at, ...card,
+        id, rawId, logs: [], recentTurns: [], prLinks: [], summary: '', ...(agent === 'Gemini' && { source: 'agy-kept' }) }, store),
+      status: 'attention', actionType: 'review', statusBasis: null, recoveryOnly: true, kept: true,
+    });
+  }
+  if (!soon || absentCheck) return;
+  absentCheck = setTimeout(() => {
+    absentCheck = null;
+    refreshForRun();
+  }, GONE_AFTER_MS);
+  absentCheck.unref();
 }
 
 const journal = new Recovery();
@@ -380,7 +469,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   // Messages still wait under this ID, or it runs from here, so its card has to stay.
   const inUse = (id) => Boolean(taskMeta[id]?.queue) || prSend.uses(id) || getRunState(id)?.status === 'running';
   const [{ tasks: collectedTasks, cliRecords, adapters, inventories }, system] = await Promise.all([
-    collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse }),
+    collectAllTasks({ lookbackDays: settings.lookbackDays || undefined, inUse, keepIds: waitingIds(taskMeta) }),
     getSystemMetrics(),
   ]);
 
@@ -390,7 +479,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
   if (server.listening) retryPending();
   // Read after collecting: meanwhile a new task may have got its real ID, or the user changed something.
   const store = dashboardStore();
-  const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14);
+  const keepIds = waitingIds(store.taskMeta);
+  const cliTasks = mergeAgyTasks(store, cliRecords, store.settings.lookbackDays || 14, Date.now(), keepIds);
   const originals = new Map([...collectedTasks, ...cliTasks].map(task => [task.id, task]));
   const mergedCollected = [...originals.values()].map((collected) => {
     const liveRun = getRunState(collected.id);
@@ -481,12 +571,14 @@ async function refreshState({ notifyTransitions = false } = {}) {
     return { ...next, isManagedWorktree: isManagedWorktree(task.cwd) };
   });
   const tasks = [...pendingNew, ...mergedCollected];
-  reconcileSources(tasks, inventories, store, { originals, persist: server.listening });
+  reconcileSources(tasks, inventories, store, { originals, persist: server.listening, keepIds });
   attachScheduledTasks(scheduler,tasks,store,isManagedWorktree);
   attachHandoffs(tasks, store);
   // After the schedules: they add cards and live runs that decide what counts as a result.
   journal.attach(tasks,store,task=>task.scheduleRunId && scheduler.protectedTask(task,true));
   markResults(tasks, store);
+  if (server.listening && !store.settings.readOnly) retryPending(() => keepPutAway(tasks, store));
+  addKept(tasks, store);
   // Only sessions started here keep a process that can relay questions and plans.
   for (const task of tasks) {
     const own = task.id.startsWith('new:') || store.taskMeta[task.id]?.origin === 'agent-clef';
@@ -495,6 +587,8 @@ async function refreshState({ notifyTransitions = false } = {}) {
     const queue = queueView(task.id, store.taskMeta[task.id], isAdvancing(task.id), endedAt(task.id),
       Boolean(task.recoveryOnly || task.sourceDeleted));
     if (queue) task.queue = queue;
+    const sent = [task.id, ...(task.formerIds || [])].flatMap((id) => sentIn(store.taskMeta[id]));
+    if (sent.length) task.sentIds = sent;
     task.missingCwd = missingFolder(task.cwd); // a session cannot go on without its folder
   }
   tasks.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -503,7 +597,7 @@ async function refreshState({ notifyTransitions = false } = {}) {
   const alertKey = (task) => (task.actionType === 'unreadable' && task.status === 'attention' ? 'unreadable' : task.status);
   if (notifyTransitions && store.settings?.notifyMacOS) {
     for (const task of tasks) {
-      if (task.archived || task.sourceUnavailable || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
+      if (task.archived || task.kept || task.sourceUnavailable || (task.scheduleRunId && (!task.liveRun || task.liveRun.scheduleRunId))) continue;
       const prev = prevStatuses.get(task.id);
       if (prev && prev !== alertKey(task)) {
         if (alertKey(task) === 'attention') {
@@ -697,7 +791,9 @@ const unavailable = { status: 409, data: { code: 'source_unavailable', error: '�
 
 /** Hands one waiting message to the run in progress instead of sending it afterwards. */
 function deliverQueued(taskId, itemId) {
-  checkDeliver(taskId, queueOf(taskId).items.find((item) => item.id === itemId) || {});
+  const item = queueOf(taskId).items.find((entry) => entry.id === itemId) || {};
+  if (item.prompt?.trim() === '') throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
+  checkDeliver(taskId, item);
   const message = takeNow(taskId, itemId);
   const settle = (delivered) => {
     // It may have been read or not, so only the user can decide whether to send it again.
@@ -718,7 +814,10 @@ function deliverQueued(taskId, itemId) {
  */
 async function changeQueue(id, itemId, body) {
   // A window opened right after the start still asks with the temporary ID.
-  const task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
+  let task = latestSnapshot.tasks.find((t) => t.id === id) || latestSnapshot.tasks.find((t) => t.liveRun?.temporaryId === id);
+  // The page has a text for a session whose card is gone. It has waited for the card already, so the text shows at once.
+  const gone = !task && itemId === 'return' && body && Object.keys(latestSnapshot.adapters).length && /^(codex|claude|agy|new):[\w.-]{1,200}$/.test(id);
+  if (gone) task = { id, recoveryOnly: true, formerIds: [loadStore().taskMeta[id]?.sourceRecord?.card?.formerIds || []].flat() };
   if (!task) return { status: 404, data: { error: 'Task not found' } };
   const refuse = (error, code) => ({ status: 409, data: { error, code } });
   if (body && task.sourceUnavailable && itemId !== 'return') return unavailable;
@@ -727,7 +826,8 @@ async function changeQueue(id, itemId, body) {
     if (!itemId) return { status: 405, data: { error: 'Method Not Allowed' } };
     data = { item: removeFromQueue(task.id, itemId) };
   } else if (itemId === 'return') {
-    returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted);
+    returnToQueue(task.id, body, !task.recoveryOnly && !task.sourceDeleted, task.formerIds);
+    if (gone) absentSince.set(id, 0);
   } else if (itemId === 'resume') {
     // The notice said that it seems to run elsewhere, and the user goes on: the same choice as for a direct message.
     const force = releaseQueue(task.id, body, endedAt(task.id)) === 'external';
@@ -740,11 +840,14 @@ async function changeQueue(id, itemId, body) {
     if (run?.status === 'running' && run.scheduleRunId) return refuse('예약 실행 중');
     // It may just have ended. Sending now is the user's choice: the answer may hold a question.
     if (!isAdvancing(task.id)) return refuse('작업이 방금 끝나 대기열에 넣지 않았습니다. 결과를 확인한 뒤 전송해 주세요.', 'queue_idle');
-    addToQueue(task.id, checkFollowUp(task, body));
+    addToQueue(task.id, { ...checkFollowUp(task, body), sendId: sendIdOf(body) });
   }
   await refreshState();
   return { status: body && !itemId ? 202 : 200, data };
 }
+
+/** The page's own ID of one attempt to send. The run or the waiting message shows it, so the page can tell that it arrived. */
+const sendIdOf = (body) => (typeof body.sendId === 'string' && /^[\w-]{1,64}$/.test(body.sendId) ? body.sendId : undefined);
 
 /**
  * Sends a follow-up after every check that applies right now: { status, data }. `take` runs once nothing
@@ -826,6 +929,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
           !loadStore().taskMeta[task.id]?.archived,
       } : undefined,
       agy,
+      sendId: sendIdOf(body),
       owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
       images: body.images || [],
       permissionMode: body.permissionMode || 'default',
@@ -843,7 +947,13 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
         broadcastSse(latestSnapshot);
       },
       onComplete: (run) => endRun(run, settle),
-      onDelivered: () => settle?.(true, { assumed: true }),
+      onDelivered: () => {
+        settle?.(true, { assumed: true });
+        const sendId = sendIdOf(body);
+        // Without the note the run still tells it, until the next one.
+        if (sendId) try { markSent(taskId, sendId); } catch (err) { console.error(`[sent] ${err.message}`); }
+        if (sendId) refreshForRun();
+      },
     });
   } catch (err) {
     settle?.(false);
@@ -1277,7 +1387,9 @@ const server = http.createServer(async (req, res) => {
         }
         if (!body || typeof body.id!=='string') return sendJson(res,400,{error:'Bad Request'});
         if (body.dismiss === true) {
+          const only = latestSnapshot.tasks.find((t) => t.id === taskId)?.recoveryOnly;
           journal.dismiss(taskId,body.id);
+          if (only) putAway(taskId);
           await refreshState({notifyTransitions:false});
           return sendJson(res,200,{ok:true});
         }
@@ -1370,6 +1482,13 @@ const server = http.createServer(async (req, res) => {
       const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length));
       const body = await readJsonBody(req);
       const meta = updateTaskMeta(taskId, body);
+      if ('archived' in body) {
+        // Archiving a card that only offers to resume hides what waits for it too, as the card says.
+        const shown = latestSnapshot.tasks.find((t) => t.id === taskId);
+        if (!body.archived) {
+          if (loadStore().taskMeta[taskId]?.putAwayAt) putAway(taskId, null);
+        } else if (shown?.recoveryOnly && !shown.kept) putAway(taskId);
+      }
       const hook = hookSignals.get(taskId);
       if (hook && 'acknowledgedAt' in body) {
         // Undo sends back the previous value, which may be an acknowledgement of an earlier turn.

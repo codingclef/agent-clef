@@ -72,6 +72,7 @@ import json, sqlite3, sys
 db_path = sys.argv[1]
 lookback_days = int(sys.argv[2])
 limit = int(sys.argv[3])
+kept = json.loads(sys.argv[4])
 
 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
 conn.row_factory = sqlite3.Row
@@ -110,6 +111,16 @@ else:
         f"SELECT {fields} FROM threads ORDER BY threads.updated_at DESC LIMIT ?",
         (limit,)
     ).fetchall()
+
+# Sessions that messages still wait for keep their card, however many newer ones there are.
+listed = {row["id"] for row in rows}
+kept = [id for id in kept if id not in listed][:500]
+if kept:
+    more = f"SELECT {fields} FROM threads WHERE id IN ({','.join('?' for _ in kept)})"
+    if "source" in cols:
+        rows += cur.execute(more + " AND (source IS NULL OR source NOT LIKE ?)", (*kept, '{"subagent"%')).fetchall()
+    else:
+        rows += cur.execute(more, kept).fetchall()
 
 workers = []
 if "thread_spawn_edges" in tables:
@@ -161,11 +172,11 @@ print(json.dumps({
 }, default=str))
 `;
 
-function queryCodexDb(dbPath, lookbackDays = 14, limit = 80) {
+function queryCodexDb(dbPath, lookbackDays = 14, limit = 80, kept = []) {
   return new Promise((resolve) => {
     execFile(
       'python3',
-      ['-c', PY_QUERY_SCRIPT, dbPath, String(lookbackDays), String(limit)],
+      ['-c', PY_QUERY_SCRIPT, dbPath, String(lookbackDays), String(limit), JSON.stringify(kept)],
       { ...READ_LIMIT, maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err || !stdout) return resolve({ error: describeQueryError(err, stderr) });
@@ -773,7 +784,8 @@ function isUntouched(row, rollout) {
   return !(rollout.lastRole || rollout.turnStarted || rollout.openTools.length || rollout.hasError);
 }
 
-export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME } = {}) {
+/** `keepIds` holds the IDs of cards that stay whatever their age, because messages wait for them. */
+export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME, keepIds = new Set() } = {}) {
   const failed = ({ reasonCode, reason }) => ({ available: false, state: 'error', reasonCode, reason, tasks: [] });
   let dbPath;
   try {
@@ -785,8 +797,9 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
     return { available: false, state: 'missing', reason: '~/.codex/state_*.sqlite not found', tasks: [] };
   }
 
-  const { threads: rows, receipts, ids, error } = await cachedByDb(dbPath, [lookbackDays, 80],
-    () => queryCodexDb(dbPath, lookbackDays, 80));
+  const keptIds = [...keepIds].filter((id) => id.startsWith('codex:')).map((id) => id.slice('codex:'.length)).sort();
+  const { threads: rows, receipts, ids, error } = await cachedByDb(dbPath, [lookbackDays, 80, keptIds],
+    () => queryCodexDb(dbPath, lookbackDays, 80, keptIds));
   if (error) {
     return failed(error);
   }
@@ -799,7 +812,7 @@ export async function fetchCodexTasks({ lookbackDays = 14, homeDir = CODEX_HOME 
   const isShown = async (row) => {
     const updated = normalizeTimestampMs(row.updated_at) || normalizeTimestampMs(row.created_at);
     if (!updated || updated >= cutoffMs) return true;
-    if (!row.parent_thread_id) return Boolean(row.archived);
+    if (!row.parent_thread_id) return Boolean(row.archived) || keepIds.has(`codex:${row.id}`);
     if (row.archived || !row.rollout_path) return false;
     try {
       if (writtenAt(row.rollout_path) < cutoffMs) return false;

@@ -155,12 +155,13 @@ for (const resident of [true, false]) {
     assert.equal((await app.add('too early')).data.code, 'queue_idle');
     await app.start('HOLD 1');
     assert.equal((await app.add('two', { permissionMode: 'readonly' })).status, 202);
-    assert.equal((await app.add('three')).status, 202);
+    assert.equal((await app.add('three', { sendId: 'send-3' })).status, 202);
     const shown = await app.until((x) => x.queue?.items.length === 2);
+    assert.deepEqual(shown.queue.items.map((item) => item.sendId), [undefined, 'send-3']);
     assert.equal(shown.queue.held, null);
     assert.deepEqual(app.texts(), ['HOLD 1'], 'nothing reaches the run in progress');
     app.go();
-    await app.until((x) => idle(x) && x.liveRun?.prompt === 'three');
+    assert.equal((await app.until((x) => idle(x) && x.liveRun?.prompt === 'three')).liveRun.sendId, 'send-3');
     assert.deepEqual(app.texts(), ['HOLD 1', 'two', 'three']);
     assert.ok(app.sent().every((x) => !x.overlap));
     if (!resident) {
@@ -213,6 +214,17 @@ for (const [name, answer] of [['a question', 'Delete the data?'], ['a status tag
     assert.deepEqual(app.texts().slice(1), ['no', 'go ahead']);
   });
 }
+
+test('the page can tell which messages arrived, also after later ones and a restart', async (t) => {
+  const app = await startApp(t);
+  await app.start('HOLD one', { sendId: 'a' });
+  assert.equal((await app.add('two', { sendId: 'b' })).status, 202);
+  assert.deepEqual((await app.until((x) => x.queue)).sentIds, ['a', 'b']);
+  app.go();
+  await app.until((x) => !x.queue && x.liveRun?.status !== 'running' && app.texts().includes('two'));
+  await app.restart();
+  assert.deepEqual((await app.until(() => true)).sentIds, ['a', 'b']);
+});
 
 test('stopping and a failed run hold the messages', async (t) => {
   const app = await startApp(t);
@@ -292,6 +304,7 @@ test('a session deleted in its app shows the messages whole and lets them be del
 });
 
 test('a message taken out for editing goes back to its place in a queue that cannot be sent', async (t) => {
+  const written = () => app.meta().queue.items.map(({ came, ...item }) => item);
   const items = ['a', 'b', 'c', 'd', 'e'].map((id, i) => ({ id, at: i + 1, prompt: id.repeat(3), images: [], permissionMode: 'readonly', model: 'opus', reasoningEffort: 'high' }));
   const app = await startApp(t, { store: { queue: { held: 'stopped', items } } });
   const take = async (id) => (await app.call(`${API}/queue/${id}`, undefined, 'DELETE')).data.item;
@@ -312,16 +325,16 @@ test('a message taken out for editing goes back to its place in a queue that can
   assert.equal((await back(b)).status, 200);
   assert.equal((await back(b)).status, 200, 'an answer that got lost is asked for again');
   const all = items.map((item) => (item.id === 'b' ? b : item));
-  assert.deepEqual(app.meta().queue.items, all, 'in its place, with all its choices');
+  assert.deepEqual(written(), all, 'in its place, with all its choices');
   const c = await take('c');
   await app.restart('SIGKILL');
   await app.until((x) => x.sourceDeleted, 30_000);
   assert.equal((await back(c)).status, 200, 'a restart in between changes nothing');
-  assert.deepEqual(app.meta().queue.items, all);
+  assert.deepEqual(written(), all);
   for (let i = 0; i < 2; i++) assert.equal((await back({ ...c, prompt: 'from another tab' }, `tab ${i}`)).status, 200);
   const other = app.meta().queue.items.filter((item) => item.prompt === 'from another tab');
   assert.equal(other.length, 1, 'another text for the same message is kept too, once');
-  assert.deepEqual(app.meta().queue.items.filter((item) => item !== other[0]).filter((item) => item.id !== other[0].id), all);
+  assert.deepEqual(written().filter((item) => item.id !== other[0].id), all);
   const own = await take('c');
   assert.equal((await back({ ...c, prompt: 'from another tab' }, 'tab 2')).status, 200);
   assert.equal(app.meta().queue.items.filter((item) => item.prompt === 'from another tab').length, 1, 'also when the first one is gone');
@@ -333,13 +346,13 @@ test('a message taken out for editing goes back to its place in a queue that can
   assert.ok(third && app.meta().queue.items.some((item) => item.prompt === 'changed again'), 'an edited second text does not stand for the first one');
   await take(third.id);
   await take(other[0].id);
-  assert.deepEqual(app.meta().queue.items, all);
+  assert.deepEqual(written(), all);
   const a = await take('a');
   for (let i = 0; i < 2; i++) {
     assert.equal((await back(a, 'x')).status, 200);
     if (!i) await take('a');
   }
-  assert.deepEqual(app.meta().queue.items, all.slice(1), 'a late second try does not bring back what was deleted since');
+  assert.deepEqual(written(), all.slice(1), 'a late second try does not bring back what was deleted since');
   for (const { id } of items.slice(1)) await take(id);
   assert.equal(app.meta().queue, undefined);
   assert.equal((await back(b)).status, 200);
@@ -349,7 +362,7 @@ test('a message taken out for editing goes back to its place in a queue that can
   await app.until((x) => !x.sourceDeleted && !x.sourceUnavailable, 30_000);
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.deepEqual(app.texts(), [], 'nothing is sent by itself');
-  assert.deepEqual(app.meta().queue.items, [b]);
+  assert.deepEqual(written(), [b]);
 });
 
 test('a message that cannot be sent stays, with the reason', async (t) => {

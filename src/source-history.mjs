@@ -58,7 +58,7 @@ function observe(index, previous, task, rawId, cache) {
   } catch { return 'unknown'; }
 }
 
-function validRecord(record, id) {
+export function validRecord(record, id) {
   const card = record?.card;
   return typeof record?.owner === 'string' && card?.id === id && Number.isFinite(card.updatedAt) &&
     typeof card.title === 'string' && typeof card.agent === 'string' && typeof card.status === 'string' &&
@@ -66,7 +66,7 @@ function validRecord(record, id) {
 }
 
 export function reconcileSources(tasks, inventories, store, {
-  originals, now = Date.now(), persist = true, save = mutateStore,
+  originals, now = Date.now(), persist = true, save = mutateStore, keepIds = new Set(),
 } = {}) {
   const byId = new Map(tasks.map(task => [task.id, task]));
   const former = new Set(tasks.flatMap(task => task.formerIds || []));
@@ -110,7 +110,7 @@ export function reconcileSources(tasks, inventories, store, {
     }
     if (record !== previous && JSON.stringify(record) !== JSON.stringify(previous)) changes.push([id, previous, record]);
     if (!record || (!record.deleted && state !== 'missing')) continue;
-    if (!task && record.card.updatedAt < now - store.settings.lookbackDays * 86400000) continue;
+    if (!task && !keepIds.has(id) && record.card.updatedAt < now - store.settings.lookbackDays * 86400000) continue;
     const card = applyTaskMeta({ logs: [], recentTurns: [], prLinks: [], summary: '', ...task, ...record.card }, store);
     // A previous Claude ID can become a separate session again when its app
     // record disappears. Never redirect that card's edits to this archive.

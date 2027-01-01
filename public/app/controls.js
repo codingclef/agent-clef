@@ -287,15 +287,26 @@ export function renderImageChips(listKey, containerId) {
       const idx = Number(btn.dataset.imgIdx);
       state[listKey].splice(idx, 1);
       renderImageChips(listKey, containerId);
+      imagesChanged.get(listKey)?.();
     });
   });
 }
 
+const imagesChanged = new Map(); // list key -> what to run after the user removed an image
+const imagesReady = new Map(); // list key -> takes an uploaded image and the list it was attached to, shown or not
+export const whenImagesChange = (listKey, run, ready) => {
+  imagesChanged.set(listKey, run);
+  imagesReady.set(listKey, ready);
+};
+
 const uploading = new WeakMap(); // image list -> its uploads under way
 
+export const isUploadingTo = (list) => Boolean(uploading.get(list)?.size);
+export const isUploading = (listKey) => isUploadingTo(state[listKey]);
+
 /** Resolves once the images attached to this list so far are uploaded, or have failed. */
-export const uploadsDone = (listKey) => Promise.all(uploading.get(state[listKey]) || []);
-export const isUploading = (listKey) => Boolean(uploading.get(state[listKey])?.size);
+export const uploadsDone = (listKey) => uploadsDoneTo(state[listKey]);
+export const uploadsDoneTo = (list) => Promise.all(uploading.get(list) || []);
 
 async function attachImageFiles(files, listKey, containerId) {
   const list = state[listKey];
@@ -319,9 +330,10 @@ async function uploadImages(files, listKey, containerId) {
   if (imageFiles.length === 0) return;
 
   // Opening another task or a new form starts another list. A late upload belongs to this one.
+  const ready = imagesReady.get(listKey);
   const list = state[listKey];
   for (const file of imageFiles) {
-    if (state[listKey] !== list) return;
+    if (!ready && state[listKey] !== list) return;
     if (list.length >= 4) {
       showToast(t('toast_image_limit'));
       break;
@@ -335,12 +347,13 @@ async function uploadImages(files, listKey, containerId) {
           dataUrl,
         }),
       });
+      const image = { name: uploaded.name, path: uploaded.path, previewUrl: dataUrl };
+      if (ready) {
+        ready(list, image);
+        continue;
+      }
       if (state[listKey] !== list) return;
-      list.push({
-        name: uploaded.name,
-        path: uploaded.path,
-        previewUrl: dataUrl,
-      });
+      list.push(image);
       renderImageChips(listKey, containerId);
     } catch (err) {
       showToast(t('toast_image_failed', { reason: err.message }));

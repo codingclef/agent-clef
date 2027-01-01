@@ -3,10 +3,11 @@ import { api, escapeHtml, placeToast, showToast, t, trySave } from './app/common
 import { populateAgentModelControls } from './app/controls.js';
 import { restoreRequests } from './app/request.js';
 import {
-  carryPendingNotes, initDrawer, loadDrawerGitSummary, refreshDrawer, renderDrawerDynamic,
-  renderPermissionOptions, renderResumeLabel,
+  carryPendingNotes, followBox, initDrawer, loadDrawerGitSummary, refreshDrawer, renderDrawerDynamic,
+  renderOtherDrafts, renderPermissionOptions, renderResumeLabel,
 } from './app/drawer.js';
 import { foldedSearchResults, renderBoard } from './app/board.js';
+import { watchDrafts } from './app/drafts.js';
 import { initDialogs, renderAgyAvailability, renderReleases } from './app/dialogs.js';
 import { initPictures } from './app/pictures.js';
 import { initDocuments } from './app/documents.js';
@@ -97,6 +98,7 @@ document.getElementById('btn-clear-filters').addEventListener('click', () => {
 });
 
 initDrawer();
+watchDrafts(() => { renderBoard(); renderOtherDrafts(); }, followBox);
 initDialogs();
 initHandoff();
 initPictures();

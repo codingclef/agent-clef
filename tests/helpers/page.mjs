@@ -331,10 +331,13 @@ function makeDocument(html) {
   return doc;
 }
 
-function makeStorage(data) {
+function makeStorage(data, isFull = () => false) {
   return {
     getItem: (key) => (key in data ? data[key] : null),
-    setItem: (key, value) => { data[key] = String(value); },
+    setItem: (key, value) => {
+      if (isFull(key)) throw new Error('QuotaExceededError');
+      data[key] = String(value);
+    },
     removeItem: (key) => { delete data[key]; },
     key: (i) => Object.keys(data)[i] ?? null,
     get length() { return Object.keys(data).length; },
@@ -364,7 +367,7 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
     console,
     URL,
     URLSearchParams,
-    localStorage: makeStorage(local),
+    localStorage: makeStorage(local, (key) => (typeof page.storageFull === 'function' ? page.storageFull(key) : page.storageFull)),
     sessionStorage: makeStorage(session),
     navigator: { platform: 'MacIntel', language: 'ko', clipboard: { writeText: async (s) => { page.clipboard = s; } } },
     confirm: () => page.confirmAnswer,
@@ -435,6 +438,11 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
     resize(width) {
       env.innerWidth = width;
       windowEvents.fire(makeEvent('resize'));
+    },
+    /** Another tab with the same `local` changed something. */
+    async storageChanged(key = null) {
+      windowEvents.fire(makeEvent('storage', { key }));
+      await settle();
     },
     document,
     requests,

@@ -190,6 +190,19 @@ export function markStopped(taskId, stoppedRun) {
   return mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], stoppedRun }; });
 }
 
+/** The user put a card without a record away, with every message that waited for it until then. Null: not, or no more. */
+export function putAway(taskId, putAwayAt = Date.now()) {
+  mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], putAwayAt }; });
+}
+
+const KEPT_SENDS = 20;
+/** The latest messages that arrived, by the ID the page gave them: a page that missed the answer can still tell. */
+export const sentIn = (meta) => (Array.isArray(meta?.sent) ? meta.sent.filter((id) => typeof id === 'string') : []);
+export const withSent = (meta, sendId) => [...sentIn(meta).filter((id) => id !== sendId), sendId].slice(-KEPT_SENDS);
+export function markSent(taskId, sendId) {
+  mutateStore((store) => { store.taskMeta[taskId] = { ...store.taskMeta[taskId], sent: withSent(store.taskMeta[taskId], sendId) }; });
+}
+
 function writeMeta(taskId, patch, local, declinedAt) {
   return mutateStore(store => {
     const prev = store.taskMeta[taskId] || {};

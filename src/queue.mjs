@@ -1,7 +1,8 @@
 // Follow-ups that wait until the run in progress has ended. They are kept with their task in store.json,
 // so a restart loses none. Nothing here sends: the server does, one at a time.
 import crypto from 'node:crypto';
-import { loadStore, mutateStore } from './store.mjs';
+import { listPictures } from './pictures.mjs';
+import { loadStore, mutateStore, sentIn, withSent } from './store.mjs';
 
 export const MAX_QUEUED = 5;
 const SHOWN_CHARS = 500;
@@ -31,6 +32,9 @@ function readQueue(meta) {
   }
   return queue;
 }
+
+/** The messages that wait according to `meta`, the stored data of a task. */
+export const waitingIn = (meta) => readQueue(meta).items;
 
 function writeQueue(store, taskId, { unusable, sending, ...queue }) {
   const { queue: before, ...meta } = store.taskMeta[taskId] || {};
@@ -68,7 +72,7 @@ function change(taskId, edit) {
     const queue = readQueue(meta);
     const hold = unsaved.get(taskId);
     if (queue.items.length && (!queue.held || hold?.held === 'unsure')) Object.assign(queue, hold);
-    const answer = edit(queue);
+    const answer = edit(queue, store);
     writeQueue(store, taskId, queue);
     return answer;
   });
@@ -91,18 +95,20 @@ export function queueOf(taskId) {
 }
 
 export function addToQueue(taskId, message) {
-  return change(taskId, (queue) => {
+  return change(taskId, (queue, store) => {
     if (queue.items.length >= MAX_QUEUED) throw refuse('대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.', 'queue_full');
     queue.items.push({ id: crypto.randomBytes(6).toString('hex'), at: Date.now(), ...message });
+    if (message.sendId) store.taskMeta[taskId] = { ...store.taskMeta[taskId], sent: withSent(store.taskMeta[taskId], message.sendId) };
   });
 }
 
-/** Removes one message and returns it, so it can be edited. It fails for one that was just sent. */
+/** Removes one message and returns it, so it can be edited: from then on it is not one that arrived. It fails for one that was just sent. */
 export function removeFromQueue(taskId, itemId) {
   return change(taskId, (queue) => {
     const at = queue.items.findIndex((item) => item.id === itemId && !item.now);
     if (at < 0) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
-    return queue.items.splice(at, 1)[0];
+    const [{ sendId, ...item }] = queue.items.splice(at, 1);
+    return item;
   });
 }
 
@@ -112,15 +118,29 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort }, open) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, sentImages }, open, formerIds = []) {
   if (returned.has(attempt)) return;
-  const message = { id, at: Number(at) || 0, prompt, images, permissionMode, model, reasoningEffort };
-  if (!usable(message) || !id || !prompt.trim()) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
-  message.images = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
-  change(taskId, (queue) => {
+  const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
+  // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
+  const message = { id, at: Number(at) || 0, came: Date.now(), prompt, images: pictures, permissionMode, model, reasoningEffort };
+  if (!usable(message) || !id || (!prompt.trim() && !pictures.length)) throw Object.assign(new Error('전송할 프롬프트를 입력해 주세요.'), { statusCode: 400 });
+  // The ID of a session that never got its real one does not tell whose it was.
+  if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
+  change(taskId, (queue, store) => {
+    // It did arrive, only the page never heard. Without `sentImages` the ID is one that an edited message still had.
+    if (sendId && Array.isArray(sentImages) && [taskId, ...formerIds].some((former) => sentIn(store.taskMeta[former]).includes(sendId))) {
+      const left = pictures.filter((image) => !sentImages.includes(image));
+      if (!left.length) return;
+      Object.assign(message, { prompt: '', images: left }); // these were added after it had left
+      if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open_sent'); // only these go back to the box
+    }
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);
-    if (all.some((item) => content(item) === content(message))) return;
+    const same = all.find((item) => content(item) === content(message));
+    if (same) {
+      same.came = message.came;
+      return;
+    }
     if (all.some((item) => item.id === id)) message.id = crypto.randomBytes(6).toString('hex');
     if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open');
     const next = queue.items.findIndex((item) => item.at > message.at);
@@ -194,7 +214,7 @@ export function releaseQueue(taskId, seen, ended) {
 
 /**
  * What the page shows. `active` says that a run whose end sends the next message is under way, `ended` tells
- * one run from the next. `full` keeps long messages whole, for a card where they can only be copied.
+ * one run from the next. `full` keeps long messages whole and lists their pictures, for a card where they can only be copied.
  */
 export function queueView(taskId, meta, active, ended, full = false) {
   const queue = readQueue(meta);
@@ -203,8 +223,9 @@ export function queueView(taskId, meta, active, ended, full = false) {
   if (!items.length) return null;
   return {
     held: held || (active ? null : 'restart'), ended, error: error || '', max: MAX_QUEUED,
-    items: items.map(({ id, prompt, images, permissionMode, now }) => ({
-      id, permissionMode, now, prompt: !full && prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+    items: items.map(({ id, prompt, images, permissionMode, now, sendId }) => ({
+      id, permissionMode, now, sendId, prompt: !full && prompt.length > SHOWN_CHARS ? `${prompt.slice(0, SHOWN_CHARS)}…` : prompt, images: images?.length || 0,
+      ...(full && images?.length && { pictures: listPictures('', '', images.map((path) => ({ path }))) }),
     })),
   };
 }

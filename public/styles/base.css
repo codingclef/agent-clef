@@ -132,6 +132,8 @@ body {
 
 .badge-deleted { color:#efb572; background:#372e26; border-color:#705036; }
 :root[data-theme="light"] .badge-deleted { color:#874510; background:#fff4e6; border-color:#e4bd91; }
+.badge-kept { color:var(--attention); background:color-mix(in srgb, var(--attention) 12%, transparent); border-color:color-mix(in srgb, var(--attention) 55%, transparent); }
+.badge-draft { color:var(--primary); background:color-mix(in srgb, var(--primary) 10%, transparent); border-color:color-mix(in srgb, var(--primary) 50%, transparent); }
 .badge-attention { color: var(--attention); background: color-mix(in srgb, var(--attention) 12%, transparent); border-color: color-mix(in srgb, var(--attention) 35%, transparent); }
 .badge-running { color: var(--running); background: color-mix(in srgb, var(--running) 12%, transparent); border-color: color-mix(in srgb, var(--running) 35%, transparent); }
 .badge-waiting { color: var(--waiting); background: color-mix(in srgb, var(--waiting) 12%, transparent); border-color: color-mix(in srgb, var(--waiting) 35%, transparent); }
