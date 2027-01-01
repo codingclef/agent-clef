@@ -690,14 +690,16 @@ test('a message that was on its way before a restart is shown as soon as the sto
 });
 
 test('a second server on the same folder does not bring back a message that was sent', async (t) => {
+  // Registered before the folder's own cleanup: a running server would write into it again.
+  let second;
+  t.after(async () => { if (second && second.exitCode == null && !second.signalCode) { second.kill('SIGKILL'); await once(second, 'exit'); } });
   const app = await whileStarting(t);
   const probe = net.createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
-  const second = spawn(process.execPath, ['src/server.mjs'], { cwd: app.dir, stdio: 'ignore',
+  second = spawn(process.execPath, ['src/server.mjs'], { cwd: app.dir, stdio: 'ignore',
     env: { HOME: app.dir, PORT: String(port), PATH: `${path.join(app.dir, 'bin')}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off' } });
-  t.after(() => second.kill('SIGKILL'));
   for (let i = 0; i < 200 && app.meta().queue.held !== 'restart'; i++) await pause(50);
   assert.deepEqual(app.meta().queue.items.map((x) => x.prompt), ['next', 'after']);
   app.ready();

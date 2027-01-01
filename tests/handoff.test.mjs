@@ -297,6 +297,11 @@ createInterface({ input: process.stdin }).on('line', (l) => {
 
 async function startApp(t, setup = () => {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-handoff-한글 ')));
+  let child;
+  const quit = async () => {
+    if (child && child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  };
+  t.after(async () => { await quit(); fs.rmSync(dir, { recursive: true, force: true }); }); // also if the setup fails
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(root, name), path.join(dir, name), { recursive: true });
   fs.mkdirSync(path.join(dir, 'bin'));
@@ -317,16 +322,11 @@ async function startApp(t, setup = () => {}) {
   await once(probe, 'listening');
   const { port } = probe.address();
   probe.close();
-  let child;
   const serve = () => {
     child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
       env: { HOME: dir, PORT: String(port), PATH: `${path.join(dir, 'bin')}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off' } });
   };
-  const quit = async () => {
-    if (child.exitCode == null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
-  };
   serve();
-  t.after(async () => { await quit(); fs.rmSync(dir, { recursive: true, force: true }); });
   const call = async (target, body, method = body ? 'POST' : 'GET') => {
     const res = await fetch(`http://127.0.0.1:${port}${target}`, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
     return { status: res.status, data: await res.json() };
