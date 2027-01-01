@@ -15,9 +15,11 @@ try {
 // and `stored` what it last wrote or read. They differ only while storage is full or blocked.
 // Only a text that was shown or written here is in it: an empty box says nothing about one it never had.
 const open = new Map();
+export const STRICTEST_FIRST = ['readonly', 'default', 'auto', 'workspace_auto'];
 const unsaved = (mine) => mine.raw !== mine.stored;
 const moving = new Set(); // entries on their way to the queue that storage has no other note of
 let changed = () => {};
+let tookOver = () => {};
 
 const read = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const taskIn = (key) => key.slice(key.indexOf('/', PREFIX.length) + 1);
@@ -31,6 +33,19 @@ const messageOf = (key, draft) => draft.message || `${entryIn(key)}_${draft.at}`
 const newMessage = () => random() + Date.now().toString(36);
 const content = ({ text, images, choices, picked, from, agent, sending, sentImages }) => JSON.stringify({ text, choices, picked, from, agent, sending, sentImages,
   images: images.map(({ path, name }) => ({ path, name })) }); // a preview can be megabytes
+
+// Each time a text leaves with other images than before, it goes out under another ID. The list names them all, as the
+// one that arrives may be any of them. The first one is `sending` with `sentImages`. Version 0.18.6 only kept the last, `again`.
+const triesOf = ({ tries = [], again }) => [...tries, ...(again ? [again] : [])];
+/** The images that left with a message, by the IDs that are known to have arrived. */
+const leftWith = ({ sentImages, images, ...draft }, arrived) => [...(sentImages || paths(images)),
+  ...triesOf(draft).filter(({ id }) => arrived.includes(id)).flatMap((one) => one.images)];
+
+// Task ID -> { mine, sendId, raw }: a text on its way, as it was stored last. The entry may be gone when it has to come back.
+const away = new Map();
+function noteAway(key, raw) {
+  for (const way of away.values()) if (way.mine.key === key && raw && parse(raw)?.sending === way.sendId) way.raw = raw;
+}
 
 function storedKeys() {
   try {
@@ -109,35 +124,37 @@ export const entryOf = (taskId) => open.has(taskId) ? entryIn(open.get(taskId).k
 /**
  * Notes that the text of this page is on its way, and returns what it is sent as. One that left before, from another
  * tab or before a reload, goes on under the same `sendId`. `messageId` tells it with the images it has by now from
- * what left then, `left`.
+ * what left then. `tries` are the IDs under which it left in between, and `leftWith` tells the images of those that arrived.
  */
 export function startSending(taskId) {
   const { key, raw, draft } = open.get(taskId);
   const written = parse(raw);
   const messageId = messageOf(key, written);
   const sendId = written.sending || messageId;
-  const left = written.sending && (written.sentImages || paths(written.images));
   // Another tab may have noted the same a moment ago, with choices of its own.
   if (parse(read(key))?.sending !== sendId) saveDraft(taskId, { ...draft, sending: sendId });
   const mine = open.get(taskId);
   let stored = read(mine.key);
   const entry = parse(stored);
-  if (messageId !== sendId && entry?.sending === sendId && messageOf(mine.key, entry) === messageId) {
+  if (messageId !== sendId && entry?.sending === sendId && messageOf(mine.key, entry) === messageId && !triesOf(entry).some(({ id }) => id === messageId)) {
     // It goes out again with other images than at first, so these are on their way too.
-    const next = JSON.stringify({ ...entry, again: { id: messageId, images: paths(entry.images) } });
+    const next = JSON.stringify({ ...entry, again: undefined, tries: [...triesOf(entry), { id: messageId, images: paths(entry.images) }] });
     try {
       localStorage.setItem(mine.key, next);
       if (mine.stored === stored) mine.raw = mine.stored = next;
       stored = next;
     } catch { /* full or blocked */ }
   }
+  const way = { mine, sendId, raw: stored };
+  away.set(taskId, way);
   /** Puts the text back if another tab has forgotten it, although nothing says yet that it arrived. */
   const restore = () => {
-    if (stored === null || read(mine.key) !== null) return;
-    try { localStorage.setItem(mine.key, stored); } catch { /* full or blocked */ }
+    if (way.raw === null || read(mine.key) !== null) return;
+    if ([...open.values()].some((other) => other !== mine && parse(other.raw)?.sending === sendId)) return; // it has another entry by now
+    try { localStorage.setItem(mine.key, way.raw); } catch { /* full or blocked */ }
     changed();
   };
-  return { sendId, messageId, left, restore };
+  return { sendId, messageId, tries: triesOf(written).map(({ id }) => id).filter((id) => id !== messageId), leftWith: (arrived) => leftWith(written, arrived), restore };
 }
 
 /** Is the text of this page in no storage yet? Only its box has it then, so no other one may take its place. */
@@ -153,11 +170,43 @@ export function nextDraft(taskId) {
   return open.get(taskId).draft;
 }
 
-/** Keeps the text of a task. An empty one removes the entry. */
-export function saveDraft(taskId, draft) {
+/**
+ * Takes over the choices that another tab made for the same text since this page last saw it, unless one is being made
+ * here right now: the last choice counts, be it stricter or wider. Where the user has not seen that one, because the
+ * text is on its way out or has other words by now, only a stricter permission is taken.
+ */
+function takeChoices(draft, there, seen, picking, strictly) {
+  if (!draft.choices || !there.choices) return false;
+  const picked = ({ picked, choices }) => picked || Object.keys(choices);
+  const level = ({ choices }) => STRICTEST_FIRST.indexOf(choices.permissionMode);
+  const same = sameMessage(there, draft);
+  let took = false;
+  for (const names of [['permissionMode'], ['model', 'reasoningEffort']]) { // reasoning goes with its model
+    if (names.some((name) => picking.includes(name)) || names.every((name) => there.choices[name] === seen?.choices?.[name])) continue;
+    if (names[0] === 'model' ? !same : level(there) < 0 || ((strictly || !same) && level(there) >= level(draft))) continue;
+    for (const name of names) {
+      draft.choices[name] = there.choices[name];
+      if (draft.from) draft.from[name] = there.from ? there.from[name] : there.choices[name];
+    }
+    draft.picked = [...picked(draft).filter((name) => !names.includes(name)), ...picked(there).filter((name) => names.includes(name))];
+    took = true;
+  }
+  return took;
+}
+
+/**
+ * Keeps the text of a task. An empty one removes the entry. `picking` names the choices that the user makes right now,
+ * and `leaving` says that the text is about to be sent.
+ */
+export function saveDraft(taskId, draft, { picking = [], leaving = false } = {}) {
   let mine = open.get(taskId);
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
+  const there = mine && changedElsewhere(taskId) ? parse(read(mine.key)) : null;
+  if (there && takeChoices(draft, there, parse(mine.stored), picking, leaving || unsaved(mine))) tookOver(taskId, draft);
+  // Another tab only made choices for this very message, or sent it: this page goes on with that entry.
+  const old = there && !unsaved(mine) && parse(mine.raw);
+  if (old && sameMessage(there, draft) && messageOf(mine.key, there) === messageOf(mine.key, old) && (there.sending || !old.sending)) mine.raw = mine.stored = read(mine.key);
   // The same text is still the one on its way, whatever box it is read from. Null says that it is none.
   // An image that was added since did not leave with it, so what did is written down too. Compared with what is
   // stored: the images of the box and of its text are the same list.
@@ -169,8 +218,8 @@ export function saveDraft(taskId, draft) {
   if (draft.sending === undefined && left && sameText(before, draft) && left.every((path) => paths(draft.images).includes(path))) draft.sending = sent;
   draft.sending ||= undefined;
   draft.sentImages = draft.sending && (draft.sending === sent ? left : paths(draft.images));
-  if (mine && !unsaved(mine) && content(parse(mine.raw)) === content(draft)) {
-    mine.draft = Object.assign(draft, { at: mine.draft.at });
+  if (mine && !unsaved(mine) && content(before) === content(draft)) {
+    mine.draft = Object.assign(draft, { at: before.at });
     return;
   }
   const first = !hasDraft(taskId);
@@ -180,10 +229,11 @@ export function saveDraft(taskId, draft) {
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
   draft.at = Date.now();
-  Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, again: draft.sending && draft.sending === before?.sending ? before.again : undefined, at: draft.at, tab }) });
+  Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, tries: draft.sending && draft.sending === before?.sending ? triesOf(before) : undefined, at: draft.at, tab }) });
   try {
     localStorage.setItem(mine.key, mine.raw);
     mine.stored = mine.raw;
+    noteAway(mine.key, mine.raw);
   } catch { /* full or blocked: this page still has it */ }
   open.set(taskId, mine);
   if (first) changed();
@@ -232,10 +282,10 @@ export function forgetSent(taskId, arrived) {
     if (!draft) continue;
     const whole = arrived.includes(messageOf(key, draft));
     if (!whole && !(draft.sending && arrived.includes(draft.sending))) continue;
-    const sent = draft.again && arrived.includes(draft.again.id) ? draft.again.images : draft.sentImages;
-    const images = whole ? [] : draft.images.filter(({ path }) => !(sent || paths(draft.images)).includes(path));
+    const sent = leftWith(draft, arrived);
+    const images = whole ? [] : draft.images.filter(({ path }) => !sent.includes(path));
     try {
-      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined, again: undefined, message: newMessage() }));
+      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined, tries: undefined, again: undefined, message: newMessage() }));
       else localStorage.removeItem(key);
     } catch { /* blocked */ }
   }
@@ -257,7 +307,7 @@ export function takeDrafts(taskId, take) {
     const { key, raw, stored } = open.get(taskId);
     if (taken.has(key + raw)) return; // storage does not let go of it
     taken.add(key + raw);
-    const done = take({ ...draft, message: messageOf(key, parse(raw)) }, entryIn(key));
+    const done = take({ ...draft, message: messageOf(key, parse(raw)), tries: triesOf(parse(raw)) }, entryIn(key));
     if (done && stored !== null && read(key) === stored) {
       moving.add(key);
       done.then(() => {
@@ -293,11 +343,16 @@ export function renameDrafts(from, to) {
   open.set(to, mine);
 }
 
-/** `onChange` runs when a task gets its first text or loses its last one, `onOther` when another tab changed one. */
-export function watchDrafts(onChange, onOther) {
+/**
+ * `onChange` runs when a task gets its first text or loses its last one, `onOther` when another tab changed one, and
+ * `onChoices` when the text of this page got choices that another tab made, so that they are shown too.
+ */
+export function watchDrafts(onChange, onOther, onChoices) {
   changed = onChange;
+  tookOver = onChoices;
   window.addEventListener('storage', (e) => {
     if (e.key !== null && !e.key.startsWith(PREFIX)) return;
+    if (e.newValue) noteAway(e.key, e.newValue);
     onOther();
     onChange();
   });

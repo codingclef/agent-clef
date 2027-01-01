@@ -118,7 +118,7 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, messageId, sentImages }, open, formerIds = []) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, messageId, sentImages, tries }, open, formerIds = []) {
   if (returned.has(attempt)) return;
   const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
@@ -130,10 +130,12 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
     // It did arrive, only the page never heard. Without `sentImages` the ID is one that an edited message still had.
     const arrived = (sent) => sent && [taskId, ...formerIds].some((former) => sentIn(store.taskMeta[former]).includes(sent));
     if (Array.isArray(sentImages) && (arrived(sendId) || arrived(messageId))) {
-      const left = arrived(messageId) ? [] : pictures.filter((image) => !sentImages.includes(image));
+      // It may have left several times, each time with other images.
+      const sent = [...sentImages, ...(Array.isArray(tries) ? tries : []).filter((one) => arrived(one?.id) && Array.isArray(one.images)).flatMap((one) => one.images)];
+      const left = arrived(messageId) ? [] : pictures.filter((image) => !sent.includes(image));
       if (!left.length) return;
       Object.assign(message, { prompt: '', images: left }); // these were added after it had left
-      if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open_sent'); // only these go back to the box
+      if (open) throw Object.assign(refuse('대기열이 바뀌었습니다.', 'queue_open_sent'), { sent }); // only these go back to the box
     }
     const all = [queue.sending, ...queue.items].filter(Boolean);
     const content = (item) => JSON.stringify([Number(item.at) || 0, item.prompt, item.images || []]);

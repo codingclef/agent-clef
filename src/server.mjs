@@ -860,7 +860,7 @@ function answerAgain(taskId, body) {
   const arrived = (sent) => waits(sent) || ids.some((id) => messageState(id, sent) === 'arrived' || sentIn(taskMeta[id]).includes(sent));
   const all = messageIds(body);
   // `whole`: with the images that it has by now, not only those that it had when it left first.
-  if (all.some(arrived)) return { status: 202, data: { ok: true, duplicate: true, queued: all.some(waits), whole: arrived(all.at(-1)) } };
+  if (all.some(arrived)) return { status: 202, data: { ok: true, duplicate: true, queued: all.some(waits), whole: arrived(all.at(-1)), arrived: triesIn(body).filter(arrived) } };
   // The run may still end before the CLI gets it, so the page keeps the text until it has arrived.
   if (all.some((sent) => ids.some((id) => messageState(id, sent) === 'pending'))) return { status: 409, data: { code: 'send_pending', error: '이미 실행 중입니다.' } };
   return null;
@@ -891,6 +891,9 @@ async function sendOnce(taskId, body, send) {
 const sendIdOf = (body) => (typeof body.sendId === 'string' && /^[\w-]{1,64}$/.test(body.sendId) ? body.sendId : undefined);
 /** That ID, and a second one if the message has other images by now than when it left first. */
 const messageIds = (body) => [sendIdOf(body), sendIdOf({ sendId: body.messageId })].filter(Boolean);
+
+/** The IDs under which it left in between, each time with other images. They only tell which images arrived. */
+const triesIn = (body) => (Array.isArray(body.tries) ? body.tries : []).map((sendId) => sendIdOf({ sendId })).filter(Boolean);
 
 /**
  * Sends a follow-up after every check that applies right now: { status, data }. `take` runs once nothing
@@ -1595,6 +1598,7 @@ const server = http.createServer(async (req, res) => {
       error: err.message || 'Internal Server Error',
       code: /^(queue|pr)_/.test(err.code) ? err.code : undefined,
       needsForce: Boolean(err.needsForce),
+      sent: err.sent, // the images that had arrived
     });
   }
 });

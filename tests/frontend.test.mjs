@@ -1905,6 +1905,189 @@ for (const [id, over] of WRITERS) {
   });
 }
 
+for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
+  const LATE = [{ name: 'late.png', type: 'image/png', content: 'x' }];
+  const busy = () => Object.assign(new Error('busy'), { code: 'external_active' });
+  const stored = (local) => draftKeys(local).map((key) => JSON.parse(local[key]));
+  const modes = (local) => stored(local).map(({ choices }) => choices.permissionMode);
+  const mode = (page) => page.$('#drawer-permission-mode').value;
+  const model = (page) => page.$('#drawer-model').value;
+  /** Both tabs have the text, and `a` is sending it: until the answer it does not follow the other one. */
+  const sendingTabs = async (t, permissionMode = 'default') => {
+    const answers = [];
+    const tabs = await twoTabs(t, id, over, { server: () => new Promise((resolve, reject) => answers.push({ resolve, reject })),
+      entry: { text: 'do it', images: [], at: 1, agent: over.agent, choices: { permissionMode, model: '', reasoningEffort: '' }, picked: ['permissionMode'] } });
+    const [a, b] = tabs.pages;
+    for (const page of [a, b]) await page.click(card(id));
+    await a.click('#btn-send-prompt');
+    await b.storageChanged();
+    return { ...tabs, a, b, answers };
+  };
+
+  test(`a choice in one tab keeps the ones that another tab made for the same text (${id})`, async (t) => {
+    // Stricter or wider: the last choice of the user counts, in the text that is kept and in what is sent.
+    for (const [first, then] of [['default', 'readonly'], ['readonly', 'workspace_auto']]) {
+      const { local, a, b, answers, sent } = await sendingTabs(t, first);
+      await b.choose('#drawer-permission-mode', then);
+      await a.storageChanged();
+      await a.choose('#drawer-model', 'model-a');
+      assert.deepEqual([modes(local), mode(a), model(a)], [[then], then, 'model-a']);
+      assert.equal(stored(local)[0].choices.model, 'model-a');
+      answers[0].resolve(busy());
+      await a.settle();
+      await b.storageChanged();
+      assert.deepEqual([mode(a), mode(b), model(b)], [then, then, 'model-a']);
+      await a.click('#btn-external-send');
+      assert.deepEqual([sent().at(-1).permissionMode, sent().at(-1).model], [then, 'model-a']);
+    }
+    // The other way round: the permission picked here counts, and the model picked there stays.
+    for (const picked of ['readonly', 'workspace_auto']) {
+      const { local, a, b } = await sendingTabs(t);
+      await b.choose('#drawer-permission-mode', 'readonly');
+      await b.choose('#drawer-model', 'model-a');
+      await b.choose('#drawer-effort', 'high');
+      await a.choose('#drawer-permission-mode', picked);
+      assert.deepEqual([modes(local), mode(a), model(a), a.$('#drawer-effort').value], [[picked], picked, 'model-a', 'high']);
+      // What was picked last there counts again.
+      await b.storageChanged();
+      await b.choose('#drawer-permission-mode', 'default');
+      await a.choose('#drawer-effort', 'low');
+      assert.deepEqual([modes(local), mode(a)], [['default'], 'default']);
+    }
+  });
+
+  test(`a text is never sent or kept with a wider permission than the user picked in another tab (${id})`, async (t) => {
+    // The other tab has not been heard of yet when this one sends. What is shown here is not widened either.
+    for (const [first, then] of [['default', 'readonly'], ['readonly', 'workspace_auto']]) {
+      const { a, b, answers, sent } = await sendingTabs(t, first);
+      answers[0].resolve(busy());
+      await a.settle();
+      await b.choose('#drawer-permission-mode', then);
+      await a.click('#btn-external-send');
+      assert.equal(sent().at(-1).permissionMode, 'readonly');
+      assert.equal(mode(a), 'readonly', 'the box shows what is sent');
+    }
+    // Other words: each text is kept, and neither allows more than what was picked for the one they come from.
+    const words = await sendingTabs(t);
+    await words.b.choose('#drawer-permission-mode', 'readonly');
+    await words.a.type('#drawer-prompt-input', 'do it now');
+    assert.deepEqual([stored(words.local).map(({ text }) => text).sort(), modes(words.local)], [['do it', 'do it now'], ['readonly', 'readonly']]);
+    const wider = await sendingTabs(t, 'readonly');
+    await wider.b.choose('#drawer-permission-mode', 'workspace_auto');
+    await wider.a.type('#drawer-prompt-input', 'do it now');
+    assert.deepEqual(stored(wider.local).map(({ text, choices }) => `${text}: ${choices.permissionMode}`).sort(), ['do it now: readonly', 'do it: workspace_auto']);
+    // The tab that picks does not know yet that the other one sends: it stays one text.
+    const unaware = await sendingTabs(t);
+    unaware.answers[0].resolve(busy());
+    await unaware.a.settle();
+    const c = await openPage(t, { snapshot: unaware.snapshot, local: unaware.local });
+    await c.click(card(id));
+    await unaware.a.attach('#drawer-image-file', LATE);
+    await c.storageChanged();
+    await unaware.a.click('#btn-external-send');
+    await c.choose('#drawer-permission-mode', 'readonly');
+    assert.deepEqual(modes(unaware.local), ['readonly']);
+    // It could not be stored here for a while, and is once another text has left.
+    const gone = { ...over, ...GONE.sourceDeleted };
+    const full = {};
+    for (const [key, to] of [['x', id], ['y', 'claude:z']]) full[`agentclef_draft/${key}/${to}`] = JSON.stringify({ text: 'do it', images: [], at: 1, agent: 'Claude' });
+    let taken;
+    const [one, two] = [await openPage(t, { snapshot: unaware.snapshot, local: full, routes: { [`POST ${url('claude:z', '/queue/return')}`]: () => new Promise((resolve) => { taken = resolve; }) } }),
+      await openPage(t, { snapshot: unaware.snapshot, local: full })];
+    for (const page of [one, two]) await page.click(card(id));
+    one.storageFull = true;
+    await one.type('#drawer-prompt-input', 'do it, and more');
+    await two.choose('#drawer-permission-mode', 'readonly');
+    await one.push(snap([task(id, over), task('claude:z', { ...gone, agent: 'Claude' })], SOURCES));
+    one.storageFull = false;
+    taken({ ok: true });
+    await one.settle();
+    assert.deepEqual([modes(full), mode(one), box(one)], [['readonly', 'readonly'], 'readonly', 'do it, and more']);
+    // The text comes back after the other tab had it forgotten: with the permission that was picked last, wherever.
+    for (const where of ['a', 'b', 'closed']) {
+      const back = await sendingTabs(t);
+      if (where === 'closed') await back.a.click('#btn-close-drawer');
+      await back[where === 'a' ? 'a' : 'b'].choose('#drawer-permission-mode', 'readonly');
+      const [key] = draftKeys(back.local);
+      if (where !== 'a') await back.a.storageChanged(key, back.local[key]);
+      delete back.local[key];
+      await back.a.storageChanged(key);
+      back.answers[0].resolve(Object.assign(new Error('running'), { code: 'send_pending' }));
+      await back.a.settle();
+      assert.deepEqual(modes(back.local), ['readonly'], where);
+      if (where !== 'closed') assert.equal(mode(back.a), 'readonly', where);
+    }
+  });
+
+  test(`images that left in several tries do not stay, whichever try arrived (${id})`, async (t) => {
+    const upload = async (page, name) => {
+      page.routes['POST /api/uploads'] = { name, path: `/uploads/${name}` };
+      await page.attach('#drawer-image-file', LATE);
+    };
+    const chips = (page) => page.$$('#drawer-image-list .image-chip-name').map((el) => el.textContent);
+    // Sent without an image, then with 1, then with 1 and 2. Each answer gets lost but the last one.
+    const tried = async (n, last = () => Promise.reject(new TypeError('Failed to fetch'))) => {
+      const local = {};
+      const page = await openPage(t, { snapshot: snap([task(id, over), task('claude:z')], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: { ok: true },
+        [`POST ${url(id, '/prompt')}`]: (body) => (page.sent('POST', '/prompt').length < n ? Promise.reject(new TypeError('Failed to fetch')) : last(body)) } });
+      await page.click(card(id));
+      await page.type('#drawer-prompt-input', 'do it');
+      await page.click('#btn-send-prompt');
+      for (let i = 1; i < n; i++) {
+        await upload(page, `${i}.png`);
+        await page.click('#btn-send-prompt');
+      }
+      return { page, local, sent: page.sent('POST', '/prompt').map(({ body }) => body) };
+    };
+    for (const [nth, rest] of [[1, ['2.png', '3.png']], [2, ['3.png']], [0, ['1.png', '2.png', '3.png']]]) {
+      // An update says which one arrived ...
+      const { page, local, sent } = await tried(3);
+      await upload(page, '3.png');
+      const ids = [sent[0].sendId, sent[nth].messageId].filter(Boolean);
+      await page.push(snap([task(id, { ...over, sentIds: ids }), task('claude:z')], SOURCES));
+      assert.deepEqual([box(page), chips(page), draftKeys(local).length], ['', rest, 1]);
+      // ... or the server does when the text is sent once more ...
+      const answered = await tried(4, (body) => ({ ok: true, duplicate: true, queued: false, whole: false, arrived: [body.tries[nth - 1]].filter(Boolean) }));
+      const { sendId, tries, messageId } = answered.sent[3];
+      assert.deepEqual([tries, new Set([sendId, messageId, ...tries]).size], [answered.sent.slice(1, 3).map((body) => body.messageId), 4]);
+      assert.deepEqual([box(answered.page), chips(answered.page), draftKeys(answered.local).length], ['', rest, 1]);
+      // ... and the queue is told all of it once the session is gone.
+      const gone = await tried(3);
+      await upload(gone.page, '3.png');
+      await gone.page.push(snap([task(id, { ...over, ...GONE.sourceDeleted })], SOURCES));
+      const { body } = gone.page.sent('POST', '/queue/return')[0];
+      assert.deepEqual([body.sentImages, body.tries], [[], gone.sent.slice(1).map(({ messageId: one, images }) => ({ id: one, images }))]);
+    }
+    // What version 0.18.6 kept of the last try still counts.
+    const local = { [`agentclef_draft/x/${id}`]: JSON.stringify({ text: 'do it', at: 5, agent: over.agent, message: 'm3', sending: 'm1', sentImages: [], again: { id: 'm2', images: ['/uploads/1.png'] },
+      images: ['1', '2'].map((name) => ({ name: `${name}.png`, path: `/uploads/${name}.png` })) }) };
+    const [old, mixed] = [{ ...local }, { ...local }];
+    const seen = await openPage(t, { snapshot: snap([task(id, { ...over, sentIds: ['m1', 'm2'] })], SOURCES), local });
+    await seen.push(seen.snapshot);
+    assert.deepEqual(stored(local).map(({ text, images }) => [text, images.map(({ name }) => name)]), [['', ['2.png']]]);
+    const again = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local: old, routes: { [`POST ${url(id, '/prompt')}`]: { ok: true, duplicate: true, queued: false, whole: false, arrived: ['m2'] } } });
+    await again.click(card(id));
+    await again.click('#btn-send-prompt');
+    assert.deepEqual([again.sent('POST', '/prompt')[0].body.tries, box(again), chips(again)], [['m2'], '', ['2.png']]);
+    // Only the images that had not arrived come back to the box.
+    assert.deepEqual(await (async () => { // that version may still be open in another tab, and adds its own note
+      const both = { [`agentclef_draft/x/${id}`]: JSON.stringify({ ...JSON.parse(Object.values(mixed)[0]), tries: [{ id: 'm2', images: ['/uploads/1.png'] }], again: { id: 'm3', images: ['/uploads/2.png'] }, message: 'm4' }) };
+      const page = await openPage(t, { snapshot: snap([task(id, { ...over, sentIds: ['m1', 'm3'] })], SOURCES), local: both });
+      await page.push(page.snapshot);
+      return stored(both).map(({ images }) => images.map(({ name }) => name));
+    })(), [['1.png']]);
+    const back = await openPage(t, { snapshot: snap([task(id, { ...over, ...GONE.sourceDeleted })], SOURCES), local: { [`agentclef_draft/x/${id}`]: JSON.stringify({ text: 'do it', at: 5, agent: over.agent, message: 'm3', sending: 'm1', sentImages: [],
+      tries: [{ id: 'm2', images: ['/uploads/1.png'] }], images: ['1', '2'].map((name) => ({ name: `${name}.png`, path: `/uploads/${name}.png` })) }) },
+      routes: { [`POST ${url(id, '/queue/return')}`]: () => new Promise((resolve, reject) => { back.refuse = reject; }) } });
+    await back.push(back.snapshot);
+    await back.push(snap([task(id, over)], SOURCES));
+    back.refuse(Object.assign(new Error('open'), { code: 'queue_open_sent', sent: ['/uploads/1.png'] }));
+    await back.settle();
+    await back.click(card(id));
+    assert.deepEqual([box(back), chips(back)], ['', ['2.png']]);
+  });
+}
+
 test('a kept text brings back only the choices that the user made, and never a wider permission', async (t) => {
   for (const [id, over] of WRITERS.slice(0, 2)) {
     const ran = (permissionMode, model = '') => snap([task(id, { ...over, lastSettings: { permissionMode, model, reasoningEffort: '' } })], SOURCES);

@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, STRICTEST_FIRST, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -214,7 +214,6 @@ async function pressQueueButton(button) {
 let shownFrom = null; // the same for the text in the box
 let shownPicked = [];
 let usualChoices = {}; // what the controls say for this task when nothing is picked
-const STRICTEST_FIRST = ['readonly', 'default', 'auto', 'workspace_auto'];
 
 function joinDraft(draft, item) {
   const { permissionMode, model, reasoningEffort } = item;
@@ -252,6 +251,10 @@ function showDraft(task, { text = '', images = [], choices, picked = Object.keys
   document.getElementById('drawer-prompt-input').value = text;
   state.drawerImages = images;
   renderImageChips('drawerImages', 'drawer-image-list');
+  showChoices(task, choices, picked);
+}
+
+function showChoices(task, choices, picked) {
   if (!choices || !task || task.source === 'agy') return;
   // Reasoning goes with its model. A permission that nobody picked must not turn into one that allows more.
   const kept = (name) => picked.includes(name) || (name === 'reasoningEffort' && picked.includes('model'));
@@ -340,8 +343,23 @@ function noteBox(taskId, box) {
   if (entry) boxes.set(entry, box);
 }
 
-function keepDraft() {
+// Every control of a choice reports it twice, as a browser does: before and after its own listener above.
+const CHOICE_IN = { 'drawer-permission-mode': ['permissionMode'], 'drawer-effort': ['reasoningEffort'],
+  'drawer-model': ['model', 'reasoningEffort'], 'drawer-model-custom': ['model'] };
+
+/** The text in the box got choices that another tab made for it. */
+export function showTaken(taskId, { choices, picked }) {
+  if (taskId !== state.selectedTaskId) return;
+  shownPicked = picked;
+  showChoices(taskOf(taskId), choices, picked);
+  renderPromptHint();
+}
+
+/** Keeps what is in the box. */
+function keepDraft({ picking = [], leaving = false } = {}) {
   if (!state.selectedTaskId) return;
+  shownPicked = [...new Set([...shownPicked, ...picking])];
+  saveDraft(state.selectedTaskId, readDraft(), { picking, leaving });
   // An image on its way has no path yet, so the draft cannot hold it. It finds its box again by the list.
   const box = { taskId: state.selectedTaskId, draft: readDraft(), box: shownBox };
   boxOf.set(state.drawerImages, box);
@@ -353,7 +371,6 @@ function keepDraft() {
       boxOf.set(list, box);
     }
   }
-  saveDraft(state.selectedTaskId, readDraft());
   noteBox(state.selectedTaskId, shownBox);
   renderOtherDrafts();
 }
@@ -497,8 +514,8 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
           done();
           if (isReturned(attempt)) return; // another tab has put it in the box, and it may be sent by now
           // In the box it is an ordinary text, which may be changed: the ID of the attempt must not come along.
-          const { sendId, messageId, sentImages, ...text } = item;
-          if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !sentImages.includes(image)) });
+          const { sendId, messageId, sentImages, tries, ...text } = item;
+          if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !(err.sent || sentImages).includes(image)) });
           // Together they may have more images than one message takes. Then it stays a text of its own.
           const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
           const fits = there.length + (text.images?.length || 0) <= 4;
@@ -519,13 +536,13 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   }
 }
 
-function draftToQueue(id, { text, images, choices, from, agent, at, sending, sentImages, message }, entry) {
+function draftToQueue(id, { text, images, choices, from, agent, at, sending, sentImages, message, tries }, entry) {
   // A permission that was still to be chosen must not turn into one that allows more. The Antigravity CLI has no choices.
   const chosen = agent === 'Gemini' ? { permissionMode: 'default', model: '', reasoningEffort: '' }
     : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
   const attempt = `${Date.now()}-${Math.random()}`;
   const done = sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
-    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages, messageId: message }), prompt: text, images: images.map((image) => image.path) }, attempt);
+    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages, messageId: message, ...(tries.length && { tries }) }), prompt: text, images: images.map((image) => image.path) }, attempt);
   let noted = false;
   try { noted = Boolean(JSON.parse(localStorage.getItem(RETURNING))?.[attempt]); } catch { /* blocked */ }
   return noted ? null : done;
@@ -1202,6 +1219,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const prompt = input.value.trim();
   if (state.tasks.find(t => t.id === taskId)?.sourceDeleted) return;
   if (!prompt || sendingOf(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
+  keepDraft({ leaving: true }); // another tab may have picked a stricter permission that is not shown here yet
   if (needsPermission()) return document.getElementById('drawer-permission-mode').focus();
   const queueing = sendMode() === 'queue';
   if (queueing && document.getElementById('btn-send-prompt').disabled) return showToast(t('queue_full_hint', { n: shownQueue.max }));
@@ -1222,8 +1240,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
   saveDraft(taskId, readDraft());
-  const { sendId, messageId, left, restore } = startSending(taskId);
-  const ids = { sendId, ...(messageId !== sendId && { messageId }) };
+  const { sendId, messageId, tries, leftWith, restore } = startSending(taskId);
+  const ids = { sendId, ...(messageId !== sendId && { messageId }), ...(tries.length && { tries }) };
   noteBox(taskId, shownBox);
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
@@ -1247,7 +1265,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     });
     // It had arrived from another tab or before a reload. Then an image that was added since did not.
     duplicate = Boolean(answer.duplicate);
-    const part = duplicate && answer.whole === false && left;
+    const arrived = [sendId, ...(answer.arrived || [])];
+    const part = duplicate && answer.whole === false && leftWith(arrived);
     const gone = part || images.map(({ path }) => path);
     // The same list goes on, as an upload that is on its way adds to it. Its box may be closed, or open again with another list.
     const id = idNow();
@@ -1267,7 +1286,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       const draft = draftOf(id);
       saveDraft(id, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !gone.includes(path)) });
     }
-    forgetSent(id, part ? [sendId] : [sendId, messageId]); // another tab that sends it too may have stored it since
+    forgetSent(id, part ? arrived : [sendId, messageId]); // another tab that sends it too may have stored it since
     showToast(t(answer.queued ?? queueing ? 'toast_queued' : 'toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
@@ -1516,7 +1535,7 @@ export function initDrawer() {
   forgetReturned();
   for (const [id, saved] of Object.entries(returning())) if (saved?.id && (saved.item?.prompt || saved.item?.images?.length)) sendBack(saved.id, saved.item, id);
   // After the listeners of the controls themselves, which may change another one.
-  for (const type of ['input', 'change']) document.getElementById('drawer-prompt-form').addEventListener(type, keepDraft);
+  for (const type of ['input', 'change']) document.getElementById('drawer-prompt-form').addEventListener(type, (e) => keepDraft({ picking: CHOICE_IN[e.target.id] }));
   whenImagesChange('drawerImages', keepDraft, keepImage);
   document.getElementById('btn-next-draft').addEventListener('click', showNextDraft);
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
