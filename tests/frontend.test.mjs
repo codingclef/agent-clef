@@ -2202,6 +2202,41 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       assert.ok(stored(strict.local).some(({ text }) => text === 'do it'), how);
       assert.deepEqual([new Set(modes(strict.local)), mode(strict.b)], [new Set(['readonly']), 'readonly'], how);
     }
+    // The other tab left only an image of it while another one was on its way here.
+    for (const then of ['close', 'reload']) {
+      const image = await open('default', { uploads: true });
+      await image.b.storageChanged();
+      await image.b.click('#btn-send-prompt');
+      await image.b.attach('#drawer-image-file', LATE);
+      await image.a.storageChanged();
+      image.answers[0]({ ok: true });
+      await image.b.settle();
+      await image.a.storageChanged();
+      await image.a.click('#btn-send-prompt');
+      if (then === 'close') {
+        await image.a.click('#btn-close-drawer');
+        image.answers[1](Object.assign(new Error('running'), { code: 'send_pending' }));
+        await image.a.settle();
+      }
+      const next = await openPage(t, { snapshot: image.snapshot, local: { ...image.local } });
+      await next.click(card(id));
+      assert.ok(stored(image.local).some(({ text }) => text === 'do it'), then);
+      assert.ok(stored(image.local).some(({ images }) => images.length === 1), then);
+    }
+    // Each tab got an image of its own, so there are two entries. One arrived, and the other is not known to.
+    const split = await open('default');
+    await split.b.click('#btn-send-prompt');
+    await split.a.storageChanged();
+    await split.a.attach('#drawer-image-file', LATE);
+    split.b.routes['POST /api/uploads'] = { name: 'two.png', path: '/uploads/two.png' };
+    await split.b.attach('#drawer-image-file', LATE);
+    await split.a.click('#btn-send-prompt');
+    split.answers[1]({ ok: true });
+    await split.a.settle();
+    split.answers[0](Object.assign(new Error('running'), { code: 'send_pending' }));
+    await split.b.settle();
+    assert.deepEqual(stored(split.local).filter(({ text }) => text).map(({ text }) => text), ['do it']);
+    assert.ok(stored(split.local).some(({ images }) => images.some(({ name }) => name === 'two.png')));
     // Nothing is sent where the permission is still to be chosen, and the text stays one.
     const ask = await open('', { entry: entry('', { picked: [] }), run: { lastSettings: { unknown: true } } });
     await ask.b.choose('#drawer-permission-mode', 'readonly');

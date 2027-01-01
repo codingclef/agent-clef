@@ -163,7 +163,7 @@ export function startSending(taskId) {
       if (!paths(rest.images).every((path) => paths(back.images).includes(path))) key = `${PREFIX}${random()}/${taskIn(key)}`;
     }
     // This page may have it in another entry by now.
-    if ([...open.values()].some((other) => !same(other.key) && parse(other.raw)?.sending === sendId && (unsaved(other) || read(other.key) !== null))) return;
+    if ([...open.values()].some((other) => !same(other.key) && parse(unsaved(other) ? other.raw : read(other.key))?.sending === sendId)) return;
     try { localStorage.setItem(key, JSON.stringify(back)); } catch { /* full or blocked */ }
     changed();
   };
@@ -271,11 +271,10 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   if (draft.sending === undefined && left && sameText(before, draft) && left.every((path) => paths(draft.images).includes(path))) draft.sending = sent;
   draft.sending ||= undefined;
   draft.sentImages = draft.sending && (draft.sending === sent ? left : paths(draft.images));
-  // One that leaves is stored again if another tab has forgotten it: nothing says yet that it arrived.
-  const gone = leaving && mine && read(mine.key) === null;
-  // So is one for which the user makes a choice here while another tab has made its own, be it the same as before.
-  const again = there && picking.length && changedElsewhere(taskId);
-  if (mine && !apart && !gone && !again && !unsaved(mine) && content(before) === content(draft)) {
+  // One that leaves is stored again if another tab has forgotten or changed it: nothing says yet that it arrived.
+  // So is one for which the user makes a choice here meanwhile, be it the same as before.
+  const again = mine && (leaving || picking.length) && changedElsewhere(taskId);
+  if (mine && !again && !unsaved(mine) && content(before) === content(draft)) {
     mine.draft = Object.assign(draft, { at: before.at });
     return;
   }
