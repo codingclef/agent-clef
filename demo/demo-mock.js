@@ -168,7 +168,12 @@ import { nextTimes } from './schedule-clock.js';
         tokensUsed: 48320,
         createdAt: minsAgo(26),
         updatedAt: minsAgo(2),
-        progress: { done: 3, total: 4 },
+        progress: { done: 3, total: 4, steps: [
+          { title: '502 실패 원인 분석', status: 'done' },
+          { title: '재시도 핸들러 초안 작성', status: 'done' },
+          { title: '단위 테스트 4건 추가', status: 'done' },
+          { title: '재시도 정책 확정', status: 'active' },
+        ] },
         recentTurns: [
           {
             role: 'user',
@@ -329,7 +334,13 @@ import { nextTimes } from './schedule-clock.js';
         tokensUsed: 19400,
         createdAt: minsAgo(12),
         updatedAt: minsAgo(1),
-        progress: { done: 3, total: 5 },
+        progress: { done: 3, total: 5, steps: [
+          { title: '포트 충돌 재현', status: 'done' },
+          { title: '동적 포트 바인딩 적용', status: 'done' },
+          { title: '테스트 픽스처 격리', status: 'done' },
+          { title: 'CI 매트릭스 샤딩 구성 및 로컬 병렬 검증', status: 'active' },
+          { title: '회귀 테스트 및 PR 생성', status: 'pending' },
+        ] },
         recentTurns: [
           {
             role: 'user',
@@ -375,7 +386,12 @@ import { nextTimes } from './schedule-clock.js';
         tokensUsed: 14120,
         createdAt: minsAgo(9),
         updatedAt: minsAgo(1),
-        progress: { done: 2, total: 4 },
+        progress: { done: 2, total: 4, steps: [
+          { title: '라이트 테마 토큰 추출', status: 'done' },
+          { title: '대비율 계산 스크립트 실행', status: 'done' },
+          { title: '기준 미달 배지 색상 보정', status: 'active' },
+          { title: '다크 테마 재검사', status: 'pending' },
+        ] },
         recentTurns: [
           {
             role: 'user',

@@ -254,6 +254,14 @@
         <textarea id="drawer-note" class="textarea-input" rows="2" data-i18n-placeholder="note_placeholder" placeholder="메모나 링크를 적어두면 이 맥북에만 저장됩니다..."></textarea>
       </div>
 
+      <div id="drawer-steps-section" class="drawer-section hidden">
+        <div class="field-label-row">
+          <span id="drawer-steps-label" class="field-label" data-i18n="label_steps">진행 단계</span>
+          <span id="drawer-steps-count" class="muted" style="font-size:11px;"></span>
+        </div>
+        <ol id="drawer-steps" class="step-list" role="list" aria-labelledby="drawer-steps-label"></ol>
+      </div>
+
       <div class="drawer-section">
         <div class="field-label" data-i18n="label_summary">현재 요약</div>
         <div id="drawer-summary" class="summary-box md"></div>

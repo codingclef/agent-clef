@@ -218,6 +218,49 @@ export function tailRecords(size, readEnd, { relevant, isPrompt = () => true, is
 }
 
 /**
+ * The records of a transcript that `isWanted(line)` names, from its end back to the first one `isStart`
+ * accepts, oldest first; none when there is no such start. Pictures and tool output make a single turn tens
+ * of megabytes long, so the other lines are not parsed.
+ */
+export function scanBack(filePath, isWanted, isStart, { chunkBytes = 1024 * 1024, maxBytes = CONVERSATION_BYTES } = {}) {
+  const records = [];
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const { size } = fs.fstatSync(fd);
+    let rest = []; // the end of a line that starts further back
+    for (let start = size; start > 0 && size - start < maxBytes;) {
+      const length = Math.min(chunkBytes, start);
+      start -= length;
+      const chunk = Buffer.alloc(length);
+      fs.readSync(fd, chunk, 0, length, start);
+      rest.unshift(chunk);
+      if (start > 0 && !chunk.includes(10)) continue;
+      const buf = Buffer.concat(rest);
+      let end = buf.length;
+      while (end > 0) {
+        const newline = buf.lastIndexOf(10, end - 1);
+        if (newline < 0 && start > 0) break;
+        const line = buf.subarray(newline + 1, end);
+        end = Math.max(newline, 0);
+        if (!isWanted(line)) continue;
+        let obj;
+        try { obj = JSON.parse(line.toString('utf8')); } catch { continue; }
+        if (!obj || typeof obj !== 'object') continue;
+        records.push(obj);
+        if (isStart(obj)) return records.reverse();
+      }
+      rest = [buf.subarray(0, end)];
+    }
+  } catch {
+    // What could not be found is left out. The card itself does not depend on it.
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  return [];
+}
+
+/**
  * Does `check(records)` find that records no longer say what the state is judged by? It reads
  * fields that may have changed, and failing on one must not take the other sessions down.
  */
@@ -662,6 +705,24 @@ export function formatToolActivity(toolName, toolDetail = '') {
     return `${base} · ${truncate(detail, 60)}`;
   }
   return base;
+}
+
+/**
+ * What the card and the details show of a list of steps. `done` and `active` are the agent's own words
+ * for these states; whatever else a step says counts as still to do. Without every title there is no list.
+ */
+export function stepProgress(list, { title, done, active }) {
+  const steps = list.map((step) => ({
+    title: typeof step?.[title] === 'string' ? truncate(step[title], 200) : '',
+    status: step?.status === done ? 'done' : step?.status === active ? 'active' : 'pending',
+  }));
+  const current = steps.find((step) => step.status === 'active') || steps.find((step) => step.status === 'pending');
+  return {
+    done: steps.filter((step) => step.status === 'done').length,
+    total: steps.length,
+    currentStep: truncate(current?.title || '', 100),
+    steps: steps.every((step) => step.title) ? steps : [],
+  };
 }
 
 export function pickRunningDetail({
