@@ -1407,6 +1407,19 @@ for (const [id, over] of WRITERS) {
       assert.deepEqual(draftKeys(local).map((key) => JSON.parse(local[key]).text), sent ? [] : ['do it']);
       assert.equal(refusals.length, 2, 'the other tab does not try again');
     }
+    // There is room for a few bytes, but not for the text: the other tab keeps it too.
+    const local = { agentclef_returning: JSON.stringify({ 'one-attempt': { id, item } }) };
+    const snapshot = snap([task(id, over)], SOURCES);
+    const routes = { [`POST ${url(id, '/queue/return')}`]: Object.assign(new Error('open'), { code: 'queue_open' }) };
+    const pages = [await openPage(t, { snapshot, local, routes }), await openPage(t, { snapshot, local, routes })];
+    for (const page of pages) {
+      page.storageFull = (key) => key.startsWith('agentclef_draft/');
+      await page.push(snapshot);
+      await page.click(card(id));
+      await page.advance(3000);
+      await page.settle();
+      assert.equal(page.$('#drawer-prompt-input').value, 'do it');
+    }
   });
 
   test(`a text that gets another ID never takes the place of one (${id})`, async (t) => {
@@ -1418,6 +1431,16 @@ for (const [id, over] of WRITERS) {
     assert.deepEqual(draftKeys(local).map((key) => [key.endsWith(real), JSON.parse(local[key]).text]).sort(), [[true, 'changed by the user'], [true, 'old']]);
   });
 }
+
+test('what says that a message is back goes after a week, unless the message is still noted', async (t) => {
+  const old = String(Date.now() - 8 * 86400_000);
+  const local = { agentclef_returning: JSON.stringify({ noted: { id: 'claude:a', item: { id: 'x', prompt: 'do it', images: [], permissionMode: 'default' } } }),
+    'agentclef_returned/noted': old, 'agentclef_returned/old': old, 'agentclef_returned/new': String(Date.now()) };
+  const page = await openPage(t, { snapshot: snap([task('claude:a')], SOURCES), local });
+  await page.advance(6000);
+  assert.deepEqual(Object.keys(local).filter((key) => key.startsWith('agentclef_returned/')).sort(), ['agentclef_returned/new', 'agentclef_returned/noted']);
+  assert.deepEqual([page.sent('POST', '/queue/return').length, draftKeys(local).length, 'agentclef_returning' in local], [0, 0, false]);
+});
 
 test('a new session that gets its ID while a message is on its way does not send it twice', async (t) => {
   for (const answered of ['ok', 'failed']) {

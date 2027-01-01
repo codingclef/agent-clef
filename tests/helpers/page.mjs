@@ -335,7 +335,7 @@ function makeStorage(data, isFull = () => false) {
   return {
     getItem: (key) => (key in data ? data[key] : null),
     setItem: (key, value) => {
-      if (isFull()) throw new Error('QuotaExceededError');
+      if (isFull(key)) throw new Error('QuotaExceededError');
       data[key] = String(value);
     },
     removeItem: (key) => { delete data[key]; },
@@ -367,7 +367,7 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
     console,
     URL,
     URLSearchParams,
-    localStorage: makeStorage(local, () => page.storageFull),
+    localStorage: makeStorage(local, (key) => (typeof page.storageFull === 'function' ? page.storageFull(key) : page.storageFull)),
     sessionStorage: makeStorage(session),
     navigator: { platform: 'MacIntel', language: 'ko', clipboard: { writeText: async (s) => { page.clipboard = s; } } },
     confirm: () => page.confirmAnswer,

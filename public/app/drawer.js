@@ -471,8 +471,10 @@ const RETURNED = 'agentclef_returned/'; // agentclef_returned/<attempt> -> when
 const isReturned = (attempt) => { try { return localStorage.getItem(RETURNED + attempt) !== null; } catch { return false; } };
 const noteReturned = (attempt) => { try { localStorage.setItem(RETURNED + attempt, String(Date.now())); } catch { /* full or blocked */ } };
 function forgetReturned() {
+  const noted = returning();
   try {
-    for (const key of Object.keys(localStorage)) if (key.startsWith(RETURNED) && !(Date.now() - localStorage.getItem(key) < 7 * 86400_000)) localStorage.removeItem(key);
+    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((key) => key?.startsWith(RETURNED));
+    for (const key of keys) if (!(key.slice(RETURNED.length) in noted) && !(Date.now() - localStorage.getItem(key) < 7 * 86400_000)) localStorage.removeItem(key);
   } catch { /* blocked */ }
 }
 
@@ -501,6 +503,7 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
           const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
           const fits = there.length + (text.images?.length || 0) <= 4;
           if (fits) returnToInput(id, text, { focus: false }); // the user may be typing elsewhere by now
+          if (fits && onlyHere(now.id)) return; // no room to store it: another tab had better keep it too
           if (fits || addDraft(now.id, { ...joinDraft({ text: '', images: [] }, text), agent: now.agent })) return noteReturned(attempt);
           // Storage is full. It waits until there is room, or until the box can take its images.
           returning((all) => { all[attempt] = { id, item }; });
