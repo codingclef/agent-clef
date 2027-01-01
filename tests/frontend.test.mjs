@@ -2103,6 +2103,22 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
     await words.a.storageChanged();
     await words.finish();
     assert.deepEqual([modes(words.local), box(words.a), mode(words.a)], [['readonly'], 'do it', 'readonly']);
+    // The stricter one is shown, but the user picks the wider one again here: that is the last choice.
+    for (const full of [false, true]) {
+      const again = await open('workspace_auto', { uploads: true });
+      await again.b.storageChanged();
+      again.a.storageFull = full;
+      await again.b.type('#drawer-prompt-input', 'do it now');
+      await again.b.choose('#drawer-permission-mode', 'readonly');
+      await again.a.storageChanged();
+      assert.equal(mode(again.a), 'readonly');
+      await again.a.choose('#drawer-permission-mode', 'workspace_auto');
+      await again.b.type('#drawer-prompt-input', 'do it now!');
+      await again.a.storageChanged();
+      assert.equal(mode(again.a), 'workspace_auto');
+      await again.a.click('#btn-send-prompt');
+      assert.deepEqual([again.sent()[0].permissionMode, mode(again.b)], ['workspace_auto', 'readonly']);
+    }
     // Nothing is sent where the permission is still to be chosen, and the text stays one.
     const ask = await open('', { entry: entry('', { picked: [] }), run: { lastSettings: { unknown: true } } });
     await ask.b.choose('#drawer-permission-mode', 'readonly');

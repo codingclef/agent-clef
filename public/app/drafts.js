@@ -214,6 +214,9 @@ function takeChoices(draft, there, seen, picking, strictly) {
   return took;
 }
 
+/** What this page knows of the choices in storage. It may have shown a stricter permission from there without storing it. */
+const seenOf = (mine) => (mine.shown?.of === mine.stored ? mine.shown : parse(mine.stored));
+
 /** Is it still the same message in storage, so that another tab only made choices for it, or sent it? */
 const isSame = (mine, there, draft) => !unsaved(mine) && sameMessage(there, draft)
   && messageOf(mine.key, there) === messageOf(mine.key, parse(mine.raw)) && Boolean(there.sending || !parse(mine.raw).sending);
@@ -227,7 +230,14 @@ export function followChoices(taskId, draft, leaving = false) {
   const raw = changedElsewhere(taskId) && read(mine.key);
   const there = raw && parse(raw);
   if (!there?.choices || draft.agent === 'Gemini') return false;
-  if (leaving || !isSame(mine, there, draft)) return takeChoices(draft, there, parse(mine.stored), [], true);
+  if (leaving || !isSame(mine, there, draft)) {
+    const seen = seenOf(mine);
+    if (!takeChoices(draft, there, seen, [], true)) return false;
+    // Only once: the user may go back to the wider one here, and that is the last choice then.
+    const { permissionMode } = there.choices;
+    mine.shown = { of: mine.stored, choices: { ...seen?.choices, permissionMode }, from: { ...seen?.from, permissionMode: there.from?.permissionMode } };
+    return true;
+  }
   mine.raw = mine.stored = raw;
   noteAway(mine.key, raw);
   const { choices, picked = Object.keys(choices), from, sending, sentImages, at } = there;
@@ -245,7 +255,7 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
   const there = mine && changedElsewhere(taskId) ? parse(read(mine.key)) : null;
-  const seen = mine && parse(mine.stored);
+  const seen = mine && seenOf(mine);
   const chosen = there?.choices && draft.choices && draft.agent !== 'Gemini'; // the Antigravity CLI has no choices
   if (chosen && takeChoices(draft, there, seen, picking, leaving || unsaved(mine))) tookOver(taskId, draft);
   // What is sent is what this page shows. Another choice that it has not shown yet stays too, with an entry of its own.
