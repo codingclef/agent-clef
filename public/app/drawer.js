@@ -414,7 +414,7 @@ export function followBox() {
 function forgetArrived() {
   for (const id of draftTasks()) {
     const task = taskOf(id);
-    if (task && !sendingOf(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.sentIds || []), ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
+    if (task && !sendingOf(id)) forgetSent(id, [task.liveRun?.sendId, task.liveRun?.messageId, ...(task.sentIds || []), ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
   }
   followBox();
   renderOtherDrafts();
@@ -525,7 +525,7 @@ function draftToQueue(id, { text, images, choices, from, agent, at, sending, sen
     : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
   const attempt = `${Date.now()}-${Math.random()}`;
   const done = sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
-    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages, ...(message && { messageId: message }) }), prompt: text, images: images.map((image) => image.path) }, attempt);
+    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages, messageId: message }), prompt: text, images: images.map((image) => image.path) }, attempt);
   let noted = false;
   try { noted = Boolean(JSON.parse(localStorage.getItem(RETURNING))?.[attempt]); } catch { /* blocked */ }
   return noted ? null : done;
@@ -1222,7 +1222,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
   saveDraft(taskId, readDraft());
-  const { sendId, messageId, left } = startSending(taskId);
+  const { sendId, messageId, left, restore } = startSending(taskId);
   const ids = { sendId, ...(messageId !== sendId && { messageId }) };
   noteBox(taskId, shownBox);
   sendBtn.disabled = true;
@@ -1283,7 +1283,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     }
     failed = selected;
     // Its text stays the same message: another tab may send it yet, or only the answer got lost. Sent again, the
-    // server tells whether it had arrived.
+    // server tells whether it had arrived. Its run may have been started by another tab, which forgot the text then.
+    if (err.code === 'send_pending') restore();
   } finally {
     sendingPrompts.delete(taskId);
     if (failed || queueing || duplicate) renderSendButton();

@@ -540,6 +540,7 @@ export function serializeRun(record) {
     scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
     sendId: record.delivered ? record.sendId : undefined, // it tells the page that the message arrived
+    messageId: record.delivered ? record.messageId : undefined, // and with which images
     handoffFrom: record.handoffFrom,
     permissionMode: record.permissionMode,
     steerable: record.status === 'running' && pool.canSteer(record.resident),

@@ -1750,7 +1750,32 @@ for (const [id, over] of WRITERS) {
     assert.equal(box(b), 'do it');
     await b.push(arrived(spaces.sent()[0].sendId));
     assert.deepEqual([box(b), draftKeys(spaces.local)], ['', []]);
+
+    // The same when the first tab has its answer already, and has forgotten the text.
+    for (const closed of [false, true]) {
+      const open = [];
+      const starting = await twoTabs(t, id, over, { server: () => new Promise((resolve) => open.push(resolve)) });
+      [a, b] = starting.pages;
+      await a.click(card(id));
+      await a.type('#drawer-prompt-input', 'do it');
+      await b.click(card(id));
+      for (const page of [a, b]) await page.click('#btn-send-prompt');
+      if (closed) await b.click('#btn-close-drawer');
+      open[0]({ ok: true });
+      await a.settle();
+      assert.deepEqual(draftKeys(starting.local), []);
+      await b.storageChanged();
+      open[1](Object.assign(new Error('running'), { code: 'send_pending' }));
+      await b.settle();
+      await b.storageChanged();
+      assert.equal(draftKeys(starting.local).length, 1);
+      if (!closed) assert.equal(box(b), 'do it');
+      const { sendId } = starting.sent()[0];
+      await b.push(arrived(sendId));
+      assert.deepEqual([closed || box(b), draftKeys(starting.local)], [closed || '', []]);
+    }
     if (over.source) return; // no images
+    const image = [{ name: 'late.png', type: 'image/png', content: 'x' }];
 
     // A refusal here leaves alone what another tab has picked meanwhile.
     let refuse;
@@ -1771,20 +1796,38 @@ for (const [id, over] of WRITERS) {
     }
     assert.equal(draftKeys(picked.local).length, 1);
 
+    // Refused, sent again with an image, and another one is added before anything tells that it arrived.
+    const added = [];
+    const more = await twoTabs(t, id, over, { server: () => new Promise((resolve) => added.push(resolve)) });
+    [a, b] = more.pages;
+    await a.click(card(id));
+    await a.type('#drawer-prompt-input', 'do it');
+    await a.click('#btn-send-prompt');
+    added[0](new Error('busy'));
+    await a.settle();
+    await a.attach('#drawer-image-file', image);
+    await a.click('#btn-send-prompt');
+    a.routes['POST /api/uploads'] = { name: 'last.png', path: '/uploads/last.png' };
+    await a.attach('#drawer-image-file', image);
+    const { body: twice } = a.sent('POST', '/prompt')[1];
+    assert.deepEqual(twice.images, ['/uploads/late.png']);
+    await b.push(snap([task(id, { ...over, sentIds: [twice.sendId, twice.messageId] })], SOURCES));
+    assert.deepEqual(draftKeys(more.local).map((key) => JSON.parse(more.local[key]).images.map(({ path }) => path)), [['/uploads/last.png']]);
+
     // Sent again with one more image, the server tells whether that one arrived too.
-    for (const whole of [true, false]) {
+    const ran = (ids) => ({ status: 'running', liveRun: { status: 'running', prompt: 'do it', startedAt: 9, logs: [], ...ids } });
+    for (const [whole, shown] of [[true, { sentIds: ['old1', 'x_5'] }], [false, { sentIds: ['old1'] }], [true, ran({ sendId: 'old1', messageId: 'x_5' })], [false, ran({ sendId: 'old1' })]]) {
       const local = { [`agentclef_draft/x/${id}`]: JSON.stringify({ text: 'do it', images: [{ path: '/uploads/late.png', name: 'late.png' }], at: 5, agent: over.agent, sending: 'old1', sentImages: [] }) };
       const page = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local, routes: { [`POST ${url(id, '/prompt')}`]: () => Promise.reject(new TypeError('Failed to fetch')) } });
       await page.click(card(id));
       await page.click('#btn-send-prompt');
       const { body } = page.sent('POST', '/prompt')[0];
       assert.deepEqual([body.sendId, body.messageId, body.images], ['old1', 'x_5', ['/uploads/late.png']]);
-      await page.push(snap([task(id, { ...over, sentIds: whole ? ['old1', 'x_5'] : ['old1'] })], SOURCES));
+      await page.push(snap([task(id, { ...over, ...shown })], SOURCES));
       assert.deepEqual([box(page), page.$$('#drawer-image-list .image-chip').length, draftKeys(local).length], whole ? ['', 0, 0] : ['', 1, 1]);
     }
 
     // An image that is added to it does not make it one that was not sent: while the answer gets lost ...
-    const image = [{ name: 'late.png', type: 'image/png', content: 'x' }];
     let fail;
     const lost = await twoTabs(t, id, over, { server: () => new Promise((resolve, reject) => { fail = reject; }) });
     [a] = lost.pages;

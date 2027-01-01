@@ -477,7 +477,7 @@ export function publicTask(task, hideContent=false) {
   }
   const live=task.liveRun;
   return {...safe,summary:task.title,actionHighlight:'',logs:[],recentTurns:[],prLinks:[],
-    liveRun:live?pick(live,['status','startedAt','endedAt','temporaryId','sendId','scheduleRunId','permissionMode','model','reasoningEffort']):null};
+    liveRun:live?pick(live,['status','startedAt','endedAt','temporaryId','sendId','messageId','scheduleRunId','permissionMode','model','reasoningEffort']):null};
 }
 export function attachScheduledTasks(scheduler,tasks,store,managed) {
   const index=new Map(tasks.map(t=>[t.id,t]));

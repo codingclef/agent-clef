@@ -119,7 +119,25 @@ export function startSending(taskId) {
   const left = written.sending && (written.sentImages || paths(written.images));
   // Another tab may have noted the same a moment ago, with choices of its own.
   if (parse(read(key))?.sending !== sendId) saveDraft(taskId, { ...draft, sending: sendId });
-  return { sendId, messageId, left };
+  const mine = open.get(taskId);
+  let stored = read(mine.key);
+  const entry = parse(stored);
+  if (messageId !== sendId && entry?.sending === sendId && messageOf(mine.key, entry) === messageId) {
+    // It goes out again with other images than at first, so these are on their way too.
+    const next = JSON.stringify({ ...entry, again: { id: messageId, images: paths(entry.images) } });
+    try {
+      localStorage.setItem(mine.key, next);
+      if (mine.stored === stored) mine.raw = mine.stored = next;
+      stored = next;
+    } catch { /* full or blocked */ }
+  }
+  /** Puts the text back if another tab has forgotten it, although nothing says yet that it arrived. */
+  const restore = () => {
+    if (stored === null || read(mine.key) !== null) return;
+    try { localStorage.setItem(mine.key, stored); } catch { /* full or blocked */ }
+    changed();
+  };
+  return { sendId, messageId, left, restore };
 }
 
 /** Is the text of this page in no storage yet? Only its box has it then, so no other one may take its place. */
@@ -162,7 +180,7 @@ export function saveDraft(taskId, draft) {
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
   draft.at = Date.now();
-  Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, at: draft.at, tab }) });
+  Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, again: draft.sending && draft.sending === before?.sending ? before.again : undefined, at: draft.at, tab }) });
   try {
     localStorage.setItem(mine.key, mine.raw);
     mine.stored = mine.raw;
@@ -214,9 +232,10 @@ export function forgetSent(taskId, arrived) {
     if (!draft) continue;
     const whole = arrived.includes(messageOf(key, draft));
     if (!whole && !(draft.sending && arrived.includes(draft.sending))) continue;
-    const images = whole ? [] : draft.images.filter(({ path }) => !(draft.sentImages || paths(draft.images)).includes(path));
+    const sent = draft.again && arrived.includes(draft.again.id) ? draft.again.images : draft.sentImages;
+    const images = whole ? [] : draft.images.filter(({ path }) => !(sent || paths(draft.images)).includes(path));
     try {
-      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined, message: newMessage() }));
+      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined, again: undefined, message: newMessage() }));
       else localStorage.removeItem(key);
     } catch { /* blocked */ }
   }
@@ -238,7 +257,7 @@ export function takeDrafts(taskId, take) {
     const { key, raw, stored } = open.get(taskId);
     if (taken.has(key + raw)) return; // storage does not let go of it
     taken.add(key + raw);
-    const done = take(draft, entryIn(key));
+    const done = take({ ...draft, message: messageOf(key, parse(raw)) }, entryIn(key));
     if (done && stored !== null && read(key) === stored) {
       moving.add(key);
       done.then(() => {
