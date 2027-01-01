@@ -315,9 +315,18 @@ test('a run and a waiting message show the ID that the page gave the attempt', {
     const rest = { ...item('late', 'go', { images: ['/a.png', '/b.png'] }), attempt: `${agent}-late`, sendId: 'x', sentImages: ['/a.png'] };
     assert.equal((await app.call(url(kept, '/queue/return'), rest)).status, 200);
     assert.deepEqual(app.store()[kept].queue.items.map((entry) => [entry.prompt, entry.images]), [['', ['/b.png']]]);
+    // It had left several times with other images, and the second try arrived.
+    const tries = [{ id: 'none', images: ['/c.png'] }, { id: 'x2', images: ['/a.png', '/b.png'] }, null, { id: 'x2' }];
+    const several = `${agent}:gone4`;
+    const before = JSON.parse(fs.readFileSync(path.join(app.dir, 'data/store.json'), 'utf8'));
+    before.taskMeta[several] = { sent: ['x', 'x2'] };
+    fs.writeFileSync(path.join(app.dir, 'data/store.json'), JSON.stringify(before));
+    assert.equal((await app.call(url(several, '/queue/return'), { ...rest, images: ['/a.png', '/b.png', '/c.png'], attempt: `${agent}-several`, messageId: 'x3', tries })).status, 200);
+    assert.deepEqual(app.store()[several].queue.items.map((entry) => [entry.prompt, entry.images, entry.tries]), [['', ['/c.png'], undefined]]);
     // The box is there again: only that image goes back to it.
     const open = { ...rest, attempt: `${agent}-open`, sendId: `send-${agent}` };
-    assert.equal((await app.call(url(id, '/queue/return'), open)).data.code, 'queue_open_sent');
+    const { data: { code, sent } } = await app.call(url(id, '/queue/return'), open);
+    assert.deepEqual([code, sent], ['queue_open_sent', ['/a.png']]);
     // It arrived under a former ID of a session that has no card.
     const store = JSON.parse(fs.readFileSync(path.join(app.dir, 'data/store.json'), 'utf8'));
     store.taskMeta[`${agent}:gone3`] = { sourceRecord: { card: { formerIds: [kept] } } };

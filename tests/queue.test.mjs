@@ -258,6 +258,9 @@ test('one message that two tabs send waits or runs once', async (t) => {
   const { liveRun } = await app.until((x) => idle(x) && app.texts().length === 4);
   assert.deepEqual([liveRun.sendId, liveRun.messageId], ['d', 'd2'], 'the run tells it as soon as the list of what was sent');
   for (const ids of [['d', 'd2'], ['d2']]) assert.deepEqual([await image(...ids)].map(({ duplicate, whole }) => [duplicate, whole]), [[true, true]]);
+  // A third try with yet another image: the page hears which of the earlier ones arrived.
+  const third = (await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'd', messageId: 'd3', tries: ['d1', 'd2', 5] })).data;
+  assert.deepEqual([third.duplicate, third.whole, third.arrived], [true, false, ['d2']]);
   assert.equal((await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'b' })).data.duplicate, true);
   await app.restart();
   assert.equal((await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'b' })).data.duplicate, true);

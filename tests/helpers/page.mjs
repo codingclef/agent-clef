@@ -440,8 +440,8 @@ export async function openPage(t, { snapshot, routes = {}, local = {}, session =
       windowEvents.fire(makeEvent('resize'));
     },
     /** Another tab with the same `local` changed something. */
-    async storageChanged(key = null) {
-      windowEvents.fire(makeEvent('storage', { key }));
+    async storageChanged(key = null, newValue = null) {
+      windowEvents.fire(makeEvent('storage', { key, newValue }));
       await settle();
     },
     document,

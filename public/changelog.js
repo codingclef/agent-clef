@@ -3,6 +3,30 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.7',
+    date: '2027-01-01',
+    changes: [
+      {
+        type: 'fix',
+        ko: '같은 글을 두 탭에서 열고 한쪽에서 모델이나 권한을 바꾸면, 다른 쪽에서 고른 더 엄격한 권한이 덮이던 문제 수정. 이제 마지막에 고른 값이 두 탭에 적용됨 (코덱스·클로드)',
+        ja: '同じ文章を2つのタブで開いて片方でモデルや権限を変えると、もう片方で選んだより厳しい権限が上書きされる問題を修正。最後に選んだ内容が両方のタブに反映されます（Codex・Claude）',
+        en: 'With the same message open in two tabs, changing the model or permission in one no longer overwrites a stricter permission picked in the other. Your last choice now applies in both tabs (Codex and Claude)',
+      },
+      {
+        type: 'fix',
+        ko: '전송 결과를 받지 못해 이미지를 더하며 여러 번 보낸 뒤, 이미 보낸 이미지가 입력창에 남던 문제 수정 (코덱스·클로드)',
+        ja: '送信結果を受け取れず、画像を追加しながら何度か送信したあと、送信済みの画像が入力欄に残る問題を修正（Codex・Claude）',
+        en: 'Images that were already sent no longer stay in the box after you add images and send several times because the result never came back (Codex and Claude)',
+      },
+      {
+        type: 'fix',
+        ko: '일부 Codex 세션의 대화 내용을 읽지 못하던 문제 수정',
+        ja: '一部のCodexセッションの会話内容を読み込めない問題を修正',
+        en: 'The conversation of some Codex sessions can be read again',
+      },
+    ],
+  },
+  {
     version: '0.18.6',
     date: '2027-01-01',
     changes: [

@@ -180,7 +180,7 @@ export async function api(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw Object.assign(new Error(serverText(err.error) || `HTTP ${res.status}`), { code: err.code, peer: err.peer, original: err.error });
+    throw Object.assign(new Error(serverText(err.error) || `HTTP ${res.status}`), { code: err.code, peer: err.peer, sent: err.sent, original: err.error });
   }
   return res.json();
 }
