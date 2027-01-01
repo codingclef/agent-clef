@@ -3,6 +3,30 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.19.0',
+    date: '2027-01-02',
+    changes: [
+      {
+        type: 'add',
+        ko: '상세 화면의 ‘현재 요약’ 위에 진행 단계 목록 표시. 끝난 단계, 지금 단계, 남은 단계를 확인할 수 있음 (단계를 기록하는 에이전트의 작업)',
+        ja: '詳細画面の「現在の要約」の上に進行ステップの一覧を表示。完了、進行中、残りのステップを確認できます（エージェントがステップを記録している作業）',
+        en: 'The details now list the steps above Current Summary: what is done, what is in progress and what is left (for tasks whose agent records its steps)',
+      },
+      {
+        type: 'add',
+        ko: '클로드 데스크톱 앱에서 진행한 작업의 단계 표시',
+        ja: 'Claudeデスクトップアプリで進めた作業のステップを表示',
+        en: 'Tasks from the Claude desktop app now show their steps',
+      },
+      {
+        type: 'improve',
+        ko: '카드의 단계 표시를 ‘2/4 단계’에서 ‘2/4 완료’로 바꿔 끝난 단계 수임을 분명하게 함',
+        ja: 'カードのステップ表示を「2/4 ステップ」から「2/4 完了」に変え、完了した数であることを明確に',
+        en: 'The count on a card now reads “2/4 done” instead of “2/4 steps”, so it is clear what it counts',
+      },
+    ],
+  },
+  {
     version: '0.18.7',
     date: '2027-01-01',
     changes: [
