@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fetchCodexTasks, readCodexConversation } from '../src/adapters/codex.mjs';
 import { cachedByFile } from '../src/adapters/utils.mjs';
 import { conversationDigest } from '../src/handoff.mjs';
@@ -44,7 +45,7 @@ for id,file,at,archived,parent,unread in json.loads(sys.argv[2]):
     if parent: c.execute('insert into thread_spawn_edges values(?,?)',(parent,id))
     if unread: c.execute('insert into thread_read_receipts values(?,1,1)',(id,))
 c.commit()`, path.join(homeDir, 'state_5.sqlite'), JSON.stringify(rows)]);
-  return { files, collect: () => fetchCodexTasks({ homeDir }) };
+  return { files, homeDir, collect: () => fetchCodexTasks({ homeDir }) };
 }
 
 /** As Codex does it: the new file is complete and has the old time before the old one goes. */
@@ -93,6 +94,39 @@ test('compressing a Codex rollout changes neither its card nor its conversation'
 
   Object.values(files).forEach((file) => pack(file));
   assert.deepEqual(await look(), plain, 'compressed');
+  Object.values(files).forEach((file) => unpack(file));
+  assert.deepEqual(await look(), plain, 'unpacked again');
+});
+
+test('a database that names the compressed file itself changes nothing either', { skip }, async (t) => {
+  // Seen with old subagents that became recent again all at once. What makes Codex do it is not known.
+  // Only a record with many lines is reported as an unknown format, so the compressed one needs them too.
+  const noise = Array.from({ length: 600 }, (_, i) => event('token_count', { id: createHash('sha256').update(String(i)).digest('hex') }));
+  const { files, collect, homeDir } = codexHome(t, {
+    parent: { records: ANSWERED, days: 0.1 },
+    child: { records: [...START, ...noise, ...ANSWERED.slice(START.length)], parent: 'parent', indexed: 0.1 },
+    stale: { records: START, parent: 'parent', indexed: 20 },
+    archived: { records: ANSWERED, days: 100, archived: 1 },
+  });
+  const look = async () => {
+    const { tasks, ...rest } = await collect();
+    const paths = tasks.map((task) => task[Symbol.for('clef.transcript')]);
+    return { ...rest, tasks, paths, talks: await Promise.all(paths.map((file) => readCodexConversation(file))) };
+  };
+  const plain = await look();
+  assert.deepEqual([plain.state, plain.unreadable, plain.tasks.find((task) => task.rawId === 'parent').workers.length], ['ok', 0, 2]);
+  assert.ok(plain.talks.every((talk) => talk.turns.length === 2));
+
+  Object.values(files).forEach((file) => pack(file));
+  execFileSync('python3', ['-c', `import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+c.execute("update threads set rollout_path=rollout_path||'.zst'")
+c.commit()`, path.join(homeDir, 'state_5.sqlite')]);
+  assert.ok(fs.readFileSync(`${files.child}.zst`, 'latin1').split('\n').length > 20, 'long enough to be reported');
+  const packed = await look();
+  assert.deepEqual([packed.state, packed.unreadable], ['ok', 0], 'no warning about the format');
+  assert.deepEqual(packed, plain, 'compressed');
+  // Codex unpacks the file before the thread goes on. The database may still name the other one.
   Object.values(files).forEach((file) => unpack(file));
   assert.deepEqual(await look(), plain, 'unpacked again');
 });
