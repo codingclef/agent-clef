@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, STRICTEST_FIRST, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyChoicesElsewhere, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, STRICTEST_FIRST, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -263,6 +263,7 @@ function showChoices(task, choices, picked) {
   const permission = document.getElementById('drawer-permission-mode');
   // Where the user still has to say which permission counts, a kept text does not answer that.
   if (!needsPermission() && [...permission.options].some((option) => option.value === choices.permissionMode)) permission.value = choices.permissionMode;
+  else if (STRICTEST_FIRST.indexOf(permission.value) > STRICTEST_FIRST.indexOf(choices.permissionMode) && choices.permissionMode) permission.value = 'default'; // not offered here
   renderPermissionNote();
   const now = readChoices();
   if (['model', 'reasoningEffort'].some((name) => choices[name] !== now[name])) showModelChoice(task.agent, choices);
@@ -348,10 +349,11 @@ const CHOICE_IN = { 'drawer-permission-mode': ['permissionMode'], 'drawer-effort
   'drawer-model': ['model', 'reasoningEffort'], 'drawer-model-custom': ['model'] };
 
 /** The text in the box got choices that another tab made for it. */
-export function showTaken(taskId, { choices, picked }) {
+export function showTaken(taskId, { choices, picked, from }) {
   if (taskId !== state.selectedTaskId) return;
   shownPicked = picked;
-  showChoices(taskOf(taskId), choices, picked);
+  shownFrom = from;
+  showChoices(cardOf(taskId), choices, picked);
   renderPromptHint();
 }
 
@@ -417,14 +419,25 @@ function keepImage(list, image) {
   returnDrafts(); // its session may take no messages any more
 }
 
+// A card can be missing for a moment while its details are open.
+const cardOf = (id) => taskOf(id) || { agent: agentOf(id), source: agentOf(id) === 'Gemini' ? 'agy' : '' };
+
 /** Another tab changed, sent or moved the text that is in the box. */
 export function followBox() {
   const id = state.selectedTaskId;
-  if (!id || sendingOf(id) || !changedElsewhere(id)) return;
+  for (const box of leftBoxes.values()) { // closed with an image on its way: it goes on with the choices of its text
+    const taskId = taskOf(box.taskId)?.id ?? box.taskId;
+    const own = taskId !== id && ownDraft(taskId);
+    if (own?.choices && boxes.get(entryOf(taskId)) === box.box) box.draft = { ...box.draft, choices: own.choices, picked: own.picked };
+  }
+  if (!id || !changedElsewhere(id)) return;
+  // The text may be gone before this page can follow it, so its choices count at once.
+  if ((sendingOf(id) || isUploading('drawerImages')) && onlyChoicesElsewhere(id)) keepDraft();
+  if (sendingOf(id)) return;
   // An image on its way belongs to the text in this box. Once it is here, both become a text of their own.
   if (isUploading('drawerImages')) return void uploadsDone('drawerImages').then(followBox);
   const draft = followDraft(id);
-  if (draft !== null) showDraft(taskOf(id), draft || { picked: shownPicked }); // the controls stay as they are
+  if (draft !== null) showDraft(cardOf(id), draft || { picked: shownPicked }); // the controls stay as they are
 }
 
 // A reload while a message was on its way leaves its text here. The server tells the ID of what arrived.
@@ -1239,7 +1252,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   let duplicate = false;
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
-  saveDraft(taskId, readDraft());
+  saveDraft(taskId, readDraft(), { leaving: true });
   const { sendId, messageId, tries, leftWith, restore } = startSending(taskId);
   const ids = { sendId, ...(messageId !== sendId && { messageId }), ...(tries.length && { tries }) };
   noteBox(taskId, shownBox);

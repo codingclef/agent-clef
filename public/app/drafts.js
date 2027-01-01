@@ -44,7 +44,7 @@ const leftWith = ({ sentImages, images, ...draft }, arrived) => [...(sentImages 
 // Task ID -> { mine, sendId, raw }: a text on its way, as it was stored last. The entry may be gone when it has to come back.
 const away = new Map();
 function noteAway(key, raw) {
-  for (const way of away.values()) if (way.mine.key === key && raw && parse(raw)?.sending === way.sendId) way.raw = raw;
+  for (const way of away.values()) if (entryIn(way.mine.key) === entryIn(key) && raw && parse(raw)?.sending === way.sendId) way.raw = raw;
 }
 
 function storedKeys() {
@@ -83,6 +83,7 @@ export function followDraft(taskId) {
   const { key } = open.get(taskId);
   const raw = read(key);
   const draft = parse(raw);
+  noteAway(key, raw);
   if (draft) open.set(taskId, { key, raw, stored: raw, draft });
   else open.delete(taskId);
   return draft || undefined;
@@ -108,6 +109,7 @@ export const agentOf = (taskId) => find(taskId)?.draft.agent;
 /** The text to show for a task: the one of this page, otherwise what a page before it or another tab left. */
 export function draftOf(taskId) {
   const next = find(taskId);
+  if (next) noteAway(next.key, next.raw);
   if (next) open.set(taskId, next);
   else open.delete(taskId);
   return next?.draft;
@@ -132,14 +134,15 @@ export function startSending(taskId) {
   const messageId = messageOf(key, written);
   const sendId = written.sending || messageId;
   // Another tab may have noted the same a moment ago, with choices of its own.
-  if (parse(read(key))?.sending !== sendId) saveDraft(taskId, { ...draft, sending: sendId });
+  if (parse(read(key))?.sending !== sendId) saveDraft(taskId, { ...draft, sending: sendId }, { leaving: true });
   const mine = open.get(taskId);
   let stored = read(mine.key);
-  const entry = parse(stored);
+  const entry = parse(unsaved(mine) ? mine.raw : stored);
   if (messageId !== sendId && entry?.sending === sendId && messageOf(mine.key, entry) === messageId && !triesOf(entry).some(({ id }) => id === messageId)) {
     // It goes out again with other images than at first, so these are on their way too.
     const next = JSON.stringify({ ...entry, again: undefined, tries: [...triesOf(entry), { id: messageId, images: paths(entry.images) }] });
-    try {
+    if (unsaved(mine)) mine.raw = next; // storage is full: this page still knows it
+    else try {
       localStorage.setItem(mine.key, next);
       if (mine.stored === stored) mine.raw = mine.stored = next;
       stored = next;
@@ -149,8 +152,10 @@ export function startSending(taskId) {
   away.set(taskId, way);
   /** Puts the text back if another tab has forgotten it, although nothing says yet that it arrived. */
   const restore = () => {
-    if (way.raw === null || read(mine.key) !== null) return;
-    if ([...open.values()].some((other) => other !== mine && parse(other.raw)?.sending === sendId)) return; // it has another entry by now
+    const same = (key) => entryIn(key) === entryIn(mine.key); // it may be there under the real ID of the session
+    if (way.raw === null || read(mine.key) !== null || storedKeys().some(same)) return;
+    // This page may have it in another entry by now.
+    if ([...open.values()].some((other) => !same(other.key) && parse(other.raw)?.sending === sendId && (unsaved(other) || read(other.key) !== null))) return;
     try { localStorage.setItem(mine.key, way.raw); } catch { /* full or blocked */ }
     changed();
   };
@@ -170,28 +175,53 @@ export function nextDraft(taskId) {
   return open.get(taskId).draft;
 }
 
+const stricter = (a, b) => STRICTEST_FIRST.find((mode) => [a, b].includes(mode));
+const MODEL = ['model', 'reasoningEffort']; // reasoning goes with its model
+/** Has another tab changed this choice since this page last saw the text? */
+const isNew = (name, there, seen) => there.choices[name] !== seen?.choices?.[name] || there.from?.[name] !== seen?.from?.[name];
+
 /**
  * Takes over the choices that another tab made for the same text since this page last saw it, unless one is being made
  * here right now: the last choice counts, be it stricter or wider. Where the user has not seen that one, because the
  * text is on its way out or has other words by now, only a stricter permission is taken.
  */
 function takeChoices(draft, there, seen, picking, strictly) {
-  if (!draft.choices || !there.choices) return false;
-  const picked = ({ picked, choices }) => picked || Object.keys(choices);
-  const level = ({ choices }) => STRICTEST_FIRST.indexOf(choices.permissionMode);
-  const same = sameMessage(there, draft);
-  let took = false;
-  for (const names of [['permissionMode'], ['model', 'reasoningEffort']]) { // reasoning goes with its model
-    if (names.some((name) => picking.includes(name)) || names.every((name) => there.choices[name] === seen?.choices?.[name])) continue;
-    if (names[0] === 'model' ? !same : level(there) < 0 || ((strictly || !same) && level(there) >= level(draft))) continue;
-    for (const name of names) {
-      draft.choices[name] = there.choices[name];
-      if (draft.from) draft.from[name] = there.from ? there.from[name] : there.choices[name];
-    }
+  const all = !strictly && sameMessage(there, draft);
+  const take = (names, choices, from) => {
+    const picked = ({ picked, choices: of }) => picked || Object.keys(of);
     draft.picked = [...picked(draft).filter((name) => !names.includes(name)), ...picked(there).filter((name) => names.includes(name))];
+    draft.choices = { ...draft.choices, ...choices };
+    if (draft.from) draft.from = { ...draft.from, ...from };
+  };
+  let took = false;
+  const theirs = there.choices.permissionMode;
+  if (STRICTEST_FIRST.includes(theirs) && !picking.includes('permissionMode') && isNew('permissionMode', there, seen)) {
+    const { permissionMode: own } = draft.choices;
+    const begun = there.from?.permissionMode ?? theirs;
+    // One that is still to be chosen here stays open.
+    const mode = all ? theirs : own && stricter(own, theirs);
+    const from = all ? begun : stricter(draft.from?.permissionMode, begun);
+    if (mode !== own || (draft.from && from !== draft.from.permissionMode)) {
+      take(mode === own ? [] : ['permissionMode'], { permissionMode: mode }, { permissionMode: from });
+      took = true;
+    }
+  }
+  if (all && !MODEL.some((name) => picking.includes(name)) && MODEL.some((name) => isNew(name, there, seen))) {
+    const of = (entry) => Object.fromEntries(MODEL.map((name) => [name, entry[name]]));
+    take(MODEL, of(there.choices), of(there.from || there.choices));
     took = true;
   }
   return took;
+}
+
+/** Is it still the same message in storage, so that another tab only made choices for it, or sent it? */
+const isSame = (mine, there, draft) => !unsaved(mine) && sameMessage(there, draft)
+  && messageOf(mine.key, there) === messageOf(mine.key, parse(mine.raw)) && Boolean(there.sending || !parse(mine.raw).sending);
+
+/** Has another tab changed no more than the choices of the text of this page? */
+export function onlyChoicesElsewhere(taskId) {
+  const there = changedElsewhere(taskId) && parse(read(open.get(taskId).key));
+  return Boolean(there) && isSame(open.get(taskId), there, open.get(taskId).draft);
 }
 
 /**
@@ -203,10 +233,13 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
   const there = mine && changedElsewhere(taskId) ? parse(read(mine.key)) : null;
-  if (there && takeChoices(draft, there, parse(mine.stored), picking, leaving || unsaved(mine))) tookOver(taskId, draft);
+  const seen = mine && parse(mine.stored);
+  const chosen = there?.choices && draft.choices && draft.agent !== 'Gemini'; // the Antigravity CLI has no choices
+  if (chosen && takeChoices(draft, there, seen, picking, leaving || unsaved(mine))) tookOver(taskId, draft);
+  // What is sent is what this page shows. Another choice that it has not shown yet stays too, with an entry of its own.
+  const apart = Boolean(chosen && leaving) && ['permissionMode', ...MODEL].some((name) => isNew(name, there, seen) && there.choices[name] !== draft.choices[name]);
   // Another tab only made choices for this very message, or sent it: this page goes on with that entry.
-  const old = there && !unsaved(mine) && parse(mine.raw);
-  if (old && sameMessage(there, draft) && messageOf(mine.key, there) === messageOf(mine.key, old) && (there.sending || !old.sending)) mine.raw = mine.stored = read(mine.key);
+  if (there && !apart && isSame(mine, there, draft)) mine.raw = mine.stored = read(mine.key);
   // The same text is still the one on its way, whatever box it is read from. Null says that it is none.
   // An image that was added since did not leave with it, so what did is written down too. Compared with what is
   // stored: the images of the box and of its text are the same list.
@@ -218,13 +251,13 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   if (draft.sending === undefined && left && sameText(before, draft) && left.every((path) => paths(draft.images).includes(path))) draft.sending = sent;
   draft.sending ||= undefined;
   draft.sentImages = draft.sending && (draft.sending === sent ? left : paths(draft.images));
-  if (mine && !unsaved(mine) && content(before) === content(draft)) {
+  if (mine && !apart && !unsaved(mine) && content(before) === content(draft)) {
     mine.draft = Object.assign(draft, { at: before.at });
     return;
   }
   const first = !hasDraft(taskId);
   // Another tab saw first that the message arrived, and left the same rest.
-  const now = mine && !unsaved(mine) && changedElsewhere(taskId) && parse(read(mine.key));
+  const now = mine && !apart && !unsaved(mine) && changedElsewhere(taskId) && parse(read(mine.key));
   if (now && content({ ...now, choices: 0, picked: 0 }) === content({ ...draft, choices: 0, picked: 0 })) mine.raw = mine.stored = read(mine.key);
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
