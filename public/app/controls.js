@@ -305,7 +305,8 @@ export const isUploadingTo = (list) => Boolean(uploading.get(list)?.size);
 export const isUploading = (listKey) => isUploadingTo(state[listKey]);
 
 /** Resolves once the images attached to this list so far are uploaded, or have failed. */
-export const uploadsDone = (listKey) => Promise.all(uploading.get(state[listKey]) || []);
+export const uploadsDone = (listKey) => uploadsDoneTo(state[listKey]);
+export const uploadsDoneTo = (list) => Promise.all(uploading.get(list) || []);
 
 async function attachImageFiles(files, listKey, containerId) {
   const list = state[listKey];

@@ -4,7 +4,7 @@ import { populateAgentModelControls } from './app/controls.js';
 import { restoreRequests } from './app/request.js';
 import {
   carryPendingNotes, followBox, initDrawer, loadDrawerGitSummary, refreshDrawer, renderDrawerDynamic,
-  renderPermissionOptions, renderResumeLabel,
+  renderOtherDrafts, renderPermissionOptions, renderResumeLabel,
 } from './app/drawer.js';
 import { foldedSearchResults, renderBoard } from './app/board.js';
 import { watchDrafts } from './app/drafts.js';
@@ -98,7 +98,7 @@ document.getElementById('btn-clear-filters').addEventListener('click', () => {
 });
 
 initDrawer();
-watchDrafts(renderBoard, followBox);
+watchDrafts(() => { renderBoard(); renderOtherDrafts(); }, followBox);
 initDialogs();
 initHandoff();
 initPictures();

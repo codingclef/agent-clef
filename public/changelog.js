@@ -8,9 +8,9 @@ window.AGENTCLEF_CHANGELOG = [
     changes: [
       {
         type: 'fix',
-        ko: '세션에 쓰던 글이 새로고침하면 사라지던 문제 수정. 쓰던 글은 이 브라우저에 남고 카드에 ‘쓰던 글’로 표시되며, 세션에 보낼 수 없게 되면 대기 메시지와 함께 복사하거나 삭제할 수 있음 (코덱스·클로드·안티그래비티 CLI)',
-        ja: 'セッションに書きかけの文章が再読み込みで消える問題を修正。文章はこのブラウザに残り、カードに「下書き」と表示されます。セッションに送れなくなると、待機メッセージと一緒にコピーまたは削除できます（Codex・Claude・Antigravity CLI）',
-        en: 'What you were writing to a session no longer disappears when you reload. It stays in this browser, and the card is marked “Draft”. Once it can no longer be sent, you can copy or delete it together with the waiting messages (Codex, Claude and Antigravity CLI)',
+        ko: '세션에 쓰던 글이 새로고침하면 사라지던 문제 수정. 쓰던 글은 이 브라우저에 남고 카드에 ‘쓰던 글’로 표시되며, 세션에 보낼 수 없게 되면 대기 메시지와 함께 복사하거나 삭제할 수 있음. 한 세션에 쓰던 글이 여러 개면 ‘다른 글 보기’로 넘겨 볼 수 있음 (코덱스·클로드·안티그래비티 CLI)',
+        ja: 'セッションに書きかけの文章が再読み込みで消える問題を修正。文章はこのブラウザに残り、カードに「下書き」と表示されます。セッションに送れなくなると、待機メッセージと一緒にコピーまたは削除できます。1つのセッションに書きかけの文章が複数あるときは「別の文章を表示」で切り替えられます（Codex・Claude・Antigravity CLI）',
+        en: 'What you were writing to a session no longer disappears when you reload. It stays in this browser, and the card is marked “Draft”. Once it can no longer be sent, you can copy or delete it together with the waiting messages. If a session has more than one draft, “Show another” goes through them (Codex, Claude and Antigravity CLI)',
       },
       {
         type: 'fix',

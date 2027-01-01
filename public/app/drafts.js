@@ -91,6 +91,24 @@ export function draftOf(taskId) {
   return next?.draft;
 }
 
+const entriesOf = (taskId) => storedKeys().filter((key) => taskIn(key) === taskId && parse(read(key))).sort();
+
+/** How many texts of a task are kept next to the one of this page. */
+export const otherDrafts = (taskId) => entriesOf(taskId).filter((key) => key !== open.get(taskId)?.key).length;
+
+/** Is the text of this page in no storage yet? Only its box has it then, so no other one may take its place. */
+export const onlyHere = (taskId) => open.has(taskId) && unsaved(open.get(taskId));
+
+/** Goes on with the next text of a task. The one that this page had stays where it is stored. */
+export function nextDraft(taskId) {
+  const keys = entriesOf(taskId);
+  const key = keys[(keys.indexOf(open.get(taskId)?.key) + 1) % keys.length];
+  if (!key || onlyHere(taskId)) return undefined;
+  const raw = read(key);
+  open.set(taskId, { key, raw, stored: raw, draft: parse(raw) });
+  return open.get(taskId).draft;
+}
+
 /** Keeps the text of a task. An empty one removes the entry. */
 export function saveDraft(taskId, draft) {
   let mine = open.get(taskId);

@@ -277,6 +277,9 @@
   gap: 8px;
 }
 
+.draft-more { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; }
+.draft-more .btn { flex:none; }
+
 .prompt-options-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

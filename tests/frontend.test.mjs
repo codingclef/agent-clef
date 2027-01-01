@@ -1256,6 +1256,85 @@ test('two tabs that write to the same task keep both texts', async (t) => {
   assert.deepEqual([other, same].map((page) => page.sent('POST', '/queue/return').map((request) => request.body.prompt)), [[before], []]);
 });
 
+for (const [id, over] of WRITERS) {
+  test(`the other texts of a task can be looked through (${id})`, async (t) => {
+    const entry = (text, more) => JSON.stringify({ text, images: [], at: 1, agent: over.agent, choices: { permissionMode: 'default', model: '', reasoningEffort: '' }, picked: [], ...more });
+    const agy = over.source === 'agy';
+    const usual = task(id, { ...over, lastSettings: { permissionMode: 'default', model: '', reasoningEffort: '' } });
+    const snapshot = snap([usual, task('claude:z')], SOURCES);
+    const local = { [`agentclef_draft/a/${id}`]: entry('one', { at: 9 }), 'agentclef_draft/d/claude:z': entry('of z') };
+    let answer;
+    const routes = { [`POST ${url(id, '/prompt')}`]: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }) };
+    const page = await openPage(t, { snapshot, local, routes });
+    const button = page.$('#btn-next-draft');
+    const shown = () => [page.$('#drawer-prompt-input').value, page.$('#drawer-more-drafts').classList.contains('hidden') ? '' : page.$('#drawer-more-drafts-note').textContent];
+    const more = (n) => `✎ 쓰던 글이 ${n}건 더 있습니다`;
+    await page.click(card(id));
+    assert.deepEqual(shown(), ['one', ''], 'one text alone needs no note');
+    // Another tab writes two more.
+    local[`agentclef_draft/b/${id}`] = entry('two', agy ? {} : { choices: { permissionMode: 'readonly', model: '', reasoningEffort: '' }, picked: ['permissionMode'] });
+    local[`agentclef_draft/c/${id}`] = entry('three');
+    await page.storageChanged();
+    assert.deepEqual(shown(), ['one', more(2)]);
+    await page.type('#drawer-prompt-input', 'one, changed');
+    await page.click('#btn-next-draft');
+    assert.deepEqual(shown(), ['two', more(2)]);
+    if (!agy) assert.equal(page.$('#drawer-permission-mode').value, 'readonly', 'each text has its own choices');
+    await page.click('#btn-next-draft');
+    assert.deepEqual(shown(), ['three', more(2)]);
+    assert.equal(page.$('#drawer-permission-mode').value, 'default');
+    await page.click('#btn-next-draft');
+    assert.deepEqual(shown(), ['one, changed', more(2)]);
+    assert.deepEqual([page.sent('POST').length, draftKeys(local).length], [0, 4], 'nothing is sent, deleted or joined');
+    // The text on its way stays in the box until the answer is there.
+    await page.click('#btn-send-prompt');
+    assert.equal(button.disabled, true);
+    await page.push(snapshot);
+    assert.equal(button.disabled, true);
+    answer.resolve({ ok: true });
+    await page.settle();
+    assert.deepEqual([...shown(), button.disabled], ['', more(2), false]);
+    await page.click('#btn-next-draft');
+    assert.deepEqual(shown(), ['two', more(1)]);
+    await page.type('#drawer-prompt-input', '');
+    assert.deepEqual(shown(), ['', more(1)]);
+    await page.click('#btn-next-draft');
+    assert.deepEqual(shown(), ['three', '']);
+    assert.equal(draftKeys(local).length, 2);
+    // A text that storage has no room for is only in the box, so nothing may take its place.
+    local[`agentclef_draft/e/${id}`] = entry('four');
+    await page.storageChanged();
+    page.storageFull = true;
+    await page.type('#drawer-prompt-input', 'only here');
+    assert.deepEqual([...shown(), button.disabled], ['only here', more(1), true]);
+    page.storageFull = false;
+    await page.type('#drawer-prompt-input', 'stored');
+    assert.equal(button.disabled, false);
+  });
+}
+
+test('an image on its way stays with the text it was attached to', async (t) => {
+  const finishes = [];
+  const entry = (text) => JSON.stringify({ text, images: [], at: 1, agent: 'Claude' });
+  const local = { 'agentclef_draft/a/claude:a': entry('one'), 'agentclef_draft/b/claude:a': entry('two') };
+  const page = await openPage(t, { snapshot: snap([task('claude:a'), task('claude:z')], SOURCES), local, routes: { 'POST /api/uploads': () => new Promise((resolve) => { finishes.push(resolve); }) } });
+  const texts = () => Object.fromEntries(draftKeys(local).map((key) => JSON.parse(local[key])).map((draft) => [draft.text, draft.images.length]));
+  for (const again of [false, true]) { // also once its details were closed meanwhile
+    await page.click(card('claude:a'));
+    const before = page.$('#drawer-prompt-input').value;
+    await page.attach('#drawer-image-file', [{ name: 'a.png', type: 'image/png', content: 'AAAA' }]);
+    if (again) for (const id of ['claude:z', 'claude:a']) await page.click(card(id));
+    await page.click('#btn-next-draft');
+    await page.click('#btn-next-draft');
+    assert.equal(page.$('#drawer-prompt-input').value, before);
+    finishes.shift()({ name: 'a.png', path: `/uploads/${before}.png` });
+    await page.settle();
+    assert.notEqual(page.$('#drawer-prompt-input').value, before, 'it goes on once, when the image is there');
+    assert.equal(texts()[before], 1);
+  }
+  assert.deepEqual(texts(), { one: 1, two: 1 });
+});
+
 test('texts work without storage, and a damaged one is left alone', async (t) => {
   const id = 'claude:a';
   const local = { 'agentclef_draft/x/claude:a': 'not json' };

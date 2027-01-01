@@ -323,6 +323,10 @@
         </div>
         <div id="drawer-queue" class="queue-box hidden" tabindex="-1"></div>
         <form id="drawer-prompt-form" class="prompt-form">
+          <div id="drawer-more-drafts" class="draft-more hidden">
+            <span id="drawer-more-drafts-note"></span>
+            <button type="button" id="btn-next-draft" class="btn btn-ghost btn-sm" aria-describedby="drawer-more-drafts-note" data-i18n="draft_next">다른 글 보기</button>
+          </div>
           <div id="drawer-image-list" class="image-chip-list hidden"></div>
           <textarea id="drawer-prompt-input" class="textarea-input" rows="2" data-i18n-placeholder="followup_placeholder" placeholder="이 세션에 이어서 보낼 지시를 입력하세요... (⌘+V 이미지 붙여넣기 · ⌘+Enter 전송)"></textarea>
           <input id="drawer-image-file" type="file" accept="image/*" multiple class="hidden" />

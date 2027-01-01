@@ -6,9 +6,9 @@ import {
 } from './common.js';
 import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
-  isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, whenImagesChange,
+  isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, openTasks, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -246,6 +246,7 @@ function readDraft() {
 }
 
 function showDraft(task, { text = '', images = [], choices, picked = Object.keys(choices || {}), from = null } = {}) {
+  renderOtherDrafts();
   shownFrom = from;
   shownPicked = picked;
   document.getElementById('drawer-prompt-input').value = text;
@@ -263,6 +264,43 @@ function showDraft(task, { text = '', images = [], choices, picked = Object.keys
   const now = readChoices();
   if (['model', 'reasoningEffort'].some((name) => choices[name] !== now[name])) showModelChoice(task.agent, choices);
   renderSendButton();
+}
+
+/** Tells that the task has more texts than the one in the box. */
+export function renderOtherDrafts() {
+  const id = state.selectedTaskId;
+  const n = id ? otherDrafts(id) : 0;
+  document.getElementById('drawer-more-drafts').classList.toggle('hidden', !n);
+  const note = document.getElementById('drawer-more-drafts-note');
+  const text = n ? t(n === 1 ? 'draft_more_one' : 'draft_more', { n }) : '';
+  if (note.textContent !== text) note.textContent = text;
+  // The text in the box has to stay while it is being sent, or while it is kept nowhere else.
+  document.getElementById('btn-next-draft').disabled = sendingPrompts.has(id) || onlyHere(id);
+}
+
+let turning = false;
+
+/** Shows the next text of the task. It only changes what is shown: nothing is sent, deleted or joined. */
+async function showNextDraft() {
+  const id = state.selectedTaskId;
+  if (!id || turning) return;
+  turning = true;
+  try {
+    // An image on its way belongs to the text that it was attached to.
+    const lists = () => [state.drawerImages, ...[...leftBoxes].filter(([, box]) => taskOf(box.taskId)?.id === id).map(([list]) => list)].filter(isUploadingTo);
+    while (state.selectedTaskId === id && lists().length) await Promise.all(lists().map(uploadsDoneTo));
+  } finally {
+    turning = false;
+  }
+  if (state.selectedTaskId !== id || sendingPrompts.has(id)) return;
+  keepDraft();
+  const draft = nextDraft(id);
+  if (!draft) return;
+  setSendBlock(null); // it was about the other text
+  showDraft(taskOf(id), draft);
+  renderPromptHint();
+  // After an empty box nothing else may be left, and the button is gone.
+  if (!otherDrafts(id)) document.getElementById('drawer-prompt-input').focus();
 }
 
 // Only what the user chooses replaces a choice of the message: the controls cannot show each one it may have.
@@ -289,6 +327,7 @@ function keepDraft() {
     }
   }
   saveDraft(state.selectedTaskId, readDraft());
+  renderOtherDrafts();
 }
 
 // What the box says about choices counts when nothing else was written.
@@ -340,6 +379,7 @@ function forgetArrived() {
     if (task && !sendingPrompts.has(id)) forgetSent(id, [task.liveRun?.sendId, ...(task.sentIds || []), ...(task.queued || []), ...(task.queue?.items || []).map((item) => item.sendId)]);
   }
   followBox();
+  renderOtherDrafts();
 }
 
 function carryDrafts() {
@@ -606,6 +646,7 @@ export function renderDrawerDynamic(task, detailed = false) {
     const button=e.target.closest('[data-recover]');
     if (button) recover(task, button.dataset.recover, refreshDrawer);
   };
+  renderOtherDrafts();
   const st = getStatusMeta(task.status);
   document.getElementById('drawer-badges').innerHTML = `
     <span class="badge badge-${task.status}"><span class="status-dot dot-${task.status}"></span>${st.label}</span>
@@ -1126,6 +1167,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
   renderSendBlock();
+  renderOtherDrafts();
 
   try {
     await api(`/api/tasks/${encodeURIComponent(taskId)}/${queueing ? 'queue' : 'prompt'}`, {
@@ -1178,6 +1220,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     sendingPrompts.delete(taskId);
     if (failed || queueing) renderSendButton();
     renderSendBlock();
+    renderOtherDrafts();
     returnDrafts(); // it had to wait for the answer
     // Disabling or hiding the pressed button drops the keyboard focus, at once or a moment later. Unless the
     // user moved on, it goes back to that button or to the first choice of the notice that took its place.
@@ -1405,6 +1448,7 @@ export function initDrawer() {
   // After the listeners of the controls themselves, which may change another one.
   for (const type of ['input', 'change']) document.getElementById('drawer-prompt-form').addEventListener(type, keepDraft);
   whenImagesChange('drawerImages', keepDraft, keepImage);
+  document.getElementById('btn-next-draft').addEventListener('click', showNextDraft);
   document.getElementById('drawer-permission-mode').addEventListener('change', () => {
     noteChoice('permissionMode');
     renderPromptHint();
