@@ -373,8 +373,10 @@ test('one message that two tabs send at once goes out once, the same words as an
     const send = (sendId, rest = '/prompt', prompt = 'go') => app.call(url(id, rest), { prompt, sendId, force: true, skipLockCheck: true });
     assert.equal((await send('m1', '/prompt', ' ')).status, 400);
     const both = await Promise.all([send('m1'), send('m1')]);
-    assert.deepEqual(both.map(({ status }) => status), [202, 202], JSON.stringify(both));
-    assert.deepEqual(both.map(({ data }) => Boolean(data.duplicate)).sort(), [false, true], 'one that was refused can be sent again, but only once');
+    const taken = both.filter(({ status, data }) => status === 202 && !data.duplicate);
+    assert.equal(taken.length, 1, `one that was refused can be sent again, but only once: ${JSON.stringify(both)}`);
+    // The other one hears that it arrived, or that its run is still starting.
+    assert.ok(both.some(({ data }) => data.duplicate || data.code === 'send_pending'));
     assert.equal(await over(1), 1, agent);
     for (const rest of ['/prompt', '/queue']) {
       const late = await send('m1', rest);

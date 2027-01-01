@@ -1720,13 +1720,99 @@ for (const [id, over] of WRITERS) {
       const [one, two] = sent().filter(({ force }) => force);
       assert.deepEqual([one.force, two.force, one.sendId === two.sendId], [true, true, true], '"send anyway" in both is one message too');
       // The first tab gets no answer, the other one does.
-      answers[0](new Error('offline'));
+      answers[0](Promise.reject(new TypeError('Failed to fetch')));
       await a.settle();
       answers[1]({ ok: true });
       await b.settle();
       for (const page of pages) await page.storageChanged();
       assert.deepEqual([box(a), box(b), draftKeys(local)], ['', '', []]);
     }
+  });
+
+  test(`a message that arrived is known as the same one after changes around it (${id})`, async (t) => {
+    const arrived = (sendId) => snap([task(id, { ...over, sentIds: [sendId] }), task('claude:z')], SOURCES);
+    // Only spaces around it: that is what the server gets in any case.
+    const answers = [];
+    const spaces = await twoTabs(t, id, over, { server: () => new Promise((resolve) => answers.push(resolve)) });
+    let [a, b] = spaces.pages;
+    await a.click(card(id));
+    await a.type('#drawer-prompt-input', 'do it');
+    await b.click(card(id));
+    await a.click('#btn-send-prompt');
+    await b.storageChanged();
+    for (const text of ['do it ', 'do it']) await b.type('#drawer-prompt-input', text);
+    await b.click('#btn-send-prompt');
+    assert.equal(new Set(spaces.sent().map(({ sendId }) => sendId)).size, 1);
+
+    // While its run is still starting, the text stays, as the same message.
+    answers[1](Object.assign(new Error('running'), { code: 'send_pending' }));
+    await b.settle();
+    assert.equal(box(b), 'do it');
+    await b.push(arrived(spaces.sent()[0].sendId));
+    assert.deepEqual([box(b), draftKeys(spaces.local)], ['', []]);
+    if (over.source) return; // no images
+
+    // A refusal here leaves alone what another tab has picked meanwhile.
+    let refuse;
+    const picked = await twoTabs(t, id, over, { server: () => new Promise((resolve) => { refuse = () => resolve(Object.assign(new Error('busy'), { code: 'external_active' })); }) });
+    [a, b] = picked.pages;
+    await a.click(card(id));
+    await a.type('#drawer-prompt-input', 'do it');
+    await b.click(card(id));
+    await a.click('#btn-send-prompt');
+    await b.storageChanged();
+    await b.choose('#drawer-permission-mode', 'readonly');
+    await a.storageChanged();
+    refuse();
+    await a.settle();
+    for (const page of [a, b]) {
+      await page.storageChanged();
+      assert.equal(page.$('#drawer-permission-mode').value, 'readonly');
+    }
+    assert.equal(draftKeys(picked.local).length, 1);
+
+    // Sent again with one more image, the server tells whether that one arrived too.
+    for (const whole of [true, false]) {
+      const local = { [`agentclef_draft/x/${id}`]: JSON.stringify({ text: 'do it', images: [{ path: '/uploads/late.png', name: 'late.png' }], at: 5, agent: over.agent, sending: 'old1', sentImages: [] }) };
+      const page = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local, routes: { [`POST ${url(id, '/prompt')}`]: () => Promise.reject(new TypeError('Failed to fetch')) } });
+      await page.click(card(id));
+      await page.click('#btn-send-prompt');
+      const { body } = page.sent('POST', '/prompt')[0];
+      assert.deepEqual([body.sendId, body.messageId, body.images], ['old1', 'x_5', ['/uploads/late.png']]);
+      await page.push(snap([task(id, { ...over, sentIds: whole ? ['old1', 'x_5'] : ['old1'] })], SOURCES));
+      assert.deepEqual([box(page), page.$$('#drawer-image-list .image-chip').length, draftKeys(local).length], whole ? ['', 0, 0] : ['', 1, 1]);
+    }
+
+    // An image that is added to it does not make it one that was not sent: while the answer gets lost ...
+    const image = [{ name: 'late.png', type: 'image/png', content: 'x' }];
+    let fail;
+    const lost = await twoTabs(t, id, over, { server: () => new Promise((resolve, reject) => { fail = reject; }) });
+    [a] = lost.pages;
+    await a.click(card(id));
+    await a.type('#drawer-prompt-input', 'do it');
+    await a.click('#btn-send-prompt');
+    await a.attach('#drawer-image-file', image);
+    fail(new TypeError('Failed to fetch'));
+    await a.settle();
+    assert.equal(box(a), 'do it');
+    await a.push(arrived(lost.sent()[0].sendId));
+    assert.deepEqual([box(a), a.$$('#drawer-image-list .image-chip').length], ['', 1]);
+
+    // ... or while another tab sends it.
+    const late = await twoTabs(t, id, over, { server: () => ({ ok: true }) });
+    [a, b] = late.pages;
+    let finish;
+    b.routes['POST /api/uploads'] = () => new Promise((resolve) => { finish = resolve; });
+    await a.click(card(id));
+    await a.type('#drawer-prompt-input', 'do it');
+    await b.click(card(id));
+    await b.attach('#drawer-image-file', image);
+    await a.click('#btn-send-prompt');
+    await b.storageChanged();
+    finish({ name: 'late.png', path: '/uploads/late.png' });
+    await b.settle();
+    await b.push(arrived(late.sent()[0].sendId));
+    assert.deepEqual([box(b), b.$$('#drawer-image-list .image-chip').length, draftKeys(late.local).length], ['', 1, 1]);
   });
 
   test(`a message goes on as the same one after its tab was closed (${id})`, async (t) => {
@@ -1740,7 +1826,7 @@ for (const [id, over] of WRITERS) {
     const { sendId } = a.sent('POST', '/prompt')[0].body;
     for (const duplicate of [false, true]) {
       const shared = { ...local };
-      const b = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local: shared, routes: { [`POST ${url(id, '/prompt')}`]: { ok: true, ...(duplicate && { duplicate, queued: false }) },
+      const b = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local: shared, routes: { [`POST ${url(id, '/prompt')}`]: { ok: true, ...(duplicate && { duplicate, queued: false, whole: false }) },
         'POST /api/uploads': { name: 'late.png', path: '/uploads/late.png' } } });
       await b.click(card(id));
       assert.equal(b.sent('POST').length, 0, 'nothing is sent by itself');

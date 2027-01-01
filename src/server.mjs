@@ -33,7 +33,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, requireAgy, hasMessage, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered, checkDeliver, deliverNow,
+  stopFollowUp, requireAgy, messageState, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered, checkDeliver, deliverNow,
 } from './runner.mjs';
 import {
   closePicker,
@@ -840,7 +840,10 @@ async function changeQueue(id, itemId, body) {
     if (run?.status === 'running' && run.scheduleRunId) return refuse('예약 실행 중');
     // It may just have ended. Sending now is the user's choice: the answer may hold a question.
     if (!isAdvancing(task.id)) return refuse('작업이 방금 끝나 대기열에 넣지 않았습니다. 결과를 확인한 뒤 전송해 주세요.', 'queue_idle');
-    addToQueue(task.id, { ...checkFollowUp(task, body), sendId: sendIdOf(body) });
+    const message = { ...checkFollowUp(task, body), sendId: sendIdOf(body), messageId: messageIds(body)[1] };
+    const before = answerAgain(task.id, body);
+    if (before) return before;
+    addToQueue(task.id, message);
   }
   await refreshState();
   return { status: body && !itemId ? 202 : 200, data };
@@ -848,28 +851,46 @@ async function changeQueue(id, itemId, body) {
 
 const sends = new Map(); // ID of a message -> the request that is sending it
 
-/**
- * Two tabs can have the same text, and send it under the same ID. The second one waits for the first: what that one
- * sent or queued is not taken again, and what was refused is tried as usual. Nothing stays locked.
- */
-async function sendOnce(taskId, body, send) {
-  const sendId = body && sendIdOf(body);
-  if (!sendId) return send();
-  while (sends.has(sendId)) await sends.get(sendId);
+/** The answer for a message that was sent or queued before, from whatever tab. Nothing if it was not. */
+function answerAgain(taskId, body) {
   const task = latestSnapshot.tasks.find((t) => t.id === taskId || t.liveRun?.temporaryId === taskId);
   const { taskMeta } = loadStore();
   const ids = [taskId, task?.id, ...(task?.formerIds || [])];
-  if (ids.some((id) => hasMessage(id, sendId) || sentIn(taskMeta[id]).includes(sendId))) {
-    const queued = ids.some((id) => waitingIn(taskMeta[id]).some((item) => item.sendId === sendId));
-    return { status: 202, data: { ok: true, duplicate: true, queued } };
-  }
+  const waits = (sent) => ids.some((id) => waitingIn(taskMeta[id]).some((item) => [item.sendId, item.messageId].includes(sent)));
+  const arrived = (sent) => waits(sent) || ids.some((id) => messageState(id, sent) === 'arrived' || sentIn(taskMeta[id]).includes(sent));
+  const all = messageIds(body);
+  // `whole`: with the images that it has by now, not only those that it had when it left first.
+  if (all.some(arrived)) return { status: 202, data: { ok: true, duplicate: true, queued: all.some(waits), whole: arrived(all.at(-1)) } };
+  // The run may still end before the CLI gets it, so the page keeps the text until it has arrived.
+  if (all.some((sent) => ids.some((id) => messageState(id, sent) === 'pending'))) return { status: 409, data: { code: 'send_pending', error: '이미 실행 중입니다.' } };
+  return null;
+}
+
+/**
+ * Two tabs can have the same text, and send it under the same ID. The second one waits for the first: what that one
+ * sent or queued is not taken again, and what was refused is tried as usual. A first one that is stuck does not keep
+ * the others: whichever goes on, sendPrompt and changeQueue look again right before the message leaves.
+ */
+async function sendOnce(taskId, body, send) {
+  const ids = body ? messageIds(body) : [];
+  if (!ids.length) return send();
+  const underWay = () => ids.map((id) => sends.get(id)).find(Boolean);
+  let timer;
+  const stuck = new Promise((resolve) => { timer = setTimeout(resolve, STUCK_MS, true); });
+  while (underWay() && !await Promise.race([underWay(), stuck]));
+  clearTimeout(timer);
+  const before = answerAgain(taskId, body);
+  if (before) return before;
   const answer = send();
-  sends.set(sendId, answer.catch(() => {}));
-  try { return await answer; } finally { sends.delete(sendId); }
+  const done = answer.then(() => {}, () => {});
+  for (const id of ids) sends.set(id, done);
+  try { return await answer; } finally { for (const id of ids) if (sends.get(id) === done) sends.delete(id); }
 }
 
 /** The page's own ID of one attempt to send. The run or the waiting message shows it, so the page can tell that it arrived. */
 const sendIdOf = (body) => (typeof body.sendId === 'string' && /^[\w-]{1,64}$/.test(body.sendId) ? body.sendId : undefined);
+/** That ID, and a second one if the message has other images by now than when it left first. */
+const messageIds = (body) => [sendIdOf(body), sendIdOf({ sendId: body.messageId })].filter(Boolean);
 
 /**
  * Sends a follow-up after every check that applies right now: { status, data }. `take` runs once nothing
@@ -937,7 +958,10 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
     }
   }
 
-  // Checked after the waits above, so a schedule that started meanwhile is seen.
+  // Checked after the waits above, so a schedule that started meanwhile is seen. A waiting message (`take`) has been
+  // noted as sent since it was queued.
+  const before = !take && answerAgain(task.id, body);
+  if (before) return before;
   if (scheduler.protectedTask(task) || getRunState(task.id)?.status === 'running') return answer(409, { error: '이미 실행 중입니다.' });
   const settle = take?.();
   let run;
@@ -952,6 +976,7 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
       } : undefined,
       agy,
       sendId: sendIdOf(body),
+      messageId: messageIds(body)[1],
       owned: loadStore().taskMeta[task.id]?.origin === 'agent-clef',
       images: body.images || [],
       permissionMode: body.permissionMode || 'default',
@@ -971,10 +996,9 @@ async function sendPrompt(taskId, body, { take, recover = false } = {}) {
       onComplete: (run) => endRun(run, settle),
       onDelivered: () => {
         settle?.(true, { assumed: true });
-        const sendId = sendIdOf(body);
         // Without the note the run still tells it, until the next one.
-        if (sendId) try { markSent(taskId, sendId); } catch (err) { console.error(`[sent] ${err.message}`); }
-        if (sendId) refreshForRun();
+        for (const sent of messageIds(body)) try { markSent(taskId, sent); } catch (err) { console.error(`[sent] ${err.message}`); }
+        if (sendIdOf(body)) refreshForRun();
       },
     });
   } catch (err) {

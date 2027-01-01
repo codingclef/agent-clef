@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, messageToSend, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -497,7 +497,7 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
           done();
           if (isReturned(attempt)) return; // another tab has put it in the box, and it may be sent by now
           // In the box it is an ordinary text, which may be changed: the ID of the attempt must not come along.
-          const { sendId, sentImages, ...text } = item;
+          const { sendId, messageId, sentImages, ...text } = item;
           if (err.code === 'queue_open_sent') Object.assign(text, { prompt: '', images: item.images.filter((image) => !sentImages.includes(image)) });
           // Together they may have more images than one message takes. Then it stays a text of its own.
           const there = now.id === state.selectedTaskId ? state.drawerImages : draftOf(now.id)?.images || [];
@@ -519,13 +519,13 @@ async function sendBack(id, item, attempt = `${Date.now()}-${Math.random()}`) {
   }
 }
 
-function draftToQueue(id, { text, images, choices, from, agent, at, sending, sentImages }, entry) {
+function draftToQueue(id, { text, images, choices, from, agent, at, sending, sentImages, message }, entry) {
   // A permission that was still to be chosen must not turn into one that allows more. The Antigravity CLI has no choices.
   const chosen = agent === 'Gemini' ? { permissionMode: 'default', model: '', reasoningEffort: '' }
     : { ...choices, permissionMode: choices?.permissionMode || 'readonly' };
   const attempt = `${Date.now()}-${Math.random()}`;
   const done = sendBack(id, { id: entry, at, ...chosen, ...from, permissionMode: from?.permissionMode || chosen.permissionMode,
-    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages }), prompt: text, images: images.map((image) => image.path) }, attempt);
+    ...(id.startsWith('new:') && { agent }), ...(sending && { sendId: sending, sentImages, ...(message && { messageId: message }) }), prompt: text, images: images.map((image) => image.path) }, attempt);
   let noted = false;
   try { noted = Boolean(JSON.parse(localStorage.getItem(RETURNING))?.[attempt]); } catch { /* blocked */ }
   return noted ? null : done;
@@ -1222,8 +1222,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
   saveDraft(taskId, readDraft());
-  const { sendId, images: left } = messageToSend(taskId);
-  saveDraft(taskId, { ...readDraft(), sending: sendId });
+  const { sendId, messageId, left } = startSending(taskId);
+  const ids = { sendId, ...(messageId !== sendId && { messageId }) };
   noteBox(taskId, shownBox);
   sendBtn.disabled = true;
   sendBtn.textContent = t('btn_sending');
@@ -1233,9 +1233,9 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   try {
     const answer = await api(`/api/tasks/${encodeURIComponent(taskId)}/${queueing ? 'queue' : 'prompt'}`, {
       method: 'POST',
-      body: JSON.stringify(agy ? { prompt, sendId, ...(force && { force }), ...(skipHandoffCheck && { skipHandoffCheck }) } : {
+      body: JSON.stringify(agy ? { prompt, ...ids, ...(force && { force }), ...(skipHandoffCheck && { skipHandoffCheck }) } : {
         prompt,
-        sendId,
+        ...ids,
         ...(skipHandoffCheck && { skipHandoffCheck }),
         force,
         skipLockCheck,
@@ -1247,7 +1247,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     });
     // It had arrived from another tab or before a reload. Then an image that was added since did not.
     duplicate = Boolean(answer.duplicate);
-    const gone = (duplicate && left) || images.map(({ path }) => path);
+    const part = duplicate && answer.whole === false && left;
+    const gone = part || images.map(({ path }) => path);
     // The same list goes on, as an upload that is on its way adds to it. Its box may be closed, or open again with another list.
     const id = idNow();
     for (const shown of new Set([list, ...(state.selectedTaskId === id ? [state.drawerImages] : [])])) {
@@ -1266,7 +1267,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       const draft = draftOf(id);
       saveDraft(id, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !gone.includes(path)) });
     }
-    forgetSent(id, [sendId]); // another tab that sends it too may have stored it since
+    forgetSent(id, part ? [sendId] : [sendId, messageId]); // another tab that sends it too may have stored it since
     showToast(t(answer.queued ?? queueing ? 'toast_queued' : 'toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
@@ -1281,8 +1282,8 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         ...(err.code === 'handoff_active' && { peer: peerOf(id, err) }) } : null);
     }
     failed = selected;
-    if (selected) saveDraft(id, { ...readDraft(), sending: null });
-    else if (draftOf(id)?.sending) saveDraft(id, { ...draftOf(id), sending: null });
+    // Its text stays the same message: another tab may send it yet, or only the answer got lost. Sent again, the
+    // server tells whether it had arrived.
   } finally {
     sendingPrompts.delete(taskId);
     if (failed || queueing || duplicate) renderSendButton();

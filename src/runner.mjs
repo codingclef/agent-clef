@@ -592,10 +592,11 @@ export function whyHold(taskId) {
   return asksUser(record.lastMessage) ? 'question' : '';
 }
 
-/** Has the last run this message, or is it about to give it to the CLI? Not when it ended before that. */
-export function hasMessage(taskId, sendId) {
+/** What became of a message: 'arrived' once the last run has given it to the CLI, 'pending' while it still may. */
+export function messageState(taskId, id) {
   const record = runs.get(taskId);
-  return Boolean(record && record.sendId === sendId && (record.delivered || record.status === 'running'));
+  if (!record || ![record.sendId, record.messageId].includes(id)) return '';
+  return record.delivered ? 'arrived' : record.status === 'running' ? 'pending' : '';
 }
 
 /** True when the last run ended before its prompt was handed to the CLI. When in doubt it was delivered. */
@@ -848,7 +849,7 @@ export function checkFollowUp(task, { prompt, images = [], permissionMode = 'def
 export function startFollowUp(
   task,
   prompt,
-  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, sendId, owned = false } = {}
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, sendId, messageId, owned = false } = {}
 ) {
   if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
@@ -896,6 +897,7 @@ export function startFollowUp(
   const record = {
     taskId: task.id,
     sendId,
+    messageId,
     agy,
     title: task.title,
     repo: task.repo,
