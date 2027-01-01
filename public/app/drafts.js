@@ -218,10 +218,22 @@ function takeChoices(draft, there, seen, picking, strictly) {
 const isSame = (mine, there, draft) => !unsaved(mine) && sameMessage(there, draft)
   && messageOf(mine.key, there) === messageOf(mine.key, parse(mine.raw)) && Boolean(there.sending || !parse(mine.raw).sending);
 
-/** Has another tab changed no more than the choices of the text of this page? */
-export function onlyChoicesElsewhere(taskId) {
-  const there = changedElsewhere(taskId) && parse(read(open.get(taskId).key));
-  return Boolean(there) && isSame(open.get(taskId), there, open.get(taskId).draft);
+/**
+ * Gives `draft`, the text in the box, the choices that another tab made for it, and tells whether there were any. It
+ * stores nothing, or two tabs would answer each other for ever. `leaving`: it is about to be sent.
+ */
+export function followChoices(taskId, draft, leaving = false) {
+  const mine = open.get(taskId);
+  const raw = changedElsewhere(taskId) && read(mine.key);
+  const there = raw && parse(raw);
+  if (!there?.choices || draft.agent === 'Gemini') return false;
+  if (leaving || !isSame(mine, there, draft)) return takeChoices(draft, there, parse(mine.stored), [], true);
+  mine.raw = mine.stored = raw;
+  noteAway(mine.key, raw);
+  const { choices, picked = Object.keys(choices), from, sending, sentImages, at } = there;
+  Object.assign(mine.draft, { choices, picked, from, sending, sentImages, at });
+  Object.assign(draft, { choices, picked, from });
+  return true;
 }
 
 /**
@@ -260,6 +272,7 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   const now = mine && !apart && !unsaved(mine) && changedElsewhere(taskId) && parse(read(mine.key));
   if (now && content({ ...now, choices: 0, picked: 0 }) === content({ ...draft, choices: 0, picked: 0 })) mine.raw = mine.stored = read(mine.key);
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
+  const twin = apart && !there.sending && sameMessage(there, draft) && mine.key;
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
   draft.at = Date.now();
   Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, tries: draft.sending && draft.sending === before?.sending ? triesOf(before) : undefined, at: draft.at, tab }) });
@@ -268,6 +281,10 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
     mine.stored = mine.raw;
     noteAway(mine.key, mine.raw);
   } catch { /* full or blocked: this page still has it */ }
+  if (twin) try { // it is the same message with another choice, so it is on its way too
+    localStorage.setItem(twin, JSON.stringify({ ...there, sending: draft.sending || message, sentImages: draft.sentImages || paths(draft.images),
+      again: undefined, tries: draft.sending && [...triesOf(before), { id: message, images: paths(draft.images) }] }));
+  } catch { /* full or blocked */ }
   open.set(taskId, mine);
   if (first) changed();
 }

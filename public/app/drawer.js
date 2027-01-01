@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyChoicesElsewhere, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, STRICTEST_FIRST, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followChoices, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, startSending, STRICTEST_FIRST, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -358,10 +358,10 @@ export function showTaken(taskId, { choices, picked, from }) {
 }
 
 /** Keeps what is in the box. */
-function keepDraft({ picking = [], leaving = false } = {}) {
+function keepDraft({ picking = [] } = {}) {
   if (!state.selectedTaskId) return;
   shownPicked = [...new Set([...shownPicked, ...picking])];
-  saveDraft(state.selectedTaskId, readDraft(), { picking, leaving });
+  saveDraft(state.selectedTaskId, readDraft(), { picking });
   // An image on its way has no path yet, so the draft cannot hold it. It finds its box again by the list.
   const box = { taskId: state.selectedTaskId, draft: readDraft(), box: shownBox };
   boxOf.set(state.drawerImages, box);
@@ -422,6 +422,12 @@ function keepImage(list, image) {
 // A card can be missing for a moment while its details are open.
 const cardOf = (id) => taskOf(id) || { agent: agentOf(id), source: agentOf(id) === 'Gemini' ? 'agy' : '' };
 
+/** Shows the choices that another tab made for the text in the box. */
+function followShown(leaving) {
+  const draft = readDraft();
+  if (followChoices(state.selectedTaskId, draft, leaving)) showTaken(state.selectedTaskId, draft);
+}
+
 /** Another tab changed, sent or moved the text that is in the box. */
 export function followBox() {
   const id = state.selectedTaskId;
@@ -432,7 +438,7 @@ export function followBox() {
   }
   if (!id || !changedElsewhere(id)) return;
   // The text may be gone before this page can follow it, so its choices count at once.
-  if ((sendingOf(id) || isUploading('drawerImages')) && onlyChoicesElsewhere(id)) keepDraft();
+  if (sendingOf(id) || isUploading('drawerImages')) followShown();
   if (sendingOf(id)) return;
   // An image on its way belongs to the text in this box. Once it is here, both become a text of their own.
   if (isUploading('drawerImages')) return void uploadsDone('drawerImages').then(followBox);
@@ -1232,7 +1238,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const prompt = input.value.trim();
   if (state.tasks.find(t => t.id === taskId)?.sourceDeleted) return;
   if (!prompt || sendingOf(taskId) || missingFolderOf(taskId)) return; // ⌘+Enter comes here too
-  keepDraft({ leaving: true }); // another tab may have picked a stricter permission that is not shown here yet
+  followShown(true); // another tab may have picked a stricter permission that is not shown here yet
   if (needsPermission()) return document.getElementById('drawer-permission-mode').focus();
   const queueing = sendMode() === 'queue';
   if (queueing && document.getElementById('btn-send-prompt').disabled) return showToast(t('queue_full_hint', { n: shownQueue.max }));

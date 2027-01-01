@@ -2069,6 +2069,45 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
     both.answers[0]({ ok: true });
     for (const page of [both.a, both.b]) { await page.settle(); await page.storageChanged(); }
     assert.deepEqual([box(both.a), box(both.b), draftKeys(both.local)], ['', '', []]);
+    // The same when the other one got an image before the answer, or was changed and changed back: nothing goes out twice.
+    for (const act of ['image', 'words']) {
+      const two = await open('readonly');
+      if (act === 'words') for (const text of ['do it!', 'do it']) await two.b.type('#drawer-prompt-input', text);
+      await two.b.choose('#drawer-permission-mode', 'workspace_auto');
+      await two.a.click('#btn-send-prompt');
+      await two.b.storageChanged();
+      assert.equal(mode(two.b), 'workspace_auto');
+      if (act === 'image') await two.b.attach('#drawer-image-file', LATE);
+      two.answers[0]({ ok: true });
+      for (const page of [two.a, two.b]) { await page.settle(); await page.storageChanged(); }
+      const left = act === 'image' ? 1 : 0;
+      assert.deepEqual([box(two.a), box(two.b), two.b.$$('#drawer-image-list .image-chip').length, draftKeys(two.local).length], ['', '', left, left], act);
+    }
+    // Two tabs that both wait follow each other without storing anything in turn.
+    const turns = await open('default', { entry: entry('default', { picked: [] }) });
+    for (const page of [turns.a, turns.b]) { await page.click('#btn-send-prompt'); await turns.a.storageChanged(); await turns.b.storageChanged(); }
+    for (const [page, other, control, value] of [[turns.b, turns.a, '#drawer-model', 'model-a'], [turns.a, turns.b, '#drawer-permission-mode', 'readonly'], [turns.b, turns.a, '#drawer-effort', 'high']]) {
+      await page.choose(control, value);
+      const before = JSON.stringify(turns.local);
+      for (const one of [other, page, other]) await one.storageChanged();
+      assert.equal(JSON.stringify(turns.local), before);
+      assert.equal(other.$(control).value, value);
+    }
+    // Other words there, with a stricter permission, and then the text is gone.
+    const words = await open('workspace_auto', { uploads: true });
+    await words.b.storageChanged();
+    await words.b.type('#drawer-prompt-input', 'do it now');
+    await words.b.choose('#drawer-permission-mode', 'readonly');
+    await words.a.storageChanged();
+    await words.b.type('#drawer-prompt-input', '');
+    await words.a.storageChanged();
+    await words.finish();
+    assert.deepEqual([modes(words.local), box(words.a), mode(words.a)], [['readonly'], 'do it', 'readonly']);
+    // Nothing is sent where the permission is still to be chosen, and the text stays one.
+    const ask = await open('', { entry: entry('', { picked: [] }), run: { lastSettings: { unknown: true } } });
+    await ask.b.choose('#drawer-permission-mode', 'readonly');
+    await ask.a.press('#drawer-prompt-input', 'Enter', { metaKey: true });
+    assert.deepEqual([ask.sent().length, modes(ask.local)], [0, ['readonly']]);
     // The other tab picked a stricter one and then forgot the text, while an image was on its way or the text was.
     for (const closed of [false, true]) {
       const { a, b, local, finish } = await open('workspace_auto', { uploads: true });
