@@ -540,6 +540,7 @@ export function serializeRun(record) {
     scheduleRunId: record.schedule?.id,
     temporaryId: record.isNewTask ? record.taskId : null,
     sendId: record.delivered ? record.sendId : undefined, // it tells the page that the message arrived
+    messageId: record.delivered ? record.messageId : undefined, // and with which images
     handoffFrom: record.handoffFrom,
     permissionMode: record.permissionMode,
     steerable: record.status === 'running' && pool.canSteer(record.resident),
@@ -590,6 +591,13 @@ export function whyHold(taskId) {
   if (record.status !== 'done' || record.declined) return 'error';
   if (analyzeAssistantMessage(record.lastMessage).actionType === 'blocked') return 'error';
   return asksUser(record.lastMessage) ? 'question' : '';
+}
+
+/** What became of a message: 'arrived' once the last run has given it to the CLI, 'pending' while it still may. */
+export function messageState(taskId, id) {
+  const record = runs.get(taskId);
+  if (!record || ![record.sendId, record.messageId].includes(id)) return '';
+  return record.delivered ? 'arrived' : record.status === 'running' ? 'pending' : '';
 }
 
 /** True when the last run ended before its prompt was handed to the CLI. When in doubt it was delivered. */
@@ -842,7 +850,7 @@ export function checkFollowUp(task, { prompt, images = [], permissionMode = 'def
 export function startFollowUp(
   task,
   prompt,
-  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, sendId, owned = false } = {}
+  { images = [], permissionMode = 'default', model = '', reasoningEffort = '', onUpdate, onComplete, onDelivered, agy, journal, recovery, sendId, messageId, owned = false } = {}
 ) {
   if (handingOff.has(task.id)) throw conflict('터미널 연결 중입니다.');
   const existing = runs.get(task.id);
@@ -890,6 +898,7 @@ export function startFollowUp(
   const record = {
     taskId: task.id,
     sendId,
+    messageId,
     agy,
     title: task.title,
     repo: task.repo,

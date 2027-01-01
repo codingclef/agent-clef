@@ -22,6 +22,13 @@ let changed = () => {};
 const read = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 const taskIn = (key) => key.slice(key.indexOf('/', PREFIX.length) + 1);
 const paths = (images) => images.map(({ path }) => path);
+const sameText = (a, b) => a.text.trim() === b.text.trim(); // it is sent without what surrounds it
+const sameMessage = (a, b) => sameText(a, b) && String(paths(a.images)) === String(paths(b.images));
+// Every stored text has the ID of the message it is, until its words or images change. Each tab sends it under that
+// ID, and the server takes one ID only once. An entry without one, from an older version, is told by when it was saved.
+const entryIn = (key) => key.slice(PREFIX.length).split('/')[0];
+const messageOf = (key, draft) => draft.message || `${entryIn(key)}_${draft.at}`;
+const newMessage = () => random() + Date.now().toString(36);
 const content = ({ text, images, choices, picked, from, agent, sending, sentImages }) => JSON.stringify({ text, choices, picked, from, agent, sending, sentImages,
   images: images.map(({ path, name }) => ({ path, name })) }); // a preview can be megabytes
 
@@ -97,7 +104,41 @@ const entriesOf = (taskId) => storedKeys().filter((key) => taskIn(key) === taskI
 export const otherDrafts = (taskId) => entriesOf(taskId).filter((key) => key !== open.get(taskId)?.key).length;
 
 /** Names the entry that this page has open for a task. It stays the same when the session gets another ID. */
-export const entryOf = (taskId) => open.get(taskId)?.key.slice(PREFIX.length).split('/')[0];
+export const entryOf = (taskId) => open.has(taskId) ? entryIn(open.get(taskId).key) : undefined;
+
+/**
+ * Notes that the text of this page is on its way, and returns what it is sent as. One that left before, from another
+ * tab or before a reload, goes on under the same `sendId`. `messageId` tells it with the images it has by now from
+ * what left then, `left`.
+ */
+export function startSending(taskId) {
+  const { key, raw, draft } = open.get(taskId);
+  const written = parse(raw);
+  const messageId = messageOf(key, written);
+  const sendId = written.sending || messageId;
+  const left = written.sending && (written.sentImages || paths(written.images));
+  // Another tab may have noted the same a moment ago, with choices of its own.
+  if (parse(read(key))?.sending !== sendId) saveDraft(taskId, { ...draft, sending: sendId });
+  const mine = open.get(taskId);
+  let stored = read(mine.key);
+  const entry = parse(stored);
+  if (messageId !== sendId && entry?.sending === sendId && messageOf(mine.key, entry) === messageId) {
+    // It goes out again with other images than at first, so these are on their way too.
+    const next = JSON.stringify({ ...entry, again: { id: messageId, images: paths(entry.images) } });
+    try {
+      localStorage.setItem(mine.key, next);
+      if (mine.stored === stored) mine.raw = mine.stored = next;
+      stored = next;
+    } catch { /* full or blocked */ }
+  }
+  /** Puts the text back if another tab has forgotten it, although nothing says yet that it arrived. */
+  const restore = () => {
+    if (stored === null || read(mine.key) !== null) return;
+    try { localStorage.setItem(mine.key, stored); } catch { /* full or blocked */ }
+    changed();
+  };
+  return { sendId, messageId, left, restore };
+}
 
 /** Is the text of this page in no storage yet? Only its box has it then, so no other one may take its place. */
 export const onlyHere = (taskId) => open.has(taskId) && unsaved(open.get(taskId));
@@ -117,14 +158,17 @@ export function saveDraft(taskId, draft) {
   let mine = open.get(taskId);
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
-  // The same text is still the one on its way, whatever box it is read from. Null says that it did not arrive.
+  // The same text is still the one on its way, whatever box it is read from. Null says that it is none.
   // An image that was added since did not leave with it, so what did is written down too. Compared with what is
   // stored: the images of the box and of its text are the same list.
   const before = mine && parse(mine.raw);
-  const left = before?.sending && (before.sentImages || paths(before.images));
-  if (draft.sending === undefined && left && before.text === draft.text && left.every((path) => paths(draft.images).includes(path))) draft.sending = before.sending;
+  const message = before && sameMessage(before, draft) ? messageOf(mine.key, before) : newMessage();
+  // A text that is gone from storage, or changed there, may have been sent by another tab a moment ago.
+  const sent = before && (before.sending || (!unsaved(mine) && changedElsewhere(taskId) && message !== messageOf(mine.key, before) && messageOf(mine.key, before)));
+  const left = sent && ((before.sending && before.sentImages) || paths(before.images));
+  if (draft.sending === undefined && left && sameText(before, draft) && left.every((path) => paths(draft.images).includes(path))) draft.sending = sent;
   draft.sending ||= undefined;
-  draft.sentImages = draft.sending && (draft.sending === before?.sending ? left : paths(draft.images));
+  draft.sentImages = draft.sending && (draft.sending === sent ? left : paths(draft.images));
   if (mine && !unsaved(mine) && content(parse(mine.raw)) === content(draft)) {
     mine.draft = Object.assign(draft, { at: mine.draft.at });
     return;
@@ -136,7 +180,7 @@ export function saveDraft(taskId, draft) {
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
   draft.at = Date.now();
-  Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), at: draft.at, tab }) });
+  Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, again: draft.sending && draft.sending === before?.sending ? before.again : undefined, at: draft.at, tab }) });
   try {
     localStorage.setItem(mine.key, mine.raw);
     mine.stored = mine.raw;
@@ -177,17 +221,25 @@ function saveOpenDrafts() {
   for (const [taskId, mine] of [...open]) if (!changedElsewhere(taskId) || unsaved(mine)) saveDraft(taskId, mine.draft);
 }
 
-/** A reload hid the answer to a message. Forgets it once the session shows that it did arrive, but not what was added since. */
+/**
+ * Forgets a message that arrived, in whatever tab it was sent, but not what was added since. The session shows it
+ * when a reload or an error hid the answer.
+ */
 export function forgetSent(taskId, arrived) {
+  const had = hasDraft(taskId);
   for (const key of storedKeys().filter((key) => taskIn(key) === taskId)) {
     const draft = parse(read(key));
-    if (!draft?.sending || !arrived.includes(draft.sending)) continue;
-    const images = draft.images.filter(({ path }) => !(draft.sentImages || paths(draft.images)).includes(path));
+    if (!draft) continue;
+    const whole = arrived.includes(messageOf(key, draft));
+    if (!whole && !(draft.sending && arrived.includes(draft.sending))) continue;
+    const sent = draft.again && arrived.includes(draft.again.id) ? draft.again.images : draft.sentImages;
+    const images = whole ? [] : draft.images.filter(({ path }) => !(sent || paths(draft.images)).includes(path));
     try {
-      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined }));
+      if (images.length) localStorage.setItem(key, JSON.stringify({ ...draft, text: '', from: null, images, sending: undefined, sentImages: undefined, again: undefined, message: newMessage() }));
       else localStorage.removeItem(key);
     } catch { /* blocked */ }
   }
+  if (had && !hasDraft(taskId)) changed();
 }
 
 /** Every task that has a text. One that cannot be read does not count: nothing could show it. */
@@ -205,7 +257,7 @@ export function takeDrafts(taskId, take) {
     const { key, raw, stored } = open.get(taskId);
     if (taken.has(key + raw)) return; // storage does not let go of it
     taken.add(key + raw);
-    const done = take(draft, key.slice(PREFIX.length).split('/')[0]);
+    const done = take({ ...draft, message: messageOf(key, parse(raw)) }, entryIn(key));
     if (done && stored !== null && read(key) === stored) {
       moving.add(key);
       done.then(() => {

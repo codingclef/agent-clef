@@ -98,7 +98,7 @@ export function addToQueue(taskId, message) {
   return change(taskId, (queue, store) => {
     if (queue.items.length >= MAX_QUEUED) throw refuse('대기열이 가득 찼습니다. 보내거나 삭제한 뒤 추가해 주세요.', 'queue_full');
     queue.items.push({ id: crypto.randomBytes(6).toString('hex'), at: Date.now(), ...message });
-    if (message.sendId) store.taskMeta[taskId] = { ...store.taskMeta[taskId], sent: withSent(store.taskMeta[taskId], message.sendId) };
+    for (const sent of [message.sendId, message.messageId].filter(Boolean)) store.taskMeta[taskId] = { ...store.taskMeta[taskId], sent: withSent(store.taskMeta[taskId], sent) };
   });
 }
 
@@ -107,7 +107,7 @@ export function removeFromQueue(taskId, itemId) {
   return change(taskId, (queue) => {
     const at = queue.items.findIndex((item) => item.id === itemId && !item.now);
     if (at < 0) throw refuse('이미 전송했거나 삭제한 메시지입니다.', 'queue_gone');
-    const [{ sendId, ...item }] = queue.items.splice(at, 1);
+    const [{ sendId, messageId, ...item }] = queue.items.splice(at, 1);
     return item;
   });
 }
@@ -118,7 +118,7 @@ export function removeFromQueue(taskId, itemId) {
  * instead. The same attempt again changes nothing, whatever became of the message since. Two tabs can have the
  * same message with different texts: both are kept.
  */
-export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, sentImages }, open, formerIds = []) {
+export function returnToQueue(taskId, { attempt, id, at, prompt, images, permissionMode, model, reasoningEffort, agent, sendId, messageId, sentImages }, open, formerIds = []) {
   if (returned.has(attempt)) return;
   const pictures = (Array.isArray(images) ? images : []).filter((image) => typeof image === 'string');
   // `at` is when it was written and keeps its place. `came` tells it from what the user put away before.
@@ -128,8 +128,9 @@ export function returnToQueue(taskId, { attempt, id, at, prompt, images, permiss
   if (taskId.startsWith('new:') && ['Codex', 'Claude', 'Gemini'].includes(agent)) message.agent = agent;
   change(taskId, (queue, store) => {
     // It did arrive, only the page never heard. Without `sentImages` the ID is one that an edited message still had.
-    if (sendId && Array.isArray(sentImages) && [taskId, ...formerIds].some((former) => sentIn(store.taskMeta[former]).includes(sendId))) {
-      const left = pictures.filter((image) => !sentImages.includes(image));
+    const arrived = (sent) => sent && [taskId, ...formerIds].some((former) => sentIn(store.taskMeta[former]).includes(sent));
+    if (Array.isArray(sentImages) && (arrived(sendId) || arrived(messageId))) {
+      const left = arrived(messageId) ? [] : pictures.filter((image) => !sentImages.includes(image));
       if (!left.length) return;
       Object.assign(message, { prompt: '', images: left }); // these were added after it had left
       if (open) throw refuse('대기열이 바뀌었습니다.', 'queue_open_sent'); // only these go back to the box
