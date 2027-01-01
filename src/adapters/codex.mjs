@@ -172,6 +172,9 @@ print(json.dumps({
 }, default=str))
 `;
 
+// A session is known by the name of its plain file, in whichever form it is stored (see readEitherForm).
+const plainPath = (rolloutPath) => rolloutPath?.replace(/\.jsonl\.zst$/, '.jsonl');
+
 function queryCodexDb(dbPath, lookbackDays = 14, limit = 80, kept = []) {
   return new Promise((resolve) => {
     execFile(
@@ -182,6 +185,7 @@ function queryCodexDb(dbPath, lookbackDays = 14, limit = 80, kept = []) {
         if (err || !stdout) return resolve({ error: describeQueryError(err, stderr) });
         try {
           const out = JSON.parse(stdout);
+          for (const row of out.threads || []) row.rollout_path = plainPath(row.rollout_path);
           resolve(out.threads ? out : { error: { reasonCode: 'schema', reason: 'threads table not found' } });
         } catch (e) {
           resolve({ error: { reasonCode: 'db', reason: e.message } });
@@ -246,8 +250,9 @@ const FIRST_LINE_BYTES = 512 * 1024; // it also holds the instructions, which ca
 
 /**
  * Codex compresses a rollout to .jsonl.zst a week after it was last written, and unpacks it before
- * the thread goes on. The database keeps naming the .jsonl. The new file always appears before the
- * old one goes, so when neither is found the plain one has just come back, or both were deleted.
+ * the thread goes on. The database mostly keeps naming the .jsonl, but it can name the .zst, so the
+ * path is made plain when it is read. The new file always appears before the old one goes, so when
+ * neither is found the plain one has just come back, or both were deleted.
  */
 async function readEitherForm(rolloutPath, readPlain, readPacked) {
   const isGone = (result) => result.missing || result.failed === 'ENOENT';
