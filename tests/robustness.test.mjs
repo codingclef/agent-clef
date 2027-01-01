@@ -130,10 +130,12 @@ test('the folder picker answers through the server, only for this page, and neve
     }).on('error', reject).end();
   });
   const opened = async (count) => {
-    const pids = () => fs.existsSync(at('opened')) ? fs.readFileSync(at('opened'), 'utf8').trim().split('\n') : [];
+    const pids = () => fs.existsSync(at('opened')) ? fs.readFileSync(at('opened'), 'utf8').split('\n').slice(0, -1) : []; // whole lines only
     for (let i = 0; i < 200 && pids().length < count; i++) await sleep(50);
     assert.equal(pids().length, count);
-    return Number(pids().at(-1));
+    const pid = Number(pids().at(-1));
+    assert.ok(Number.isInteger(pid) && pid > 0, 'a signal to 0 would go to the tests themselves');
+    return pid;
   };
 
   assert.equal((await pick('http://evil.example')).status, 403);
@@ -141,7 +143,8 @@ test('the folder picker answers through the server, only for this page, and neve
 
   const answer = pick();
   await opened(1);
-  fs.writeFileSync(at('answer'), '/Users/me/내 프로젝트/\n');
+  fs.writeFileSync(at('answer.new'), '/Users/me/내 프로젝트/\n');
+  fs.renameSync(at('answer.new'), at('answer')); // the dialog reads it as soon as it is there
   assert.deepEqual(JSON.parse((await answer).body), { path: '/Users/me/내 프로젝트' });
 
   fs.rmSync(at('answer'));
