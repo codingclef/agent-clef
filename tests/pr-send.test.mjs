@@ -759,6 +759,9 @@ else createInterface({ input: process.stdin }).on('line', (l) => {
 `;
 
 async function serve(t, answer = 'first') {
+  // Registered before the folder's own cleanup: a running server would write into it again.
+  let child;
+  t.after(async () => { if (child && child.exitCode == null && !child.signalCode) { child.kill('SIGTERM'); await once(child, 'exit'); } });
   const { dir, clone, head, config, git } = repos(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   for (const name of ['bin', 'data', '.claude/projects/p']) fs.mkdirSync(path.join(dir, name), { recursive: true });
@@ -780,8 +783,6 @@ async function serve(t, answer = 'first') {
   probe.close();
   await once(probe, 'close');
   const origin = `http://127.0.0.1:${port}`;
-  let child;
-  t.after(async () => { if (child.exitCode == null && !child.signalCode) { child.kill('SIGTERM'); await once(child, 'exit'); } });
   const call = async (target, body) => {
     const res = await fetch(origin + target, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', origin }, body: body && JSON.stringify(body) });
     return { status: res.status, ...(await res.json()) };

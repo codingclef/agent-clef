@@ -104,6 +104,9 @@ test('a broken call loses no answer, a document from elsewhere leaves no empty o
 });
 
 test('the server hands a document and its pictures to its own page', async (t) => {
+  // Registered before the folder's own cleanup: a running server would write into it again.
+  let child;
+  t.after(async () => { if (child && child.exitCode == null && !child.signalCode) { child.kill('SIGKILL'); await once(child, 'exit'); } });
   const dir = temp(t);
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   const { folder } = conversation(dir, (at) => [ask('비교해줘'), write(`${at}/review.md`, { RequestFeedback: true }), say('비교했습니다')]);
@@ -114,9 +117,8 @@ test('the server hands a document and its pictures to its own page', async (t) =
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
     env: { HOME: dir, PORT: String(port), PATH: '/usr/bin:/bin', AGENTCLEF_NOTIFY: 'off' } });
-  t.after(async () => { child.kill('SIGKILL'); if (child.exitCode == null && !child.signalCode) await once(child, 'exit'); });
   const url = `http://127.0.0.1:${port}`;
   let task;
   for (let i = 0; !task && i < 150; i++) {

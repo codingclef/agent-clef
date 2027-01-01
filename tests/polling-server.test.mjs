@@ -32,6 +32,13 @@ async function serve(t, { env = {}, setup = () => {} } = {}) {
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
   fs.writeFileSync(path.join(dir, 'src', 'notify.mjs'), `import fs from 'node:fs';
 export async function sendMacNotification(n) { fs.appendFileSync(${JSON.stringify(path.join(dir, 'notes.log'))}, n.title + '\\n'); return {}; }`);
+  // Notes every poll that starts, and every tick that finds nothing to collect, with the start of the last poll.
+  fs.appendFileSync(path.join(dir, 'src', 'poll-pace.mjs'), `
+import fs from 'node:fs';
+const { started, isDue } = PollPace.prototype;
+const note = (pace, what) => fs.appendFileSync(${JSON.stringify(path.join(dir, 'polls'))}, pace.lastAt + ' ' + what + '\\n');
+PollPace.prototype.started = function (...args) { started.apply(this, args); note(this, 'poll'); };
+PollPace.prototype.isDue = function (...args) { const due = isDue.apply(this, args); if (!due) note(this, 'waits'); return due; };`);
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   // Every collection asks the CLI once, so its calls show when the server collected.
@@ -61,15 +68,25 @@ if [ "$2" = --help ]; then printf 'Usage: claude agents [options]\\n  --json  Pr
   const { port } = probe.address();
   probe.close();
   await once(probe, 'close');
-  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: 'ignore',
+  child = spawn(process.execPath, ['src/server.mjs'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'],
     env: { HOME: dir, PORT: String(port), PATH: `${bin}:/usr/bin:/bin`, AGENTCLEF_NOTIFY: 'off', ...env } });
+  const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
+  let output = '';
+  let before = null; // what was in each log when the collections of the start itself had ended
+  child.stdout.on('data', (data) => {
+    output += data;
+    if (before == null && output.includes('running at')) before = Object.fromEntries(['polls', 'reads', 'calls'].map((name) => [name, read(name)]));
+  });
   const url = `http://127.0.0.1:${port}`;
   for (const end = Date.now() + 60_000; ;) { // a busy computer takes seconds to start
     try { await fetch(url + '/logo.svg'); break; } catch (err) { if (Date.now() > end || child.exitCode != null || child.signalCode) throw err; await sleep(50); }
   }
-  const read = (name) => (fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8') : '');
   const post = (target, body) => fetch(url + target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { url, dir, append, add, setStatus, post, read, calls: () => read('calls').length / 2, notes: () => read('notes.log') };
+  return { url, dir, append, add, setStatus, post, read, calls: () => read('calls').length / 2, notes: () => read('notes.log'),
+    /** What the start of the server wrote to a log, or null while it goes on. */
+    atStart: (name) => before && before[name],
+    /** What was noted last since the start ended. The last piece is a line still being written. */
+    noted: () => { const [at, what] = (before == null ? '' : read('polls').slice(before.polls.length).split('\n').at(-2) || '').split(' '); return { at: Number(at), what }; } };
 }
 
 async function until(check, ms) {
@@ -78,11 +95,16 @@ async function until(check, ms) {
   return check();
 }
 
-/** Returns right after the first tick, which always collects. The next collection is then 28 seconds away. */
+/**
+ * Returns once a tick after the start found nothing to collect. An idle poll alone does not show that: the start can
+ * change the store after it, and then the next tick collects whatever a test does.
+ * The next collection is 26 seconds or more after the last poll started, so that poll must be recent: what a test
+ * changes now has to be noticed within NOTICED, before that collection. If a slow start used up that time,
+ * this waits for the next poll.
+ */
 async function settle(s) {
-  const calls = s.calls();
-  assert.ok(await until(() => s.calls() > calls, 15_000));
-  await sleep(1500);
+  const settled = () => { const { at, what } = s.noted(); return what === 'waits' && Date.now() - at < 10_000; };
+  assert.ok(await until(settled, 45_000), `noted last: ${JSON.stringify(s.noted())}`);
 }
 
 /** Follows the live stream of a page: its latest snapshot is in `latest`. */
@@ -316,13 +338,15 @@ describe('a server that collects less often while idle', { concurrency: true, sk
   });
 
   // Depth after every line of a log of starts and ends. The refreshes of the start itself can meet the
-  // first ticks, so it counts from the second time that nothing was under way.
-  const steady = (lines) => {
-    let open = 0, idle = 0;
-    return lines.map((line) => {
+  // ticks, so it counts from the first time after the start that nothing was under way.
+  const steady = (log, atStart) => {
+    if (atStart == null) return [];
+    const early = atStart.split('\n').length - 1;
+    let open = 0, counts = false;
+    return log.split('\n').slice(0, -1).map((line, i) => {
       open += line === 'start' ? 1 : -1;
-      if (idle >= 2) return open;
-      if (open === 0) idle++;
+      if (counts) return open;
+      counts = i >= early && open === 0;
       return null;
     }).filter((depth) => depth !== null);
   };
@@ -339,7 +363,7 @@ describe('a server that collects less often while idle', { concurrency: true, sk
       const s = await serve(t, { env: { AGENTCLEF_POLL_MS: '300' }, setup: ({ dir, bin }) => {
         if (!database) {
           // Collections share one call of the CLI, so the reads themselves are counted.
-          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\necho x >> "${dir}/calls"\nsleep 1\necho '[]'\n`, { mode: 0o755 });
+          fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$2" = --help ]; then echo 'Usage: claude agents --json list'; exit; fi\nsleep 1\necho x >> "${dir}/calls"\necho '[]'\n`, { mode: 0o755 });
           patch(dir, 'src/adapters/index.mjs', "collect('Claude', fetchClaudeTasks,", `collect('Claude', async (options) => {
             fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'start\\n');
             try { return await fetchClaudeTasks(options); } finally { fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'end\\n'); }
@@ -350,9 +374,9 @@ describe('a server that collects less often while idle', { concurrency: true, sk
         fs.writeFileSync(path.join(dir, database), 'x');
         fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\necho start >> "${dir}/reads"\nsleep 1\necho end >> "${dir}/reads"\necho 'unreadable, so it is asked every time'\n`, { mode: 0o755 });
       } });
-      const depths = () => steady(s.read('reads').split('\n').filter(Boolean));
-      // Claude is asked at most every 3 seconds, and only then a read is slow.
-      const seen = () => depths().length >= 8 && (database || s.calls() >= 4);
+      const depths = () => steady(s.read('reads'), s.atStart('reads'));
+      // Claude is asked at most every 3 seconds, and only then a read is slow. Four of those must have ended.
+      const seen = () => depths().length >= 8 && (database || s.calls() - s.atStart('calls').length / 2 >= 4);
       assert.ok(await until(seen, 60_000), 'the reads end, and it goes on collecting');
       assert.ok(Math.max(...depths()) <= 1, depths().join(' '));
     });
