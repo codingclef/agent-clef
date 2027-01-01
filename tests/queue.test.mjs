@@ -72,9 +72,10 @@ if (process.argv.includes('--input-format')) {
 } else work(fs.readFileSync(0, 'utf8'));
 `;
 
-async function startApp(t, { resident = true, store = {}, agents } = {}) {
+async function startApp(t, { resident = true, store = {}, agents, patch } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clef-queue-한글 ')));
   for (const name of ['src', 'public', 'package.json']) fs.cpSync(path.join(ROOT, name), path.join(dir, name), { recursive: true });
+  patch?.(dir);
   for (const name of ['bin', 'work', 'data', '.claude/projects/p']) fs.mkdirSync(path.join(dir, name), { recursive: true });
   fs.writeFileSync(path.join(dir, 'bin', 'package.json'), '{"type":"module"}');
   fs.writeFileSync(path.join(dir, 'bin', 'claude'), FAKE_CLAUDE, { mode: 0o755 });
@@ -224,6 +225,76 @@ test('the page can tell which messages arrived, also after later ones and a rest
   await app.until((x) => !x.queue && x.liveRun?.status !== 'running' && app.texts().includes('two'));
   await app.restart();
   assert.deepEqual((await app.until(() => true)).sentIds, ['a', 'b']);
+});
+
+test('one message that two tabs send waits or runs once', async (t) => {
+  const app = await startApp(t);
+  const wait = path.join(app.dir, 'slow');
+  fs.writeFileSync(wait, ''); // the CLI is still starting: nothing has arrived yet
+  assert.equal((await app.call(`${API}/prompt`, { prompt: 'HOLD one', sendId: 'a' })).status, 202);
+  const again = (rest) => app.call(API + rest, { prompt: 'HOLD one', sendId: 'a' });
+  // The run may still end before the CLI has the message, so nobody hears that it arrived.
+  for (const rest of ['/queue', '/prompt']) assert.equal((await again(rest)).data.code, 'send_pending', 'the other tab sees a run by now');
+  await app.call(`${API}/stop`, {});
+  await app.until(idle);
+  assert.deepEqual([app.texts(), app.meta().sent], [[], undefined]);
+  fs.rmSync(wait);
+  assert.equal((await again('/prompt')).data.duplicate, undefined, 'it never arrived, so it goes out now');
+  await app.until(() => app.texts().length === 1);
+  for (const rest of ['/queue', '/prompt']) {
+    const { status, data } = await again(rest);
+    assert.deepEqual([status, data.duplicate, data.queued], [202, true, false], rest);
+  }
+  const both = await Promise.all([app.add('two', { sendId: 'b' }), app.add('two', { sendId: 'b' })]);
+  assert.deepEqual(both.map(({ status, data }) => [status, data.queued]), [[202, undefined], [202, true]]);
+  assert.equal((await app.add('two', { sendId: 'c' })).data.duplicate, undefined, 'the same words on purpose');
+  assert.equal((await app.until((x) => x.queue)).queue.items.length, 2);
+  app.go();
+  await app.until((x) => idle(x) && !x.queue && app.texts().length === 3);
+  // It left first without an image that it has by now. What was sent with that one is known under both IDs.
+  const image = async (sendId, messageId) => (await app.call(`${API}/prompt`, { prompt: 'two', sendId, messageId })).data;
+  assert.deepEqual([await image('b', 'b2')].map(({ duplicate, whole }) => [duplicate, whole]), [[true, false]]);
+  assert.equal((await image('d', 'd2')).duplicate, undefined);
+  const { liveRun } = await app.until((x) => idle(x) && app.texts().length === 4);
+  assert.deepEqual([liveRun.sendId, liveRun.messageId], ['d', 'd2'], 'the run tells it as soon as the list of what was sent');
+  for (const ids of [['d', 'd2'], ['d2']]) assert.deepEqual([await image(...ids)].map(({ duplicate, whole }) => [duplicate, whole]), [[true, true]]);
+  assert.equal((await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'b' })).data.duplicate, true);
+  await app.restart();
+  assert.equal((await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'b' })).data.duplicate, true);
+  assert.deepEqual(app.texts(), ['HOLD one', 'two', 'two', 'two']);
+});
+
+test('a request that is stuck does not keep its message from being sent, and adds no second one when it goes on', async (t) => {
+  const app = await startApp(t, { patch: (dir) => {
+    const edit = (name, from, to) => {
+      const file = path.join(dir, name);
+      const text = fs.readFileSync(file, 'utf8');
+      assert.ok(text.includes(from), from);
+      fs.writeFileSync(file, text.replace(from, () => to));
+    };
+    edit('src/server.mjs', 'const STUCK_MS = 30 * 1000;', 'const STUCK_MS = 3000;');
+    edit('src/adapters/index.mjs', "collect('Codex', fetchCodexTasks,", `collect('Codex', async (options) => {
+      const fs = (await import('node:fs')).default;
+      const [hang, free] = ${JSON.stringify(['hang', 'free'].map((name) => path.join(dir, name)))};
+      if (fs.existsSync(hang)) {
+        fs.rmSync(hang);
+        while (!fs.existsSync(free)) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return fetchCodexTasks(options);
+    },`);
+  } });
+  const send = () => app.call(`${API}/prompt`, { prompt: 'x', sendId: 'm', force: true });
+  fs.writeFileSync(path.join(app.dir, 'hang'), '');
+  let stuck = true;
+  const first = send().finally(() => { stuck = false; });
+  while (fs.existsSync(path.join(app.dir, 'hang'))) await pause(10);
+  const second = await send();
+  assert.deepEqual([second.status, second.data.duplicate, stuck], [202, undefined, true]);
+  await app.until((x) => idle(x) && app.texts().length === 1);
+  fs.writeFileSync(path.join(app.dir, 'free'), '');
+  assert.equal((await first).data.duplicate, true);
+  await pause(300);
+  assert.deepEqual(app.texts(), ['x']);
 });
 
 test('stopping and a failed run hold the messages', async (t) => {

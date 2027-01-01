@@ -3,6 +3,18 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.18.6',
+    date: '2027-01-01',
+    changes: [
+      {
+        type: 'fix',
+        ko: '같은 글을 두 탭에서 열어 보내면 지시가 두 번 전달될 수 있던 문제 수정. 같은 내용을 새로 써서 다시 보내는 것은 전처럼 가능함 (코덱스·클로드·안티그래비티 CLI)',
+        ja: '同じ文章を2つのタブで開いて送信すると、指示が二重に届くことがある問題を修正。同じ内容を新しく書いて送り直すことは、これまでどおりできます（Codex・Claude・Antigravity CLI）',
+        en: 'A message open in two tabs no longer reaches the session twice when you send it from both. You can still write the same message again and send it (Codex, Claude and Antigravity CLI)',
+      },
+    ],
+  },
+  {
     version: '0.18.5',
     date: '2026-12-31',
     changes: [
