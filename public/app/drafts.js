@@ -152,11 +152,17 @@ export function startSending(taskId) {
   away.set(taskId, way);
   /** Puts the text back if another tab has forgotten it, although nothing says yet that it arrived. */
   const restore = () => {
+    if (way.raw === null) return;
     const same = (key) => entryIn(key) === entryIn(mine.key); // it may be there under the real ID of the session
-    if (way.raw === null || read(mine.key) !== null || storedKeys().some(same)) return;
+    let key = storedKeys().find(same) || mine.key;
+    if (read(key) !== null) {
+      const rest = parse(read(key)); // only images that were added since may be left of it
+      if (!rest || rest.text.trim() || !rest.images.length) return;
+      if (!paths(rest.images).every((path) => paths(parse(way.raw).images).includes(path))) key = `${PREFIX}${random()}/${taskIn(key)}`;
+    }
     // This page may have it in another entry by now.
     if ([...open.values()].some((other) => !same(other.key) && parse(other.raw)?.sending === sendId && (unsaved(other) || read(other.key) !== null))) return;
-    try { localStorage.setItem(mine.key, way.raw); } catch { /* full or blocked */ }
+    try { localStorage.setItem(key, way.raw); } catch { /* full or blocked */ }
     changed();
   };
   return { sendId, messageId, tries: triesOf(written).map(({ id }) => id).filter((id) => id !== messageId), leftWith: (arrived) => leftWith(written, arrived), restore };
@@ -273,7 +279,9 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   if (draft.sending === undefined && left && sameText(before, draft) && left.every((path) => paths(draft.images).includes(path))) draft.sending = sent;
   draft.sending ||= undefined;
   draft.sentImages = draft.sending && (draft.sending === sent ? left : paths(draft.images));
-  if (mine && !apart && !unsaved(mine) && content(before) === content(draft)) {
+  // One that leaves is stored again if another tab has forgotten it: nothing says yet that it arrived.
+  const gone = leaving && mine && read(mine.key) === null;
+  if (mine && !apart && !gone && !unsaved(mine) && content(before) === content(draft)) {
     mine.draft = Object.assign(draft, { at: before.at });
     return;
   }

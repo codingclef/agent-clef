@@ -2119,6 +2119,52 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       await again.a.click('#btn-send-prompt');
       assert.deepEqual([again.sent()[0].permissionMode, mode(again.b)], ['workspace_auto', 'readonly']);
     }
+    // The other tab sent the text and forgot it while an image was on its way here. Sent from here too, it is kept until it arrived.
+    for (const then of ['close', 'late image', 'reload']) {
+      const sending = await open('default', { uploads: true });
+      await sending.b.storageChanged();
+      await sending.b.click('#btn-send-prompt');
+      await sending.a.storageChanged();
+      sending.answers[0]({ ok: true });
+      await sending.b.settle();
+      await sending.a.storageChanged();
+      assert.deepEqual([box(sending.a), draftKeys(sending.local)], ['do it', []]);
+      await sending.a.click('#btn-send-prompt');
+      assert.equal(new Set(sending.sent().map(({ sendId }) => sendId)).size, 1);
+      if (then === 'reload') {
+        const next = await openPage(t, { snapshot: sending.snapshot, local: { ...sending.local } });
+        await next.click(card(id));
+        assert.equal(box(next), 'do it');
+        continue;
+      }
+      await sending.a.click('#btn-close-drawer');
+      if (then === 'late image') await sending.finish();
+      sending.answers[1](Object.assign(new Error('running'), { code: 'send_pending' }));
+      await sending.a.settle();
+      assert.deepEqual(stored(sending.local).map(({ text, images }) => [text, images.length]), [['do it', then === 'late image' ? 1 : 0]], then);
+    }
+    // The other tab forgot the words, and left the image that was added since: the text comes back with it, and leaves it again.
+    for (const extra of [false, true]) {
+      const rest = await open('default');
+      await rest.b.click('#btn-send-prompt');
+      await rest.b.attach('#drawer-image-file', LATE);
+      await rest.a.storageChanged();
+      await rest.a.click('#btn-send-prompt');
+      if (extra) {
+        rest.b.routes['POST /api/uploads'] = { name: 'more.png', path: '/uploads/more.png' };
+        await rest.b.storageChanged();
+        await rest.b.attach('#drawer-image-file', LATE);
+      }
+      rest.answers[0]({ ok: true });
+      await rest.b.settle();
+      rest.answers[1](Object.assign(new Error('running'), { code: 'send_pending' }));
+      await rest.a.settle();
+      assert.ok(stored(rest.local).some(({ text, images }) => text === 'do it' && images.length >= 1), `extra: ${extra}`);
+      const [{ sendId }] = rest.sent();
+      await rest.a.push(snap([task(id, { ...over, sentIds: [sendId] })], SOURCES));
+      const left = stored(rest.local);
+      assert.deepEqual([left.some(({ text }) => text), new Set(left.flatMap(({ images }) => images.map(({ name }) => name)))], [false, new Set(extra ? ['late.png', 'more.png'] : ['late.png'])]);
+    }
     // Nothing is sent where the permission is still to be chosen, and the text stays one.
     const ask = await open('', { entry: entry('', { picked: [] }), run: { lastSettings: { unknown: true } } });
     await ask.b.choose('#drawer-permission-mode', 'readonly');
