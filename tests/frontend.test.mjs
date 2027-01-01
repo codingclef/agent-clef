@@ -2165,6 +2165,43 @@ for (const [id, over] of WRITERS.filter(([, { source }]) => source !== 'agy')) {
       const left = stored(rest.local);
       assert.deepEqual([left.some(({ text }) => text), new Set(left.flatMap(({ images }) => images.map(({ name }) => name)))], [false, new Set(extra ? ['late.png', 'more.png'] : ['late.png'])]);
     }
+    // The same words there, written anew: the last choice counts, whoever makes it, and one message is left of it.
+    for (const last of ['here', 'there']) {
+      const turn = await open('workspace_auto', { uploads: true });
+      await turn.b.storageChanged();
+      for (const text of ['do it!', 'do it']) await turn.b.type('#drawer-prompt-input', text);
+      await turn.b.choose('#drawer-permission-mode', 'readonly');
+      await turn.a.storageChanged();
+      await turn.a.choose('#drawer-permission-mode', 'workspace_auto');
+      await turn.b.storageChanged();
+      assert.deepEqual([modes(turn.local), mode(turn.b)], [['workspace_auto'], 'workspace_auto']);
+      if (last === 'there') await turn.b.choose('#drawer-permission-mode', 'readonly');
+      await turn.a.storageChanged();
+      await turn.a.click('#btn-send-prompt');
+      assert.equal(turn.sent()[0].permissionMode, last === 'there' ? 'readonly' : 'workspace_auto');
+      turn.answers[0]({ ok: true });
+      for (const page of [turn.a, turn.b]) { await page.settle(); await page.storageChanged(); }
+      assert.deepEqual([box(turn.a), box(turn.b), draftKeys(turn.local)], ['', '', []]);
+    }
+    // The words come back to an image for which a stricter permission was picked since.
+    for (const how of ['cleared', 'sent']) {
+      const strict = await open('workspace_auto');
+      if (how === 'sent') await strict.b.click('#btn-send-prompt');
+      await strict.b.attach('#drawer-image-file', LATE);
+      await strict.a.storageChanged();
+      await strict.a.click('#btn-send-prompt');
+      await strict.b.storageChanged();
+      if (how === 'sent') {
+        strict.answers[0]({ ok: true });
+        await strict.b.settle();
+      } else await strict.b.type('#drawer-prompt-input', '');
+      await strict.b.choose('#drawer-permission-mode', 'readonly');
+      strict.answers.at(-1)(Object.assign(new Error('running'), { code: 'send_pending' }));
+      await strict.a.settle();
+      await strict.b.storageChanged();
+      assert.ok(stored(strict.local).some(({ text }) => text === 'do it'), how);
+      assert.deepEqual([new Set(modes(strict.local)), mode(strict.b)], [new Set(['readonly']), 'readonly'], how);
+    }
     // Nothing is sent where the permission is still to be chosen, and the text stays one.
     const ask = await open('', { entry: entry('', { picked: [] }), run: { lastSettings: { unknown: true } } });
     await ask.b.choose('#drawer-permission-mode', 'readonly');

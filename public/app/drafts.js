@@ -155,14 +155,16 @@ export function startSending(taskId) {
     if (way.raw === null) return;
     const same = (key) => entryIn(key) === entryIn(mine.key); // it may be there under the real ID of the session
     let key = storedKeys().find(same) || mine.key;
+    const back = parse(way.raw);
     if (read(key) !== null) {
       const rest = parse(read(key)); // only images that were added since may be left of it
       if (!rest || rest.text.trim() || !rest.images.length) return;
-      if (!paths(rest.images).every((path) => paths(parse(way.raw).images).includes(path))) key = `${PREFIX}${random()}/${taskIn(key)}`;
+      if (back.choices && rest.choices) takeChoices(back, rest, null, [], true); // a stricter permission that was picked for it since stays
+      if (!paths(rest.images).every((path) => paths(back.images).includes(path))) key = `${PREFIX}${random()}/${taskIn(key)}`;
     }
     // This page may have it in another entry by now.
     if ([...open.values()].some((other) => !same(other.key) && parse(other.raw)?.sending === sendId && (unsaved(other) || read(other.key) !== null))) return;
-    try { localStorage.setItem(key, way.raw); } catch { /* full or blocked */ }
+    try { localStorage.setItem(key, JSON.stringify(back)); } catch { /* full or blocked */ }
     changed();
   };
   return { sendId, messageId, tries: triesOf(written).map(({ id }) => id).filter((id) => id !== messageId), leftWith: (arrived) => leftWith(written, arrived), restore };
@@ -220,9 +222,6 @@ function takeChoices(draft, there, seen, picking, strictly) {
   return took;
 }
 
-/** What this page knows of the choices in storage. It may have shown a stricter permission from there without storing it. */
-const seenOf = (mine) => (mine.shown?.of === mine.stored ? mine.shown : parse(mine.stored));
-
 /** Is it still the same message in storage, so that another tab only made choices for it, or sent it? */
 const isSame = (mine, there, draft) => !unsaved(mine) && sameMessage(there, draft)
   && messageOf(mine.key, there) === messageOf(mine.key, parse(mine.raw)) && Boolean(there.sending || !parse(mine.raw).sending);
@@ -236,14 +235,7 @@ export function followChoices(taskId, draft, leaving = false) {
   const raw = changedElsewhere(taskId) && read(mine.key);
   const there = raw && parse(raw);
   if (!there?.choices || draft.agent === 'Gemini') return false;
-  if (leaving || !isSame(mine, there, draft)) {
-    const seen = seenOf(mine);
-    if (!takeChoices(draft, there, seen, [], true)) return false;
-    // Only once: the user may go back to the wider one here, and that is the last choice then.
-    const { permissionMode } = there.choices;
-    mine.shown = { of: mine.stored, choices: { ...seen?.choices, permissionMode }, from: { ...seen?.from, permissionMode: there.from?.permissionMode } };
-    return true;
-  }
+  if (leaving || !isSame(mine, there, draft)) return takeChoices(draft, there, parse(mine.stored), [], true);
   mine.raw = mine.stored = raw;
   noteAway(mine.key, raw);
   const { choices, picked = Object.keys(choices), from, sending, sentImages, at } = there;
@@ -261,7 +253,7 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   if (!draft.text.trim() && !draft.images.length) return dropDraft(taskId);
   draft.agent ??= mine?.draft.agent; // its card may be gone by now
   const there = mine && changedElsewhere(taskId) ? parse(read(mine.key)) : null;
-  const seen = mine && seenOf(mine);
+  const seen = mine && parse(mine.stored);
   const chosen = there?.choices && draft.choices && draft.agent !== 'Gemini'; // the Antigravity CLI has no choices
   if (chosen && takeChoices(draft, there, seen, picking, leaving || unsaved(mine))) tookOver(taskId, draft);
   // What is sent is what this page shows. Another choice that it has not shown yet stays too, with an entry of its own.
@@ -281,7 +273,9 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   draft.sentImages = draft.sending && (draft.sending === sent ? left : paths(draft.images));
   // One that leaves is stored again if another tab has forgotten it: nothing says yet that it arrived.
   const gone = leaving && mine && read(mine.key) === null;
-  if (mine && !apart && !gone && !unsaved(mine) && content(before) === content(draft)) {
+  // So is one for which the user makes a choice here while another tab has made its own, be it the same as before.
+  const again = there && picking.length && changedElsewhere(taskId);
+  if (mine && !apart && !gone && !again && !unsaved(mine) && content(before) === content(draft)) {
     mine.draft = Object.assign(draft, { at: before.at });
     return;
   }
@@ -290,7 +284,7 @@ export function saveDraft(taskId, draft, { picking = [], leaving = false } = {})
   const now = mine && !apart && !unsaved(mine) && changedElsewhere(taskId) && parse(read(mine.key));
   if (now && content({ ...now, choices: 0, picked: 0 }) === content({ ...draft, choices: 0, picked: 0 })) mine.raw = mine.stored = read(mine.key);
   // Changed elsewhere since: that text keeps its entry, and this one gets another.
-  const twin = apart && !there.sending && sameMessage(there, draft) && mine.key;
+  const twin = there && (apart || draft.sending) && !there.sending && sameMessage(there, draft) && mine.key;
   if (!mine || changedElsewhere(taskId)) mine = { key: `${PREFIX}${random()}/${taskId}`, stored: null };
   draft.at = Date.now();
   Object.assign(mine, { draft, raw: JSON.stringify({ ...JSON.parse(content(draft)), message, tries: draft.sending && draft.sending === before?.sending ? triesOf(before) : undefined, at: draft.at, tab }) });
