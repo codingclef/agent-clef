@@ -226,6 +226,28 @@ test('the page can tell which messages arrived, also after later ones and a rest
   assert.deepEqual((await app.until(() => true)).sentIds, ['a', 'b']);
 });
 
+test('one message that two tabs send waits or runs once', async (t) => {
+  const app = await startApp(t);
+  const wait = path.join(app.dir, 'slow');
+  fs.writeFileSync(wait, ''); // the CLI is still starting: nothing has arrived yet
+  assert.equal((await app.call(`${API}/prompt`, { prompt: 'HOLD one', sendId: 'a' })).status, 202);
+  for (const rest of ['/queue', '/prompt']) {
+    const again = await app.call(API + rest, { prompt: 'HOLD one', sendId: 'a' });
+    assert.deepEqual([again.status, again.data.duplicate, again.data.queued], [202, true, false], 'the other tab sees a run by now');
+  }
+  fs.rmSync(wait);
+  const both = await Promise.all([app.add('two', { sendId: 'b' }), app.add('two', { sendId: 'b' })]);
+  assert.deepEqual(both.map(({ status, data }) => [status, data.queued]), [[202, undefined], [202, true]]);
+  assert.equal((await app.add('two', { sendId: 'c' })).data.duplicate, undefined, 'the same words on purpose');
+  assert.equal((await app.until((x) => x.queue)).queue.items.length, 2);
+  app.go();
+  await app.until((x) => idle(x) && !x.queue && app.texts().length === 3);
+  assert.equal((await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'b' })).data.duplicate, true);
+  await app.restart();
+  assert.equal((await app.call(`${API}/prompt`, { prompt: 'two', sendId: 'b' })).data.duplicate, true);
+  assert.deepEqual(app.texts(), ['HOLD one', 'two', 'two']);
+});
+
 test('stopping and a failed run hold the messages', async (t) => {
   const app = await startApp(t);
   await app.start('HOLD');

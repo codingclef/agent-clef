@@ -33,7 +33,7 @@ import {
   getRunState,
   startFollowUp,
   startNewTask,
-  stopFollowUp, requireAgy, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered, checkDeliver, deliverNow,
+  stopFollowUp, requireAgy, hasMessage, assertAgyTask, reclaimAgy, answerApproval, residentAvailable, handOff, withWorktreeLock, shutdown, observeTranscript, ownsProcesses, hasResident, checkFollowUp, whyHold, neverDelivered, checkDeliver, deliverNow,
 } from './runner.mjs';
 import {
   closePicker,
@@ -846,6 +846,28 @@ async function changeQueue(id, itemId, body) {
   return { status: body && !itemId ? 202 : 200, data };
 }
 
+const sends = new Map(); // ID of a message -> the request that is sending it
+
+/**
+ * Two tabs can have the same text, and send it under the same ID. The second one waits for the first: what that one
+ * sent or queued is not taken again, and what was refused is tried as usual. Nothing stays locked.
+ */
+async function sendOnce(taskId, body, send) {
+  const sendId = body && sendIdOf(body);
+  if (!sendId) return send();
+  while (sends.has(sendId)) await sends.get(sendId);
+  const task = latestSnapshot.tasks.find((t) => t.id === taskId || t.liveRun?.temporaryId === taskId);
+  const { taskMeta } = loadStore();
+  const ids = [taskId, task?.id, ...(task?.formerIds || [])];
+  if (ids.some((id) => hasMessage(id, sendId) || sentIn(taskMeta[id]).includes(sendId))) {
+    const queued = ids.some((id) => waitingIn(taskMeta[id]).some((item) => item.sendId === sendId));
+    return { status: 202, data: { ok: true, duplicate: true, queued } };
+  }
+  const answer = send();
+  sends.set(sendId, answer.catch(() => {}));
+  try { return await answer; } finally { sends.delete(sendId); }
+}
+
 /** The page's own ID of one attempt to send. The run or the waiting message shows it, so the page can tell that it arrived. */
 const sendIdOf = (body) => (typeof body.sendId === 'string' && /^[\w-]{1,64}$/.test(body.sendId) ? body.sendId : undefined);
 
@@ -1397,14 +1419,14 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res,200,{ok:true});
         }
       }
-      const answer = await sendPrompt(taskId, body, { recover });
+      const answer = recover ? await sendPrompt(taskId, body, { recover }) : await sendOnce(taskId, body, () => sendPrompt(taskId, body));
       return sendJson(res, answer.status, answer.data);
     }
 
     if (pathname.startsWith('/api/tasks/') && /\/queue(\/[^/]+)?$/.test(pathname) && ['POST', 'DELETE'].includes(req.method)) {
       const [, id, itemId] = pathname.match(/^\/api\/tasks\/(.+)\/queue(?:\/([^/]+))?$/).map((part) => part && decodeURIComponent(part));
       const body = req.method === 'POST' ? await readJsonBody(req) : null;
-      const answer = await changeQueue(id, itemId, body);
+      const answer = itemId ? await changeQueue(id, itemId, body) : await sendOnce(id, body, () => changeQueue(id, itemId, body));
       return sendJson(res, answer.status, answer.data);
     }
 

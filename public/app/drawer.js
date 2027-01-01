@@ -8,7 +8,7 @@ import {
   bindImageInputHandlers, handleModelChange, keptLabel, markMissingPermission, populateAgentModelControls, readModelControlValue,
   isUploading, isUploadingTo, renderImageChips, renderModelNote, uploadsDone, uploadsDoneTo, whenImagesChange,
 } from './controls.js';
-import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
+import { addDraft, agentOf, changedElsewhere, draftOf, draftTasks, dropDraft, entryOf, followDraft, forgetSent, messageToSend, nextDraft, onlyHere, openTasks, otherDrafts, ownDraft, renameDrafts, saveDraft, takeDrafts } from './drafts.js';
 import { answerHtml } from './markdown.js';
 import { renderQuestions, renderRequest } from './request.js';
 
@@ -1218,9 +1218,11 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   const list = state.drawerImages;
   const images = [...list];
   const idNow = () => taskOf(taskId)?.id ?? taskId;
+  let duplicate = false;
   let failed = false; // after a success, the button waits for the live update that shows the run
   sendingPrompts.set(taskId, { skipLockCheck });
-  const sendId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  saveDraft(taskId, readDraft());
+  const { sendId, images: left } = messageToSend(taskId);
   saveDraft(taskId, { ...readDraft(), sending: sendId });
   noteBox(taskId, shownBox);
   sendBtn.disabled = true;
@@ -1229,7 +1231,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
   renderOtherDrafts();
 
   try {
-    await api(`/api/tasks/${encodeURIComponent(taskId)}/${queueing ? 'queue' : 'prompt'}`, {
+    const answer = await api(`/api/tasks/${encodeURIComponent(taskId)}/${queueing ? 'queue' : 'prompt'}`, {
       method: 'POST',
       body: JSON.stringify(agy ? { prompt, sendId, ...(force && { force }), ...(skipHandoffCheck && { skipHandoffCheck }) } : {
         prompt,
@@ -1243,10 +1245,13 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
         images: images.map((img) => img.path),
       }),
     });
+    // It had arrived from another tab or before a reload. Then an image that was added since did not.
+    duplicate = Boolean(answer.duplicate);
+    const gone = (duplicate && left) || images.map(({ path }) => path);
     // The same list goes on, as an upload that is on its way adds to it. Its box may be closed, or open again with another list.
     const id = idNow();
     for (const shown of new Set([list, ...(state.selectedTaskId === id ? [state.drawerImages] : [])])) {
-      shown.splice(0, Infinity, ...shown.filter(({ path }) => !images.some((image) => image.path === path)));
+      shown.splice(0, Infinity, ...shown.filter(({ path }) => !gone.includes(path)));
     }
     if (state.selectedTaskId === id) {
       setSendBlock(null);
@@ -1259,9 +1264,10 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
       keepDraft();
     } else if (draftOf(id)?.text.trim() === prompt) { // an image that was added meanwhile waits for the next one
       const draft = draftOf(id);
-      saveDraft(id, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !images.some((image) => image.path === path)) });
+      saveDraft(id, { ...draft, text: '', from: null, sending: null, images: draft.images.filter(({ path }) => !gone.includes(path)) });
     }
-    showToast(t(queueing ? 'toast_queued' : 'toast_prompt_sent'));
+    forgetSent(id, [sendId]); // another tab that sends it too may have stored it since
+    showToast(t(answer.queued ?? queueing ? 'toast_queued' : 'toast_prompt_sent'));
   } catch (err) {
     // The prompt stays in the box, so cancelling loses nothing.
     const id = idNow();
@@ -1279,7 +1285,7 @@ async function submitFollowUpPrompt({ force = false, skipLockCheck = false, skip
     else if (draftOf(id)?.sending) saveDraft(id, { ...draftOf(id), sending: null });
   } finally {
     sendingPrompts.delete(taskId);
-    if (failed || queueing) renderSendButton();
+    if (failed || queueing || duplicate) renderSendButton();
     renderSendBlock();
     renderOtherDrafts();
     returnDrafts(); // it had to wait for the answer

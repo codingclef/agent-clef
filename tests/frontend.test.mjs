@@ -1612,8 +1612,11 @@ for (const [id, over] of WRITERS) {
     await page.click(card(id));
     await page.type('#drawer-prompt-input', 'do it');
     await page.click('#btn-send-prompt');
-    await page.push(snap([run(page.sent('POST', '/prompt')[0].body.sendId)], SOURCES));
+    await page.push(snap([run('another')], SOURCES));
     assert.equal(page.$('#drawer-prompt-input').value, 'do it');
+    // Unless it is this very message that runs: another tab has sent it then, or only the answer got lost.
+    await page.push(snap([run(page.sent('POST', '/prompt')[0].body.sendId)], SOURCES));
+    assert.deepEqual([page.$('#drawer-prompt-input').value, draftKeys(local)], ['', []]);
   });
 
   test(`the only copy stays until the server has it when storage is full (${id})`, async (t) => {
@@ -1644,6 +1647,121 @@ for (const [id, over] of WRITERS) {
     page.storageFull = false;
     await page.advance(3000);
     assert.deepEqual([page.$('#drawer-prompt-input').value, draftKeys(local).length], ['again', 1]);
+  });
+}
+
+// Two tabs of one browser. `server` answers what they send, each ID once, as the real one does.
+async function twoTabs(t, id, over, { server, run = {}, entry } = {}) {
+  const local = entry ? { [`agentclef_draft/x/${id}`]: JSON.stringify(entry) } : {};
+  const snapshot = snap([task(id, { ...over, ...run }), task('claude:z')], SOURCES);
+  const routes = { 'POST /api/uploads': { name: 'late.png', path: '/uploads/late.png' } };
+  for (const rest of ['/prompt', '/queue']) routes[`POST ${url(id, rest)}`] = (body) => server(body, rest);
+  const pages = [await openPage(t, { snapshot, local, routes }), await openPage(t, { snapshot, local, routes })];
+  return { local, snapshot, pages, sent: () => pages.flatMap((page) => [...page.sent('POST', '/prompt'), ...page.sent('POST', '/queue')].map(({ body }) => body)) };
+}
+const box = (page) => page.$('#drawer-prompt-input').value;
+
+for (const [id, over] of WRITERS) {
+  test(`a text that another tab is sending goes out as the same message (${id})`, async (t) => {
+    for (const rest of ['/prompt', '/queue']) {
+      for (const first of ['seen', 'at once']) { // does the second tab know already that the first one sends?
+        const answers = [];
+        const { local, snapshot, pages: [a, b], sent } = await twoTabs(t, id, over, { server: () => new Promise((resolve) => answers.push(resolve)),
+          ...(rest === '/queue' && { run: { status: 'running', liveRun: { status: 'running', prompt: 'x', startedAt: 9, logs: [] } } }) });
+        const hint = `${rest} ${first}`;
+        await a.click(card(id));
+        await a.type('#drawer-prompt-input', 'do it');
+        await b.click(card(id));
+        await a.click('#btn-send-prompt');
+        if (first === 'seen') await b.storageChanged();
+        assert.equal(b.$('#btn-send-prompt').disabled, false, 'never locked: the first tab may be gone');
+        await b.click('#btn-send-prompt');
+        await a.storageChanged();
+        const [one, two] = sent();
+        assert.ok(one.sendId && one.sendId === two.sendId, hint);
+        answers[0]({ ok: true });
+        await a.settle();
+        await b.storageChanged();
+        answers[1]({ ok: true, duplicate: true, queued: rest === '/queue' });
+        for (const page of [a, b]) { await page.settle(); await page.storageChanged(); }
+        assert.deepEqual([box(a), box(b), draftKeys(local)], ['', '', []], hint);
+        for (const page of [a, b]) assert.equal(page.$$('.badge-draft').length, 0, hint);
+        assert.match(b.text('#btn-send-prompt'), rest === '/queue' ? /대기/ : /전송$/, 'the button does not wait for another update');
+        // The same words on purpose are another message.
+        await b.type('#drawer-prompt-input', 'do it');
+        await b.click('#btn-send-prompt');
+        assert.notEqual(sent().at(-1).sendId, one.sendId, hint);
+        answers.at(-1)({ ok: true });
+        await b.settle();
+        for (const page of [a, b]) await page.push(snapshot);
+        assert.deepEqual(draftKeys(local), [], hint);
+      }
+    }
+  });
+
+  test(`a refusal leaves one text in both tabs, and it can be sent once (${id})`, async (t) => {
+    for (const order of [[0, 1], [1, 0]]) {
+      let answers = [];
+      const { local, pages, sent } = await twoTabs(t, id, over, { server: () => new Promise((resolve) => answers.push(resolve)) });
+      const [a, b] = pages;
+      await a.click(card(id));
+      await a.type('#drawer-prompt-input', 'do it');
+      await b.click(card(id));
+      for (const page of pages) await page.click('#btn-send-prompt');
+      for (const i of order) {
+        answers[i](Object.assign(new Error('busy'), { code: 'external_active' }));
+        await pages[i].settle();
+        await pages[1 - i].storageChanged();
+      }
+      for (const page of pages) { await page.settle(); await page.storageChanged(); }
+      assert.deepEqual([box(a), box(b), draftKeys(local).length], ['do it', 'do it', 1]);
+      answers = [];
+      for (const page of pages) await page.click('#btn-external-send');
+      const [one, two] = sent().filter(({ force }) => force);
+      assert.deepEqual([one.force, two.force, one.sendId === two.sendId], [true, true, true], '"send anyway" in both is one message too');
+      // The first tab gets no answer, the other one does.
+      answers[0](new Error('offline'));
+      await a.settle();
+      answers[1]({ ok: true });
+      await b.settle();
+      for (const page of pages) await page.storageChanged();
+      assert.deepEqual([box(a), box(b), draftKeys(local)], ['', '', []]);
+    }
+  });
+
+  test(`a message goes on as the same one after its tab was closed (${id})`, async (t) => {
+    const local = {};
+    const open = (answer) => openPage(t, { snapshot: snap([task(id, over)], SOURCES), local, routes: { [`POST ${url(id, '/prompt')}`]: answer,
+      'POST /api/uploads': { name: 'late.png', path: '/uploads/late.png' } } });
+    const a = await open(() => new Promise(() => {}));
+    await a.click(card(id));
+    await a.type('#drawer-prompt-input', 'do it');
+    await a.click('#btn-send-prompt');
+    const { sendId } = a.sent('POST', '/prompt')[0].body;
+    for (const duplicate of [false, true]) {
+      const shared = { ...local };
+      const b = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local: shared, routes: { [`POST ${url(id, '/prompt')}`]: { ok: true, ...(duplicate && { duplicate, queued: false }) },
+        'POST /api/uploads': { name: 'late.png', path: '/uploads/late.png' } } });
+      await b.click(card(id));
+      assert.equal(b.sent('POST').length, 0, 'nothing is sent by itself');
+      if (!over.source) await b.attach('#drawer-image-file', [{ name: 'late.png', type: 'image/png', content: 'x' }]);
+      await b.click('#btn-send-prompt');
+      assert.equal(b.sent('POST', '/prompt')[0].body.sendId, sendId);
+      // An image that was added since did not leave with the message that had arrived.
+      const left = duplicate && !over.source ? 1 : 0;
+      assert.deepEqual([box(b), b.$$('#drawer-image-list .image-chip').length, draftKeys(shared).length], ['', left, left]);
+      if (!left) continue;
+      await b.type('#drawer-prompt-input', 'do it');
+      await b.click('#btn-send-prompt');
+      const { body } = b.sent('POST', '/prompt')[1];
+      assert.deepEqual([body.sendId === sendId, body.images], [false, ['/uploads/late.png']]);
+    }
+    // Another text in the same box is another message.
+    const c = await open({ ok: true });
+    await c.click(card(id));
+    await c.type('#drawer-prompt-input', 'do that');
+    await c.click('#btn-send-prompt');
+    assert.notEqual(c.sent('POST', '/prompt')[0].body.sendId, sendId);
   });
 }
 

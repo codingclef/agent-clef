@@ -592,6 +592,12 @@ export function whyHold(taskId) {
   return asksUser(record.lastMessage) ? 'question' : '';
 }
 
+/** Has the last run this message, or is it about to give it to the CLI? Not when it ended before that. */
+export function hasMessage(taskId, sendId) {
+  const record = runs.get(taskId);
+  return Boolean(record && record.sendId === sendId && (record.delivered || record.status === 'running'));
+}
+
 /** True when the last run ended before its prompt was handed to the CLI. When in doubt it was delivered. */
 export function neverDelivered(taskId) {
   const record = runs.get(taskId);

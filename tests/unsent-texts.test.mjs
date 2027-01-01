@@ -356,3 +356,31 @@ test('a message that the CLI never got does not count as one that arrived', { sk
   await app.call(url('claude:s1'), { sendId: 'fake', note: 'x' }, 'PATCH');
   assert.deepEqual([app.store()['claude:s1'].note, app.store()['claude:s1'].sent], ['x', undefined]);
 });
+
+test('one message that two tabs send at once goes out once, the same words as another message go out again', { skip: process.platform === 'win32' }, async (t) => {
+  const app = makeHome(t);
+  const now = Date.now();
+  const calls = path.join(app.dir, 'calls');
+  fs.writeFileSync(path.join(app.dir, 'bin/agy'), AGY.replace('  const result =', `  if (method === 'session/prompt') (await import('node:fs')).appendFileSync(${JSON.stringify(calls)}, 'agy\\n');\n  const result =`).replace("'line', (line)", "'line', async (line)"), { mode: 0o755 });
+  for (const agent of AGENTS) app.session[agent]('s1', now);
+  await app.start({ 'agy:s1': agyMeta(app, now) });
+  await app.until((all) => AGENTS.every((agent) => by(all, `${agent}:s1`)));
+  for (const agent of AGENTS) {
+    const id = `${agent}:s1`;
+    fs.rmSync(calls, { force: true });
+    const ran = () => app.calls().split('\n').filter((line) => line.includes(agent)).length;
+    const over = async (n) => { await app.until((all) => by(all, id).liveRun?.status !== 'running' && ran() >= n); return ran(); };
+    const send = (sendId, rest = '/prompt', prompt = 'go') => app.call(url(id, rest), { prompt, sendId, force: true, skipLockCheck: true });
+    assert.equal((await send('m1', '/prompt', ' ')).status, 400);
+    const both = await Promise.all([send('m1'), send('m1')]);
+    assert.deepEqual(both.map(({ status }) => status), [202, 202], JSON.stringify(both));
+    assert.deepEqual(both.map(({ data }) => Boolean(data.duplicate)).sort(), [false, true], 'one that was refused can be sent again, but only once');
+    assert.equal(await over(1), 1, agent);
+    for (const rest of ['/prompt', '/queue']) {
+      const late = await send('m1', rest);
+      assert.deepEqual([late.status, late.data.duplicate, late.data.queued], [202, true, false], rest);
+    }
+    assert.equal((await send('m2')).data.duplicate, undefined, 'the user sends the same words again');
+    assert.equal(await over(2), 2, agent);
+  }
+});
