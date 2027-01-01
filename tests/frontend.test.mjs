@@ -1814,6 +1814,17 @@ for (const [id, over] of WRITERS) {
     await b.push(snap([task(id, { ...over, sentIds: [twice.sendId, twice.messageId] })], SOURCES));
     assert.deepEqual(draftKeys(more.local).map((key) => JSON.parse(more.local[key]).images.map(({ path }) => path)), [['/uploads/last.png']]);
 
+    // Nothing tells that it arrived before its session takes no messages any more.
+    for (const writes of [true, false]) {
+      const local = { [`agentclef_draft/x/${id}`]: JSON.stringify({ text: 'do it', images: [{ path: '/uploads/late.png', name: 'late.png' }], at: 5, agent: over.agent, sending: 'old1', sentImages: [] }) };
+      const page = await openPage(t, { snapshot: snap([task(id, over)], SOURCES), local, routes: { [`POST ${url(id, '/queue/return')}`]: { ok: true } } });
+      await page.click(card(id));
+      if (writes) await page.choose('#drawer-permission-mode', 'readonly'); // this tab writes it again
+      await page.push(snap([task(id, { ...over, ...GONE.sourceDeleted })], SOURCES));
+      const { body } = page.sent('POST', '/queue/return')[0];
+      assert.deepEqual([body.sendId, body.messageId, body.sentImages], ['old1', 'x_5', []]);
+    }
+
     // Sent again with one more image, the server tells whether that one arrived too.
     const ran = (ids) => ({ status: 'running', liveRun: { status: 'running', prompt: 'do it', startedAt: 9, logs: [], ...ids } });
     for (const [whole, shown] of [[true, { sentIds: ['old1', 'x_5'] }], [false, { sentIds: ['old1'] }], [true, ran({ sendId: 'old1', messageId: 'x_5' })], [false, ran({ sendId: 'old1' })]]) {
