@@ -4,32 +4,29 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { allowRules, codexWrites } from './codex-write-check.mjs';
 
 const exec=promisify(execFile);
-// Claude reports its effective mode, permissions, hooks, MCP servers and tools, and every run checks
-// them before the prompt is sent, so its patch updates are accepted. Codex reports read-only even
-// when an allow rule lifts the sandbox, so each of its versions needs a real write test first.
-export function supportedVersion(agent,version='') {
-  if (agent==='Codex') return version==='0.180.0';
-  const [,patch]=version.match(/^2\.1\.(\d+)$/) || [];
-  return Number(patch)>=351;
-}
 export const readProfile='agentclef-scheduled';
 const disabled=['hooks','plugins','apps','multi_agent','multi_agent_v2','in_app_browser','shell_snapshot',
   'skill_mcp_dependency_install','remote_plugin','web_search_request','mcp_connection_sharing'];
 // An "always allow" rule in ~/.codex/rules or the repository runs its command outside a plain
 // read-only sandbox. Codex keeps the sandbox when the profile also denies reads, so the denied
-// paths below are what makes read-only hold. Verified per CLI version: see `supportedVersion`.
+// paths below are what makes read-only hold. Codex does not report whether it does, so each
+// installed version is tested with a real write: see `codexWrites`.
 const codexHome=process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
 const denied=[path.join(codexHome,'auth.json'),path.join(os.homedir(),'.ssh')];
-const readAccess='{'+[':root',...denied].map((p,i)=>JSON.stringify(p)+'='+(i?'"deny"':'"read"')).join(',')+'}';
+const access=paths=>'permissions.'+readProfile+'.filesystem={'+
+  [':root',...paths].map((p,i)=>JSON.stringify(p)+'='+(i?'"deny"':'"read"')).join(',')+'}';
 const shellPath='/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin';
 export const codexArgs=['app-server','--listen','stdio://','-c','web_search="disabled"','-c','notify=[]',
-  '-c','permissions.'+readProfile+'.filesystem='+readAccess,'-c','permissions.'+readProfile+'.network.enabled=false',
+  '-c',access(denied),'-c','permissions.'+readProfile+'.network.enabled=false',
   '-c','default_permissions="'+readProfile+'"',
   '-c','shell_environment_policy.inherit="none"','-c','shell_environment_policy.set={PATH="'+shellPath+'"}',
   '-c','allow_login_shell=false',
   ...disabled.flatMap(key=>['--disable',key])];
+// The same without the denied paths, where an allow rule does lift the sandbox.
+export const plainArgs=codexArgs.map(arg=>arg===access(denied)?access([]):arg);
 export const claudeArgs=['--safe-mode','--restricted','--disable-slash-commands','--strict-mcp-config',
   '--settings','{"disableAllHooks":true,"permissions":{"ask":["Edit","Write"]}}','--permission-mode','manual'];
 export function reject(code) { throw Object.assign(new Error(code),{code,statusCode:409}); }
@@ -52,6 +49,8 @@ function stamp(file) {
   if (stat.isDirectory()) return stat.dev+':'+stat.ino;
   return [stat.dev,stat.ino,stat.mtimeMs,stat.size].join(':');
 }
+// No version numbers are listed here. Claude reports its effective mode, permissions, hooks, MCP
+// servers and tools, and every run checks them before the prompt is sent. Codex is tested instead.
 export async function capability(agent) {
   const bin=find(agent.toLowerCase());
   const result={agent,available:false,edit:false};
@@ -60,9 +59,11 @@ export async function capability(agent) {
   const opts={cwd:os.homedir(),timeout:6000,killSignal:'SIGKILL',maxBuffer:262144,env:safeEnv()};
   try {
     const claude=agent==='Claude';
+    const mark=stamp(bin);
     const {stdout}=await exec(bin,['--version'],opts);
-    result.version=stdout.match(/\d+\.\d+\.\d+/)?.[0];
-    if (!supportedVersion(agent,result.version)) return {...result,reason:'version'};
+    result.version=stdout.match(/\d+\.\d+\.\d+[-+.\w]*/)?.[0];
+    // Without it, the version that Claude reports at the start of a run has nothing to match.
+    if (!result.version) return {...result,reason:'unsupported'};
     const help=await exec(bin,claude?['--help']:['app-server','--help'],opts);
     const flags=claude?['--safe-mode','--restricted','--strict-mcp-config','--tools','--permission-prompt-tool','manual']:['--listen','--disable'];
     if (!flags.every(flag=>(help.stdout+help.stderr).includes(flag))) return {...result,reason:'unsupported'};
@@ -74,7 +75,13 @@ export async function capability(agent) {
       const auth=await exec(bin,claude?['auth','status','--json']:['login','status'],opts);
       if (claude && !JSON.parse(auth.stdout).loggedIn) return {...result,reason:'auth'};
     } catch { return {...result,reason:'auth'}; }
-    return {...result,available:true,edit:claude,bin,stamp:stamp(bin)};
+    if (!claude) {
+      const writes=await codexWrites({bin,version:result.version,stamp:mark,args:codexArgs,plain:plainArgs,env:opts.env});
+      if (writes==='open') return {...result,reason:'writes'};
+      // Only a warning, and only where a rule could make use of it.
+      if (writes!=='held') Object.assign(result,{unproven:true,rules:allowRules(path.join(codexHome,'rules'))});
+    }
+    return {...result,available:true,edit:claude,bin,stamp:mark};
   } catch { return {...result,reason:'unsupported'}; }
 }
 export function installed() {
@@ -103,6 +110,7 @@ export async function project(folder) {
     return {cwd,root,branch,head,gitDir,identity:st.dev+':'+st.ino};
   } catch (err) { reject(err.statusCode ? err.code : 'folder'); }
 }
+export const repoRules=cwd=>allowRules(path.join(cwd,'.codex','rules'));
 export async function verifyProject(job) {
   const p=await project(job.cwd);
   if (['cwd','root','branch','identity'].some(k=>job[k]!==p[k])) reject('changed');
@@ -193,7 +201,7 @@ export async function launchPolicy(job,run) {
   const args=job.agent==='Claude' ? [...claudeArgs,'--session-id',run.id,'--tools',tools.join(',')] :
     [...codexArgs,...(await codexServers(bin,run.cwd,env)).flatMap(s=>['-c','mcp_servers.'+s+'.enabled=false'])];
   let roots=[];
-  return {bin,version,args,env,tools,
+  return {bin,version,args,env,tools,unproven:Boolean(cap.unproven && (cap.rules || repoRules(run.cwd))),
     async capture() {
       const original=await verifyProject(job);
       const projects=[original];

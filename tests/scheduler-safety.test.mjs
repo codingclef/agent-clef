@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Scheduler, scheduleApi, publicTask, attachScheduledTasks } from '../src/scheduler.mjs';
 import { markResults } from '../src/review-batch.mjs';
 import { ScheduleStore, withFileLock } from '../src/schedule-store.mjs';
-import { supportedVersion, claudeArgs, codexArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
+import { claudeArgs, codexArgs, plainArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
 import { claudeTransport } from '../src/transports.mjs';
 import { SessionManager } from '../src/session-manager.mjs';
 import { modelCatalog } from '../src/models.mjs';
@@ -51,13 +51,6 @@ async function other(t) {
   return child.pid;
 }
 
-test('Claude patch updates are accepted while other versions wait for a check',()=>{
-  const accepted=(agent,list)=>list.filter(v=>supportedVersion(agent,v));
-  assert.deepEqual(accepted('Claude',['2.1.350','2.1.351','2.1.358','2.1.1000','2.2.0','2.10.400','3.1.400','12.1.400','',undefined]),
-    ['2.1.351','2.1.358','2.1.1000']);
-  assert.deepEqual(accepted('Codex',['0.174.0','0.180.0','0.180.1','0.181.0',undefined]),['0.180.0']);
-});
-
 test('launch options keep both CLIs restricted',()=>{
   for (const flag of ['--safe-mode','--restricted','--strict-mcp-config']) assert.ok(claudeArgs.includes(flag));
   assert.equal(claudeArgs[claudeArgs.indexOf('--permission-mode')+1],'manual');
@@ -65,6 +58,9 @@ test('launch options keep both CLIs restricted',()=>{
   assert.match(text,/default_permissions="agentclef-scheduled"/);
   // Without a denied path Codex drops the sandbox for commands with an allow rule.
   assert.match(text,/agentclef-scheduled\.filesystem=\{":root"="read",.*="deny"/);
+  // The write check compares with the same launch, only without those paths.
+  assert.deepEqual(codexArgs.filter((arg,i)=>arg!==plainArgs[i]).length,1);
+  assert.doesNotMatch(plainArgs.join('\n'),/"deny"/);
   assert.match(text,/agentclef-scheduled\.network\.enabled=false/);
   assert.match(text,/shell_environment_policy\.inherit="none"/);
   assert.match(text,/set=\{PATH="\/usr\/bin:\/bin:/);
