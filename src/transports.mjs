@@ -172,6 +172,7 @@ export function claudeTransport(io) {
   let endedByUser = false;
   let replay = false; // the CLI repeats each message when it reads it
   let interrupted = false;
+  let verified = false; // a scheduled run has shown its tools
   const unread = new Map(); // message ID -> tells what became of a message for the running turn
   const withdrawn = new Map(); // request ID -> ID of the message it takes back
   function start(spec) {
@@ -278,10 +279,14 @@ export function claudeTransport(io) {
             { behavior: 'deny', message: 'User declined' }));
         return;
       }
+      if (io.schedule && msg.type === 'system' && msg.subtype === 'init') {
+        if (!Array.isArray(msg.tools) || msg.tools.some(tool=>!io.schedule.policy.tools.includes(tool)) ||
+            !Array.isArray(msg.mcp_servers) || msg.mcp_servers.length || msg.permissionMode !== 'default') throw new Error('policy');
+        verified = true;
+      }
+      // Nothing may be done before that. A failure to start has nothing to show.
+      if (io.schedule && !verified && (msg.type === 'assistant' || (msg.type === 'result' && !msg.is_error))) throw new Error('policy');
       if (msg.session_id && !msg.parent_tool_use_id && ['system','assistant','result'].includes(msg.type)) {
-        if (io.schedule && msg.type === 'system' && msg.subtype === 'init' &&
-            (!Array.isArray(msg.tools) || msg.tools.some(tool=>!io.schedule.policy.tools.includes(tool)) ||
-             msg.mcp_servers?.length)) throw new Error('policy');
         io.bind(msg.session_id);
         io.started();
       }

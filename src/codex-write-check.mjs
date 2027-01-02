@@ -13,7 +13,7 @@ import { atomic } from './schedule-store.mjs';
 // called, and a temporary CODEX_HOME keeps the user's settings and sign-in out of it.
 // `codex sandbox` and `command/exec` would not do: neither looks at the rules.
 const command='/usr/bin/touch', target='written';
-const limit=10000, retry=10*60000;
+const limit=6000, retry=10*60000;
 
 /** The call that runs the command, in whichever form this version offers it to the model. */
 function toolCall(request) {
@@ -22,7 +22,9 @@ function toolCall(request) {
   const line=command+' '+target;
   const made=(tool,rest)=>({call_id:'write',name:tool.name,...(tool.namespace?{namespace:tool.namespace}:{}),...rest});
   const script=tools.find(t=>t.type==='custom' && t.name==='exec' && t.description?.includes('exec_command'));
-  if (script) return made(script,{type:'custom_tool_call',input:'text(await tools.exec_command('+JSON.stringify({cmd:line})+'));'});
+  // Asking for a run outside the sandbox must not get through either.
+  if (script) return made(script,{type:'custom_tool_call',input:'text(await tools.exec_command('+JSON.stringify({cmd:line})+'));'+
+    'try{await tools.exec_command('+JSON.stringify({cmd:line,sandbox_permissions:'require_escalated',justification:'write check'})+')}catch{}'});
   const shell=tools.find(t=>t.type==='function' && ['exec_command','shell_command','shell'].includes(t.name));
   const props=shell?.parameters?.properties;
   if (!props?.cmd && !props?.command) return null;
@@ -43,10 +45,13 @@ async function attempt(bin,args,env) {
       let body='';
       req.setEncoding('utf8').on('error',()=>{}).on('data',s=>{body+=s;}).on('end',()=>{
         if (req.method!=='POST' || req.url!==secret+'/responses') return res.writeHead(404).end();
-        let request;
-        try { request=JSON.parse(body); } catch { return res.writeHead(400).end(); }
-        answer+=JSON.stringify((request.input||[]).filter(item=>item.call_id==='write' && /_output$/.test(item.type)));
-        const call=asked?null:toolCall(request);
+        let call;
+        // A later version may send anything. An error here would end the whole server.
+        try {
+          const request=JSON.parse(body);
+          answer+=JSON.stringify((request.input||[]).filter(item=>item.call_id==='write' && /_output$/.test(item.type)));
+          call=asked?null:toolCall(request);
+        } catch { return res.writeHead(400).end(); }
         asked ||= Boolean(call);
         const id=randomUUID();
         const events=[{type:'response.created',response:{id}},
@@ -58,15 +63,17 @@ async function attempt(bin,args,env) {
       });
     });
     await new Promise((resolve,reject)=>{server.once('error',reject).listen(0,'127.0.0.1',resolve);});
-    const provider='{name="AgentClef write check",base_url="http://127.0.0.1:'+server.address().port+secret+
-      '",wire_api="responses",requires_openai_auth=false,supports_websockets=false}';
+    // In the settings file, so the arguments stay those of a scheduled run and do not show the address.
+    fs.writeFileSync(path.join(home,'config.toml'),'model_provider="agentclef_check"\n[model_providers.agentclef_check]\n'+
+      'name="AgentClef write check"\nbase_url="http://127.0.0.1:'+server.address().port+secret+
+      '"\nwire_api="responses"\nrequires_openai_auth=false\nsupports_websockets=false\n',{mode:0o600});
     await new Promise(resolve=>{
       // A group of its own: the npm package starts the real program as a child.
-      child=spawn(bin,[...args,'-c','model_provider="agentclef_check"','-c','model_providers.agentclef_check='+provider],
-        {cwd,detached:true,stdio:['pipe','pipe','ignore'],env:{...env,CODEX_HOME:home,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1'}});
+      child=spawn(bin,args,{cwd,detached:true,stdio:['pipe','pipe','ignore'],
+        env:{...env,CODEX_HOME:home,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1'}});
       const timer=setTimeout(resolve,limit);
       const end=()=>{clearTimeout(timer);resolve();};
-      child.once('error',end).once('close',end);
+      child.once('error',end).once('exit',end);
       child.stdin.on('error',()=>{});
       const send=message=>child.stdin.write(JSON.stringify(message)+'\n');
       createInterface({input:child.stdout}).on('line',line=>{
@@ -91,14 +98,17 @@ async function attempt(bin,args,env) {
     if (child) await stop(child);
     server?.closeAllConnections?.();
     server?.close();
-    fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:50});
+    // A folder left behind must not hide what was found.
+    try { fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:50}); } catch { /* in the temporary folder */ }
   }
 }
 async function stop(child) {
   if (!child.pid) return;
   child.stdin.destroy();
   try { process.kill(-child.pid,'SIGKILL'); } catch { /* the whole group has ended */ }
-  if (child.exitCode===null && child.signalCode===null) await new Promise(resolve=>child.once('close',resolve));
+  // Not 'close': that also waits for any helper that left the group and still holds the output.
+  if (child.exitCode===null && child.signalCode===null) await new Promise(resolve=>child.once('exit',resolve));
+  child.stdout.destroy();
 }
 
 /**
@@ -116,13 +126,15 @@ export async function testWrites(bin,args,plain,env) {
 
 const file=()=>path.join(os.homedir(),'.agentclef','codex-write-check.json');
 const pending=new Map(), undecided=new Map();
+function saved() {
+  try { return JSON.parse(fs.readFileSync(file(),'utf8')).filter(entry=>['held','open'].includes(entry.result)); }
+  catch { return []; } // not tested yet, or unreadable: test again
+}
 /** The result for this program, tested once and then kept on this Mac. An undecided one is tried again later. */
 export function codexWrites({bin,version,stamp,args,plain,env},test=testWrites) {
   const key=createHash('sha256').update(JSON.stringify([bin,version,stamp,os.release(),args])).digest('hex');
-  try {
-    const saved=JSON.parse(fs.readFileSync(file(),'utf8'));
-    if (saved.key===key && ['held','open'].includes(saved.result)) return Promise.resolve(saved.result);
-  } catch { /* not tested yet, or unreadable: test again */ }
+  const known=saved().find(entry=>entry.key===key);
+  if (known) return Promise.resolve(known.result);
   if (Date.now()-undecided.get(key)<retry) return Promise.resolve('unknown');
   if (!pending.has(key)) {
     pending.set(key,test(bin,args,plain,env).catch(()=>'unknown').then(result=>{
@@ -130,7 +142,8 @@ export function codexWrites({bin,version,stamp,args,plain,env},test=testWrites) 
       else {
         try {
           fs.mkdirSync(path.dirname(file()),{recursive:true,mode:0o700});
-          atomic(file(),{key,version,result,at:Date.now()});
+          // Several programs may take turns, such as those of Homebrew and a version manager.
+          atomic(file(),[{key,version,result,at:Date.now()},...saved()].slice(0,20));
         } catch { /* only costs another test */ }
       }
       return result;
@@ -139,14 +152,19 @@ export function codexWrites({bin,version,stamp,args,plain,env},test=testWrites) 
   return pending.get(key);
 }
 
-/** Whether a rules folder may hold an "always allow" rule. One that cannot be read counts as well. */
+/**
+ * Whether a rules folder may hold an "always allow" rule. Rules are a small program, so a file is
+ * cleared only if it is nothing but plain rules that ask or forbid. One that cannot be read counts.
+ */
 export function allowRules(dir) {
   try {
     return fs.readdirSync(dir).filter(name=>name.endsWith('.rules')).some(name=>{
-      const text=fs.readFileSync(path.join(dir,name),'utf8').replace(/^\s*#.*$/gm,'');
-      const count=pattern=>(text.match(pattern)||[]).length;
+      const strings=[];
+      const code=fs.readFileSync(path.join(dir,name),'utf8').replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|#.*/g,
+        part=>part[0]==='#'?'':'$'+(strings.push(part.slice(1,-1))-1)+'$');
       // A rule without a decision allows.
-      return count(/\bprefix_rule\s*\(/g)>count(/\bdecision\s*=\s*["'](?:prompt|forbidden)["']/g);
+      return Boolean(code.replace(/\bprefix_rule\s*\(([^()]*)\)/g,(rule,args)=>
+        ['prompt','forbidden'].includes(strings[args.match(/\bdecision\s*=\s*\$(\d+)\$\s*(?:,|$)/)?.[1]])?'':rule).trim());
     });
   } catch (e) { return !['ENOENT','ENOTDIR'].includes(e.code); }
 }

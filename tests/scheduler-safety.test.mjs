@@ -445,6 +445,7 @@ require('readline').createInterface({input:process.stdin}).on('line',l=>{const m
     const response=s==='initialize'?{current_permission_mode:'default',claude_code_version:'2.1.351'}:
       s==='get_settings'?{effective:{disableAllHooks:true,permissions:{ask:['Edit','Write']}}}:{mcpServers:[]};
     out({type:'control_response',response:{subtype:'success',request_id:m.request_id,response}});}
+  if(m.type==='user')out({type:'system',subtype:'init',session_id,tools:['Read','Write'],mcp_servers:[],permissionMode:'default'});
   if(m.type==='user')out({type:'control_request',request_id:'w',request:{subtype:'can_use_tool',tool_name:'Write',
     input:{file_path:path.join(process.cwd(),'new.txt'),content:'new'}}});
   if(m.type==='control_response'){const r=m.response.response;

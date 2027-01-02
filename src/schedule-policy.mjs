@@ -31,7 +31,7 @@ export const claudeArgs=['--safe-mode','--restricted','--disable-slash-commands'
   '--settings','{"disableAllHooks":true,"permissions":{"ask":["Edit","Write"]}}','--permission-mode','manual'];
 export function reject(code) { throw Object.assign(new Error(code),{code,statusCode:409}); }
 const safeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  !/^(GIT_|CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|NODE_OPTIONS|BASH_ENV|ENV$|ZDOTDIR|CDPATH)/.test(key)));
+  !/^(GIT_|CODEX_EXEC_SERVER_|CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|NODE_OPTIONS|BASH_ENV|ENV$|ZDOTDIR|CDPATH)/.test(key)));
 
 function find(name) {
   for (const dir of [...(process.env.PATH||'').split(path.delimiter),path.join(os.homedir(),'.local','bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin']) {
@@ -110,7 +110,8 @@ export async function project(folder) {
     return {cwd,root,branch,head,gitDir,identity:st.dev+':'+st.ino};
   } catch (err) { reject(err.statusCode ? err.code : 'folder'); }
 }
-export const repoRules=cwd=>allowRules(path.join(cwd,'.codex','rules'));
+// Codex can be set to look for a project above the Git root, so the parent folders count too.
+export const repoRules=cwd=>allowRules(path.join(cwd,'.codex','rules')) || (path.dirname(cwd)!==cwd && repoRules(path.dirname(cwd)));
 export async function verifyProject(job) {
   const p=await project(job.cwd);
   if (['cwd','root','branch','identity'].some(k=>job[k]!==p[k])) reject('changed');
@@ -169,9 +170,8 @@ async function codexServers(bin,cwd,env) {
   let servers;
   const timeout=setTimeout(()=>child.kill('SIGKILL'),6000);
   await new Promise(resolve=>{
-    child.on('error',()=>{});
+    child.once('error',resolve).once('exit',resolve);
     child.stdin.on('error',()=>{});
-    child.once('close',resolve);
     const send=o=>child.stdin.write(JSON.stringify(o)+'\n');
     createInterface({input:child.stdout}).on('line',line=>{
       try {
@@ -189,6 +189,8 @@ async function codexServers(bin,cwd,env) {
     send({id:1,method:'initialize',params:{clientInfo:{name:'agentclef',version:'0.1.0'}}});
   });
   clearTimeout(timeout);
+  child.stdin.destroy();
+  child.stdout.destroy();
   if (!servers || servers.some(s=>!/^[-a-z0-9_]+$/i.test(s))) reject('policy');
   return servers;
 }
