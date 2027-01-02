@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { nextTimes, elapsed } from '../public/schedule-clock.js';
 import { ScheduleStore, activeStates } from './schedule-store.mjs';
-import { capability, installed, project, verifyProject, launchPolicy, worktree, treePlan, reject, safeEdit, editable } from './schedule-policy.mjs';
+import { capability, installed, project, verifyProject, launchPolicy, worktree, treePlan, reject, safeEdit, editable, repoRules } from './schedule-policy.mjs';
 import { startNewTask, scheduleSlots, scheduleLimit, stopFollowUp, getRunState, releaseScheduledRun,
   answerApproval, buildModelAndReasoningArgs } from './runner.mjs';
 import { bindLocalTask } from './store.mjs';
@@ -307,6 +307,7 @@ export class Scheduler {
     this.guard(ctx);
     ctx.policy=policy;
     r.cli=policy.version;
+    if (policy.unproven) r.unproven=true;
     r.commit=(await this.ops.verifyProject(j)).head;
     this.guard(ctx);
     if (j.mode==='edit') {
@@ -517,7 +518,7 @@ export async function scheduleApi(s,method,url,body) {
     now:s.now(),capacity:s.ops.limit(),zone:Intl.DateTimeFormat().resolvedOptions().timeZone,
     jobs:s.db.jobs.map(j=>({...jobView(j),moved:!!s.store.install && j.install!==s.store.install}))};
   if (method==='GET' && path==='/environment') {
-    const caps=await Promise.all(['Claude','Codex'].map(async a=>pick(await s.ops.capability(a),['agent','available','version','edit','reason'])));
+    const caps=await Promise.all(['Claude','Codex'].map(async a=>pick(await s.ops.capability(a),['agent','available','version','edit','reason','unproven','rules'])));
     return {...installed(),caps,capacity:s.ops.limit(),problem:s.problem};
   }
   if (method==='GET' && path==='/history') {
@@ -528,7 +529,7 @@ export async function scheduleApi(s,method,url,body) {
   if (method==='POST' && path==='/project') {
     fields(body,['cwd']);
     const p=await s.ops.project(body.cwd);
-    return pick(p,['branch','cwd','head']);
+    return {...pick(p,['branch','cwd','head']),rules:repoRules(p.cwd)};
   }
   const run=path.match(/^\/runs\/([0-9a-f-]+)\/(stop|approval|check)$/);
   if (method==='POST' && run) return s.control(run[1],run[2],body);

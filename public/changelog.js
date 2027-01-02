@@ -3,6 +3,24 @@
 // type: add | improve | fix. Every note needs ko, ja and en.
 window.AGENTCLEF_CHANGELOG = [
   {
+    version: '0.20.0',
+    date: '2027-01-02',
+    changes: [
+      {
+        type: 'improve',
+        ko: 'Claude나 Codex를 업데이트해도 예약 실행이 버전 번호 때문에 막히지 않음. Codex는 새 버전마다 쓰기 차단이 작동하는지 자동으로 검사함',
+        ja: 'ClaudeやCodexを更新しても、予約実行がバージョン番号を理由に止まらないように変更。Codexは新しいバージョンごとに書き込み制限が機能するかを自動で検査します',
+        en: 'Updating Claude or Codex no longer blocks scheduled runs because of the version number. Each new Codex version is tested automatically to see that it refuses writes',
+      },
+      {
+        type: 'add',
+        ko: 'Codex의 쓰기 차단을 확인하지 못했고 ‘항상 허용’ 규칙이 있으면 예약 화면과 실행 기록에 경고 표시',
+        ja: 'Codexの書き込み制限を確認できず「常に許可」ルールがある場合、予約画面と実行履歴に警告を表示',
+        en: 'The schedule screens and history show a warning when write protection could not be confirmed for Codex and “always allow” rules exist',
+      },
+    ],
+  },
+  {
     version: '0.19.0',
     date: '2027-01-02',
     changes: [

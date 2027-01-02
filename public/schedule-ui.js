@@ -31,6 +31,10 @@ const copy=()=>({
   unsupported:tr('권한 제한을 확인할 수 없습니다.','Permission controls unavailable.','権限制限を確認できません。'),
   missing:tr('CLI 설치 필요','CLI missing','CLI 未導入'),auth:tr('로그인 필요','Sign in required','ログインが必要'),
   policy:tr('정책 또는 외부 도구 설정 확인 필요','Check policy or external tools','ポリシー・外部ツールの確認が必要'),
+  writes:tr('쓰기 차단이 작동하지 않아 실행할 수 없습니다.','Blocked: this version let a write through.','書き込み制限が機能しないため実行できません。'),
+  unproven:tr('이 버전의 쓰기 차단을 확인하지 못했습니다. ‘항상 허용’ 규칙의 명령은 파일을 바꿀 수 있습니다.',
+    'Write protection is unconfirmed for this version. Commands with an “always allow” rule may change files.',
+    'このバージョンの書き込み制限を確認できませんでした。「常に許可」ルールのコマンドはファイルを変更する可能性があります。'),
   version:tr('검증되지 않은 CLI 버전','Unverified CLI version','未検証の CLI バージョン'),
   platform:tr('현재 macOS만 지원합니다.','Requires macOS.','macOS のみ対応しています。'),
   changed:tr('폴더 또는 브랜치가 변경됐습니다.','Folder or branch changed.','フォルダまたはブランチが変更されました。'),
@@ -57,6 +61,7 @@ const row=(...a)=>'<div class="row">'+a.join('')+'</div>';
 const group=(...a)=>'<div class="group">'+a.join('')+'</div>';
 const box=(...a)=>'<section class="box">'+a.join('')+'</section>';
 const hint=s=>'<small>'+s+'</small>';
+const warning=s=>'<small class="warn">'+s+'</small>';
 const bold=s=>'<strong>'+s+'</strong>';
 const btn=(id,text,style='ghost',off=false)=>'<button type="button" class="btn btn-sm btn-'+style+'" data-action="'+esc(id)+'" '+(off?'disabled':'')+'>'+esc(text)+'</button>';
 const option=(val,text,selected)=>'<option value="'+esc(val)+'" '+(selected?'selected':'')+'>'+esc(text)+'</option>';
@@ -124,7 +129,7 @@ function runs(more) {
       const missed=r.status==='skipped' && data.jobs.find(j=>j.last?.id===r.id);
       return '<section class="entry">'+row(bold(esc(r.name)),status(r.checked?'checked':r.status))+
         hint(esc(date(r.due,r.zone)+' · '+r.zone+' · '+r.agent+(r.count>1?' × '+r.count:'')))+
-        (r.reason?hint(esc(word(r.reason))):'')+(r.manual?hint(word('manual')):'')+
+        (r.reason?hint(esc(word(r.reason))):'')+(r.manual?hint(word('manual')):'')+(r.unproven?warning(word('unproven')):'')+
         (r.approveBy?hint(tr('승인까지 ','Approval expires in ','承認期限まで ')+Math.floor(remaining/60)+':'+String(remaining%60).padStart(2,'0')):'')+
         row(group(btn('detail:'+r.id,word('detail')),stop,missed?runButton(missed,true):''),task && state.tasks.some(t=>t.id===task)?
           btn('task:'+task,tr('Task 열기','Open Task','Task を開く'),remaining?'primary':'ghost'):'')+'</section>';
@@ -148,7 +153,7 @@ async function environment() {
   env=await api(base+'/environment');
   if(n!==epoch) return;
   display(word('environment'),box(row('Git',status(env.git?'active':'missing')),row('Python 3',status(env.python?'active':'missing')),
-    ...env.caps.map(c=>row(esc(c.agent+' '+(c.version||'')),status(c.reason||'readonly')+(c.edit?' · '+word('editMode'):''))),
+    ...env.caps.map(c=>row(esc(c.agent+' '+(c.version||'')),status(c.reason||'readonly')+(c.edit?' · '+word('editMode'):''))+(c.unproven&&c.rules?warning(word('unproven')):'')),
     hint(esc(env.zone)+' · '+(env.capacity||word('capacity'))))+(data.jobs.some(j=>j.moved)?hint(word('moved')):''),true);
 }
 
@@ -191,7 +196,7 @@ function preview() {
     '毎回新しい Task を作成します。指示と読み取った資料は '+provider+' などの設定先へ送信され、料金が発生する場合があります。CLI 履歴は端末に残ります。');
   info('preview').innerHTML=bold('<span class="ok">'+nextLabel()+'</span>')+
     (times.length?esc(times.map(ts=>date(ts,j.zone)).join(' · ')):status('past'))+
-    (edit?hint(editWarning()):'')+hint(note)+(unavailable?'<span class="warn">'+word(cap?.reason||(!env.capacity?'capacity':'unsupported'))+'</span>':'');
+    (edit?hint(editWarning()):'')+hint(note)+(cap?.unproven&&(cap.rules||projectInfo?.rules)?warning(word('unproven')):'')+(unavailable?'<span class="warn">'+word(cap?.reason||(!env.capacity?'capacity':'unsupported'))+'</span>':'');
 }
 let effortNotice='';
 function modelOptions(wanted=el('reasoningEffort').value) {
@@ -218,8 +223,12 @@ async function projectCheck() {
     if (currentEpoch!==epoch || el('cwd')?.value.trim()!==cwd) return;
     projectInfo=p;
     info('branch').textContent=p.branch+' · '+p.head.slice(0,8);
+    preview();
   } catch(e) {
-    if (currentEpoch===epoch && info('branch')) info('branch').textContent=word(e.message);
+    if (currentEpoch===epoch && info('branch')) {
+      info('branch').textContent=word(e.message);
+      preview();
+    }
   }
 }
 async function editor(id,duplicate=false) {

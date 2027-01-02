@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Scheduler, scheduleApi, publicTask, attachScheduledTasks } from '../src/scheduler.mjs';
 import { markResults } from '../src/review-batch.mjs';
 import { ScheduleStore, withFileLock } from '../src/schedule-store.mjs';
-import { supportedVersion, claudeArgs, codexArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
+import { claudeArgs, codexArgs, plainArgs, editable, worktree, project, treePlan } from '../src/schedule-policy.mjs';
 import { claudeTransport } from '../src/transports.mjs';
 import { SessionManager } from '../src/session-manager.mjs';
 import { modelCatalog } from '../src/models.mjs';
@@ -51,13 +51,6 @@ async function other(t) {
   return child.pid;
 }
 
-test('Claude patch updates are accepted while other versions wait for a check',()=>{
-  const accepted=(agent,list)=>list.filter(v=>supportedVersion(agent,v));
-  assert.deepEqual(accepted('Claude',['2.1.350','2.1.351','2.1.358','2.1.1000','2.2.0','2.10.400','3.1.400','12.1.400','',undefined]),
-    ['2.1.351','2.1.358','2.1.1000']);
-  assert.deepEqual(accepted('Codex',['0.174.0','0.180.0','0.180.1','0.181.0',undefined]),['0.180.0']);
-});
-
 test('launch options keep both CLIs restricted',()=>{
   for (const flag of ['--safe-mode','--restricted','--strict-mcp-config']) assert.ok(claudeArgs.includes(flag));
   assert.equal(claudeArgs[claudeArgs.indexOf('--permission-mode')+1],'manual');
@@ -65,6 +58,9 @@ test('launch options keep both CLIs restricted',()=>{
   assert.match(text,/default_permissions="agentclef-scheduled"/);
   // Without a denied path Codex drops the sandbox for commands with an allow rule.
   assert.match(text,/agentclef-scheduled\.filesystem=\{":root"="read",.*="deny"/);
+  // The write check compares with the same launch, only without those paths.
+  assert.deepEqual(codexArgs.filter((arg,i)=>arg!==plainArgs[i]).length,1);
+  assert.doesNotMatch(plainArgs.join('\n'),/"deny"/);
   assert.match(text,/agentclef-scheduled\.network\.enabled=false/);
   assert.match(text,/shell_environment_policy\.inherit="none"/);
   assert.match(text,/set=\{PATH="\/usr\/bin:\/bin:/);
@@ -72,14 +68,17 @@ test('launch options keep both CLIs restricted',()=>{
 
 test('a scheduled Claude run is refused every tool except a write inside its folder',t=>{
   const cwd=temp(t), writes=[], asked=[];
-  const transport=claudeTransport({cwd,write:m=>writes.push(m),ask:(id,reason,detail)=>asked.push(detail),
+  const transport=claudeTransport({cwd,claude(){},write:m=>writes.push(m),ask:(id,reason,detail)=>asked.push(detail),
     schedule:{policy:{tools:['Read','Glob','Grep','Edit','Write']}}});
   const use=(tool_name,input)=>transport.receive({type:'control_request',request_id:'1',request:{subtype:'can_use_tool',tool_name,input}});
+  // Even an allowed write waits for the tools to be known.
+  use('Write',{file_path:path.join(cwd,'ok.txt')});
+  transport.receive({type:'system',subtype:'init',tools:['Read','Write'],mcp_servers:[],permissionMode:'default'});
   use('Bash',{command:'x'});use('Read',{file_path:'/etc/hosts'});
   use('Write',{file_path:'/etc/hosts'});use('Write',{file_path:path.join(cwd,'.git','config')});
   // Questions and plans would otherwise wait for an answer nobody is there to give.
   use('AskUserQuestion',{questions:[]});use('ExitPlanMode',{plan:'x'});
-  assert.deepEqual(writes.map(m=>m.response.response.message),Array(6).fill('Outside scheduled permissions'));
+  assert.deepEqual(writes.map(m=>m.response.response.message),Array(7).fill('Outside scheduled permissions'));
   assert.equal(asked.length,0);
   use('Write',{file_path:path.join(cwd,'ok.txt')});
   assert.equal(asked.length,1);
@@ -449,6 +448,7 @@ require('readline').createInterface({input:process.stdin}).on('line',l=>{const m
     const response=s==='initialize'?{current_permission_mode:'default',claude_code_version:'2.1.351'}:
       s==='get_settings'?{effective:{disableAllHooks:true,permissions:{ask:['Edit','Write']}}}:{mcpServers:[]};
     out({type:'control_response',response:{subtype:'success',request_id:m.request_id,response}});}
+  if(m.type==='user')out({type:'system',subtype:'init',session_id,tools:['Read','Write'],mcp_servers:[],permissionMode:'default'});
   if(m.type==='user')out({type:'control_request',request_id:'w',request:{subtype:'can_use_tool',tool_name:'Write',
     input:{file_path:path.join(process.cwd(),'new.txt'),content:'new'}}});
   if(m.type==='control_response'){const r=m.response.response;
