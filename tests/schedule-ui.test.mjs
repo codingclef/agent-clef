@@ -284,3 +284,37 @@ test('a list that fails to load after Esc says so only while nothing else was do
     assert.equal(page.text('#schedules .notice') !== '', !cancel);
   }
 });
+
+test('unconfirmed write protection warns where allow rules exist, and a write that got through blocks', async t => {
+  const page = await openEditor(t, { codex: list(model('a', ['low'])) });
+  const warning = /쓰기 차단을 확인하지 못했습니다/;
+  const open = async (codex, rules = false) => {
+    await page.click('#schedules [data-action="cancel"]');
+    page.routes['GET /api/schedules/environment'] = { git: true, python: true, zone: 'UTC', capacity: 5,
+      caps: [{ agent: 'Claude', available: true, edit: true }, { agent: 'Codex', available: true, edit: false, ...codex }] };
+    page.routes['POST /api/schedules/project'] = { cwd: '/work/shop', branch: 'main', head: '0123456789', rules };
+    await page.click('#schedules [data-action="new"]');
+    await page.settle();
+    return page.text('#schedule-preview');
+  };
+  assert.doesNotMatch(await open({}, true), warning);
+  assert.doesNotMatch(await open({ unproven: true, rules: false }), warning);
+  assert.match(await open({ unproven: true, rules: true }), warning);
+  assert.match(await open({ unproven: true, rules: false }, true), warning, 'rules of the repository');
+  assert.equal(page.$(field('enabled')).disabled, false);
+  await page.choose(field('agent'), 'Claude');
+  assert.doesNotMatch(page.text('#schedule-preview'), warning);
+  assert.match(await open({ available: false, reason: 'writes' }), /쓰기 차단이 작동하지 않아/);
+  assert.equal(page.$(field('enabled')).disabled, true);
+
+  await open({ unproven: true, rules: true });
+  await page.click('#schedules [data-action="cancel"]');
+  await page.click('#schedules [data-action="environment"]');
+  assert.match(page.text('#schedules'), warning);
+  await page.click('#schedules [data-action="close"]');
+
+  const row = (id, extra) => ({ ...job, id, jobId: 'job-1', status: 'done', due: 2, end: 3, ...extra });
+  page.routes['GET /api/schedules/history?job=&status=&offset=0'] = { rows: [row('r2', { unproven: true }), row('r1')], more: false };
+  await page.click('#schedules [data-action="history"]');
+  assert.deepEqual(page.$$('#schedules .entry').map(entry => warning.test(entry.textContent)), [true, false]);
+});
