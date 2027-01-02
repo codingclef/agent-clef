@@ -79,7 +79,7 @@ export async function capability(agent) {
       const writes=await codexWrites({bin,version:result.version,stamp:mark,args:codexArgs,plain:plainArgs,env:opts.env});
       if (writes==='open') return {...result,reason:'writes'};
       // Only a warning, and only where a rule could make use of it.
-      if (writes!=='held') Object.assign(result,{unproven:true,rules:allowRules(path.join(codexHome,'rules'))});
+      if (writes!=='held') Object.assign(result,{unproven:true,rules:[codexHome,'/etc/codex'].some(dir=>allowRules(path.join(dir,'rules')))});
     }
     return {...result,available:true,edit:claude,bin,stamp:mark};
   } catch { return {...result,reason:'unsupported'}; }
@@ -170,7 +170,7 @@ async function codexServers(bin,cwd,env) {
   let servers;
   const timeout=setTimeout(()=>child.kill('SIGKILL'),6000);
   await new Promise(resolve=>{
-    child.once('error',resolve).once('exit',resolve);
+    child.on('error',resolve).once('exit',resolve);
     child.stdin.on('error',()=>{});
     const send=o=>child.stdin.write(JSON.stringify(o)+'\n');
     createInterface({input:child.stdout}).on('line',line=>{

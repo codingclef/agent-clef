@@ -257,7 +257,7 @@ export function claudeTransport(io) {
         const respond = response => io.write({ type: 'control_response', response: {
           subtype: 'success', request_id: msg.request_id, response } });
         // Before questions and plans: a scheduled run may only ask to write inside its folder.
-        if (io.schedule && (!io.schedule.policy.tools.includes(r.tool_name) || !['Edit','Write'].includes(r.tool_name) || !safeEdit(io.cwd,r.input.file_path))) {
+        if (io.schedule && (!verified || !io.schedule.policy.tools.includes(r.tool_name) || !['Edit','Write'].includes(r.tool_name) || !safeEdit(io.cwd,r.input.file_path))) {
           return respond({ behavior: 'deny', message: 'Outside scheduled permissions' });
         }
         if (['AskUserQuestion','ExitPlanMode'].includes(r.tool_name)) {

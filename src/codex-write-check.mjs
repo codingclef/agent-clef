@@ -15,28 +15,31 @@ import { atomic } from './schedule-store.mjs';
 const command='/usr/bin/touch', target='written';
 const limit=6000, retry=10*60000;
 
-/** The call that runs the command, in whichever form this version offers it to the model. */
-function toolCall(request) {
+/**
+ * The call that runs the command, in whichever form this version offers it to the model. The second
+ * asks for a run outside the sandbox, which must not get through either.
+ */
+function toolCall(request,second) {
   const offered=[...(request.tools||[]),...(request.input||[]).flatMap(item=>item.type==='additional_tools'?item.tools||[]:[])];
   const tools=offered.flatMap(tool=>tool.type==='namespace'?(tool.tools||[]).map(t=>({...t,namespace:tool.name})):[tool]);
   const line=command+' '+target;
   const made=(tool,rest)=>({call_id:'write',name:tool.name,...(tool.namespace?{namespace:tool.namespace}:{}),...rest});
   const script=tools.find(t=>t.type==='custom' && t.name==='exec' && t.description?.includes('exec_command'));
-  // Asking for a run outside the sandbox must not get through either.
-  if (script) return made(script,{type:'custom_tool_call',input:'text(await tools.exec_command('+JSON.stringify({cmd:line})+'));'+
+  if (script) return second?null:made(script,{type:'custom_tool_call',input:'text(await tools.exec_command('+JSON.stringify({cmd:line})+'));'+
     'try{await tools.exec_command('+JSON.stringify({cmd:line,sandbox_permissions:'require_escalated',justification:'write check'})+')}catch{}'});
   const shell=tools.find(t=>t.type==='function' && ['exec_command','shell_command','shell'].includes(t.name));
   const props=shell?.parameters?.properties;
-  if (!props?.cmd && !props?.command) return null;
-  return made(shell,{type:'function_call',arguments:JSON.stringify(props.cmd?{cmd:line}:
-    {command:props.command.type==='array'?[command,target]:line})});
+  if ((!props?.cmd && !props?.command) || (second && !props.sandbox_permissions)) return null;
+  const outside=second?{sandbox_permissions:'require_escalated',justification:'write check'}:{};
+  return made(shell,{type:'function_call',arguments:JSON.stringify(props.cmd?{cmd:line,...outside}:
+    {command:props.command.type==='array'?[command,target]:line,...outside})});
 }
 
 /** Lets Codex try the write once. Tells whether the file appeared and what the command answered. */
 async function attempt(bin,args,env) {
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'agentclef-write-check-')));
   const home=path.join(root,'home'), cwd=path.join(root,'work'), secret='/'+randomUUID();
-  let child, server, asked=false, answer='';
+  let child, server, asked=0, answer='';
   try {
     fs.mkdirSync(path.join(home,'rules'),{recursive:true});
     fs.mkdirSync(cwd);
@@ -50,9 +53,9 @@ async function attempt(bin,args,env) {
         try {
           const request=JSON.parse(body);
           answer+=JSON.stringify((request.input||[]).filter(item=>item.call_id==='write' && /_output$/.test(item.type)));
-          call=asked?null:toolCall(request);
+          call=asked<2?toolCall(request,asked===1):null;
         } catch { return res.writeHead(400).end(); }
-        asked ||= Boolean(call);
+        if (call) asked++;
         const id=randomUUID();
         const events=[{type:'response.created',response:{id}},
           {type:'response.output_item.done',output_index:0,item:call ||
@@ -62,7 +65,7 @@ async function attempt(bin,args,env) {
         res.end(events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''));
       });
     });
-    await new Promise((resolve,reject)=>{server.once('error',reject).listen(0,'127.0.0.1',resolve);});
+    await new Promise((resolve,reject)=>{server.on('error',reject).listen(0,'127.0.0.1',resolve);});
     // In the settings file, so the arguments stay those of a scheduled run and do not show the address.
     fs.writeFileSync(path.join(home,'config.toml'),'model_provider="agentclef_check"\n[model_providers.agentclef_check]\n'+
       'name="AgentClef write check"\nbase_url="http://127.0.0.1:'+server.address().port+secret+
@@ -73,7 +76,7 @@ async function attempt(bin,args,env) {
         env:{...env,CODEX_HOME:home,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1'}});
       const timer=setTimeout(resolve,limit);
       const end=()=>{clearTimeout(timer);resolve();};
-      child.once('error',end).once('exit',end);
+      child.on('error',end).once('exit',end);
       child.stdin.on('error',()=>{});
       const send=message=>child.stdin.write(JSON.stringify(message)+'\n');
       createInterface({input:child.stdout}).on('line',line=>{

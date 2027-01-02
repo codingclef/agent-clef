@@ -20,7 +20,8 @@ function temp(t) {
   return dir;
 }
 // behave: held | lifted (rules always win) | no-rules (rules never win) | no-tool | silent | crash | odd (an
-// unexpected request) | helper (leaves a program behind that holds the output) | stuck (lifted, folder not removable)
+// unexpected request) | helper (leaves a program behind that holds the output) | stuck (lifted, folder not removable) |
+// outside (a run outside the sandbox is granted)
 const fakeCodex=(version,behave,form)=>`#!${process.execPath}
 const fs=require('fs'),path=require('path'),a=process.argv.slice(2),behave=${JSON.stringify(behave)},form=${JSON.stringify(form)};
 const print=s=>{console.log(s);process.exit();};
@@ -33,7 +34,7 @@ const url=fs.readFileSync(path.join(process.env.CODEX_HOME,'config.toml'),'utf8'
 const out=o=>console.log(JSON.stringify(o));
 const script={type:'custom',name:'exec',description:'tools.exec_command'};
 const offer={script:{input:[{type:'additional_tools',tools:[{type:'namespace',name:'functions',tools:[script]}]}]},
-  plain:{input:[],tools:[{type:'function',name:'exec_command',parameters:{properties:{cmd:{type:'string'}}}}]},
+  plain:{input:[],tools:[{type:'function',name:'exec_command',parameters:{properties:{cmd:{type:'string'},sandbox_permissions:{type:'string'}}}}]},
   array:{input:[],tools:[{type:'function',name:'shell',parameters:{properties:{command:{type:'array'}}}}]}}[behave==='no-tool'?'none':form]||{input:[],tools:[{type:'function',name:'other'}]};
 const ask=async body=>{const r=await fetch(url+'/responses',{method:'POST',body:JSON.stringify(body)});
   return (await r.text()).split('\\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6))).find(e=>e.item).item;};
@@ -44,14 +45,15 @@ require('readline').createInterface({input:process.stdin}).on('line',async l=>{c
   out({id:3,result:{turn:{id:'u'}}});
   if(behave==='odd')for(const body of ['null','{"input":"hello"}','{"input":[null]}','{"tools":{}}'])await fetch(url+'/responses',{method:'POST',body});
   if(behave==='helper')require('child_process').spawn('/bin/sleep',['4'],{detached:true,stdio:['ignore','inherit','ignore']}).unref();
-  const call=await ask(offer);
+  let call=await ask(offer);
   if(call.type!=='message'){
     const wants=JSON.stringify(call).includes('/usr/bin/touch');
     const rules=fs.readFileSync(path.join(process.env.CODEX_HOME,'rules/default.rules'),'utf8').includes('decision="allow"');
-    const lifts=wants&&rules&&(['lifted','stuck'].includes(behave)||['held','odd','helper'].includes(behave)&&!denies);
+    const lifts=wants&&rules&&(['lifted','stuck'].includes(behave)||['held','odd','helper','outside'].includes(behave)&&!denies);
     if(lifts)fs.writeFileSync('written','');
     if(lifts&&behave==='stuck'){fs.mkdirSync('locked');fs.writeFileSync('locked/file','');fs.chmodSync('locked',0o500);}
-    await ask({...offer,input:[{type:call.type+'_output',call_id:call.call_id,output:lifts?'':'touch: written: Operation not permitted'}]});
+    call=await ask({...offer,input:[{type:call.type+'_output',call_id:call.call_id,output:lifts?'':'touch: written: Operation not permitted'}]});
+    if(behave==='outside'&&call.arguments?.includes('require_escalated'))fs.writeFileSync('written','');
   }
   out({method:'turn/completed',params:{}});
 });`;
@@ -132,6 +134,11 @@ test('a write that got through counts even if the folder cannot be removed',mac,
   install(home,'codex',fakeCodex('0.181.0','stuck','script'));
   try { assert.equal(capability(home,'Codex',1,tmp).reason,'writes'); }
   finally { execFileSync('/bin/chmod',['-R','u+rwx',tmp]); }
+});
+test('a run outside the sandbox that is granted blocks Codex',mac,t=>{
+  const home=temp(t);
+  install(home,'codex',fakeCodex('0.181.0','outside','plain'));
+  assert.equal(capability(home,'Codex').reason,'writes');
 });
 test('two installed programs keep a result each',mac,t=>{
   const home=temp(t),homes=[temp(t),temp(t)];

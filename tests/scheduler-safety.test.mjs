@@ -68,14 +68,17 @@ test('launch options keep both CLIs restricted',()=>{
 
 test('a scheduled Claude run is refused every tool except a write inside its folder',t=>{
   const cwd=temp(t), writes=[], asked=[];
-  const transport=claudeTransport({cwd,write:m=>writes.push(m),ask:(id,reason,detail)=>asked.push(detail),
+  const transport=claudeTransport({cwd,claude(){},write:m=>writes.push(m),ask:(id,reason,detail)=>asked.push(detail),
     schedule:{policy:{tools:['Read','Glob','Grep','Edit','Write']}}});
   const use=(tool_name,input)=>transport.receive({type:'control_request',request_id:'1',request:{subtype:'can_use_tool',tool_name,input}});
+  // Even an allowed write waits for the tools to be known.
+  use('Write',{file_path:path.join(cwd,'ok.txt')});
+  transport.receive({type:'system',subtype:'init',tools:['Read','Write'],mcp_servers:[],permissionMode:'default'});
   use('Bash',{command:'x'});use('Read',{file_path:'/etc/hosts'});
   use('Write',{file_path:'/etc/hosts'});use('Write',{file_path:path.join(cwd,'.git','config')});
   // Questions and plans would otherwise wait for an answer nobody is there to give.
   use('AskUserQuestion',{questions:[]});use('ExitPlanMode',{plan:'x'});
-  assert.deepEqual(writes.map(m=>m.response.response.message),Array(6).fill('Outside scheduled permissions'));
+  assert.deepEqual(writes.map(m=>m.response.response.message),Array(7).fill('Outside scheduled permissions'));
   assert.equal(asked.length,0);
   use('Write',{file_path:path.join(cwd,'ok.txt')});
   assert.equal(asked.length,1);
